@@ -27,13 +27,19 @@ namespace {
 // REPLACE for an id whose first REPLACE is unanswered, so the order stream changes (seed A:
 // 9,958 -> 5,182 REPLACEs, venue UNKNOWN_ORDER rejects 5,410 -> 130, all remaining ones being
 // replace-vs-fill races). All 16 tuning variants still agree with each other.
+// Seed B re-captured again by the RD user validation (docs/rd-user-validation.md, R1-6): the
+// ExchangeSimulator now applies self-trade prevention to a REPLACE that crosses, like a NEW order.
+// In this workload exactly one replaced bid crossed our own resting ask; the old simulator printed
+// a self-trade (two client fill reports), the new one cancels the replace remainder (STP cancel
+// newest) and the run diverges from there: 32,507 -> 33,003 frames, 377 -> 389 client fill
+// reports. Seed A has no crossing replace and keeps its digest.
 struct Golden {
     uint64_t seed;
     const char* sha;
 };
 constexpr Golden kGolden[] = {
     {0x9E3779B97F4A7C15ULL, "e74372af3c041d26bbefcd9b05fefa9aba21d5bef11aef217055aa4ca92a1bb4"},
-    {0x12345678ULL, "7ac6e298a4b4b1b08517084162eae350d6db5837d35d64dfbc683d8f26a83686"},
+    {0x12345678ULL, "6e520f50594f6032f0ff406be0ab826606183c9494a0a4438e1d298751c51eba"},
 };
 
 std::string hex(const common::Sha256::Digest& d) {

@@ -227,6 +227,16 @@ public:
         common::store_be64(p + OuchEnterOffsets::kAccountId, account_id);
     }
 
+    // Per-order TIF override (one byte); callers restore the default afterwards.
+    LLTS_FORCE_INLINE void set_tif(OuchTif tif) noexcept {
+        buf_[kSoupHeaderSize + OuchEnterOffsets::kTif] = static_cast<uint8_t>(tif);
+    }
+
+    // Per-order order-type override (one byte, LIMIT / MARKET); callers restore LIMIT afterwards.
+    LLTS_FORCE_INLINE void set_order_type(OuchOrderType order_type) noexcept {
+        buf_[kSoupHeaderSize + OuchEnterOffsets::kOrderType] = static_cast<uint8_t>(order_type);
+    }
+
     // Hot-path patch: overwrites ONLY the 4 dynamic fields at compile-time offsets!
     LLTS_FORCE_INLINE const uint8_t* patch(uint64_t clord_id, protocol::Side side,
                                            uint32_t qty, int64_t price_ticks) noexcept {

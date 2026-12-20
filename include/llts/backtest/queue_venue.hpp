@@ -22,7 +22,8 @@
 //
 // Our aggressive orders take displayed liquidity at the venue's book AS OF ARRIVAL TIME; the
 // taken quantity is remembered per level ("virtually consumed") so it cannot be taken twice, but
-// the replayed market data is not changed. Self-trade prevention = cancel newest.
+// the replayed market data is not changed. Self-trade prevention = cancel newest (the order's
+// StpMode field is not consulted). POST_ONLY / FOK follow the ExchangeSimulator semantics.
 //
 // Zero allocations after reset(): fixed tables sized from the recording's price range.
 
@@ -31,6 +32,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "llts/backtest/market_recording.hpp"
@@ -72,6 +74,9 @@ struct QueueVenueStats {
     uint64_t aggressive_fills{0};
     uint64_t trade_through_fills{0};
     uint64_t stp_cancels{0};
+    uint64_t post_only_rejects{0};  // POST_ONLY enter / replace that would have taken liquidity
+    uint64_t fok_kills{0};          // FOK that could not be filled completely
+    uint64_t wrong_instrument_rejects{0};  // order for an instrument this recording does not carry
     uint64_t unknown_refs{0};
 };
 
@@ -165,6 +170,17 @@ public:
         exec::OuchInboundDecoded in{};
         if (exec::OuchCodec::decode_inbound(frame + exec::kSoupHeaderSize, len - exec::kSoupHeaderSize, in) !=
             exec::OuchDecodeStatus::OK) {
+            return;
+        }
+        const uint32_t inst = in.type == exec::OuchInboundType::ENTER_ORDER    ? in.enter.instrument_id
+                              : in.type == exec::OuchInboundType::CANCEL_ORDER ? in.cancel.instrument_id
+                                                                               : in.replace.instrument_id;
+        if (inst != 0 && inst != rec_->instrument_id) {  // same rule as ExchangeSimulator: NO_ROUTE
+            ++stats_.wrong_instrument_rejects;
+            emit_rejected(in.type == exec::OuchInboundType::ENTER_ORDER    ? in.enter.client_order_id
+                          : in.type == exec::OuchInboundType::CANCEL_ORDER ? in.cancel.orig_client_order_id
+                                                                           : in.replace.orig_client_order_id,
+                          protocol::RejectReason::NO_ROUTE, in.type, sink);
             return;
         }
         switch (in.type) {
@@ -556,6 +572,31 @@ private:
         return best_bid_ >= 0 && px(best_bid_) >= limit;
     }
 
+    // Quantity an aggressive order could take right now up to `limit` (displayed minus virtually
+    // consumed), stopping where self-trade prevention would cancel it. Used for FOK.
+    [[nodiscard]] int64_t fillable_qty(protocol::Side side, int64_t limit) const noexcept {
+        const bool buy = side == protocol::Side::BUY;
+        const auto& qty = buy ? ask_qty_ : bid_qty_;
+        const auto& taken = buy ? ask_taken_ : bid_taken_;
+        const auto n = static_cast<int64_t>(qty.size());
+        int64_t avail = 0;
+        for (int64_t i = buy ? best_ask_ : best_bid_; i >= 0 && i < n; i += buy ? 1 : -1) {
+            const int64_t p = px(i);
+            if (buy ? p > limit : p < limit) {
+                break;
+            }
+            const auto u = static_cast<std::size_t>(i);
+            if (qty[u] - taken[u] <= 0) {
+                continue;
+            }
+            if (own_opposite_crosses(side, p)) {
+                break;
+            }
+            avail += qty[u] - taken[u];
+        }
+        return avail;
+    }
+
     // Take displayed liquidity up to `limit`. Returns false if STP canceled the remainder.
     template <typename Sink>
     bool match_aggressive(OwnOrder& o, int64_t limit, Sink& sink) noexcept {
@@ -601,7 +642,10 @@ private:
     template <typename Sink>
     void handle_enter(const exec::OuchEnterOrder& req, Sink& sink) noexcept {
         ++stats_.own_enters;
-        OwnOrder* slot = (req.qty == 0 || req.price_ticks <= 0 || find_own(req.client_order_id) != nullptr)
+        const bool is_market = req.order_type == exec::OuchOrderType::MARKET;
+        const bool bad_side = req.side != protocol::Side::BUY && req.side != protocol::Side::SELL;
+        OwnOrder* slot = (req.qty == 0 || bad_side || (!is_market && req.price_ticks <= 0) ||
+                          find_own(req.client_order_id) != nullptr)
                              ? nullptr
                              : alloc_own();
         if (slot == nullptr) {
@@ -618,16 +662,37 @@ private:
         o.orig_qty = req.qty;
         o.leaves = req.qty;
         o.side = req.side;
+        const int64_t limit = is_market ? (o.side == protocol::Side::BUY ? std::numeric_limits<int64_t>::max()
+                                                                         : std::numeric_limits<int64_t>::min())
+                                        : o.px;
+        const bool crosses = market_crosses(o.side, limit) || own_opposite_crosses(o.side, limit);
+        // Same order-type semantics as the Phase 1 ExchangeSimulator (the FULL venue):
+        //   POST_ONLY MARKET or POST_ONLY that would take liquidity -> rejected, never executed;
+        //   FOK that cannot be filled completely right now -> accepted dead + canceled, 0 fills;
+        //   MARKET sweeps all visible levels and cancels any unfilled remainder (never rests).
+        if (req.tif == exec::OuchTif::POST_ONLY && (is_market || crosses)) {
+            ++stats_.own_rejects;
+            ++stats_.post_only_rejects;
+            emit_rejected(req.client_order_id, protocol::RejectReason::INVALID_PRICE, exec::OuchInboundType::ENTER_ORDER,
+                          sink);
+            return;
+        }
+        if (req.tif == exec::OuchTif::FOK && fillable_qty(o.side, limit) < o.leaves) {
+            ++stats_.fok_kills;
+            emit_accepted(o, req.tif, sink, /*order_state=*/2);
+            emit_canceled(o.clord, static_cast<uint32_t>(o.leaves), 0, /*reason=*/3, sink);
+            return;
+        }
         emit_accepted(o, req.tif, sink);
-        if (market_crosses(o.side, o.px) || own_opposite_crosses(o.side, o.px)) {
-            if (!match_aggressive(o, o.px, sink)) {
+        if (crosses) {
+            if (!match_aggressive(o, limit, sink)) {
                 return;
             }
         }
         if (o.leaves == 0) {
             return;
         }
-        if (req.tif == exec::OuchTif::IOC || req.tif == exec::OuchTif::FOK) {
+        if (is_market || req.tif == exec::OuchTif::IOC || req.tif == exec::OuchTif::FOK) {
             emit_canceled(o.clord, static_cast<uint32_t>(o.leaves), 0, /*reason=*/2, sink);
             return;
         }
@@ -671,14 +736,28 @@ private:
                           exec::OuchInboundType::REPLACE_ORDER, sink);
             return;
         }
+        if ((req.tif == exec::OuchTif::POST_ONLY) &&
+            (market_crosses(o->side, req.price_ticks) || own_opposite_crosses(o->side, req.price_ticks))) {
+            ++stats_.post_only_rejects;  // maker-only replace that would take: refused, order untouched
+            emit_rejected(req.orig_client_order_id, protocol::RejectReason::INVALID_PRICE,
+                          exec::OuchInboundType::REPLACE_ORDER, sink);
+            return;
+        }
         const int64_t cum = o->orig_qty - o->leaves;
         const int64_t new_leaves = static_cast<int64_t>(req.qty) > cum ? static_cast<int64_t>(req.qty) - cum : 0;
         if (new_leaves == 0) {
             handle_cancel(exec::OuchCancelOrder{req.orig_client_order_id, 0, req.instrument_id}, sink);
             return;
         }
+        if (req.tif == exec::OuchTif::FOK && fillable_qty(o->side, req.price_ticks) < new_leaves) {
+            ++stats_.fok_kills;  // FOK replace cannot fill completely: refuse, order stays untouched
+            emit_rejected(req.orig_client_order_id, protocol::RejectReason::INVALID_PRICE,
+                          exec::OuchInboundType::REPLACE_ORDER, sink);
+            return;
+        }
+        const bool immediate_only = req.tif == exec::OuchTif::IOC || req.tif == exec::OuchTif::FOK;
         const uint64_t orig_clord = o->clord;
-        if (req.price_ticks == o->px && new_leaves <= o->leaves) {  // keeps time priority
+        if (!immediate_only && req.price_ticks == o->px && new_leaves <= o->leaves) {  // keeps time priority
             const int64_t diff = o->leaves - new_leaves;
             o->clord = req.new_client_order_id;
             o->orig_qty = req.qty;
@@ -703,8 +782,17 @@ private:
             if (!match_aggressive(*o, o->px, sink) || o->leaves == 0) {
                 return;
             }
+            if (immediate_only) {
+                emit_canceled(o->clord, static_cast<uint32_t>(o->leaves), 0, /*reason=*/2, sink);
+                return;
+            }
             rest_own(*o);
             own_itch_add(*o);
+            return;
+        }
+        if (immediate_only) {
+            own_itch_delete(old_ref);
+            emit_canceled(o->clord, static_cast<uint32_t>(o->leaves), 0, /*reason=*/2, sink);
             return;
         }
         rest_own(*o);
@@ -719,7 +807,7 @@ private:
         sink.emit_exec(ts_, frame, flen);
     }
     template <typename Sink>
-    void emit_accepted(const OwnOrder& o, exec::OuchTif tif, Sink& sink) noexcept {
+    void emit_accepted(const OwnOrder& o, exec::OuchTif tif, Sink& sink, uint8_t order_state = 1) noexcept {
         uint8_t p[exec::kOuchAcceptedSize];
         const std::size_t n = exec::OuchCodec::encode_accepted(
             exec::OuchAccepted{.timestamp_ns = ts_,
@@ -730,7 +818,7 @@ private:
                                .instrument_id = rec_->instrument_id,
                                .price_ticks = o.px,
                                .tif = tif,
-                               .order_state = 1},
+                               .order_state = order_state},
             p, sizeof(p));
         emit_exec_payload(p, n, sink);
     }

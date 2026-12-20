@@ -95,12 +95,15 @@ inline constexpr std::array<std::array<TransitionAction, kOmsEventKindCount>, kO
          TransitionAction::APPLY_REPLACE, TransitionAction::IGNORE, TransitionAction::IGNORE,
          TransitionAction::IGNORE},
         // PENDING_CANCEL (In-flight Fill + late CancelReject supported!)
+        // REJECTED: the venue refused the NEW order itself while our cancel was on the wire
+        // (cancel sent before the reject arrived) -> terminal, release the whole reservation.
         {TransitionAction::ACK_LIVE, TransitionAction::APPLY_FILL, TransitionAction::APPLY_CANCEL,
-         TransitionAction::IGNORE, TransitionAction::IGNORE, TransitionAction::APPLY_CANCEL_REJ,
+         TransitionAction::IGNORE, TransitionAction::APPLY_REJECT, TransitionAction::APPLY_CANCEL_REJ,
          TransitionAction::IGNORE},
         // PENDING_REPLACE (In-flight Fill during Replace + Replaced/ReplaceReject supported!)
+        // REJECTED: NEW refused (e.g. POST_ONLY would cross) while a replace was on the wire.
         {TransitionAction::ACK_LIVE, TransitionAction::APPLY_FILL, TransitionAction::APPLY_CANCEL,
-         TransitionAction::APPLY_REPLACE, TransitionAction::IGNORE, TransitionAction::IGNORE,
+         TransitionAction::APPLY_REPLACE, TransitionAction::APPLY_REJECT, TransitionAction::IGNORE,
          TransitionAction::APPLY_REPLACE_REJ},
         // FILLED (Terminal: late Ack or CancelReject absorbed without mutating state!)
         {TransitionAction::IGNORE, TransitionAction::IGNORE, TransitionAction::IGNORE,
@@ -194,6 +197,13 @@ public:
     void trip_kill_flag() noexcept { cfg_.kill_flag = true; }
     void clear_kill_flag() noexcept { cfg_.kill_flag = false; }
     void set_trading_armed(bool armed) noexcept { cfg_.trading_armed = armed; }
+    // Live control-plane risk parameter update (e.g. RCU hot-reload) without clearing orders or
+    // positions. Preserves the active kill_flag unless the caller explicitly clears it.
+    void update_risk_config(const PreTradeRiskConfig& next) noexcept {
+        const bool keep_kill = cfg_.kill_flag;
+        cfg_ = next;
+        cfg_.kill_flag = keep_kill || next.kill_flag;
+    }
 
     // Pure (const) pre-trade evaluation: same checks, same priority as submit_new, no mutation.
     // Used by submit_new itself and by the dry_run cache-warming path.
@@ -612,6 +622,9 @@ public:
             ord->reserved_qty = 0;
         }
         ord->leaves_qty = 0;
+        ord->pending_replace_clord_id = 0;
+        ord->pending_replace_qty = 0;
+        ord->pending_replace_price_ticks = 0;
         ord->state = OrderState::REJECTED;
         if (active_order_count_ > 0) {
             --active_order_count_;
@@ -710,6 +723,17 @@ public:
     [[nodiscard]] uint64_t implicit_replaces() const noexcept { return implicit_replaces_; }
     [[nodiscard]] uint64_t out_of_order_events() const noexcept { return out_of_order_events_; }
     [[nodiscard]] const PreTradeRiskConfig& config() const noexcept { return cfg_; }
+
+    // Visit every non-terminal order (operational paths such as mass cancel; linear scan of the
+    // MaxOrders slots, never on the per-event hot path).
+    template <typename Fn>
+    void for_each_open(Fn&& fn) const noexcept {
+        for (std::size_t i = 0; i < MaxOrders; ++i) {
+            if (slot_occupied(i) && !active_orders_[i].is_terminal()) {
+                fn(active_orders_[i]);
+            }
+        }
+    }
 
 private:
     // A report names `new_id`, unknown to the table: if it is the replacement requested by an

@@ -52,6 +52,13 @@ export default withMermaid(
           ],
         },
         {
+          text: '使用者指南',
+          items: [
+            { text: '策略開發者指南', link: '/guide/strategy-dev' },
+            { text: 'RD 使用者驗證紀錄', link: '/guide/rd-user-validation' },
+          ],
+        },
+        {
           text: '實作路線',
           activeMatch: '/roadmap/',
           items: [
@@ -91,6 +98,14 @@ export default withMermaid(
             { text: '核心子系統、風控、OMS 與對帳', link: '/specs/core-modules' },
             { text: 'Core WAL 反壓、混合 Journaling 與重播', link: '/specs/journal-backpressure' },
             { text: '軟硬體整合 HAL 與 Verilator RTL', link: '/specs/hw-sw-codesign' },
+          ],
+        },
+        {
+          text: '使用者指南',
+          collapsed: false,
+          items: [
+            { text: '策略開發者指南：撰寫、回測與驗證', link: '/guide/strategy-dev' },
+            { text: 'RD 使用者驗證紀錄', link: '/guide/rd-user-validation' },
           ],
         },
         {

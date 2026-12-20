@@ -1,0 +1,170 @@
+# 策略開發者指南：撰寫、回測與驗證策略
+
+本頁寫給**使用** LLTS 的交易系統 RD：如何寫一個策略、怎麼接上回測器與模擬撮合、哪些行為由框架負責、哪些要策略自己處理。內容依目前程式碼整理（`include/llts/strategy/`、`include/llts/core/trading_pipeline.hpp`、`include/llts/backtest/`），範例在 `examples/strategies/`，對應測試是 `tests/test_rd_strategies.cpp`。框架在使用者驗證中發現的問題與修正，見 [RD 使用者驗證紀錄](/guide/rd-user-validation)。
+
+::: tip 先看範例
+| 需求 | 範例 | 重點 |
+| :--- | :--- | :--- |
+| 被動做市 | `examples/strategies/join_touch_mm.hpp` | 雙邊 POST_ONLY 報價、庫存傾斜與硬上限、頻繁改單 |
+| 趨勢／動量 | `examples/strategies/ema_momentum_taker.hpp` | IOC 進場、DAY 被動停利、IOC 停損，混用 TIF |
+| 風控觸發 | `examples/strategies/risk_guarded.hpp` | 回撤急停 + 全撤、部位上限、本地自成交防範 |
+| 配對交易 | `examples/strategies/pairs_spread.hpp` | 兩個商品、價差均值回歸、跨腿對沖 |
+| 雙 venue 套利 | `examples/strategies/cross_venue_arb.hpp` | 同商品兩個 venue、領先／落後套利 |
+| 執行演算法（TWAP 拆單） | `examples/strategies/twap_slicer.hpp` | 分片被動掛單、逾時 IOC 改單、到期市價掃單、`run_until` 定時驅動 |
+| 五檔深度失衡 | `examples/strategies/depth_imbalance_taker.hpp` | 選用 `on_book_depth` 讀 Top-5 深度與掃檔 VWAP、扣除自身掛單防回音 |
+
+`./build-release/rd_strategy_lab` 會把四個單腿策略在三種延遲 × 兩種 venue 下各跑一次並印出結果。
+:::
+
+---
+
+## 一、最小策略骨架
+
+策略是一個**不需要虛擬函式**的類別，滿足 `strategy::StrategyConcept`（`include/llts/strategy/market_maker_mvp.hpp`）。四個回呼都必須是 `noexcept`：
+
+```cpp
+#include "llts/strategy/market_maker_mvp.hpp"
+#include "llts/strategy/own_order_tracker.hpp"
+
+class MyStrategy {
+public:
+    void reset() noexcept { orders_.reset(); }
+
+    // 每個完整封包（FLAG_END_OF_PACKET）之後呼叫一次。out 已清空，最多放 2 筆決策。
+    void on_book_update(const llts::md::TopOfBook& tob, int64_t net_pos, uint64_t now_ns,
+                        llts::strategy::DecisionBatch& out) noexcept;
+
+    // NEW 通過本地風控且已寫入傳輸層之後呼叫（REPLACE 不會呼叫，見下表）。
+    void on_order_submitted(llts::protocol::Side side, uint64_t clord_id, int64_t px, uint32_t qty) noexcept {
+        orders_.add(side, clord_id, px, qty);
+    }
+
+    // 交易所的每一筆 OUCH 回報（ACCEPTED / EXECUTED / CANCELED / REPLACED / REJECTED）。
+    void on_exec_report(const llts::exec::OuchOutboundDecoded& rpt) noexcept {
+        llts::strategy::OwnFill fill{};
+        if (orders_.on_exec_report(rpt, &fill)) { /* fill.side / fill.qty / fill.price_ticks */ }
+    }
+
+    // 選用：決策沒有送上線（本地風控拒絕或 THROTTLED）時呼叫。
+    void on_decision_rejected(const llts::strategy::StrategyDecision& d,
+                              llts::protocol::RejectReason why) noexcept {
+        if (d.action != llts::strategy::QuoteActionKind::NEW_ORDER) orders_.on_local_reject(d.orig_clord_id);
+    }
+
+private:
+    llts::strategy::OwnOrderTracker<> orders_{};
+};
+static_assert(llts::strategy::StrategyConcept<MyStrategy>);
+```
+
+策略必須可複製（`Backtester::reset` 以 prototype 複製出新策略；`TradingPipeline::dry_run` 在副本上計算決策），所以不要在策略內放不可複製的成員或指向外部可變狀態的裸指標。轉發型的代理策略（例如多腿回測的 `LegStrategy`）不能搭配 `dry_run`，因為副本仍會呼叫到真正的協調者。
+
+## 二、回呼與決策的語意
+
+| 項目 | 實際行為 | 策略要注意的事 |
+| :--- | :--- | :--- |
+| `on_book_update` 的時機 | 每個 MoldUDP64 封包套用完畢、且最後一則訊息帶 `FLAG_END_OF_PACKET` 時呼叫一次 | 不是每則 ITCH 訊息都呼叫；沒有計時器回呼，沒有行情就不會被叫醒（可用 `Backtester::run_until` + `submit_decisions` 驅動定時分片） |
+| `on_book_depth`（選用） | 策略實作 `on_book_depth(const md::BookDepth<5>&, net_pos, now_ns, out)`（滿足 `HasBookDepthHook`）時，管線改傳 Top-5 深度（含 `tob`、`depth_imbalance_bps()`、`sweep_vwap_ticks()`） | 不實作的策略零成本（不呼叫 `extract_top_levels`）；五檔量同樣**包含自己的掛單**，計算失衡時請用 `OwnOrderTracker` 扣除 |
+| `TopOfBook` 的內容 | 最佳一檔的價、量、筆數；**包含自己的掛單**（我方委託也會出現在 ITCH） | 「改善一檔」的策略會看到自己就是最佳價，要用 `OwnOrderTracker` 判斷最佳價是否只有自己，否則會一路追自己的報價 |
+| `net_pos` | OMS 已成交的淨部位，**不含**在途委託 | 硬上限要自己加上 `working_qty(side)`，否則掛單成交後會超過 |
+| `DecisionBatch` | 固定容量 2（`items[2]`），多推會被丟掉 | 一次最多兩個動作；需要更多動作時分多個 tick 或用 `submit_decisions` |
+| `NEW_ORDER` | 本地風控通過 → 產生 ClOrdID → `on_order_submitted` | 風控拒絕時**沒有** `on_order_submitted`，只有選用的 `on_decision_rejected` |
+| `REPLACE_ORDER` | 產生新 ClOrdID 送出；**不呼叫** `on_order_submitted` | 新 ID 只能從 `REPLACED` 回報得知（`OwnOrderTracker` 會處理） |
+| 在途異動 | 每張單同時只允許一個 CANCEL 或 REPLACE 在途；第二個回傳 `THROTTLED`，不送封包 | 自己標記在途（`mark_change_sent`），等回報或 `on_decision_rejected` 再清除 |
+| `EXECUTED` 回報 | 只有 ClOrdID、量、價、剩餘量，**沒有買賣方向** | 方向要用自己的委託表查（`OwnOrderTracker::on_exec_report` 回傳 `OwnFill.side`） |
+| `REJECTED` 回報 | `orig_msg_type` 是 `'O'`（新單）、`'X'`（撤單）、`'U'`（改單） | 新單被拒才代表委託結束；改撤單被拒時原委託仍在 |
+
+## 三、每筆委託的 TIF、OrderType 與交易所語意
+
+`PipelineConfig::default_tif` 是預設值；`StrategyDecision::tif` 可以逐筆覆寫（`strategy::kDefaultTif` 代表用預設值），新單與改單都適用。`StrategyDecision::order_type` 預設 `LIMIT`，也可指定 `exec::OuchOrderType::MARKET`（僅 `NEW_ORDER`）：送市價單時 `price_ticks` 可填 `0`，OMS 會以 BBO 中價評估名目金額風控；若當下無雙邊參考價則拒絕（`INVALID_PRICE`）。
+
+| TIF / 委託類型 | `ExchangeVenue`（`ExchangeSimulator`） | `QueueVenue`（佇列回測） |
+| :--- | :--- | :--- |
+| `DAY` / `GTC` | 吃得到就成交，剩餘掛簿 | 同左；剩餘量排在該價位既有量之後 |
+| `IOC` | 吃得到的成交，剩餘撤銷（reason 2）；改單帶 `IOC` 亦同、不留掛簿 | 同左 |
+| `FOK` | 新單可成交量不足即「接受後撤銷」（reason 3），0 成交；改單帶 `FOK` 量不足則拒絕（`INVALID_PRICE`）、原單不動 | 同左（以顯示量扣除已虛擬吃掉的量計算） |
+| `POST_ONLY` | 新單會吃到流動性（或 `MARKET`）就拒絕（`INVALID_PRICE`）；改單會穿價也拒絕，原單不動 | 同左 |
+| `MARKET` | 掃穿對側所有可見檔位，剩餘未成交量一律撤銷（reason 2），絕不掛簿 | 同左 |
+
+自成交防範（STP）：`ExchangeSimulator` 依委託的 `StpMode`（`PipelineConfig::stp_mode`）處理，新單、市價單與會穿價的改單都適用；`QueueVenue` 一律「撤新單」，不讀 `StpMode`。
+
+## 四、風控設定
+
+`PipelineConfig::risk`（`exec::PreTradeRiskConfig`）是 `TradingPipeline` 內 OMS 的同步前置風控：
+
+| 欄位 | 意義 |
+| :--- | :--- |
+| `max_long_pos` / `max_short_pos` | 最壞在途曝險：買單 `pos + pending_buy + qty <= max_long_pos`；賣單 `pos - pending_sell - qty >= max_short_pos`（**`max_short_pos` 是負數**） |
+| `max_order_qty`、`max_notional_ticks` | 單筆數量與名目上限 |
+| `price_collar_bps` | 限價偏離參考價（BBO 中價）上限，0 = 關閉 |
+| `trading_armed`、`kill_flag` | 關閉時拒絕新單與改單；撤單永遠放行 |
+
+`TradingPipeline` 另有選用的 `PipelineRiskGuard`（`PipelineConfig::guard`），補上規格「7 項檢查」中的當日虧損、訊息頻率與本地 STP，詳見[第六節](#六、急停、全撤與營運事件)。
+
+## 五、跑回測
+
+```cpp
+#include "llts/backtest/study.hpp"
+using namespace llts::backtest;
+
+const auto rec = record_synthetic_market(phase6_recording(200'000));   // 或 MarketRecording::load(path)
+BacktestConfig cfg{};
+cfg.pipeline = phase6_pipeline_config(1);          // instrument 1、strategy_id 1、部位 ±150
+cfg.latency = latency_measured().cfg;              // 或 latency_constant("10us", 10'000).cfg
+auto bt = std::make_unique<Backtester<MyStrategy, QueueVenue>>();   // 物件很大，放 heap
+bt->reset(rec, cfg, QueueVenueConfig{}, MyStrategy{});
+bt->run();
+// bt->fills()、bt->digest()、bt->pipeline().oms()、bt->strategy()、bt->stats()
+```
+
+- **Venue 選擇**：`QueueVenue` 重播純市場 L3 行情，我方不影響市場，掛單有佇列位置（`L3_EXACT` 或 `L2_LEVEL` + 撤單假設）；`ExchangeVenue` 把外生委託流和我方委託一起送進真正的 `ExchangeSimulator`，有市場衝擊。兩者可交叉比較。
+- `run_backtest()`（`study.hpp`）只回傳摘要與成交，結束後拿不到策略或 OMS 狀態；要檢查策略內部狀態請直接用 `Backtester`。
+- **零延遲迴圈**：零延遲下策略會對自己報價的 ITCH 回音再改價，時間不前進；回測器在同一時刻超過 100 萬事件會 `abort`。做市策略請設最小改價間隔或加延遲。
+- **分段執行**：`run_until(ts)` 執行到指定時間就返回，可在中途操作 `pipeline()`（急停、改參數）後再呼叫 `run()` 跑完。
+
+## 六、急停、全撤與營運事件
+
+`TradingPipeline` 的營運入口：
+
+| API | 行為 |
+| :--- | :--- |
+| `trip_kill_switch(mass_cancel = true)` | 設 kill flag（新單、改單一律 `KILL_SWITCH`），並對所有未終結委託送出撤單；若連線層（如 `CallbackTransport`）已封鎖（`!can_send()`），不更動 OMS 為 `PENDING_CANCEL` |
+| `clear_kill_switch()` | 解除 OMS kill flag 並重新武裝虧損保護（建議優先於直接呼叫 `oms().clear_kill_flag()`） |
+| `cancel_all_open()` | 只全撤，不鎖新單 |
+| `submit_decisions(batch)` | 不等行情、直接送一批決策（計時器、跨腿對沖） |
+| `update_guard(guard)` / `update_risk_config(risk)` | 不重置簿與持倉，線上熱更新 `PipelineRiskGuard` 與 OMS 風控上限（動態開啟 `local_stp` 時會自動重建在場單索引） |
+
+`PipelineRiskGuard`（預設全部關閉，不影響既有黃金 hash）：
+
+| 欄位 | 行為 |
+| :--- | :--- |
+| `max_loss_ticks` | 以 BBO 中價計算已實現 + 未實現損益；虧損達上限即自動 `trip_kill_switch()`（含全撤）；解除急停後重新生效 |
+| `max_msgs_per_sec`、`burst` | 新單、改單的整數 token bucket；超過回傳 `THROTTLED`，**撤單不受限** |
+| `local_stp` | 新單、市價單或改單會碰到自己反方向在場委託時拒絕（`SELF_TRADE`），不送出；改單會自動依 OMS 查詢原單方向，不必重複填 `dec.side` |
+
+接外部回呼型 SDK 時請用 `CallbackTransport`（詳見[訂單閘道的送單與回報執行緒](/architecture/gateway-callbacks)）：連線封鎖後剩餘批次決策會收到 `on_decision_rejected(..., TRADING_LOCKED)`；送單回傳失敗但 OMS 保留在途曝險時仍會呼叫 `on_order_submitted`，確保 `OwnOrderTracker` 不會漏掉已入列的早到成交。注意 `drained()` 僅在連線已封鎖（`close()` / `on_disconnect()`）且收件佇列清空後才為 `true`，連線開啟期間請以 `poll_once() != 0` 排空。
+
+## 七、回測與模擬撮合的一致性
+
+框架保證三條路徑在相同輸入下逐位元一致，策略開發時應該為自己的策略各跑一次：
+
+1. `run_closed_loop_reference(rec, pcfg, strategy)`：Phase 1 同步閉環。
+2. `Backtester<S, ExchangeVenue>` 零延遲：與 1 的 SHA-256 與每筆成交相同。
+3. `run_socket_lockstep(rec, pcfg, strategy)`（`include/llts/backtest/socket_lockstep.hpp`）：同一策略經真實 POSIX loopback socket（UDP 行情 + TCP 委託）逐訊息同步執行，SHA-256 必須與 1 相同；不同代表傳輸或分框層有問題，而不是策略。
+
+多程序節點 `llts_node` 目前只跑內建的兩個示範策略，**不能載入自訂策略**；這是待 owner 決定的設計項目（見驗證紀錄）。
+
+## 八、多商品與多 venue
+
+`TradingPipeline` 一個實例只服務一個商品、一個 venue。多腿策略用 `backtest::MultiLegBacktester<Coordinator, N, VenueT>`（`include/llts/backtest/multi_leg.hpp`）：每一腿有自己的錄製行情、venue、延遲與 `TradingPipeline`，共用同一個虛擬時鐘與事件迴圈，事件順序規則與單腿 `Backtester` 相同（一腿時逐位元相同）。
+
+策略寫成一個「協調者」，實作 `on_leg_book / on_leg_exec / on_leg_submitted / on_leg_rejected`，每個回呼都帶腿的編號。`on_leg_book` 的 `out` 只能對當下這一腿下單；對其他腿下單用 `LegRouter::submit(leg, decision)`，回測器會在本事件處理完、同一虛擬時間經該腿的 `submit_decisions` 送出（風控、OMS 與回呼都照常）。
+
+```cpp
+const std::array<LegConfig, 2> legs{LegConfig{&rec_a, pcfg_a, lat.cfg}, LegConfig{&rec_b, pcfg_b, lat.cfg}};
+auto bt = std::make_unique<MultiLegBacktester<examples::PairsSpread, 2>>();
+bt->reset(legs, examples::PairsSpread{});
+bt->run();   // bt->fills(i)、bt->pipeline(i)、bt->coordinator()、bt->digest()
+```
+
+每一腿的 `PipelineConfig::instrument_id` 必須與該腿錄製行情的商品相同；不同時 venue 會以 `NO_ROUTE` 拒絕。`LegConfig::queue` 可為每一腿指定 `QueueVenueConfig`（例如 `L2_LEVEL` + `PRORATA`）；`trip_kill_switch_all()` / `cancel_all_open_all()` / `clear_kill_switch_all()` 可同步控制所有腿，避免單腿急停後另一腿裸露報價；協調者若定義選用的 `on_leg_depth(leg, depth, ...)`（`HasLegDepthHook`），即可收到各腿 Top-5 深度。`delayed_copy(rec, ns)` 產生「同一個市場晚 ns 才看到」的第二個 venue，可用來研究領先／落後套利。範例見 `pairs_spread.hpp` 與 `cross_venue_arb.hpp`。
