@@ -55,6 +55,7 @@ export default withMermaid(
           items: [
             { text: 'Phase 0–6 路線與量測尺規', link: '/roadmap/phases' },
             { text: '各階段實測報告索引', link: '/roadmap/reports' },
+            { text: 'Phase 0 實作與 Apple M3 報告', link: '/roadmap/phase-0' },
           ],
         },
       ],
@@ -87,6 +88,7 @@ export default withMermaid(
           items: [
             { text: 'Phase 0–6 學習路線、尺規與避坑指南', link: '/roadmap/phases' },
             { text: '各階段實測報告與學習紀錄', link: '/roadmap/reports' },
+            { text: 'Phase 0 實作與 Apple M3 實測報告 ✅', link: '/roadmap/phase-0' },
           ],
         },
       ],
