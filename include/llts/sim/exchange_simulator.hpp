@@ -160,8 +160,57 @@ public:
         std::list<SimOrder>::iterator it{};
     };
 
+    struct VenueL3Order {
+        uint64_t exchange_order_ref{0};
+        protocol::Side side{protocol::Side::NONE};
+        int64_t price_ticks{0};
+        int64_t qty{0};
+    };
+
+    struct VenueL3Snapshot {
+        uint64_t as_of_seq{0};
+        uint32_t instrument_id{0};
+        int64_t last_trade_price_ticks{0};
+        int64_t last_trade_qty{0};
+        int64_t total_volume{0};
+        std::vector<VenueL3Order> orders;
+    };
+
+    struct VenueOpenOrder {
+        uint64_t client_order_id{0};
+        uint64_t exchange_order_ref{0};
+        uint32_t instrument_id{0};
+        protocol::Side side{protocol::Side::NONE};
+        int64_t price_ticks{0};
+        int64_t orig_qty{0};
+        int64_t cum_qty{0};
+        int64_t leaves_qty{0};
+    };
+
+    struct VenueOpenOrdersSnapshot {
+        uint64_t venue_exec_seq{0};
+        uint64_t drop_copy_seq{0};
+        std::vector<VenueOpenOrder> orders;
+    };
+
+    struct DropCopyRecord {
+        uint64_t drop_copy_seq{0};
+        uint64_t ts_ns{0};
+        uint64_t client_order_id{0};
+        uint64_t orig_client_order_id{0};
+        uint64_t exchange_order_ref{0};
+        uint64_t exec_id{0};
+        uint32_t instrument_id{0};
+        protocol::Side side{protocol::Side::NONE};
+        protocol::ExecType exec_type{protocol::ExecType::NONE};
+        int64_t price_ticks{0};
+        int64_t exec_qty{0};
+        int64_t leaves_qty{0};
+    };
+
     using MdSinkFn = std::function<void(const uint8_t* data, std::size_t len)>;
     using ExecSinkFn = std::function<void(const uint8_t* data, std::size_t len)>;
+    using DropCopySinkFn = std::function<void(const DropCopyRecord& rec)>;
 
     explicit ExchangeSimulator(uint32_t instrument_id = 1)
         : instrument_id_(instrument_id) {
@@ -185,12 +234,165 @@ public:
         last_trade_qty_ = 0;
         pending_itch_.clear();
         soup_parser_.reset();
+        drop_copy_seq_ = 0;
+        drop_copy_log_.clear();
+        client_order_meta_.clear();
+        cod_canceled_total_ = 0;
     }
 
     void set_sinks(MdSinkFn md_sink, ExecSinkFn exec_sink) {
         md_sink_ = std::move(md_sink);
         exec_sink_ = std::move(exec_sink);
     }
+
+    void set_drop_copy_sink(DropCopySinkFn dc_sink) { drop_copy_sink_ = std::move(dc_sink); }
+
+    void set_record_drop_copy(bool enable) noexcept { record_drop_copy_ = enable; }
+
+    // Capture full L3 Book Snapshot at exact ITCH sequence watermark `as_of_seq`.
+    [[nodiscard]] VenueL3Snapshot capture_l3_snapshot() const {
+        VenueL3Snapshot snap{};
+        snap.as_of_seq = (next_itch_seq_ > 1ULL) ? (next_itch_seq_ - 1ULL) : 0ULL;
+        snap.instrument_id = instrument_id_;
+        snap.last_trade_price_ticks = last_trade_price_;
+        snap.last_trade_qty = last_trade_qty_;
+        snap.total_volume = total_volume_;
+        snap.orders.reserve(by_exchange_ref_.size());
+        for (const auto& [px, lv] : bids_) {
+            for (const auto& o : lv.fifo) {
+                snap.orders.push_back(VenueL3Order{
+                    .exchange_order_ref = o.exchange_order_ref,
+                    .side = protocol::Side::BUY,
+                    .price_ticks = px,
+                    .qty = static_cast<int64_t>(o.leaves_qty),
+                });
+            }
+        }
+        for (const auto& [px, lv] : asks_) {
+            for (const auto& o : lv.fifo) {
+                snap.orders.push_back(VenueL3Order{
+                    .exchange_order_ref = o.exchange_order_ref,
+                    .side = protocol::Side::SELL,
+                    .price_ticks = px,
+                    .qty = static_cast<int64_t>(o.leaves_qty),
+                });
+            }
+        }
+        return snap;
+    }
+
+    // Query authoritative currently resting client open orders at the venue.
+    [[nodiscard]] VenueOpenOrdersSnapshot query_open_orders() const {
+        VenueOpenOrdersSnapshot out{};
+        out.venue_exec_seq = (next_exec_id_ > 1ULL) ? (next_exec_id_ - 1ULL) : 0ULL;
+        out.drop_copy_seq = drop_copy_seq_;
+        for (const auto& [px, lv] : bids_) {
+            for (const auto& o : lv.fifo) {
+                if (o.is_client) {
+                    out.orders.push_back(VenueOpenOrder{
+                        .client_order_id = o.client_order_id,
+                        .exchange_order_ref = o.exchange_order_ref,
+                        .instrument_id = o.instrument_id,
+                        .side = protocol::Side::BUY,
+                        .price_ticks = px,
+                        .orig_qty = static_cast<int64_t>(o.orig_qty),
+                        .cum_qty = static_cast<int64_t>(o.orig_qty - o.leaves_qty),
+                        .leaves_qty = static_cast<int64_t>(o.leaves_qty),
+                    });
+                }
+            }
+        }
+        for (const auto& [px, lv] : asks_) {
+            for (const auto& o : lv.fifo) {
+                if (o.is_client) {
+                    out.orders.push_back(VenueOpenOrder{
+                        .client_order_id = o.client_order_id,
+                        .exchange_order_ref = o.exchange_order_ref,
+                        .instrument_id = o.instrument_id,
+                        .side = protocol::Side::SELL,
+                        .price_ticks = px,
+                        .orig_qty = static_cast<int64_t>(o.orig_qty),
+                        .cum_qty = static_cast<int64_t>(o.orig_qty - o.leaves_qty),
+                        .leaves_qty = static_cast<int64_t>(o.leaves_qty),
+                    });
+                }
+            }
+        }
+        return out;
+    }
+
+    // Venue-side Cancel-on-Disconnect (COD): cancels ALL resting client orders immediately!
+    std::size_t trigger_cancel_on_disconnect(uint64_t now_ns, bool emit_wire_exec = false) {
+        std::vector<uint64_t> client_ids;
+        for (const auto& [px, lv] : bids_) {
+            (void)px;
+            for (const auto& o : lv.fifo) {
+                if (o.is_client && o.client_order_id != 0) {
+                    client_ids.push_back(o.client_order_id);
+                }
+            }
+        }
+        for (const auto& [px, lv] : asks_) {
+            (void)px;
+            for (const auto& o : lv.fifo) {
+                if (o.is_client && o.client_order_id != 0) {
+                    client_ids.push_back(o.client_order_id);
+                }
+            }
+        }
+        std::size_t canceled = 0;
+        for (uint64_t cid : client_ids) {
+            auto ref_it = clord_to_ref_.find(cid);
+            if (ref_it == clord_to_ref_.end()) {
+                continue;
+            }
+            const uint64_t ex_ref = ref_it->second;
+            auto loc_it = by_exchange_ref_.find(ex_ref);
+            if (loc_it == by_exchange_ref_.end()) {
+                clord_to_ref_.erase(ref_it);
+                continue;
+            }
+            const protocol::Side side = loc_it->second.side;
+            const int64_t px = loc_it->second.price_ticks;
+            auto ord_it = loc_it->second.it;
+            const uint32_t leaves = ord_it->leaves_qty;
+
+            auto erase_from = [&](auto& side_map) {
+                auto lv_it = side_map.find(px);
+                if (lv_it != side_map.end()) {
+                    lv_it->second.total_qty -= leaves;
+                    lv_it->second.fifo.erase(ord_it);
+                    if (lv_it->second.fifo.empty()) {
+                        side_map.erase(lv_it);
+                    }
+                }
+            };
+            if (side == protocol::Side::BUY) {
+                erase_from(bids_);
+            } else {
+                erase_from(asks_);
+            }
+            by_exchange_ref_.erase(ex_ref);
+            clord_to_ref_.erase(cid);
+            emit_itch_delete(now_ns, ex_ref);
+            if (emit_wire_exec) {
+                emit_ouch_canceled(now_ns, cid, leaves, 0, /*reason=*/9);
+            } else {
+                record_drop_copy(now_ns, cid, 0, ex_ref, 0, side, protocol::ExecType::CANCELED, px,
+                                 static_cast<int64_t>(leaves), 0);
+            }
+            ++canceled;
+            ++cod_canceled_total_;
+        }
+        flush_itch_packet();
+        return canceled;
+    }
+
+    [[nodiscard]] const std::vector<DropCopyRecord>& drop_copy_log() const noexcept {
+        return drop_copy_log_;
+    }
+    [[nodiscard]] uint64_t drop_copy_seq() const noexcept { return drop_copy_seq_; }
+    [[nodiscard]] uint64_t cod_canceled_total() const noexcept { return cod_canceled_total_; }
 
     // Feed raw SoupBinTCP/OUCH inbound bytes from a client (handles TCP split/coalescing!).
     exec::SoupParseStatus on_client_wire_bytes(const uint8_t* data, std::size_t len,
@@ -937,6 +1139,9 @@ private:
 
     void emit_ouch_accepted(uint64_t ts_ns, uint64_t clord_id, uint64_t ex_ref, protocol::Side side,
                             uint32_t qty, int64_t px, exec::OuchTif tif, uint8_t state) {
+        client_order_meta_[clord_id] = ClientOrderMeta{side, ex_ref, px};
+        record_drop_copy(ts_ns, clord_id, 0, ex_ref, 0, side, protocol::ExecType::NEW_ACK, px, 0,
+                         static_cast<int64_t>(qty));
         exec::OuchAccepted m{
             .timestamp_ns = ts_ns,
             .client_order_id = clord_id,
@@ -957,6 +1162,11 @@ private:
 
     void emit_ouch_executed(uint64_t ts_ns, uint64_t clord_id, uint64_t exec_id, uint32_t qty,
                             int64_t px, uint32_t leaves) {
+        const auto meta = lookup_client_meta(clord_id);
+        const auto etype =
+            (leaves == 0) ? protocol::ExecType::FILL : protocol::ExecType::PARTIAL_FILL;
+        record_drop_copy(ts_ns, clord_id, 0, meta.exchange_order_ref, exec_id, meta.side, etype,
+                         px, static_cast<int64_t>(qty), static_cast<int64_t>(leaves));
         exec::OuchExecuted m{
             .timestamp_ns = ts_ns,
             .client_order_id = clord_id,
@@ -975,6 +1185,10 @@ private:
 
     void emit_ouch_canceled(uint64_t ts_ns, uint64_t clord_id, uint32_t canceled_qty,
                             uint32_t leaves, uint8_t reason) {
+        const auto meta = lookup_client_meta(clord_id);
+        record_drop_copy(ts_ns, clord_id, 0, meta.exchange_order_ref, 0, meta.side,
+                         protocol::ExecType::CANCELED, meta.price_ticks,
+                         static_cast<int64_t>(canceled_qty), static_cast<int64_t>(leaves));
         exec::OuchCanceled m{
             .timestamp_ns = ts_ns,
             .client_order_id = clord_id,
@@ -992,6 +1206,10 @@ private:
 
     void emit_ouch_replaced(uint64_t ts_ns, uint64_t orig_clord, uint64_t new_clord,
                             uint64_t ex_ref, uint32_t qty, int64_t px, uint32_t leaves) {
+        const auto old_meta = lookup_client_meta(orig_clord);
+        client_order_meta_[new_clord] = ClientOrderMeta{old_meta.side, ex_ref, px};
+        record_drop_copy(ts_ns, new_clord, orig_clord, ex_ref, 0, old_meta.side,
+                         protocol::ExecType::NEW_ACK, px, 0, static_cast<int64_t>(leaves));
         exec::OuchReplaced m{
             .timestamp_ns = ts_ns,
             .orig_client_order_id = orig_clord,
@@ -1010,6 +1228,13 @@ private:
 
     void emit_ouch_rejected(uint64_t ts_ns, uint64_t clord_id, protocol::RejectReason reason,
                             uint8_t orig_type) {
+        const auto meta = lookup_client_meta(clord_id);
+        const auto etype =
+            (orig_type == static_cast<uint8_t>(exec::OuchInboundType::CANCEL_ORDER))
+                ? protocol::ExecType::CANCEL_REJECTED
+                : protocol::ExecType::REJECTED;
+        record_drop_copy(ts_ns, clord_id, 0, meta.exchange_order_ref, 0, meta.side, etype,
+                         meta.price_ticks, 0, 0);
         exec::OuchRejected m{
             .timestamp_ns = ts_ns,
             .client_order_id = clord_id,
@@ -1022,6 +1247,46 @@ private:
         uint8_t frame[exec::kSoupHeaderSize + exec::kOuchRejectedSize];
         const std::size_t flen = exec::OuchCodec::frame_outbound(payload, plen, frame, sizeof(frame));
         emit_exec_wire(frame, flen);
+    }
+
+    struct ClientOrderMeta {
+        protocol::Side side{protocol::Side::NONE};
+        uint64_t exchange_order_ref{0};
+        int64_t price_ticks{0};
+    };
+
+    [[nodiscard]] ClientOrderMeta lookup_client_meta(uint64_t clord_id) const {
+        auto it = client_order_meta_.find(clord_id);
+        return (it != client_order_meta_.end()) ? it->second : ClientOrderMeta{};
+    }
+
+    void record_drop_copy(uint64_t ts_ns, uint64_t clord_id, uint64_t orig_clord_id,
+                          uint64_t ex_ref, uint64_t exec_id, protocol::Side side,
+                          protocol::ExecType etype, int64_t px, int64_t exec_qty,
+                          int64_t leaves_qty) {
+        if (!record_drop_copy_ && !drop_copy_sink_) {
+            return;
+        }
+        DropCopyRecord rec{
+            .drop_copy_seq = ++drop_copy_seq_,
+            .ts_ns = ts_ns,
+            .client_order_id = clord_id,
+            .orig_client_order_id = orig_clord_id,
+            .exchange_order_ref = ex_ref,
+            .exec_id = exec_id,
+            .instrument_id = instrument_id_,
+            .side = side,
+            .exec_type = etype,
+            .price_ticks = px,
+            .exec_qty = exec_qty,
+            .leaves_qty = leaves_qty,
+        };
+        if (record_drop_copy_) {
+            drop_copy_log_.push_back(rec);
+        }
+        if (drop_copy_sink_) {
+            drop_copy_sink_(rec);
+        }
     }
 
     void emit_md_wire(const uint8_t* data, std::size_t len) {
@@ -1057,6 +1322,12 @@ private:
 
     MdSinkFn md_sink_;
     ExecSinkFn exec_sink_;
+    DropCopySinkFn drop_copy_sink_;
+    bool record_drop_copy_{false};
+    uint64_t drop_copy_seq_{0};
+    std::vector<DropCopyRecord> drop_copy_log_;
+    std::unordered_map<uint64_t, ClientOrderMeta> client_order_meta_;
+    uint64_t cod_canceled_total_{0};
 };
 
 struct SyntheticFlowConfig {

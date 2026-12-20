@@ -583,6 +583,14 @@ public:
         return h;
     }
 
+    // Restore trade statistics directly (used during L3 Snapshot gap recovery).
+    void restore_trade_stats(int64_t last_trade_price_ticks, int64_t last_trade_qty,
+                             int64_t total_volume) noexcept {
+        last_trade_price_ticks_ = last_trade_price_ticks;
+        last_trade_qty_ = last_trade_qty;
+        total_volume_ = total_volume;
+    }
+
     // Lookup order node (read-only).
     [[nodiscard]] const OrderNode* find_order(uint64_t order_id) const noexcept {
         const Handle h = find_handle(order_id);

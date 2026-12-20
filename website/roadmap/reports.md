@@ -49,8 +49,23 @@
 
 ## Phase 2：風控、控制面與崩潰對帳 {#phase-2}
 
-- **狀態**：待啟動
-- **預計收錄**：7 項同步 `InlinePreTradeRisk` 納秒級剖析、1,000 cmd/s RCU 熱調參洪流對快路徑 P99.9 影響測試、1,000 次 `kill -9` 崩潰注入與三方對帳報告、非同步 `mmap` Journal vs 嚴格 `fdatasync` WAL 延遲對照實驗。
+::: tip 狀態：已完成 ✅（Apple M3 實測並合入 `main`）
+已完成 7 項同步 `InlinePreTradeRisk`、盤中監控與多層 Kill Switch（開機預設鎖定 + Dead-man COD）、`cmd_id` 冪等控制面與 RCU 無鎖熱調參、`mmap` 分段 Journal（`AsyncMmap` vs `StrictWal`）與原子 Snapshot、行情 Snapshot+Incremental 補包，以及 1,000 次 `kill -9` 崩潰三方對帳。
+
+👉 **[閱讀完整報告：Phase 2 實作規格與 Apple M3 實測學習筆記](/roadmap/phase-2)**
+:::
+
+| 核心驗收指標 | 門檻目標 | Apple M3 實測結果 | 狀態 |
+| :--- | :--- | :--- | :---: |
+| 7 項同步風控單次耗時 | `< 25–50 ns` / 零配置 | **平均 `6.13 ns`（`163.2 M/s`）、32 筆批次 P50 `5 ns` / P99.9 `7 ns`、`alloc = 0`** | ✅ |
+| 1,000 萬筆對抗式風控 Fuzz | 0 筆違規穿透 | **放行 1,362,818 / 攔截 8,637,182 / 穿透 `0`** | ✅ |
+| 1,000 cmd/s RCU 洪流下 T2T P99.9 劣化 | `< 5%` | **平均 `+0.27%`、單筆 P99.9 `84 → 84 ns`（`+0%`）**；16 tick 批次 P99.9 `57 → 65 ns`（每次發布約一輪跨核快取未命中，見報告） | ✅ |
+| 10 萬次併發熱調參（TSan） | 0 Torn Reads | **`0` Torn Reads、`0` 版本倒退** | ✅ |
+| `AsyncMmap` vs `StrictWal` 寫入延遲 | 量化取捨 | **`47.6 ns` vs P50 `17.5 µs`（約 370×）**；`StrictWal` 已送出單缺少耐久意圖 `0` 筆 | ✅ |
+| 行情 Gap 補包（240 次丟包/亂序/大斷號） | 失效期新單 0、恢復後 100% 一致 | **失效期新單 `0`、189/189 次復原與真實簿 100% 一致** | ✅ |
+| 1,000 次 `kill -9` 崩潰三方對帳（6 個關鍵點） | 0 重複新單、0 持倉/額度誤差 | **重複新單 `0`、持倉/現金/在途額度誤差 `0`**（孤兒 167、幽靈 167、漏成交 175） | ✅ |
+| Warm Restart（1 萬在途單 + 100 萬 Journal 事件 + 對帳） | `< 200 ms` | **`59.5 ms`（`16.8 M events/s`）** | ✅ |
+| Debug (ASan+UBSan) / TSan / Release | 0 warnings / 0 data races | **13/13 × 3 全綠，TSan `halt_on_error=1`** | ✅ |
 
 ---
 

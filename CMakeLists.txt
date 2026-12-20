@@ -32,6 +32,10 @@ function(llts_add_test target_name src_file)
     target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(${target_name} PRIVATE llts::core llts::alloc_guard)
     add_test(NAME ${target_name} COMMAND ${target_name})
+    if(LLTS_ENABLE_TSAN)
+        # Make any TSan report fail the test instead of only printing a warning.
+        set_tests_properties(${target_name} PROPERTIES ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1")
+    endif()
 endfunction()
 
 llts_add_test(test_common_and_schema tests/test_common_and_schema.cpp)
@@ -44,6 +48,12 @@ llts_add_test(test_codecs_fuzz tests/test_codecs_fuzz.cpp)
 llts_add_test(test_l3_order_book tests/test_l3_order_book.cpp)
 llts_add_test(test_oms_and_exchange tests/test_oms_and_exchange.cpp)
 llts_add_test(test_pipeline_replay_and_sockets tests/test_pipeline_replay_and_sockets.cpp)
+
+# Phase 2 Tests
+llts_add_test(test_risk_and_kill_switch tests/test_risk_and_kill_switch.cpp)
+llts_add_test(test_control_plane_rcu tests/test_control_plane_rcu.cpp)
+llts_add_test(test_persistence_and_gap_recovery tests/test_persistence_and_gap_recovery.cpp)
+llts_add_test(test_crash_recovery_reconcile tests/test_crash_recovery_reconcile.cpp)
 
 add_executable(test_schema_interop_dump tests/test_schema_interop_dump.cpp)
 target_link_libraries(test_schema_interop_dump PRIVATE llts::core)
@@ -63,3 +73,6 @@ target_link_libraries(bench_phase0 PRIVATE llts::core llts::alloc_guard)
 
 add_executable(bench_phase1 benchmarks/bench_phase1.cpp)
 target_link_libraries(bench_phase1 PRIVATE llts::core llts::alloc_guard)
+
+add_executable(bench_phase2 benchmarks/bench_phase2.cpp)
+target_link_libraries(bench_phase2 PRIVATE llts::core llts::alloc_guard)
