@@ -203,7 +203,7 @@ set_tests_properties(test_rd_strategies PROPERTIES TIMEOUT 900)
 
 # Phase 3 multi-process node: llts-supervisor + journald/telemetryd/ctrl/md-gw/ord-gw/core/strategy/exchange-sim
 add_executable(llts_node apps/llts_node.cpp)
-target_link_libraries(llts_node PRIVATE llts::core)
+target_link_libraries(llts_node PRIVATE llts::core llts::alloc_guard)
 
 # Benchmarks
 add_executable(bench_phase0 benchmarks/bench_phase0.cpp)

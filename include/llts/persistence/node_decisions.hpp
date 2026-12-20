@@ -10,8 +10,8 @@
 // (MARKET_READ -> md-gw raw capture), venue reports, reconciliation rows and controls.
 // No clocks, ring polling, RNG or reads of mutable supervisor state in here.
 
-#include <map>
-#include <vector>
+#include <algorithm>
+#include <array>
 
 #include "llts/core/multi_strategy_core.hpp"
 #include "llts/exec/order_id_codec.hpp"
@@ -95,13 +95,79 @@ struct Decisions {
     uint32_t last_ack_timeout_venues{0};
     static constexpr uint64_t kAckTimeoutNs = 5'000'000'000ULL;
 
+    // ARC-04: fixed-capacity, pre-allocated reconciliation table so online reconciliation while
+    // ARMED performs zero dynamic heap allocations (sorted on recon_end for deterministic order).
+    static constexpr std::size_t kReconGwCap = 1U << 16;  // >= 2 * sup::kGwOrderCap (load <= 50%)
+    static constexpr std::size_t kReconMask = kReconGwCap - 1U;
+    static constexpr std::size_t kReconCandCap = 16384;
+
     struct Recon {
+        struct GwSlot {
+            uint64_t clord{0};
+            uint32_t gen{0};
+            protocol::ExecutionReport report{};
+        };
+
         bool active{false};
         uint64_t request{0};
-        std::map<uint64_t, protocol::ExecutionReport> gw;  // ordered: deterministic adoption order
+        uint32_t gen{1};
+        std::array<GwSlot, kReconGwCap> gw_slots{};
+        std::array<uint32_t, sup::kGwOrderCap> gw_active{};
+        std::size_t gw_active_count{0};
         // Orders live at the moment RECONCILE_REQUEST was queued. Only these can be ghosts:
         // anything dispatched later sits behind the request in the order ring.
-        std::vector<uint64_t> candidates;
+        std::array<uint64_t, kReconCandCap> candidates{};
+        std::size_t candidate_count{0};
+
+        [[nodiscard]] static std::size_t hash_key(uint64_t k) noexcept {
+            k ^= k >> 31;
+            k *= 0x9E3779B97F4A7C15ULL;
+            return static_cast<std::size_t>(k >> 40) & kReconMask;
+        }
+        void clear() noexcept {
+            gw_active_count = 0;
+            candidate_count = 0;
+            if (++gen == 0) {
+                for (auto& s : gw_slots) {
+                    s.gen = 0;
+                }
+                gen = 1;
+            }
+        }
+        void insert_gw(uint64_t clord, const protocol::ExecutionReport& r) noexcept {
+            std::size_t i = hash_key(clord);
+            for (std::size_t n = 0; n < kReconGwCap; ++n) {
+                GwSlot& s = gw_slots[i];
+                if (s.gen != gen) {
+                    s.clord = clord;
+                    s.gen = gen;
+                    s.report = r;
+                    if (gw_active_count < gw_active.size()) {
+                        gw_active[gw_active_count++] = static_cast<uint32_t>(i);
+                    }
+                    return;
+                }
+                if (s.clord == clord) {
+                    s.report = r;
+                    return;
+                }
+                i = (i + 1U) & kReconMask;
+            }
+        }
+        [[nodiscard]] bool has_gw(uint64_t clord) const noexcept {
+            std::size_t i = hash_key(clord);
+            for (std::size_t n = 0; n < kReconGwCap; ++n) {
+                const GwSlot& s = gw_slots[i];
+                if (s.gen != gen) {
+                    return false;
+                }
+                if (s.clord == clord) {
+                    return true;
+                }
+                i = (i + 1U) & kReconMask;
+            }
+            return false;
+        }
     };
     Recon recon[kVenues];
 
@@ -289,18 +355,17 @@ struct Decisions {
         Recon& rc = recon[req.target_id];
         rc.active = true;
         rc.request = req.command_id;
-        rc.gw.clear();
-        rc.candidates.clear();
+        rc.clear();
         eng.for_each_live([&](const core::CoreOrder& o) {
-            if (o.venue == req.target_id) {
-                rc.candidates.push_back(o.clord);
+            if (o.venue == req.target_id && rc.candidate_count < kReconCandCap) {
+                rc.candidates[rc.candidate_count++] = o.clord;
             }
         });
     }
 
     void recon_row(unsigned v, const protocol::ExecutionReport& r) {
         if (v < kVenues && recon[v].active) {
-            recon[v].gw[r.client_order_id] = r;
+            recon[v].insert_gw(r.client_order_id, r);
         }
     }
 
@@ -310,9 +375,10 @@ struct Decisions {
             return false;
         }
         Recon& rc = recon[v];
-        for (uint64_t clord : rc.candidates) {
+        for (std::size_t ci = 0; ci < rc.candidate_count; ++ci) {
+            const uint64_t clord = rc.candidates[ci];
             const core::CoreOrder* lo = eng.order(clord);
-            if (lo == nullptr || core::is_terminal(lo->state) || rc.gw.count(clord) != 0) {
+            if (lo == nullptr || core::is_terminal(lo->state) || rc.has_gw(clord)) {
                 continue;  // resolved by a report that preceded the snapshot, or live at the venue
             }
             // Ghost: journaled but the gateway never received it.
@@ -328,7 +394,13 @@ struct Decisions {
                 notify(s, corr, owner);
             }
         }
-        for (const auto& [clord, r] : rc.gw) {
+        // Sort active gateway slots by ascending ClOrdID in-place (zero-alloc) for deterministic adoption order.
+        std::sort(rc.gw_active.begin(), rc.gw_active.begin() + static_cast<std::ptrdiff_t>(rc.gw_active_count),
+                  [&](uint32_t a, uint32_t b) noexcept { return rc.gw_slots[a].clord < rc.gw_slots[b].clord; });
+        for (std::size_t gi = 0; gi < rc.gw_active_count; ++gi) {
+            const auto& slot = rc.gw_slots[rc.gw_active[gi]];
+            const uint64_t clord = slot.clord;
+            const protocol::ExecutionReport& r = slot.report;
             if (eng.order(clord) != nullptr) {
                 (void)eng.resolve_unknown_live(clord);  // the gateway holds it live: no longer UNKNOWN
                 continue;
@@ -354,8 +426,7 @@ struct Decisions {
             }
         }
         rc.active = false;
-        rc.gw.clear();
-        rc.candidates.clear();
+        rc.clear();
         return true;
     }
 

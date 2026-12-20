@@ -39,6 +39,7 @@
 //   telemetryd / ctrl -> restart only
 
 #include <spawn.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -77,6 +78,8 @@
 #include "llts/md/ab_feed_arbiter.hpp"
 #include "llts/md/gap_recovery_manager.hpp"
 #include "llts/md/l3_order_book.hpp"
+#include "llts/memory/allocation_guard.hpp"
+#include "llts/persistence/mmap_segmented_journal.hpp"
 #include "llts/persistence/node_market.hpp"
 #include "llts/persistence/node_decisions.hpp"
 #include "llts/persistence/node_replay.hpp"
@@ -165,6 +168,60 @@ struct WorkerCtx {
         }
     }
     void stat(std::size_t i, uint64_t v) noexcept { slot->stat[i].store(v, std::memory_order_relaxed); }
+};
+
+// ARC-04: best-effort mlockall (skipped under ASan/TSan where shadow memory is huge, and
+// non-fatal under unprivileged macOS where mlockall returns EPERM) + hot-path AllocationGuard.
+bool try_mlockall() noexcept {
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    return false;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+    return false;
+#else
+    return ::mlockall(MCL_CURRENT | MCL_FUTURE) == 0;
+#endif
+#else
+    return ::mlockall(MCL_CURRENT | MCL_FUTURE) == 0;
+#endif
+}
+
+struct HotAllocGuard {
+    bool armed{false};
+    uint64_t baseline_new{0};
+
+    void arm_if_node_armed(WorkerCtx& w) noexcept {
+        if (!armed && w.nc->trading_state.load(std::memory_order_acquire) ==
+                          static_cast<uint32_t>(sup::TradingState::ARMED)) {
+            w.slot->mlock_ok.store(try_mlockall() ? 1U : 0U, std::memory_order_relaxed);
+            baseline_new = memory::AllocationGuard::thread_new_count();
+            memory::AllocationGuard::arm(true);
+            armed = true;
+            w.slot->hot_allocs.store(0, std::memory_order_relaxed);
+            w.slot->alloc_guard_armed.store(1U, std::memory_order_release);
+        }
+    }
+
+    void publish(WorkerCtx& w) noexcept {
+        if (armed) {
+            w.slot->hot_allocs.store(memory::AllocationGuard::thread_new_count() - baseline_new,
+                                     std::memory_order_relaxed);
+        }
+    }
+
+    void disarm(WorkerCtx& w) noexcept {
+        if (armed) {
+            publish(w);
+            memory::AllocationGuard::disarm();
+            armed = false;
+        }
+    }
+
+    ~HotAllocGuard() noexcept {
+        if (armed) {
+            memory::AllocationGuard::disarm();
+        }
+    }
 };
 
 template <typename Ring>
@@ -514,7 +571,9 @@ int run_md_gw(WorkerCtx& w) {
     uint64_t next_pub = 0, md_pub_ticks = 0;
     uint64_t last_stale_pub_ns = 0, stale_published = 0;
     bool ready = false, was_valid = false;  // also covers a restarted md-gw before its first snapshot
+    HotAllocGuard alloc_guard;
     while (!w.stop()) {
+        alloc_guard.arm_if_node_armed(w);
         bool work = false;
         const uint64_t now = xproc_now_ns();
         w.heartbeat();
@@ -590,6 +649,7 @@ int run_md_gw(WorkerCtx& w) {
             w.nc->md_snap_skipped_msgs.store(st.snapshot_skipped_msgs, std::memory_order_relaxed);
             w.nc->md_dup_msgs.store(st.line[0].msgs_duplicate + st.line[1].msgs_duplicate, std::memory_order_relaxed);
             w.nc->md_stale_published.store(stale_published, std::memory_order_relaxed);
+            alloc_guard.publish(w);
             if ((++md_pub_ticks & 15U) == 0) {
                 w.nc->md_lat_count.store(md_lat->count(), std::memory_order_relaxed);
                 w.nc->md_lat_p50.store(md_lat->percentile(50.0), std::memory_order_relaxed);
@@ -602,6 +662,7 @@ int run_md_gw(WorkerCtx& w) {
         }
         w.idle(work);
     }
+    alloc_guard.disarm(w);
     if (recording && raw.append_pod(xproc_now_ns(), Kind::MD_END, market->published) != 0 && raw.flush_sync() &&
         capture::sync_segments(mdir)) {
         w.nc->raw_durable.store(raw.durable_seq());
@@ -683,7 +744,9 @@ int run_strategy(WorkerCtx& w, unsigned sid) {
     bool ready = false;
     uint64_t next_pub = 0, last_quote_ns = 0;
     alignas(64) protocol::MarketBook5Snapshot snap{};
+    HotAllocGuard alloc_guard;
     while (!w.stop()) {
+        alloc_guard.arm_if_node_armed(w);
         bool work = false;
         const uint64_t now = xproc_now_ns();
         w.heartbeat();
@@ -789,10 +852,12 @@ int run_strategy(WorkerCtx& w, unsigned sid) {
             w.stat(sup::stat::kStratSnapshots, snaps);
             w.stat(sup::stat::kStratReports, reports);
             w.stat(sup::stat::kStratLive, static_cast<uint64_t>(live));
+            alloc_guard.publish(w);
             next_pub = now + 1'000'000;
         }
         w.idle(work);
     }
+    alloc_guard.disarm(w);
     return 0;
 }
 
@@ -958,8 +1023,10 @@ int run_core(WorkerCtx& w) {
     uint64_t next_pub = 0;
 
     // One extra pass after shutdown so the final ledger is published (summary / tests).
+    HotAllocGuard alloc_guard;
     for (bool last_pass = false; !last_pass;) {
         last_pass = w.stop();
+        alloc_guard.arm_if_node_armed(w);
         bool work = false;
         const uint64_t now = xproc_now_ns();
         w.heartbeat();
@@ -1065,6 +1132,7 @@ int run_core(WorkerCtx& w) {
                     if (w.nc->journal_fault.load()) {
                         capture::lock(*w.nc);  // md-gw / journald faulted concurrently: fail closed
                     }
+                    alloc_guard.arm_if_node_armed(w);
                 } else if (t == protocol::ControlCmdType::DISARM_TRADING) {
                     w.nc->trading_state.store(static_cast<uint32_t>(pressure ? sup::TradingState::CANCEL_ONLY
                                                                               : sup::TradingState::LOCKED),
@@ -1251,10 +1319,12 @@ int run_core(WorkerCtx& w) {
             w.nc->core_position.store(eng->account_position(sup::kInstrument), std::memory_order_relaxed);
             w.nc->core_pending_buy.store(eng->account_pending_buy(sup::kInstrument), std::memory_order_relaxed);
             w.nc->core_pending_sell.store(eng->account_pending_sell(sup::kInstrument), std::memory_order_relaxed);
+            alloc_guard.publish(w);
             next_pub = now + 1'000'000;
         }
         w.idle(work);
     }
+    alloc_guard.disarm(w);
     // Final state for the offline replay's end-to-end comparison.
     (void)wal.put(Kind::CORE_STATE, decisions->state(), xproc_now_ns());
     wal.check(xproc_now_ns());
@@ -1389,12 +1459,15 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
             }
         });
     }
-    std::vector<uint8_t> fix_scratch(rx ? 0 : 4096);
+    // ARC-04: pre-size FIX scratch buffer so receiving a frame while ARMED never allocates.
+    std::vector<uint8_t> fix_scratch(rx ? 0 : 65536);
     ad.on_connect();
     ad.logon(xproc_now_ns());
     bool ready = false;
     uint64_t next_pub = 0, next_timer = 0;
+    HotAllocGuard alloc_guard;
     while (!w.stop()) {
+        alloc_guard.arm_if_node_armed(w);
         bool work = false;
         const uint64_t now = xproc_now_ns();
         w.heartbeat();
@@ -1447,12 +1520,10 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
             if (v == 1) {
                 // FIX: the session's persisted next_in is the durable cursor. Consume first; a
                 // message lost to a crash mid-processing is recovered by ResendRequest (PossDup).
-                if (fix_scratch.size() < len) {
-                    fix_scratch.resize(len);
-                }
-                std::memcpy(fix_scratch.data(), p, len);
+                const std::size_t n = std::min(len, fix_scratch.size());
+                std::memcpy(fix_scratch.data(), p, n);
                 vo.consume(len);
-                ad.on_bytes(fix_scratch.data(), len, now, on_exec);
+                ad.on_bytes(fix_scratch.data(), n, now, on_exec);
             } else {
                 ad.on_bytes(p, len, now, on_exec);
                 vo.consume(len);  // OUCH: consume after processing, at-least-once, core de-duplicates
@@ -1574,10 +1645,12 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                 w.nc->s1_lat[v][win][3].store(hh.percentile(99.9), std::memory_order_relaxed);
             }
             w.nc->gw_view_erased[v].store(view_erased, std::memory_order_relaxed);
+            alloc_guard.publish(w);
             next_pub = now + 10'000'000;
         }
         w.idle(work);
     }
+    alloc_guard.disarm(w);
     if (rx) {
         rx->close();
         receiver.request_stop();
@@ -1952,6 +2025,8 @@ struct Supervisor {
         ps.state.store(static_cast<uint32_t>(ProcState::STARTING), std::memory_order_release);
         ps.heartbeat_ns.store(xproc_now_ns(), std::memory_order_relaxed);
         ps.started_ns.store(xproc_now_ns(), std::memory_order_relaxed);
+        ps.alloc_guard_armed.store(0, std::memory_order_relaxed);
+        ps.hot_allocs.store(0, std::memory_order_relaxed);
         // RSK-06: only core and ctrl receive the ARM token (strategies never see it).
         const Role role = sup::kSlotSpecs[slot].role;
         std::vector<char*> envp;

@@ -6,6 +6,7 @@
 //   RSK-03  real UNKNOWN count (replay / link down / ack timeout) gates Stage 4 and ARM
 //   SUP-03  Stage 2 fails while the journal tap is not drained
 //   GW-02   ord-gw rejects (never sends) an order its full SHM view cannot track
+//   ARC-04  hot roles (md-gw, strategy, core, ord-gw) arm AllocationGuard after ARM (0 new)
 // Later spec-alignment items add their node-level regressions here as well.
 
 #include <fcntl.h>
@@ -414,6 +415,58 @@ LLTS_TEST(GwViewFullRejectsInsteadOfSendingUntracked) {
     LLTS_EXPECT_TRUE(view->find(sup::kGwOrderCap) != nullptr);
     LLTS_EXPECT_TRUE(sup::gw_admit_new(*view, order(sup::kGwOrderCap + 1), true) == sup::GwAdmit::SEND);
     LLTS_EXPECT_TRUE(view->find(sup::kGwOrderCap + 1) != nullptr);
+}
+
+// ---------------------------------------------------------------------------------------------
+// ARC-04: hot roles arm AllocationGuard after ARM and stay at 0 dynamic allocations even
+// across online reconciliation (ord-gw restart) and snapshot recovery (md-gw restart).
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(NodeHotRolesZeroAllocAfterArm) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0xBU));
+    // Wait until every hot role has armed its AllocationGuard and processed some live flow.
+    const std::size_t hot_slots[] = {sup::kSlotMdGw, sup::kSlotOrdGw0, sup::kSlotOrdGw1,
+                                     sup::kSlotCore, sup::kSlotStrategy0, sup::kSlotStrategy0 + 1};
+    LLTS_REQUIRE(wait_for(20'000, [&] {
+        for (std::size_t s : hot_slots) {
+            if (n.nc->procs[s].alloc_guard_armed.load(std::memory_order_acquire) == 0) {
+                return false;
+            }
+        }
+        return n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreAccepted].load() >= 10;
+    }));
+    // Trigger online reconciliation while core is ARMED (previously allocated Recon map/vector).
+    const uint64_t recon_before = n.nc->core_recon_runs.load(std::memory_order_relaxed);
+    const pid_t gw0_pid = n.nc->procs[sup::kSlotOrdGw0].pid.load(std::memory_order_acquire);
+    LLTS_REQUIRE(gw0_pid > 0);
+    ::kill(gw0_pid, SIGKILL);
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->core_recon_runs.load(std::memory_order_relaxed) > recon_before; }));
+    // Wait for restarted ord-gw0 to also arm its AllocationGuard.
+    LLTS_REQUIRE(wait_for(20'000, [&] {
+        return n.nc->procs[sup::kSlotOrdGw0].pid.load(std::memory_order_acquire) != gw0_pid &&
+               n.nc->procs[sup::kSlotOrdGw0].alloc_guard_armed.load(std::memory_order_acquire) != 0;
+    }));
+    // Also trigger a snapshot recovery on md-gw while ARMED (previously allocated snapshot vectors).
+    const uint64_t snaps_before = n.nc->md_snapshots.load(std::memory_order_relaxed);
+    const pid_t md_pid = n.nc->procs[sup::kSlotMdGw].pid.load(std::memory_order_acquire);
+    LLTS_REQUIRE(md_pid > 0);
+    ::kill(md_pid, SIGKILL);
+    LLTS_REQUIRE(wait_for(20'000, [&] {
+        return n.nc->procs[sup::kSlotMdGw].pid.load(std::memory_order_acquire) != md_pid &&
+               n.nc->md_snapshots.load(std::memory_order_relaxed) > snaps_before &&
+               n.nc->procs[sup::kSlotMdGw].alloc_guard_armed.load(std::memory_order_acquire) != 0;
+    }));
+    // Give all roles a brief moment of live traffic after recovery, then verify zero allocs.
+    const uint64_t acc_after = n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreAccepted].load();
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreAccepted].load() >= acc_after + 10; }));
+
+    for (std::size_t s : hot_slots) {
+        LLTS_EXPECT_EQ(n.nc->procs[s].alloc_guard_armed.load(std::memory_order_acquire), 1U);
+        LLTS_EXPECT_EQ(n.nc->procs[s].hot_allocs.load(std::memory_order_relaxed), 0ULL);
+    }
+    // Only the 2 injected SIGKILL crashes (ord-gw0 + md-gw); no SIGABRT from AllocationGuard.
+    LLTS_EXPECT_EQ(n.nc->crashes_handled.load(std::memory_order_relaxed), 2ULL);
+    LLTS_EXPECT_EQ(n.stop(), 0);
 }
 
 LLTS_TEST_MAIN()

@@ -655,8 +655,13 @@ private:
             fd_ = -1;
         }
 
-        const std::string path = make_segment_path(cfg_.directory, seg_id);
-        fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | (cfg_.exclusive ? O_EXCL : O_TRUNC), 0644);
+        // ARC-04: format segment path on the stack so segment rollover on hot roles does not allocate.
+        char path[4096];
+        const int pn = std::snprintf(path, sizeof(path), "%s/seg_%06u.lltsj", cfg_.directory.c_str(), seg_id);
+        if (pn <= 0 || static_cast<std::size_t>(pn) >= sizeof(path)) {
+            return false;
+        }
+        fd_ = ::open(path, O_RDWR | O_CREAT | (cfg_.exclusive ? O_EXCL : O_TRUNC), 0644);
         if (fd_ < 0) {
             return false;
         }

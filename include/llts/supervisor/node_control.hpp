@@ -172,6 +172,9 @@ struct alignas(kProcSlotPage) ProcSlot {
     std::atomic<uint64_t> ready_ns{0};
     std::atomic<uint64_t> started_ns{0};
     std::atomic<uint64_t> stat[8]{};
+    std::atomic<uint32_t> alloc_guard_armed{0};  // ARC-04: 1 once hot-path AllocationGuard armed
+    std::atomic<uint32_t> mlock_ok{0};           // ARC-04: 1 if best-effort mlockall succeeded
+    std::atomic<uint64_t> hot_allocs{0};         // ARC-04: operator new count observed while armed
 };
 static_assert(sizeof(ProcSlot) == kProcSlotPage);
 
