@@ -47,6 +47,7 @@ export default withMermaid(
           items: [
             { text: '內部通用二進位訊息格式', link: '/specs/canonical-protocol' },
             { text: '核心子系統、風控與 OMS', link: '/specs/core-modules' },
+            { text: 'Core WAL 反壓與混合 Journaling', link: '/specs/journal-backpressure' },
             { text: '軟硬體整合 HAL 與 RTL', link: '/specs/hw-sw-codesign' },
           ],
         },
@@ -88,6 +89,7 @@ export default withMermaid(
           items: [
             { text: '內部通用二進位訊息格式規格', link: '/specs/canonical-protocol' },
             { text: '核心子系統、風控、OMS 與對帳', link: '/specs/core-modules' },
+            { text: 'Core WAL 反壓、混合 Journaling 與重播', link: '/specs/journal-backpressure' },
             { text: '軟硬體整合 HAL 與 Verilator RTL', link: '/specs/hw-sw-codesign' },
           ],
         },

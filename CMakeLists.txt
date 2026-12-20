@@ -82,6 +82,20 @@ target_compile_definitions(test_phase4_node_drills PRIVATE LLTS_NODE_PATH="$<TAR
 add_dependencies(test_phase4_node_drills llts_node)
 set_tests_properties(test_phase4_node_drills PROPERTIES TIMEOUT 600)
 
+# Core WAL back-pressure, hybrid journaling and offline replay (unit + multi-process faults)
+add_executable(test_journal_backpressure tests/test_journal_backpressure.cpp)
+target_include_directories(test_journal_backpressure PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_journal_backpressure PRIVATE llts::core llts::alloc_guard)
+target_compile_definitions(test_journal_backpressure PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
+add_dependencies(test_journal_backpressure llts_node)
+add_test(NAME test_journal_backpressure_unit COMMAND test_journal_backpressure Unit)
+add_test(NAME test_journal_backpressure_node COMMAND test_journal_backpressure Node)
+set_tests_properties(test_journal_backpressure_node PROPERTIES TIMEOUT 900)
+if(LLTS_ENABLE_TSAN)
+    set_tests_properties(test_journal_backpressure_unit test_journal_backpressure_node
+                         PROPERTIES ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1")
+endif()
+
 # Phase 5 Tests (HAL, Rule Compiler, anti-double-spend protocol)
 llts_add_test(test_phase5_rule_compiler tests/test_phase5_rule_compiler.cpp)
 llts_add_test(test_phase5_hal_equivalence tests/test_phase5_hal_equivalence.cpp)
@@ -177,6 +191,9 @@ target_link_libraries(llts_node PRIVATE llts::core)
 # Benchmarks
 add_executable(bench_phase0 benchmarks/bench_phase0.cpp)
 target_link_libraries(bench_phase0 PRIVATE llts::core llts::alloc_guard)
+
+add_executable(bench_journal_wal benchmarks/bench_journal_wal.cpp)
+target_link_libraries(bench_journal_wal PRIVATE llts::core)
 
 add_executable(bench_phase1 benchmarks/bench_phase1.cpp)
 target_link_libraries(bench_phase1 PRIVATE llts::core llts::alloc_guard)

@@ -67,7 +67,7 @@ features:
 | **目標市場與協定模型** | 純傳統集中式交易所二進位無加密模型（**ITCH / OUCH / FIX / SBE**）+ 自建高擬真 FIFO 撮合模擬器 `exchange-sim` | 聚焦確定性微結構、低延遲二進位編解碼與雙線仲裁；後期可選掛 Crypto Testnet 閘道執行 Shadow Mode。 |
 | **核心程式語言** | **C++20/23**（核心引擎、模擬器、HAL）+ **Python**（Schema 程式碼產生器、控制面腳本、HDR/Markout 數據分析） | 與 Verilator C++ 聯合模擬、DPDK、`AF_XDP`、Solarflare `ef_vi` 生態無縫對接，避免初期混養兩套系統語言核心。 |
 | **開發與驗證平台** | **macOS（Apple Silicon / ARM64）** 全程開發與核心驗證 | 利用 ARM64 弱記憶體序在開發期即暴露 x86 TSO 容易掩蓋的 Acquire/Release 與 128B False Sharing 缺陷；Linux `isolcpus` / `AF_XDP` / `ef_vi` 層預留抽象介面，待需要真實網卡線速量測時於原生 Linux x86-64 實體機驗證。 |
-| **部署與通訊拓撲** | 抽象 `ChannelConcept` 並存 **單線程直通（Run-to-Completion）** 與 **SHM 多程序匯流排** | Phase 0–2 以單程序直通降低除錯成本並驗證極致微秒內路徑；Phase 3 零改動切換為多程序 SHM 隔離拓撲。 |
+| **部署與通訊拓撲** | 並存 **單線程直通（Run-to-Completion）** 與 **SHM 多程序匯流排**，共用領域模組與 POD 訊息格式 | Phase 0–2 以單程序直通降低除錯成本並驗證極致微秒內路徑；Phase 3 以另一份組裝碼建立多程序 SHM 隔離拓撲（`ChannelConcept` 零改動切換仍屬規劃，見[總體架構](/architecture/overview#channel-concept)）。 |
 | **軟硬體整合深度** | **HAL 四通道契約** + `SwEmulatedHal` → `ShmDevice` → **Verilator SystemVerilog RTL** 週期精確聯合模擬 | 零實體板卡成本即可完整實作 Cut-Through Parser、CAM Trigger、Inline Risk Gate、TX Patcher 與防腦裂額度協定；實體 PCIe FPGA（Corundum / Alveo）作為 Phase 6 選配延伸。 |
 
 ---
@@ -93,10 +93,11 @@ features:
 
 | 章節 | 文件路徑 | 核心內容摘要 |
 | :--- | :--- | :--- |
-| **01. 系統總體架構** | [總體架構與四執行平面](/architecture/overview) | 四執行平面職責與延遲預算、五大架構鐵律、`ChannelConcept` 雙拓撲設計、三方規劃精華對照 |
+| **01. 系統總體架構** | [總體架構與四執行平面](/architecture/overview) | 四執行平面職責與延遲預算、五大架構鐵律、`ChannelConcept` 與雙拓撲的現況與規劃、三方規劃精華對照 |
 | **02. 多程序生命週期** | [多程序拓撲、生命週期與崩潰隔離](/architecture/process-lifecycle) | `llts-supervisor` + 7 類工作程序職責邊界、Stage 0–5 啟動閘門、8 程序崩潰隔離矩陣、SHM `producer_epoch` 防半寫 |
 | **03. 內部二進位協定** | [內部通用二進位訊息格式規格](/specs/canonical-protocol) | 64B Block POD、`EventHeader` 與 `flags` 批次防 Torn Book、5 大單槽事件、256B 原生五檔 Snapshot 與 Magic Ring Buffer、YAML 程式碼生成 |
 | **04. 核心子系統規格** | [核心子系統、風控、OMS 與對帳](/specs/core-modules) | 12 大模組完整規格：`TscClock`、SPSC/SPMC、`SlabObjectPool`、A/B 仲裁、O(1) OrderBook、7 項同步風控、6 層 Kill Switch、OMS/SOR、RCU、Journal 三方對帳 |
+| **04b. Core WAL 反壓與重播** | [核心 WAL 反壓、混合 Journaling 與離線重播](/specs/journal-backpressure) | 與原 Ring Tap 方案差異、入列 / 附加 / 持久化三種保證、50 % 告警與 75 % `CANCEL_ONLY`、GAP 標記、崩潰恢復、`llts_node replay` 範圍與限制 |
 | **05. 軟硬體整合設計** | [軟硬體整合 HAL 與 Verilator RTL](/specs/hw-sw-codesign) | HAL 四通道記憶體佈局、CPU/FPGA 額度硬分割防雙花、One-Shot 與 5ms 硬體看門狗、4 模組 SystemVerilog RTL 與 Verilator 聯合模擬 |
 | **06. 路線圖與量測尺規** | [Phase 0–6 學習路線、尺規與避坑指南](/roadmap/phases) | `Lapp`/`Lwire`/`RTT` 量測紀律、Day-1 黃金撤單競態歷程、Phase 0–6 量化驗收門檻、10 大避坑指南與書單 |
 | **07. 實測報告索引** | [各階段實測報告與學習紀錄](/roadmap/reports) | Phase 0（已完成 ✅，[實測報告](/roadmap/phase-0)）、Phase 1（已完成 ✅，[實測報告](/roadmap/phase-1)）、Phase 2（已完成 ✅，[實測報告](/roadmap/phase-2)）、Phase 3（已完成 ✅，[實測報告](/roadmap/phase-3)）、Phase 4（已完成 ✅，[實測報告](/roadmap/phase-4)）、Phase 5（已完成 ✅，[實測報告](/roadmap/phase-5)）、Phase 6（已完成 ✅，[實測報告](/roadmap/phase-6)）實驗數據、學習筆記與基準測試結果索引 |
