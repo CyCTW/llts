@@ -25,7 +25,7 @@ struct PreTradeRiskConfig {
     int64_t max_order_qty{500};
     int64_t max_notional_ticks{100'000'000'000LL};
     int64_t price_collar_bps{500};  // 500 bps = 5.00% max deviation from ref_price (0 = disabled)
-    bool trading_armed{true};
+    bool trading_armed{false};      // RSK-07: Fail-Safe Default (TRADING=LOCKED until explicitly armed)
     bool kill_flag{false};
 };
 

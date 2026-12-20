@@ -128,8 +128,9 @@ LLTS_TEST(CrashRecovery_Day1GoldenCancelRace_And_ThreeWayReconcile) {
     journal.simulate_abrupt_drop();
 
     // Warm Restart + Three-Way Reconcile!
+    constexpr uint64_t kTestAuthToken = 0x5EED'0002'2026ULL;
     auto risk = std::make_unique<InlinePreTradeRisk<>>();
-    auto ks = std::make_unique<MultiLayerKillSwitch<>>();
+    auto ks = std::make_unique<MultiLayerKillSwitch<>>(kTestAuthToken);
     ReconcilableOmsLedger ledger;
 
     const auto rep = ThreeWayReconciler::warm_restart_and_reconcile(
@@ -147,7 +148,7 @@ LLTS_TEST(CrashRecovery_Day1GoldenCancelRace_And_ThreeWayReconcile) {
 
     // Explicit unlock only after all conditions pass!
     const auto conds = ThreeWayReconciler::make_unlock_conditions(rep, true, true);
-    const UnlockAuthorization auth{MultiLayerKillSwitch<>::kDefaultAuthToken, 1, 500};
+    const UnlockAuthorization auth{kTestAuthToken, 1, 500};
     LLTS_EXPECT_EQ(ks->try_unlock(auth, conds, 5000ULL), kUnlockOk);
     LLTS_EXPECT_EQ(ks->global_level(), GlobalKillLevel::ACTIVE);
 
@@ -170,8 +171,9 @@ LLTS_TEST(CrashRecovery_1000BrutalKill9Injections_ZeroDuplicateOrders_ZeroPosOrE
     uint64_t total_tail_truncations = 0;
     uint64_t total_snapshot_switch_crashes = 0;
 
+    constexpr uint64_t kChaosAuthToken = 0x5EED'0003'2026ULL;
     auto risk = std::make_unique<InlinePreTradeRisk<>>();
-    auto ks = std::make_unique<MultiLayerKillSwitch<>>();
+    auto ks = std::make_unique<MultiLayerKillSwitch<>>(kChaosAuthToken);
     ReconcilableOmsLedger live_ledger(4096, 16384);
     ReconcilableOmsLedger recovered_ledger(4096, 16384);
 
@@ -494,7 +496,7 @@ LLTS_TEST(CrashRecovery_1000BrutalKill9Injections_ZeroDuplicateOrders_ZeroPosOrE
 
         // Verify explicit unlock succeeds cleanly after reconciliation!
         const auto conds = ThreeWayReconciler::make_unlock_conditions(rep, true, true);
-        const UnlockAuthorization auth{MultiLayerKillSwitch<>::kDefaultAuthToken, 1,
+        const UnlockAuthorization auth{kChaosAuthToken, 1,
                                        static_cast<uint64_t>(crash_iter + 1)};
         LLTS_REQUIRE(ks->try_unlock(auth, conds, now_ns + 200) == kUnlockOk);
 

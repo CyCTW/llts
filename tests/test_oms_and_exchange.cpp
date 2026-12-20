@@ -41,6 +41,7 @@ LLTS_TEST(OutOfOrderOmsRacesAndWorstCaseExposure) {
     rcfg.max_short_pos = -100;
     rcfg.max_order_qty = 50;
     rcfg.price_collar_bps = 500;  // 5%
+    rcfg.trading_armed = true;
 
     OrderStateMachine<1024, 4096> oms(rcfg);
     OrderIdGenerator gen(1, 1, 1, 1);
@@ -194,7 +195,9 @@ LLTS_TEST(ChainedReplaceUnderLatencyOneChangeInFlight) {
         to_node.clear();
     };
     constexpr uint64_t kLat = 400'000;
-    OrderStateMachine<1024, 4096> oms(PreTradeRiskConfig{});
+    PreTradeRiskConfig armed_cfg{};
+    armed_cfg.trading_armed = true;
+    OrderStateMachine<1024, 4096> oms(armed_cfg);
     const uint64_t a = 0xA, b = 0xB, c = 0xC, d = 0xD;
 
     LLTS_EXPECT_EQ(oms.submit_new(a, 1, Side::BUY, 100'000, 10, 100'000), RejectReason::NONE);
@@ -279,8 +282,10 @@ LLTS_TEST(ChainedReplaceUnderLatencyOneChangeInFlight) {
 LLTS_TEST(ReplaceLinkReportsAttributedAcrossReordering) {
     // (a) fill on the NEW id overtakes REPLACED: applied through an implicit replace, then the
     //     late REPLACED is absorbed.
+    PreTradeRiskConfig armed_cfg{};
+    armed_cfg.trading_armed = true;
     {
-        OrderStateMachine<1024, 4096> oms(PreTradeRiskConfig{});
+        OrderStateMachine<1024, 4096> oms(armed_cfg);
         LLTS_EXPECT_EQ(oms.submit_new(1, 1, Side::BUY, 100'000, 10, 100'000), RejectReason::NONE);
         LLTS_EXPECT_TRUE(oms.on_accepted(OuchAccepted{1, 1, 501, Side::BUY, 10, 1, 100'000, OuchTif::DAY, 1}));
         LLTS_EXPECT_EQ(oms.request_replace(1, 2, 100'001, 10, 100'000), RejectReason::NONE);
@@ -299,7 +304,7 @@ LLTS_TEST(ReplaceLinkReportsAttributedAcrossReordering) {
     // (b) partial fill on the OLD id (executed before the replace) arrives after REPLACED: booked
     //     and carried to the replacement, whose leaves the venue computed with that fill included.
     {
-        OrderStateMachine<1024, 4096> oms(PreTradeRiskConfig{});
+        OrderStateMachine<1024, 4096> oms(armed_cfg);
         LLTS_EXPECT_EQ(oms.submit_new(1, 1, Side::SELL, 100'010, 10, 100'000), RejectReason::NONE);
         LLTS_EXPECT_TRUE(oms.on_accepted(OuchAccepted{1, 1, 501, Side::SELL, 10, 1, 100'010, OuchTif::DAY, 1}));
         LLTS_EXPECT_EQ(oms.request_replace(1, 2, 100'009, 10, 100'000), RejectReason::NONE);
@@ -322,7 +327,7 @@ LLTS_TEST(ReplaceLinkReportsAttributedAcrossReordering) {
     }
     // A fill on A can also cross two successful replacements A -> B -> C.
     {
-        OrderStateMachine<1024, 4096> oms;
+        OrderStateMachine<1024, 4096> oms(armed_cfg);
         LLTS_EXPECT_EQ(oms.submit_new(1, 1, Side::SELL, 100'010, 10), RejectReason::NONE);
         LLTS_EXPECT_EQ(oms.request_replace(1, 2, 100'009, 10), RejectReason::NONE);
         LLTS_EXPECT_TRUE(oms.on_replaced(OuchReplaced{3, 1, 2, 502, 10, 100'009, 6}));
@@ -343,7 +348,7 @@ LLTS_TEST(ReplaceLinkReportsAttributedAcrossReordering) {
     }
     // (c) a cancel-on-disconnect of the new id overtakes REPLACED
     {
-        OrderStateMachine<1024, 4096> oms(PreTradeRiskConfig{});
+        OrderStateMachine<1024, 4096> oms(armed_cfg);
         LLTS_EXPECT_EQ(oms.submit_new(1, 1, Side::BUY, 100'000, 10, 100'000), RejectReason::NONE);
         LLTS_EXPECT_TRUE(oms.on_accepted(OuchAccepted{1, 1, 501, Side::BUY, 10, 1, 100'000, OuchTif::DAY, 1}));
         LLTS_EXPECT_EQ(oms.request_replace(1, 2, 100'001, 20, 100'000), RejectReason::NONE);
@@ -484,6 +489,23 @@ LLTS_TEST(oms_link_down_and_ack_timeout_mark_unknown) {
     LLTS_EXPECT_EQ(oms.net_position(), 10);
     LLTS_EXPECT_EQ(oms.pending_sell_qty(), 0);
     LLTS_EXPECT_EQ(oms.pending_buy_qty(), 6);
+}
+
+LLTS_TEST(FailSafeDefaultsStartDisarmed) {
+    // RSK-07: both PreTradeRiskConfig and core::RiskConfig must default to trading_armed=false.
+    PreTradeRiskConfig pcfg{};
+    LLTS_EXPECT_FALSE(pcfg.trading_armed);
+    OrderStateMachine<64, 256> oms;
+    LLTS_EXPECT_EQ(oms.submit_new(1, 1, Side::BUY, 100'000, 10, 100'000), RejectReason::TRADING_LOCKED);
+    oms.set_trading_armed(true);
+    LLTS_EXPECT_EQ(oms.submit_new(1, 1, Side::BUY, 100'000, 10, 100'000), RejectReason::NONE);
+
+    llts::core::RiskConfig rcfg{};
+    LLTS_EXPECT_FALSE(rcfg.trading_armed);
+    llts::core::WorstCaseRiskManager rm;
+    LLTS_EXPECT_EQ(rm.check_and_reserve(Side::BUY, 100'000, 10), RejectReason::TRADING_LOCKED);
+    rm.set_trading_armed(true);
+    LLTS_EXPECT_EQ(rm.check_and_reserve(Side::BUY, 100'000, 10), RejectReason::NONE);
 }
 
 LLTS_TEST_MAIN()

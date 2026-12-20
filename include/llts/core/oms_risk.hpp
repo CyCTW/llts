@@ -17,7 +17,7 @@ struct RiskConfig {
     int64_t max_short_pos{-1000};
     int64_t max_order_qty{500};
     int64_t max_notional_ticks{100'000'000'000LL};
-    bool trading_armed{true};
+    bool trading_armed{false};  // RSK-07: Fail-Safe Default (TRADING=LOCKED until explicitly armed)
 };
 
 // Worst-case in-flight exposure reservation pre-trade risk manager.

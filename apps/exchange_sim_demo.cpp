@@ -49,6 +49,7 @@ int main() {
     pcfg.instrument_id = 1;
     pcfg.risk.max_long_pos = 200;
     pcfg.risk.max_short_pos = -200;
+    pcfg.risk.trading_armed = true;
 
     auto pipeline = std::make_unique<
         llts::core::TradingPipeline<llts::common::SimulatedClock,

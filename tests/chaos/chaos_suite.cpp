@@ -626,12 +626,13 @@ WdResult hal_watchdog(hal::HalDevice& dev) {
 
 void s12(Result& r) {
     // (a) software dead-man switch: heartbeat stalls around a 5 ms timeout
+    constexpr uint64_t kS12AuthToken = 0x5EED'0012'2026ULL;
     risk::MultiLayerKillSwitch<> ks;
-    ks.reset(risk::MultiLayerKillSwitch<>::kDefaultAuthToken, 5 * kMs);
+    ks.reset(kS12AuthToken, 5 * kMs);
     risk::UnlockSafetyConditions ok_conds{true, 0, true, true, true};
     uint64_t now = 1'000 * kMs;
     ks.heartbeat(now);
-    (void)ks.try_unlock({risk::MultiLayerKillSwitch<>::kDefaultAuthToken, 7, 1}, ok_conds, now);
+    (void)ks.try_unlock({kS12AuthToken, 7, 1}, ok_conds, now);
     sim::FastPrng rng(12);
     uint64_t sw_trips = 0, sw_expect = 0, sw_wrong = 0, cods = 0, egress_open_after_trip = 0;
     for (int i = 0; i < 400; ++i) {
@@ -647,7 +648,7 @@ void s12(Result& r) {
             ++sw_trips;
             egress_open_after_trip += ks.is_oob_egress_open() || ks.is_new_order_allowed() ? 1 : 0;
             ks.heartbeat(now);
-            (void)ks.try_unlock({risk::MultiLayerKillSwitch<>::kDefaultAuthToken, 7, static_cast<uint64_t>(i + 2)}, ok_conds, now);
+            (void)ks.try_unlock({kS12AuthToken, 7, static_cast<uint64_t>(i + 2)}, ok_conds, now);
         } else {
             ks.heartbeat(now);
         }
