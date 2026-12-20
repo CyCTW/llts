@@ -144,11 +144,11 @@ public:
     // Anti-Torn-Book guarantee:
     //   Messages 0 .. K-2 automatically receive FLAG_BATCH_CONT.
     //   Message  K-1      automatically receives FLAG_END_OF_PACKET.
-    template <typename OnRawMessageFn>
+    template <bool Hints = false, typename OnRawMessageFn>
     [[nodiscard]] static MoldDecodeResult decode_packet(
         const uint8_t* data, std::size_t len, OnRawMessageFn&& on_msg) noexcept {
         MoldDecodeResult res{};
-        if (data == nullptr || len < kMoldUdp64HeaderSize) {
+        if (LLTS_HINTED_UNLIKELY(Hints, data == nullptr || len < kMoldUdp64HeaderSize)) {
             res.status = MoldDecodeStatus::TRUNCATED_HEADER;
             return res;
         }
@@ -157,11 +157,11 @@ public:
         res.header.sequence_number = common::load_be64(data + 10);
         res.header.message_count = common::load_be16(data + 18);
 
-        if (res.header.is_heartbeat()) {
+        if (LLTS_HINTED_UNLIKELY(Hints, res.header.is_heartbeat())) {
             res.status = MoldDecodeStatus::HEARTBEAT;
             return res;
         }
-        if (res.header.is_end_of_session()) {
+        if (LLTS_HINTED_UNLIKELY(Hints, res.header.is_end_of_session())) {
             res.status = MoldDecodeStatus::END_OF_SESSION;
             return res;
         }
@@ -171,17 +171,17 @@ public:
         std::size_t pos = kMoldUdp64HeaderSize;
         const uint16_t count = res.header.message_count;
         for (uint16_t i = 0; i < count; ++i) {
-            if (pos + 2U > len) {
+            if (LLTS_HINTED_UNLIKELY(Hints, pos + 2U > len)) {
                 res.status = MoldDecodeStatus::TRUNCATED_BLOCK;
                 return res;
             }
             const uint16_t msg_len = common::load_be16(data + pos);
             pos += 2U;
-            if (msg_len == 0) {
+            if (LLTS_HINTED_UNLIKELY(Hints, msg_len == 0)) {
                 res.status = MoldDecodeStatus::ZERO_LENGTH_BLOCK;
                 return res;
             }
-            if (msg_len > len - pos) {
+            if (LLTS_HINTED_UNLIKELY(Hints, msg_len > len - pos)) {
                 res.status = MoldDecodeStatus::TRUNCATED_BLOCK;
                 return res;
             }
@@ -207,17 +207,18 @@ public:
     }
 
     // Convenience: decode MoldUDP64 + ITCH directly into decoded ITCH messages.
-    template <typename OnItchFn>
+    template <bool Hints = false, typename OnItchFn>
     [[nodiscard]] static MoldDecodeResult decode_itch_packet(
         const uint8_t* data, std::size_t len, uint64_t recv_ts_ns, uint16_t src_id,
         OnItchFn&& on_itch) noexcept {
         bool any_bad = false;
-        auto res = decode_packet(
+        auto res = decode_packet<Hints>(
             data, len,
             [&](uint64_t seq, uint16_t flags, const uint8_t* payload, uint16_t plen) noexcept {
                 ItchDecoded msg{};
-                const auto st = ItchDecoder::decode(payload, plen, msg, seq, recv_ts_ns, src_id, flags);
-                if (st == ItchDecodeStatus::OK) {
+                const auto st =
+                    ItchDecoder::decode<Hints>(payload, plen, msg, seq, recv_ts_ns, src_id, flags);
+                if (LLTS_HINTED_LIKELY(Hints, st == ItchDecodeStatus::OK)) {
                     on_itch(seq, flags, msg);
                 } else {
                     any_bad = true;

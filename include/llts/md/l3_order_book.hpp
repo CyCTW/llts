@@ -592,6 +592,12 @@ public:
     }
 
     // Lookup order node (read-only).
+    // Phase 4: software prefetch of the hash bucket an order id maps to (read intent, keep in
+    // all cache levels). Pure hint: no architectural state change.
+    LLTS_FORCE_INLINE void prefetch_order(uint64_t order_id) const noexcept {
+        __builtin_prefetch(&hash_table_[hash_order_id(order_id)], 0, 3);
+    }
+
     [[nodiscard]] const OrderNode* find_order(uint64_t order_id) const noexcept {
         const Handle h = find_handle(order_id);
         return h.is_null() ? nullptr : pool_.get(h);

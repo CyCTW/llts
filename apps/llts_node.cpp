@@ -1,7 +1,19 @@
 // llts_node — Phase 3 multi-process trading node.
 //
 //   llts_node supervisor [--run-dir DIR] [--tag HEX] [--duration-ms N] [--spin] [--chaos]
+//                        [--md-rate STEPS_PER_SEC] [--quote-interval-us N]
+//                        [--kill-drill N] [--strategy-kill-drill K]
 //   llts_node worker <role-slot> <tag> <run-dir>          (spawned by the supervisor)
+//
+// Phase 4 options:
+//   --md-rate N            exchange-sim runs a true open-loop schedule of N flow steps/s: no
+//                          schedule reset when behind, every ITCH message carries its *scheduled*
+//                          time, md-gw measures scheduled -> applied-to-book latency (HDR).
+//   --quote-interval-us N  per-strategy minimum gap between new quotes (order-rate throttle).
+//   --kill-drill N         N emergency stops (alternating ctrl path / out-of-band SHM gate),
+//                          each timed until BOTH ord-gw exit gates observe TRADING=LOCKED.
+//   --strategy-kill-drill K  K x kill -9 strategy0; strategy-1 T2T P50/P99 inside vs outside
+//                          the fault windows.
 //
 // The supervisor creates every SHM segment (Stage 0), starts the workers in Stage 1..5 order,
 // runs the zero-syscall heartbeat watchdog, and applies the per-role crash policy:
@@ -42,6 +54,7 @@
 #include "llts/exec/smart_order_router.hpp"
 #include "llts/exec/venue_adapters.hpp"
 #include "llts/ha/ha_fencing.hpp"
+#include "llts/loadgen/open_loop.hpp"
 #include "llts/ipc/shm_ring.hpp"
 #include "llts/md/ab_feed_arbiter.hpp"
 #include "llts/md/gap_recovery_manager.hpp"
@@ -215,19 +228,29 @@ int run_exchange_sim(WorkerCtx& w) {
     sim::FastPrng rng_b(0xB0B ^ (w.nc->boot_epoch << 8));
     uint64_t md_packets = 0, drop_a = 0, drop_b = 0, drop_both = 0, snaps = 0;
 
+    uint64_t sim_msgs = 0, lost_both_msgs = 0, pipe_full = 0;
     v0->set_sinks(
         [&](const uint8_t* d, std::size_t n) {
             ++md_packets;
+            const uint16_t cnt = n >= 20 ? common::load_be16(d + 18) : 0;
+            const uint64_t msgs = (cnt == 0xFFFFU) ? 0U : cnt;
+            sim_msgs += msgs;
             const bool da = rng_a.uniform(1'000'000) < kMdDropPpm;
             const bool db = rng_b.uniform(1'000'000) < kMdDropPpm;
             drop_a += da ? 1U : 0U;
             drop_b += db ? 1U : 0U;
             drop_both += (da && db) ? 1U : 0U;
+            bool got_a = false, got_b = false;
             if (!da) {
-                (void)md_a.write(d, n);  // UDP semantics: full buffer == loss
+                got_a = md_a.write(d, n);  // UDP semantics: full buffer == loss
+                pipe_full += got_a ? 0U : 1U;
             }
             if (!db) {
-                (void)md_b.write(d, n);
+                got_b = md_b.write(d, n);
+                pipe_full += got_b ? 0U : 1U;
+            }
+            if (!got_a && !got_b) {
+                lost_both_msgs += msgs;  // neither line carries it: only snapshot recovery helps
             }
         },
         [&](const uint8_t* d, std::size_t n) { pipe_write_blocking(vo[0], d, n); });
@@ -285,6 +308,13 @@ int run_exchange_sim(WorkerCtx& w) {
     w.set_ready();
     uint64_t next_flow = xproc_now_ns();
     uint64_t next_pub = 0, next_fix_timer = 0, flow_steps = 0;
+    // Phase 4 open-loop schedule (--md-rate): fixed-rate, never reset, ITCH time = scheduled time.
+    const uint64_t md_rate = w.nc->md_rate_steps_per_sec;
+    loadgen::OpenLoopSchedule sched(loadgen::ScheduleConfig{.pattern = loadgen::ArrivalPattern::FIXED_RATE,
+                                                            .rate_per_sec = md_rate == 0 ? 1 : md_rate,
+                                                            .start_ns = xproc_now_ns()});
+    uint64_t next_sched = sched.next();
+    uint64_t max_lag = 0, late_steps = 0;
     std::vector<uint8_t> snapbuf;
     // One extra pass after shutdown so the final ledger is published (summary / tests).
     for (bool last_pass = false; !last_pass;) {
@@ -292,7 +322,21 @@ int run_exchange_sim(WorkerCtx& w) {
         bool work = false;
         now = xproc_now_ns();
         w.heartbeat();
-        if (now >= next_flow) {
+        if (md_rate > 0) {
+            // True open loop: every due step runs (catch-up bursts allowed), stamped with its
+            // scheduled time, so any generator/consumer backlog shows up as latency downstream.
+            for (int k = 0; k < 256 && next_sched <= now && w.nc->sim_pause.load(std::memory_order_relaxed) == 0; ++k) {
+                const uint64_t lag = now - next_sched;
+                max_lag = lag > max_lag ? lag : max_lag;
+                late_steps += lag > 10'000 ? 1U : 0U;
+                flow0.step(*v0, next_sched);
+                if ((++flow_steps & 31U) == 0) {
+                    flow1.step(v1->engine(), next_sched);
+                }
+                next_sched = sched.next();
+                work = true;
+            }
+        } else if (now >= next_flow) {
             flow0.step(*v0, now);
             if ((++flow_steps & 3U) == 0) {
                 flow1.step(v1->engine(), now);
@@ -353,6 +397,12 @@ int run_exchange_sim(WorkerCtx& w) {
             w.stat(sup::stat::kSimDropB, drop_b);
             w.stat(sup::stat::kSimDropBoth, drop_both);
             w.stat(sup::stat::kSimSnapshotsServed, snaps);
+            w.nc->sim_msgs.store(sim_msgs, std::memory_order_relaxed);
+            w.nc->sim_packets.store(md_packets, std::memory_order_relaxed);
+            w.nc->sim_lost_both_msgs.store(lost_both_msgs, std::memory_order_relaxed);
+            w.nc->sim_pipe_full.store(pipe_full, std::memory_order_relaxed);
+            w.nc->sim_max_lag_ns.store(max_lag, std::memory_order_relaxed);
+            w.nc->sim_late_steps.store(late_steps, std::memory_order_relaxed);
             for (unsigned v = 0; v < 2; ++v) {
                 w.nc->venue_net_fill[v].store(truth[v].net, std::memory_order_relaxed);
                 w.nc->venue_acks[v].store(truth[v].acks, std::memory_order_relaxed);
@@ -394,15 +444,26 @@ int run_md_gw(WorkerCtx& w) {
     sim::ExchangeSimulator::VenueL3Snapshot pending{};
     uint64_t recv_ns = 0;
 
+    auto md_lat = std::make_unique<telemetry::LatencyHistogram>();
     auto downstream = [&](const uint8_t* d, std::size_t n) noexcept {
         if (gap->on_mold_datagram(d, n, recv_ns, *book, *risk)) {
             auto snap = book->to_book5_snapshot(++publish_seq, recv_ns, 0, protocol::FLAG_END_OF_PACKET);
             (void)mkt.publish(snap);
             ++published;
         }
+        // Open-loop latency: ITCH timestamp of the first message (= scheduled time under
+        // --md-rate) -> applied to the book. 48-bit ns timestamps: subtract modulo 2^48.
+        if (n >= 28 && common::load_be16(d + 18) != 0 && common::load_be16(d + 18) != 0xFFFFU) {
+            constexpr uint64_t kMask48 = (1ULL << 48) - 1U;
+            const uint64_t ts = common::load_be48(d + 22 + 5);
+            const uint64_t lat = (xproc_now_ns() - ts) & kMask48;
+            if (lat < (1ULL << 40)) {
+                md_lat->record(lat);
+            }
+        }
     };
 
-    uint64_t next_pub = 0;
+    uint64_t next_pub = 0, md_pub_ticks = 0;
     bool ready = false;
     while (!w.stop()) {
         bool work = false;
@@ -488,6 +549,19 @@ int run_md_gw(WorkerCtx& w) {
             w.stat(sup::stat::kMdPublished, published);
             w.stat(sup::stat::kMdLineAWins, st.line[0].msgs_won);
             w.stat(sup::stat::kMdLineBWins, st.line[1].msgs_won);
+            w.nc->md_fwd_msgs.store(st.msgs_forwarded, std::memory_order_relaxed);
+            w.nc->md_gap_msgs.store(st.gap_msgs_declared, std::memory_order_relaxed);
+            w.nc->md_snapshots.store(snaps_applied, std::memory_order_relaxed);
+            w.nc->md_snap_skipped_msgs.store(st.snapshot_skipped_msgs, std::memory_order_relaxed);
+            w.nc->md_dup_msgs.store(st.line[0].msgs_duplicate + st.line[1].msgs_duplicate, std::memory_order_relaxed);
+            if ((++md_pub_ticks & 15U) == 0) {
+                w.nc->md_lat_count.store(md_lat->count(), std::memory_order_relaxed);
+                w.nc->md_lat_p50.store(md_lat->percentile(50.0), std::memory_order_relaxed);
+                w.nc->md_lat_p99.store(md_lat->percentile(99.0), std::memory_order_relaxed);
+                w.nc->md_lat_p999.store(md_lat->percentile(99.9), std::memory_order_relaxed);
+                w.nc->md_lat_p9999.store(md_lat->percentile(99.99), std::memory_order_relaxed);
+                w.nc->md_lat_max.store(md_lat->max_ns(), std::memory_order_relaxed);
+            }
             next_pub = now + 1'000'000;
         }
         w.idle(work);
@@ -555,7 +629,7 @@ int run_strategy(WorkerCtx& w, unsigned sid) {
     };
 
     bool ready = false;
-    uint64_t next_pub = 0;
+    uint64_t next_pub = 0, last_quote_ns = 0;
     alignas(64) protocol::MarketBook5Snapshot snap{};
     while (!w.stop()) {
         bool work = false;
@@ -624,7 +698,14 @@ int run_strategy(WorkerCtx& w, unsigned sid) {
                 }
             }
             const int64_t off = sid == 0 ? 1 : 0;
+            const uint64_t qgap = w.nc->strat_quote_interval_ns;
             auto place = [&](uint8_t side, int64_t px, int64_t qty, uint8_t tif) {
+                if (qgap != 0) {
+                    if (now - last_quote_ns < qgap) {
+                        return;  // Phase 4 order-rate throttle (--quote-interval-us)
+                    }
+                    last_quote_ns = now;
+                }
                 for (auto& o : book) {
                     if (!o.live) {
                         const uint64_t id = ids.next();
@@ -1091,12 +1172,38 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
     ad.set_transport(&vi, &pipe_send_cb);
     sup::GwOrderView& view = w.nc->gw_orders[v];
     auto hist = std::make_unique<telemetry::LatencyHistogram>();
+    // Phase 4: strategy-1 T2T split by the supervisor's fault window (strategy-kill drill).
+    auto s1_hist = std::make_unique<std::array<telemetry::LatencyHistogram, 2>>();
     uint64_t sent = 0, cancels = 0, locked = 0, dups = 0;
+    // Phase 4: terminal orders leave the view after a 2 s duplicate-detection horizon
+    // (bounded table for long soak runs). Live orders are never evicted.
+    constexpr uint64_t kRetireAfterNs = 2'000'000'000ULL;
+    constexpr std::size_t kRetireCap = 1U << 16;
+    struct Retire {
+        uint64_t clord;
+        uint64_t at_ns;
+    };
+    auto retire_q = std::make_unique<std::array<Retire, kRetireCap>>();
+    std::size_t rq_head = 0, rq_tail = 0;
+    uint64_t view_erased = 0;
+    auto schedule_retire = [&](uint64_t clord, uint64_t at) noexcept {
+        if (rq_tail - rq_head >= kRetireCap) {
+            const Retire old = (*retire_q)[rq_head++ & (kRetireCap - 1U)];
+            view_erased += view.erase(old.clord) ? 1U : 0U;
+        }
+        (*retire_q)[rq_tail++ & (kRetireCap - 1U)] = Retire{clord, at};
+    };
     w.slot->stat[sup::stat::kGwLogons].fetch_add(1, std::memory_order_relaxed);
 
+    auto is_terminal_status = [](uint8_t s) {
+        const auto st = static_cast<protocol::OrderStatus>(s);
+        return st == protocol::OrderStatus::FILLED || st == protocol::OrderStatus::CANCELED ||
+               st == protocol::OrderStatus::REJECTED;
+    };
     auto push_exec = [&](const protocol::ExecutionReport& r) { push_blocking(ex, r, w); };
     auto on_exec = [&](const protocol::ExecutionReport& r) noexcept {
         if (sup::GwOrderEntry* e = view.find(r.client_order_id); e != nullptr) {
+            const bool was_terminal = is_terminal_status(e->status);
             switch (static_cast<protocol::ExecType>(r.exec_type)) {
                 case protocol::ExecType::NEW_ACK:
                     if (e->status == static_cast<uint8_t>(protocol::OrderStatus::PENDING_NEW)) {
@@ -1123,14 +1230,19 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                 default:
                     break;
             }
+            if (!was_terminal && is_terminal_status(e->status)) {
+                schedule_retire(r.client_order_id, xproc_now_ns());
+            }
         }
         push_exec(r);
     };
-    auto is_terminal_status = [](uint8_t s) {
-        const auto st = static_cast<protocol::OrderStatus>(s);
-        return st == protocol::OrderStatus::FILLED || st == protocol::OrderStatus::CANCELED ||
-               st == protocol::OrderStatus::REJECTED;
-    };
+    // Terminal entries inherited from a previous incarnation start their horizon now.
+    for (const auto& e : view.e) {
+        if (e.used != 0 && is_terminal_status(e.status)) {
+            schedule_retire(e.clord, xproc_now_ns());
+        }
+    }
+    uint32_t last_gate = static_cast<uint32_t>(sup::TradingState::LOCKED);
 
     std::vector<uint8_t> fix_scratch(4096);
     ad.on_connect();
@@ -1142,6 +1254,24 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
         const uint64_t now = xproc_now_ns();
         w.heartbeat();
         ex.heartbeat(now);
+        // Phase 4 kill-switch drill: stamp the first observation of every gate transition.
+        const uint32_t gate = w.nc->trading_state.load(std::memory_order_acquire);
+        if (gate != last_gate) {
+            const uint64_t t = xproc_now_ns();
+            if (gate == static_cast<uint32_t>(sup::TradingState::LOCKED)) {
+                w.nc->gate_lock_seen_ns[v].store(t, std::memory_order_release);
+            } else if (gate == static_cast<uint32_t>(sup::TradingState::ARMED)) {
+                w.nc->gate_arm_seen_ns[v].store(t, std::memory_order_release);
+            }
+            last_gate = gate;
+        }
+        while (rq_head != rq_tail && now - (*retire_q)[rq_head & (kRetireCap - 1U)].at_ns > kRetireAfterNs) {
+            const Retire r = (*retire_q)[rq_head++ & (kRetireCap - 1U)];
+            const sup::GwOrderEntry* e = view.find(r.clord);
+            if (e != nullptr && is_terminal_status(e->status)) {
+                view_erased += view.erase(r.clord) ? 1U : 0U;
+            }
+        }
         std::size_t len = 0;
         uint32_t tag = 0;
         for (int k = 0; k < 64; ++k) {
@@ -1212,6 +1342,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                         if (e != nullptr) {
                             *e = sup::GwOrderEntry{o.client_order_id, o.price_ticks, o.qty, 0, o.instrument_id, o.side,
                                                    static_cast<uint8_t>(protocol::OrderStatus::REJECTED), o.strategy_id, 1};
+                            schedule_retire(o.client_order_id, now);
                         }
                         auto r = exec::make_exec_report(o.client_order_id, 0, protocol::ExecType::REJECTED,
                                                         protocol::OrderStatus::REJECTED, 0, 0, 0, o.instrument_id, o.side,
@@ -1228,6 +1359,10 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                         const uint64_t t = xproc_now_ns();
                         if (o.header.ts_ns != 0 && t > o.header.ts_ns) {
                             hist->record(t - o.header.ts_ns);
+                            if (o.strategy_id == 1) {
+                                (*s1_hist)[w.nc->fault_window.load(std::memory_order_relaxed) != 0 ? 1U : 0U].record(
+                                    t - o.header.ts_ns);
+                            }
                         }
                         ++sent;
                     }
@@ -1257,6 +1392,14 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
             w.stat(sup::stat::kGwT2tP50, hist->percentile(50.0));
             w.stat(sup::stat::kGwT2tP99, hist->percentile(99.0));
             w.stat(sup::stat::kGwT2tP999, hist->percentile(99.9));
+            for (unsigned win = 0; win < 2; ++win) {
+                const auto& hh = (*s1_hist)[win];
+                w.nc->s1_lat[v][win][0].store(hh.count(), std::memory_order_relaxed);
+                w.nc->s1_lat[v][win][1].store(hh.percentile(50.0), std::memory_order_relaxed);
+                w.nc->s1_lat[v][win][2].store(hh.percentile(99.0), std::memory_order_relaxed);
+                w.nc->s1_lat[v][win][3].store(hh.percentile(99.9), std::memory_order_relaxed);
+            }
+            w.nc->gw_view_erased[v].store(view_erased, std::memory_order_relaxed);
             next_pub = now + 10'000'000;
         }
         w.idle(work);
@@ -1412,6 +1555,11 @@ int worker_main(std::size_t slot_idx, const char* tag, const char* run_dir) {
     // --spin busy-polls only the hot path (exchange-sim, md-gw, core, ord-gw, strategies).
     // journald / telemetryd / ctrl keep sleeping so the spinners are not oversubscribed.
     w.spin = w.nc->spin_mode != 0 && spec.role != Role::JOURNALD && spec.role != Role::TELEMETRYD && spec.role != Role::CTRL;
+    // Phase 4 open-loop soak: the generator and the feed handler are the system under load;
+    // they always busy-poll so idle sleeps do not distort the schedule.
+    if (w.nc->md_rate_steps_per_sec != 0 && (spec.role == Role::EXCHANGE_SIM || spec.role == Role::MD_GW)) {
+        w.spin = true;
+    }
     w.heartbeat();
     switch (spec.role) {
         case Role::JOURNALD:
@@ -1466,6 +1614,10 @@ struct Supervisor {
     bool spin{false};
     bool chaos{false};
     uint64_t duration_ms{0};
+    uint64_t md_rate{0};
+    uint64_t quote_interval_us{0};
+    uint64_t kill_drill{0};
+    uint64_t strategy_kill_drill{0};
     ipc::ShmRegion ctl;
     NodeControl* nc{nullptr};
     ipc::ShmBytePipe md_a, md_b, snq, sns, vi[2], vo[2];
@@ -1514,6 +1666,8 @@ struct Supervisor {
         nc->boot_epoch = epoch;
         nc->supervisor_pid = static_cast<int32_t>(::getpid());
         nc->spin_mode = spin ? 1U : 0U;
+        nc->md_rate_steps_per_sec = md_rate;
+        nc->strat_quote_interval_ns = quote_interval_us * 1'000ULL;
         bool ok = md_a.create(names.get(sup::kShmMdLineA), kMdPipeBytes, epoch) &&
                   md_b.create(names.get(sup::kShmMdLineB), kMdPipeBytes, epoch) &&
                   snq.create(names.get(sup::kShmSnapReq), kSnapReqBytes, epoch) &&
@@ -1801,6 +1955,13 @@ struct Supervisor {
         log("Stage 5: strategies warm, ARM_TRADING applied -> TRADING=ARMED (boot %.1f ms)",
             static_cast<double>(xproc_now_ns() - nc->stage_ts_ns[0].load()) / 1e6);
 
+        if (kill_drill > 0) {
+            run_kill_drill(kill_drill);
+        }
+        if (strategy_kill_drill > 0) {
+            run_strategy_kill_drill(strategy_kill_drill);
+        }
+
         const uint64_t start = xproc_now_ns();
         uint64_t chaos_next = start + 1'000'000'000ULL;
         std::size_t chaos_idx = 0;
@@ -1824,7 +1985,121 @@ struct Supervisor {
             }
             sleep_us(200);
         }
+        if (md_rate > 0) {
+            // Stop generating, let md-gw drain both lines and publish final counters.
+            nc->sim_pause.store(1, std::memory_order_release);
+            run_for_ms(300);
+        }
         return shutdown_all(0);
+    }
+
+    void run_for_ms(uint64_t ms) {
+        (void)wait_until(ms, [] { return false; });
+    }
+
+    // ---- Phase 4: emergency-stop drill -------------------------------------------------------
+    // Even iterations: ctrl path (DISARM_TRADING -> core -> TRADING=LOCKED in SHM).
+    // Odd iterations : out-of-band path (supervisor flips the SHM gate word directly; ord-gw reads
+    //                  it before every order). Latency = command issued -> BOTH ord-gw exit gates
+    //                  have observed LOCKED. Then re-ARM through core and wait for both gates.
+    void run_kill_drill(uint64_t count) {
+        auto h_ctrl = std::make_unique<telemetry::LatencyHistogram>();
+        auto h_oob = std::make_unique<telemetry::LatencyHistogram>();
+        auto h_rearm = std::make_unique<telemetry::LatencyHistogram>();
+        uint64_t timeouts = 0;
+        sim::FastPrng rng(0xD1E5ULL);
+        log("kill drill: %llu emergency stops (alternating ctrl path / out-of-band SHM gate)",
+            static_cast<unsigned long long>(count));
+        for (uint64_t i = 0; i < count && nc->shutdown.load() == 0; ++i) {
+            const bool oob = (i & 1U) != 0;
+            const uint64_t ts0 = xproc_now_ns();
+            if (oob) {
+                nc->trading_state.store(static_cast<uint32_t>(sup::TradingState::LOCKED), std::memory_order_release);
+            } else {
+                send_core_cmd(protocol::ControlCmdType::DISARM_TRADING, 0, protocol::ControlScope::GLOBAL);
+            }
+            const bool ok = wait_until(2'000, [&] {
+                return nc->gate_lock_seen_ns[0].load(std::memory_order_acquire) >= ts0 &&
+                       nc->gate_lock_seen_ns[1].load(std::memory_order_acquire) >= ts0;
+            });
+            if (!ok) {
+                ++timeouts;
+            } else {
+                const uint64_t seen = std::max(nc->gate_lock_seen_ns[0].load(), nc->gate_lock_seen_ns[1].load());
+                (oob ? h_oob : h_ctrl)->record(seen - ts0);
+            }
+            if (oob) {
+                // keep core consistent with the gate before re-arming
+                send_core_cmd(protocol::ControlCmdType::DISARM_TRADING, 0, protocol::ControlScope::GLOBAL);
+            }
+            const uint64_t t1 = xproc_now_ns();
+            send_core_cmd(protocol::ControlCmdType::ARM_TRADING, 0, protocol::ControlScope::GLOBAL);
+            if (wait_until(2'000, [&] {
+                    return nc->gate_arm_seen_ns[0].load(std::memory_order_acquire) >= t1 &&
+                           nc->gate_arm_seen_ns[1].load(std::memory_order_acquire) >= t1;
+                })) {
+                h_rearm->record(std::max(nc->gate_arm_seen_ns[0].load(), nc->gate_arm_seen_ns[1].load()) - t1);
+            } else {
+                ++timeouts;
+            }
+            run_for_ms(1 + rng.uniform(3));  // trade armed for 1-3 ms between stops
+        }
+        auto row = [&](const char* name, const telemetry::LatencyHistogram& h) {
+            log("kill drill %s: n=%llu P50=%llu P99=%llu P99.9=%llu max=%llu ns", name,
+                static_cast<unsigned long long>(h.count()), static_cast<unsigned long long>(h.percentile(50.0)),
+                static_cast<unsigned long long>(h.percentile(99.0)), static_cast<unsigned long long>(h.percentile(99.9)),
+                static_cast<unsigned long long>(h.max_ns()));
+        };
+        auto all = std::make_unique<telemetry::LatencyHistogram>();
+        all->merge_from(*h_ctrl);
+        all->merge_from(*h_oob);
+        row("ctrl-path", *h_ctrl);
+        row("oob-gate ", *h_oob);
+        row("all      ", *all);
+        row("re-arm   ", *h_rearm);
+        log("kill drill: timeouts=%llu", static_cast<unsigned long long>(timeouts));
+    }
+
+    // ---- Phase 4: strategy-kill isolation drill ----------------------------------------------
+    void run_strategy_kill_drill(uint64_t kills) {
+        log("strategy-kill drill: 2 s baseline, then %llu x (kill -9 strategy0 -> re-armed + 300 ms) + 1 s baseline",
+            static_cast<unsigned long long>(kills));
+        nc->fault_window.store(0);
+        run_for_ms(2'000);
+        uint64_t window_ns = 0;
+        for (uint64_t i = 0; i < kills && nc->shutdown.load() == 0; ++i) {
+            const int32_t pid = nc->procs[sup::kSlotStrategy0].pid.load();
+            if (pid <= 0) {
+                run_for_ms(500);
+                continue;
+            }
+            const uint64_t ts0 = xproc_now_ns();
+            nc->fault_window.store(1, std::memory_order_release);
+            ::kill(pid, SIGKILL);
+            run_for_ms(20);  // let waitpid + isolation policy fire
+            (void)wait_until(5'000, [&] {
+                return !pending_strategy_rearm[0] && slot_ready(sup::kSlotStrategy0);
+            });
+            run_for_ms(300);
+            nc->fault_window.store(0, std::memory_order_release);
+            window_ns += xproc_now_ns() - ts0;
+            run_for_ms(1'000);
+        }
+        for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+            run_for_ms(25);  // let ord-gw publish
+            const auto& a = nc->s1_lat[v];
+            const double p99_base = static_cast<double>(a[0][2].load());
+            const double p99_fault = static_cast<double>(a[1][2].load());
+            log("strategy-kill drill venue %u: strategy1 T2T normal n=%llu P50=%llu P99=%llu P99.9=%llu | fault-window "
+                "n=%llu P50=%llu P99=%llu P99.9=%llu ns | P99 change %+.1f%%",
+                v, static_cast<unsigned long long>(a[0][0].load()), static_cast<unsigned long long>(a[0][1].load()),
+                static_cast<unsigned long long>(a[0][2].load()), static_cast<unsigned long long>(a[0][3].load()),
+                static_cast<unsigned long long>(a[1][0].load()), static_cast<unsigned long long>(a[1][1].load()),
+                static_cast<unsigned long long>(a[1][2].load()), static_cast<unsigned long long>(a[1][3].load()),
+                p99_base > 0 ? (p99_fault / p99_base - 1.0) * 100.0 : 0.0);
+        }
+        log("strategy-kill drill: fault windows total %.1f ms, strategy restarts=%u",
+            static_cast<double>(window_ns) / 1e6, nc->procs[sup::kSlotStrategy0].restarts.load());
     }
 
     int fail(const char* what) {
@@ -1897,6 +2172,33 @@ struct Supervisor {
             static_cast<unsigned long long>(gw0.stat[sup::stat::kGwT2tP50].load()),
             static_cast<unsigned long long>(gw0.stat[sup::stat::kGwT2tP99].load()),
             static_cast<unsigned long long>(gw0.stat[sup::stat::kGwT2tP999].load()));
+        const uint64_t gen = nc->sim_msgs.load();
+        const uint64_t fwd = nc->md_fwd_msgs.load();
+        const uint64_t gap = nc->md_gap_msgs.load();
+        const uint64_t lost_both = nc->sim_lost_both_msgs.load();
+        const uint64_t skipped = nc->md_snap_skipped_msgs.load();
+        // Every generated message must be forwarded, inside a declared gap, or jumped over by a
+        // snapshot resync. Anything else is unexplained loss (in-flight at shutdown when the
+        // run was not drained, i.e. without --md-rate).
+        const long long unexplained = static_cast<long long>(gen) - static_cast<long long>(fwd) -
+                                      static_cast<long long>(gap) - static_cast<long long>(skipped);
+        log("summary: phase4 md msgs generated=%llu packets=%llu forwarded=%llu gap-declared=%llu snapshot-skipped=%llu "
+            "lost-on-both-lines=%llu pipe-full=%llu snapshots=%llu unexplained=%lld%s",
+            static_cast<unsigned long long>(gen), static_cast<unsigned long long>(nc->sim_packets.load()),
+            static_cast<unsigned long long>(fwd), static_cast<unsigned long long>(gap),
+            static_cast<unsigned long long>(skipped), static_cast<unsigned long long>(lost_both),
+            static_cast<unsigned long long>(nc->sim_pipe_full.load()),
+            static_cast<unsigned long long>(nc->md_snapshots.load()), unexplained,
+            md_rate > 0 ? " (drained)" : " (not drained: includes in-flight)");
+        log("summary: phase4 md open-loop latency (scheduled -> book) n=%llu P50=%llu P99=%llu P99.9=%llu P99.99=%llu "
+            "max=%llu ns | generator max lag=%llu ns late-steps=%llu | gw view erased=%llu/%llu",
+            static_cast<unsigned long long>(nc->md_lat_count.load()), static_cast<unsigned long long>(nc->md_lat_p50.load()),
+            static_cast<unsigned long long>(nc->md_lat_p99.load()), static_cast<unsigned long long>(nc->md_lat_p999.load()),
+            static_cast<unsigned long long>(nc->md_lat_p9999.load()), static_cast<unsigned long long>(nc->md_lat_max.load()),
+            static_cast<unsigned long long>(nc->sim_max_lag_ns.load()),
+            static_cast<unsigned long long>(nc->sim_late_steps.load()),
+            static_cast<unsigned long long>(nc->gw_view_erased[0].load()),
+            static_cast<unsigned long long>(nc->gw_view_erased[1].load()));
     }
 };
 
@@ -1916,6 +2218,14 @@ int supervisor_main(int argc, char** argv) {
             s.spin = true;
         } else if (a == "--chaos") {
             s.chaos = true;
+        } else if (a == "--md-rate" && i + 1 < argc) {
+            s.md_rate = std::strtoull(argv[++i], nullptr, 10);
+        } else if (a == "--quote-interval-us" && i + 1 < argc) {
+            s.quote_interval_us = std::strtoull(argv[++i], nullptr, 10);
+        } else if (a == "--kill-drill" && i + 1 < argc) {
+            s.kill_drill = std::strtoull(argv[++i], nullptr, 10);
+        } else if (a == "--strategy-kill-drill" && i + 1 < argc) {
+            s.strategy_kill_drill = std::strtoull(argv[++i], nullptr, 10);
         }
     }
     s.names.n.set(tag);
@@ -1940,6 +2250,9 @@ int main(int argc, char** argv) {
         return worker_main(slot, argv[3], argv[4]);
     }
     std::fprintf(stderr,
-                 "usage:\n  %s supervisor [--run-dir DIR] [--tag HEX] [--duration-ms N] [--spin] [--chaos]\n", argv[0]);
+                 "usage:\n  %s supervisor [--run-dir DIR] [--tag HEX] [--duration-ms N] [--spin] [--chaos]\n"
+                 "              [--md-rate STEPS_PER_SEC] [--quote-interval-us N] [--kill-drill N]\n"
+                 "              [--strategy-kill-drill K]\n",
+                 argv[0]);
     return 1;
 }

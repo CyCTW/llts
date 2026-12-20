@@ -445,6 +445,25 @@ private:
     sockaddr_in udp_peer_{};
 };
 
+// Phase 4 hot-path tuning switches. Each one is a single-variable A/B experiment measured by
+// bench_phase4 [4]; every combination is bit-identical (tests/test_phase4_microopt_equivalence).
+//   kBatchPrefetch : two-pass datagram processing - frame the whole MoldUDP64 packet first and
+//                    prefetch every referenced order's hash bucket, then decode + apply.
+//   kBranchlessRisk: OrderStateMachine evaluates all pre-trade checks into a failure bit mask.
+//   kOmsKeySoA     : OrderStateMachine probes a dense key array (hot/cold split).
+//   kDecodeHints   : __builtin_expect on every decoder validation branch.
+template <bool BatchPrefetch, bool BranchlessRisk, bool OmsKeySoA, bool DecodeHints>
+struct HotPathTuning {
+    static constexpr bool kBatchPrefetch = BatchPrefetch;
+    static constexpr bool kBranchlessRisk = BranchlessRisk;
+    static constexpr bool kOmsKeySoA = OmsKeySoA;
+    static constexpr bool kDecodeHints = DecodeHints;
+};
+
+using BaselineTuning = HotPathTuning<false, false, false, false>;
+// Production default = only the switches that passed the Phase 4 A/B promotion gate.
+using DefaultTuning = BaselineTuning;
+
 // End-to-End Single-Core Run-to-Completion Trading Pipeline:
 //   MoldUDP64/ITCH Wire Buffer -> Zero-copy Decode -> O(1) L3OrderBook (Anti-Torn-Book EOP)
 //   -> Static-Polymorphism StrategyConcept -> Inline Pre-trade Risk -> Out-of-Order OMS
@@ -468,9 +487,16 @@ template <common::ClockConcept ClockT,
           strategy::StrategyConcept StrategyT,
           TransportConcept TransportT,
           std::size_t BookMaxOrders = 65536,
-          std::size_t BookHashCap = 131072>
+          std::size_t BookHashCap = 131072,
+          typename TuningT = DefaultTuning>
 class TradingPipeline {
 public:
+    using Tuning = TuningT;
+    using OmsT = exec::OrderStateMachine<4096, 16384, TuningT::kBranchlessRisk, TuningT::kOmsKeySoA>;
+    using BookT = md::L3OrderBook<BookMaxOrders, BookHashCap>;
+    // Largest MoldUDP64 packet handled by the two-pass (prefetching) path.
+    static constexpr std::size_t kMaxBatchMsgs = 64;
+
     TradingPipeline(ClockT& clock, StrategyT& strategy, TransportT& transport,
                     PipelineConfig cfg = {}) noexcept
         : clock_(clock),
@@ -496,16 +522,23 @@ public:
         exec_reports_processed_ = 0;
         orders_sent_ = 0;
         risk_rejects_ = 0;
+        dry_runs_ = 0;
+        dry_run_sink_ = 0;
     }
 
     // Hot path: process one raw MoldUDP64/ITCH datagram buffer end-to-end (Tick-to-Trade).
     // Returns number of outbound order frames transmitted during this tick.
     [[nodiscard]] std::size_t on_md_datagram(const uint8_t* data, std::size_t len) noexcept {
+        if constexpr (TuningT::kBatchPrefetch) {
+            if (len >= md::kMoldUdp64HeaderSize && common::load_be16(data + 18) <= kMaxBatchMsgs) {
+                return on_md_datagram_two_pass(data, len);
+            }
+        }
         const uint64_t now_ns = clock_.now_ns();
         std::size_t sent_this_tick = 0;
         bool eop_triggered = false;
 
-        const auto res = md::MoldUdp64Decoder::decode_itch_packet(
+        const auto res = md::MoldUdp64Decoder::decode_itch_packet<TuningT::kDecodeHints>(
             data, len, now_ns, /*src_id=*/1,
             [&](uint64_t /*seq*/, uint16_t flags, const md::ItchDecoded& msg) noexcept {
                 apply_itch_to_book(msg);
@@ -523,6 +556,57 @@ public:
             }
         }
         return sent_this_tick;
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // dry_run cache warming (Phase 4).
+    //
+    // Walks the complete hot path over a caller-supplied warm-up datagram - MoldUDP64/ITCH
+    // decode -> read-only L3 book lookups -> top-of-book -> strategy decision (on a copy of the
+    // strategy) -> pre-trade risk evaluation (const) -> OUCH template patch into a private sink -
+    // but mutates no book / OMS / strategy / id-generator state and never touches the transport.
+    // Calling it any number of times between real events leaves every output bit-identical.
+    // Returns the number of decisions that would have been evaluated (0 is normal).
+    // ---------------------------------------------------------------------------------------
+    [[nodiscard]] std::size_t dry_run(const uint8_t* warm_datagram, std::size_t len) noexcept
+        requires std::copy_constructible<StrategyT>
+    {
+        const uint64_t now_ns = clock_.now_ns();
+        uint64_t sink = 0;
+        (void)md::MoldUdp64Decoder::decode_itch_packet<TuningT::kDecodeHints>(
+            warm_datagram, len, now_ns, /*src_id=*/1,
+            [&](uint64_t /*seq*/, uint16_t /*flags*/, const md::ItchDecoded& msg) noexcept {
+                sink += touch_book_readonly(msg);
+            });
+        const md::TopOfBook tob = book_.top_of_book();
+        const int64_t ref_px = tob.mid_price_ticks();
+        StrategyT shadow = strategy_;  // decisions computed on a copy: real strategy untouched
+        strategy::DecisionBatch batch{};
+        shadow.on_book_update(tob, oms_.net_position(), now_ns, batch);
+        std::size_t evaluated = 0;
+        for (std::size_t i = 0; i < batch.count; ++i) {
+            const auto& dec = batch.items[i];
+            if (dec.action == strategy::QuoteActionKind::NEW_ORDER) {
+                sink += static_cast<uint64_t>(oms_.evaluate_new(cfg_.instrument_id, kDryRunClordId, dec.side,
+                                                                dec.price_ticks,
+                                                                static_cast<int64_t>(dec.qty), ref_px));
+            } else {
+                sink += oms_.find_order(dec.orig_clord_id) != nullptr ? 1U : 0U;
+            }
+            enter_template_.patch_to(dry_frame_.data(), kDryRunClordId, dec.side, dec.qty, dec.price_ticks);
+            ++evaluated;
+        }
+        if (batch.count == 0) {
+            // Still warm the risk gate and the egress template with a representative order.
+            const int64_t px = tob.bid_price > 0 ? tob.bid_price : 1;
+            sink += static_cast<uint64_t>(
+                oms_.evaluate_new(cfg_.instrument_id, kDryRunClordId, protocol::Side::BUY, px, 1, ref_px));
+            enter_template_.patch_to(dry_frame_.data(), kDryRunClordId, protocol::Side::BUY, 1, px);
+        }
+        sink += dry_frame_[exec::kSoupHeaderSize];
+        dry_run_sink_ += sink;
+        ++dry_runs_;
+        return evaluated;
     }
 
     // Hot path: process raw SoupBinTCP/OUCH execution bytes from exchange.
@@ -570,12 +654,13 @@ public:
         return poll_once([](bool, uint64_t, const uint8_t*, std::size_t) noexcept {});
     }
 
-    [[nodiscard]] const md::L3OrderBook<BookMaxOrders, BookHashCap>& book() const noexcept {
-        return book_;
-    }
-    [[nodiscard]] md::L3OrderBook<BookMaxOrders, BookHashCap>& book() noexcept { return book_; }
-    [[nodiscard]] const exec::OrderStateMachine<>& oms() const noexcept { return oms_; }
-    [[nodiscard]] exec::OrderStateMachine<>& oms() noexcept { return oms_; }
+    [[nodiscard]] const BookT& book() const noexcept { return book_; }
+    [[nodiscard]] BookT& book() noexcept { return book_; }
+    [[nodiscard]] const OmsT& oms() const noexcept { return oms_; }
+    [[nodiscard]] OmsT& oms() noexcept { return oms_; }
+    [[nodiscard]] uint64_t dry_runs() const noexcept { return dry_runs_; }
+    [[nodiscard]] uint64_t dry_run_sink() const noexcept { return dry_run_sink_; }
+    [[nodiscard]] const StrategyT& strategy() const noexcept { return strategy_; }
     [[nodiscard]] uint64_t md_packets_processed() const noexcept { return md_packets_processed_; }
     [[nodiscard]] uint64_t itch_msgs_processed() const noexcept { return itch_msgs_processed_; }
     [[nodiscard]] uint64_t exec_reports_processed() const noexcept {
@@ -585,6 +670,84 @@ public:
     [[nodiscard]] uint64_t risk_rejects() const noexcept { return risk_rejects_; }
 
 private:
+    // Dry-run clord id: never produced by OrderIdGenerator (epoch/strategy/gateway bits all set).
+    static constexpr uint64_t kDryRunClordId = ~0ULL - 1ULL;
+
+    struct RawMsg {
+        const uint8_t* payload;
+        uint64_t seq;
+        uint16_t len;
+        uint16_t flags;
+    };
+
+    // kBatchPrefetch path: identical observable behaviour to the single-pass path.
+    [[nodiscard]] std::size_t on_md_datagram_two_pass(const uint8_t* data, std::size_t len) noexcept {
+        const uint64_t now_ns = clock_.now_ns();
+        std::size_t n = 0;
+        // Pass 1: framing only; prefetch the hash bucket of every order the packet references.
+        // Types A/E/X/D/U all carry their (orig) order ref at payload offset 11.
+        const auto res = md::MoldUdp64Decoder::decode_packet<TuningT::kDecodeHints>(
+            data, len, [&](uint64_t seq, uint16_t flags, const uint8_t* payload, uint16_t plen) noexcept {
+                raw_[n] = RawMsg{payload, seq, plen, flags};
+                ++n;
+                const uint8_t t = payload[0];
+                if (plen >= 19U && (t == 'A' || t == 'E' || t == 'X' || t == 'D' || t == 'U')) {
+                    book_.prefetch_order(common::load_be64(payload + 11));
+                }
+            });
+        if (res.status != md::MoldDecodeStatus::OK) {
+            return 0;  // framing failure: no message was ever dispatched (same as single pass)
+        }
+        // Pass 2: decode + apply in order.
+        bool eop_triggered = false;
+        bool any_bad = false;
+        for (std::size_t i = 0; i < n; ++i) {
+            const RawMsg& r = raw_[i];
+            md::ItchDecoded msg{};
+            const auto st = md::ItchDecoder::decode<TuningT::kDecodeHints>(r.payload, r.len, msg, r.seq,
+                                                                           now_ns, 1, r.flags);
+            if (st != md::ItchDecodeStatus::OK) {
+                any_bad = true;
+                continue;
+            }
+            apply_itch_to_book(msg);
+            ++itch_msgs_processed_;
+            if ((r.flags & protocol::FLAG_END_OF_PACKET) != 0 && (r.flags & protocol::FLAG_BATCH_CONT) == 0) {
+                eop_triggered = true;
+            }
+        }
+        if (any_bad) {
+            return 0;
+        }
+        ++md_packets_processed_;
+        return eop_triggered ? run_strategy_and_dispatch(now_ns) : 0;
+    }
+
+    [[nodiscard]] uint64_t touch_book_readonly(const md::ItchDecoded& msg) const noexcept {
+        uint64_t ref = 0;
+        switch (msg.type) {
+            case md::ItchMsgType::ADD_ORDER:
+                ref = msg.add_order.order_ref;
+                break;
+            case md::ItchMsgType::ORDER_EXECUTED:
+                ref = msg.order_executed.order_ref;
+                break;
+            case md::ItchMsgType::ORDER_CANCEL:
+                ref = msg.order_cancel.order_ref;
+                break;
+            case md::ItchMsgType::ORDER_DELETE:
+                ref = msg.order_delete.order_ref;
+                break;
+            case md::ItchMsgType::ORDER_REPLACE:
+                ref = msg.order_replace.orig_order_ref;
+                break;
+            default:
+                return 0;
+        }
+        const auto* node = book_.find_order(ref);
+        return node != nullptr ? 1U : 0U;
+    }
+
     void apply_itch_to_book(const md::ItchDecoded& msg) noexcept {
         switch (msg.type) {
             case md::ItchMsgType::ADD_ORDER:
@@ -703,17 +866,21 @@ private:
     TransportT& transport_;
     PipelineConfig cfg_{};
     exec::OrderIdGenerator id_gen_{};
-    md::L3OrderBook<BookMaxOrders, BookHashCap> book_{};
-    exec::OrderStateMachine<> oms_{};
+    BookT book_{};
+    OmsT oms_{};
     exec::SoupBinTcpStreamParser<65536> soup_parser_{};
     exec::OuchEnterOrderTemplate enter_template_{};
     std::array<uint8_t, 2048> rx_buf_{};
+    std::array<RawMsg, kMaxBatchMsgs> raw_{};
+    std::array<uint8_t, exec::OuchEnterOrderTemplate::kFramedSize> dry_frame_{};
 
     uint64_t md_packets_processed_{0};
     uint64_t itch_msgs_processed_{0};
     uint64_t exec_reports_processed_{0};
     uint64_t orders_sent_{0};
     uint64_t risk_rejects_{0};
+    uint64_t dry_runs_{0};
+    uint64_t dry_run_sink_{0};
 };
 
 }  // namespace llts::core

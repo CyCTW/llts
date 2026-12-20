@@ -200,7 +200,34 @@ struct GwOrderView {
         }
         return nullptr;
     }
-    // Insert-only table (no deletion; capacity sized for a run).
+    // Phase 4: backward-shift deletion (no tombstones) so long soak runs can retire terminal
+    // orders. Returns true if `clord` was present.
+    bool erase(uint64_t clord) noexcept {
+        constexpr std::size_t kMask = kGwOrderCap - 1U;
+        std::size_t i = h(clord);
+        for (std::size_t n = 0; n < kGwOrderCap; ++n) {
+            if (e[i].used == 0) {
+                return false;
+            }
+            if (e[i].clord == clord) {
+                std::size_t hole = i;
+                std::size_t cur = (hole + 1U) & kMask;
+                while (e[cur].used != 0) {
+                    const std::size_t home = h(e[cur].clord);
+                    if (((cur - home) & kMask) >= ((cur - hole) & kMask)) {
+                        e[hole] = e[cur];
+                        hole = cur;
+                    }
+                    cur = (cur + 1U) & kMask;
+                }
+                e[hole] = GwOrderEntry{};
+                return true;
+            }
+            i = (i + 1U) & kMask;
+        }
+        return false;
+    }
+
     GwOrderEntry* insert(uint64_t clord) noexcept {
         std::size_t i = h(clord);
         for (std::size_t n = 0; n < kGwOrderCap; ++n) {
@@ -272,6 +299,37 @@ struct NodeControl {
     std::atomic<uint64_t> strategy_faults_sent{0};
     std::atomic<uint64_t> last_crash_detect_ns{0};
     std::atomic<uint64_t> last_mass_cancel_ns{0};
+
+    // ---- Phase 4: open-loop soak, kill-switch drill, strategy-kill isolation drill ----
+    uint64_t md_rate_steps_per_sec{0};       // 0 = Phase 3 behaviour (50k steps/s, resetting)
+    uint64_t strat_quote_interval_ns{0};     // per-strategy min gap between new quotes (0 = off)
+    std::atomic<uint32_t> sim_pause{0};      // supervisor: stop generating MD (drain before shutdown)
+    std::atomic<uint64_t> sim_msgs{0};       // ITCH messages generated (venue 0 feed)
+    std::atomic<uint64_t> sim_packets{0};
+    std::atomic<uint64_t> sim_lost_both_msgs{0};  // messages lost on BOTH lines (drop and/or pipe full)
+    std::atomic<uint64_t> sim_pipe_full{0};       // line writes refused because the pipe was full
+    std::atomic<uint64_t> sim_max_lag_ns{0};      // worst (generation time - scheduled time)
+    std::atomic<uint64_t> sim_late_steps{0};
+    std::atomic<uint64_t> md_fwd_msgs{0};
+    std::atomic<uint64_t> md_gap_msgs{0};
+    std::atomic<uint64_t> md_snapshots{0};
+    std::atomic<uint64_t> md_snap_skipped_msgs{0};
+    std::atomic<uint64_t> md_dup_msgs{0};
+    // md-gw open-loop latency: scheduled time (ITCH timestamp) -> applied to the book
+    std::atomic<uint64_t> md_lat_count{0};
+    std::atomic<uint64_t> md_lat_p50{0};
+    std::atomic<uint64_t> md_lat_p99{0};
+    std::atomic<uint64_t> md_lat_p999{0};
+    std::atomic<uint64_t> md_lat_p9999{0};
+    std::atomic<uint64_t> md_lat_max{0};
+    // Kill-switch drill: each ord-gw stamps the first moment it observes TRADING=LOCKED.
+    std::atomic<uint64_t> gate_lock_seen_ns[kNumVenues]{};
+    std::atomic<uint64_t> gate_arm_seen_ns[kNumVenues]{};
+    std::atomic<uint64_t> gate_new_after_lock[kNumVenues]{};  // must stay 0
+    // Strategy-kill drill: strategy-1 T2T at the ord-gw, split by fault window (0 = normal).
+    std::atomic<uint32_t> fault_window{0};
+    std::atomic<uint64_t> s1_lat[kNumVenues][2][4]{};  // [venue][window][count,p50,p99,p999]
+    std::atomic<uint64_t> gw_view_erased[kNumVenues]{};
 
     ProcSlot procs[kMaxProcs]{};
     GwOrderView gw_orders[kNumVenues];

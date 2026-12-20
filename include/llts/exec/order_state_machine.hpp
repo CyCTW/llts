@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <type_traits>
 
 #include "llts/common/fixed_point_price.hpp"
 #include "llts/common/platform.hpp"
@@ -144,7 +146,14 @@ struct ManagedOrder {
 
 // Table-driven, out-of-order fault-tolerant OMS + worst-case exposure Pre-trade Risk Gate.
 // Direct O(1) indexing via OrderIdCodec::slot_index<MaxOrders>(clord_id) with linear probing fallback.
-template <std::size_t MaxOrders = 4096, std::size_t DedupTableSize = 16384>
+//
+// Phase 4 single-variable A/B switches (bench_phase4 [4]); both variants are bit-identical:
+//   BranchlessRisk : evaluate every pre-trade check unconditionally into a failure bit mask and
+//                    pick the highest-priority reason with countr_zero (no early-exit branches).
+//   KeySoA         : hot/cold split - client_order_id keys live in a dense uint64_t array that
+//                    the open-addressing probe walks, instead of the 96 B ManagedOrder records.
+template <std::size_t MaxOrders = 4096, std::size_t DedupTableSize = 16384,
+          bool BranchlessRisk = false, bool KeySoA = false>
 class OrderStateMachine {
     static_assert(is_power_of_two(MaxOrders));
     static_assert(is_power_of_two(DedupTableSize));
@@ -155,6 +164,9 @@ public:
     void reset(PreTradeRiskConfig cfg = {}) noexcept {
         cfg_ = cfg;
         active_orders_.fill(ManagedOrder{});
+        if constexpr (KeySoA) {
+            keys_.fill(0);
+        }
         recent_terminal_.fill(ManagedOrder{});
         dedup_.clear();
         net_position_ = 0;
@@ -175,57 +187,32 @@ public:
     void clear_kill_flag() noexcept { cfg_.kill_flag = false; }
     void set_trading_armed(bool armed) noexcept { cfg_.trading_armed = armed; }
 
+    // Pure (const) pre-trade evaluation: same checks, same priority as submit_new, no mutation.
+    // Used by submit_new itself and by the dry_run cache-warming path.
+    [[nodiscard]] protocol::RejectReason evaluate_new(uint32_t /*instrument_id*/, uint64_t clord_id,
+                                                      protocol::Side side, int64_t price_ticks,
+                                                      int64_t qty,
+                                                      int64_t ref_price_ticks = 0) const noexcept {
+        if constexpr (BranchlessRisk) {
+            return evaluate_new_branchless(clord_id, side, price_ticks, qty, ref_price_ticks);
+        } else {
+            return evaluate_new_branchy(clord_id, side, price_ticks, qty, ref_price_ticks);
+        }
+    }
+
     // Pre-trade Risk Gate + register new order in PENDING_NEW.
     // `ref_price_ticks` (optional BBO mid): when > 0 and price_collar_bps > 0, enforces Price Collar.
     [[nodiscard]] protocol::RejectReason submit_new(
         uint64_t clord_id, uint32_t instrument_id, protocol::Side side,
         int64_t price_ticks, int64_t qty, int64_t ref_price_ticks = 0) noexcept {
-        if (cfg_.kill_flag) {
+        const protocol::RejectReason rej =
+            evaluate_new(instrument_id, clord_id, side, price_ticks, qty, ref_price_ticks);
+        if (rej != protocol::RejectReason::NONE) {
             ++total_orders_rejected_;
-            return protocol::RejectReason::KILL_SWITCH;
+            return rej;
         }
-        if (!cfg_.trading_armed) {
-            ++total_orders_rejected_;
-            return protocol::RejectReason::TRADING_LOCKED;
-        }
-        if (clord_id == 0 || find_order(clord_id) != nullptr) {
-            ++total_orders_rejected_;
-            return protocol::RejectReason::DUPLICATE_ORDER;
-        }
-        if (price_ticks <= 0) {
-            ++total_orders_rejected_;
-            return protocol::RejectReason::INVALID_PRICE;
-        }
-        if (qty <= 0 || qty > cfg_.max_order_qty ||
-            (side != protocol::Side::BUY && side != protocol::Side::SELL)) {
-            ++total_orders_rejected_;
-            return protocol::RejectReason::INVALID_QTY;
-        }
-        // Price Collar check (pure integer arithmetic, zero float!)
-        if (ref_price_ticks > 0 && cfg_.price_collar_bps > 0) {
-            const int64_t diff = (price_ticks > ref_price_ticks)
-                                     ? (price_ticks - ref_price_ticks)
-                                     : (ref_price_ticks - price_ticks);
-            const __int128 max_dev = (static_cast<__int128>(ref_price_ticks) *
-                                      static_cast<__int128>(cfg_.price_collar_bps)) /
-                                     10'000;
-            if (static_cast<__int128>(diff) > max_dev) {
-                ++total_orders_rejected_;
-                return protocol::RejectReason::INVALID_PRICE;
-            }
-        }
-        // Notional check (__int128 overflow-safe)
-        const auto notional =
-            common::FixedPointPrice::from_ticks(price_ticks).checked_notional_ticks(qty);
-        if (!notional.has_value() || *notional > cfg_.max_notional_ticks) {
-            ++total_orders_rejected_;
-            return protocol::RejectReason::RISK_LIMIT;
-        }
-        // Worst-Case Position Limit check & reserve
-        if (!try_reserve_exposure(side, qty)) {
-            ++total_orders_rejected_;
-            return protocol::RejectReason::RISK_LIMIT;
-        }
+        // evaluate_new proved the worst-case exposure fits: reserve it.
+        force_add_exposure(side, qty);
 
         ManagedOrder* slot = allocate_slot(clord_id);
         if (slot == nullptr) {
@@ -251,6 +238,7 @@ public:
             .ack_received = false,
             .occupied = true,
         };
+        commit_key(slot);
         ++active_order_count_;
         ++total_orders_submitted_;
         return protocol::RejectReason::NONE;
@@ -500,6 +488,7 @@ public:
             .ack_received = true,
             .occupied = true,
         };
+        commit_key(new_ord);
         return true;
     }
 
@@ -581,15 +570,29 @@ public:
         }
         const std::size_t home = OrderIdCodec::slot_index<MaxOrders>(clord_id);
         std::size_t idx = home;
-        for (std::size_t probe = 0; probe < MaxOrders; ++probe) {
-            const ManagedOrder& o = active_orders_[idx];
-            if (!o.occupied) {
-                break;
+        if constexpr (KeySoA) {
+            const uint64_t want = key_of(clord_id);
+            for (std::size_t probe = 0; probe < MaxOrders; ++probe) {
+                const uint64_t k = keys_[idx];
+                if (k == 0) {
+                    break;
+                }
+                if (k == want) {
+                    return &active_orders_[idx];
+                }
+                idx = (idx + 1U) & (MaxOrders - 1U);
             }
-            if (o.client_order_id == clord_id) {
-                return &o;
+        } else {
+            for (std::size_t probe = 0; probe < MaxOrders; ++probe) {
+                const ManagedOrder& o = active_orders_[idx];
+                if (!o.occupied) {
+                    break;
+                }
+                if (o.client_order_id == clord_id) {
+                    return &o;
+                }
+                idx = (idx + 1U) & (MaxOrders - 1U);
             }
-            idx = (idx + 1U) & (MaxOrders - 1U);
         }
         const ManagedOrder& term = recent_terminal_[home];
         if (term.occupied && term.client_order_id == clord_id) {
@@ -682,10 +685,140 @@ private:
         release_exposure(side, release_qty);
     }
 
+    [[nodiscard]] static constexpr uint64_t key_of(uint64_t clord_id) noexcept {
+        // 0 marks an empty key slot; an (invalid) zero id still occupies its slot.
+        return clord_id == 0 ? ~0ULL : clord_id;
+    }
+
+    void commit_key(const ManagedOrder* slot) noexcept {
+        if constexpr (KeySoA) {
+            const auto i = static_cast<std::size_t>(slot - active_orders_.data());
+            keys_[i] = key_of(slot->client_order_id);
+        } else {
+            (void)slot;
+        }
+    }
+
+    [[nodiscard]] bool slot_occupied(std::size_t i) const noexcept {
+        if constexpr (KeySoA) {
+            return keys_[i] != 0;
+        } else {
+            return active_orders_[i].occupied;
+        }
+    }
+
+    [[nodiscard]] uint64_t slot_key(std::size_t i) const noexcept {
+        if constexpr (KeySoA) {
+            return keys_[i] == ~0ULL ? 0ULL : keys_[i];
+        } else {
+            return active_orders_[i].client_order_id;
+        }
+    }
+
+    [[nodiscard]] protocol::RejectReason evaluate_new_branchy(uint64_t clord_id, protocol::Side side,
+                                                              int64_t price_ticks, int64_t qty,
+                                                              int64_t ref_price_ticks) const noexcept {
+        if (cfg_.kill_flag) {
+            return protocol::RejectReason::KILL_SWITCH;
+        }
+        if (!cfg_.trading_armed) {
+            return protocol::RejectReason::TRADING_LOCKED;
+        }
+        if (clord_id == 0 || find_order(clord_id) != nullptr) {
+            return protocol::RejectReason::DUPLICATE_ORDER;
+        }
+        if (price_ticks <= 0) {
+            return protocol::RejectReason::INVALID_PRICE;
+        }
+        if (qty <= 0 || qty > cfg_.max_order_qty ||
+            (side != protocol::Side::BUY && side != protocol::Side::SELL)) {
+            return protocol::RejectReason::INVALID_QTY;
+        }
+        // Price Collar check (pure integer arithmetic, zero float!)
+        if (ref_price_ticks > 0 && cfg_.price_collar_bps > 0) {
+            const int64_t diff = (price_ticks > ref_price_ticks)
+                                     ? (price_ticks - ref_price_ticks)
+                                     : (ref_price_ticks - price_ticks);
+            const __int128 max_dev = (static_cast<__int128>(ref_price_ticks) *
+                                      static_cast<__int128>(cfg_.price_collar_bps)) /
+                                     10'000;
+            if (static_cast<__int128>(diff) > max_dev) {
+                return protocol::RejectReason::INVALID_PRICE;
+            }
+        }
+        // Notional check (__int128 overflow-safe)
+        const auto notional =
+            common::FixedPointPrice::from_ticks(price_ticks).checked_notional_ticks(qty);
+        if (!notional.has_value() || *notional > cfg_.max_notional_ticks) {
+            return protocol::RejectReason::RISK_LIMIT;
+        }
+        // Worst-case position limit (checked, not reserved)
+        if (!exposure_fits(side, qty)) {
+            return protocol::RejectReason::RISK_LIMIT;
+        }
+        return protocol::RejectReason::NONE;
+    }
+
+    // Every check is computed unconditionally (the only loop left is the duplicate probe);
+    // failures become bits ordered by priority, the first one wins via countr_zero.
+    [[nodiscard]] protocol::RejectReason evaluate_new_branchless(uint64_t clord_id, protocol::Side side,
+                                                                 int64_t price_ticks, int64_t qty,
+                                                                 int64_t ref_price_ticks) const noexcept {
+        const bool is_buy = side == protocol::Side::BUY;
+        const bool is_sell = side == protocol::Side::SELL;
+        const __int128 px = price_ticks;
+        const __int128 q = qty;
+        const __int128 ref = ref_price_ticks;
+        const __int128 diff = px > ref ? px - ref : ref - px;
+        const __int128 max_dev = (ref * static_cast<__int128>(cfg_.price_collar_bps)) / 10'000;
+        const __int128 notional = px * q;
+        const __int128 worst_long = static_cast<__int128>(net_position_) +
+                                    static_cast<__int128>(pending_buy_qty_) + q;
+        const __int128 worst_short = static_cast<__int128>(net_position_) -
+                                     static_cast<__int128>(pending_sell_qty_) - q;
+        const bool dup = (clord_id == 0) | (find_order(clord_id) != nullptr);
+        const bool collar = (ref_price_ticks > 0) & (cfg_.price_collar_bps > 0) & (diff > max_dev);
+        const bool notional_bad = (notional > static_cast<__int128>(cfg_.max_notional_ticks)) |
+                                  (notional < static_cast<__int128>(INT64_MIN));
+        const bool exposure_bad = (is_buy & (worst_long > cfg_.max_long_pos)) |
+                                  (!is_buy & (worst_short < cfg_.max_short_pos));
+        const uint32_t mask =
+            (static_cast<uint32_t>(cfg_.kill_flag) << 0U) |
+            (static_cast<uint32_t>(!cfg_.trading_armed) << 1U) |
+            (static_cast<uint32_t>(dup) << 2U) |
+            (static_cast<uint32_t>(price_ticks <= 0) << 3U) |
+            (static_cast<uint32_t>((qty <= 0) | (qty > cfg_.max_order_qty) | !(is_buy | is_sell)) << 4U) |
+            (static_cast<uint32_t>(collar) << 5U) |
+            (static_cast<uint32_t>(notional_bad) << 6U) |
+            (static_cast<uint32_t>(exposure_bad) << 7U) |
+            (1U << 8U);  // sentinel -> NONE
+        static constexpr protocol::RejectReason kByBit[9] = {
+            protocol::RejectReason::KILL_SWITCH,     protocol::RejectReason::TRADING_LOCKED,
+            protocol::RejectReason::DUPLICATE_ORDER, protocol::RejectReason::INVALID_PRICE,
+            protocol::RejectReason::INVALID_QTY,     protocol::RejectReason::INVALID_PRICE,
+            protocol::RejectReason::RISK_LIMIT,      protocol::RejectReason::RISK_LIMIT,
+            protocol::RejectReason::NONE,
+        };
+        return kByBit[static_cast<std::size_t>(std::countr_zero(mask))];
+    }
+
+    [[nodiscard]] bool exposure_fits(protocol::Side side, int64_t qty) const noexcept {
+        if (side == protocol::Side::BUY) {
+            const __int128 worst_long = static_cast<__int128>(net_position_) +
+                                        static_cast<__int128>(pending_buy_qty_) +
+                                        static_cast<__int128>(qty);
+            return worst_long <= cfg_.max_long_pos;
+        }
+        const __int128 worst_short = static_cast<__int128>(net_position_) -
+                                     static_cast<__int128>(pending_sell_qty_) -
+                                     static_cast<__int128>(qty);
+        return worst_short >= cfg_.max_short_pos;
+    }
+
     ManagedOrder* allocate_slot(uint64_t clord_id) noexcept {
         std::size_t idx = OrderIdCodec::slot_index<MaxOrders>(clord_id);
         for (std::size_t probe = 0; probe < MaxOrders; ++probe) {
-            if (!active_orders_[idx].occupied) {
+            if (!slot_occupied(idx)) {
                 return &active_orders_[idx];
             }
             idx = (idx + 1U) & (MaxOrders - 1U);
@@ -700,26 +833,32 @@ private:
         const std::size_t home = OrderIdCodec::slot_index<MaxOrders>(clord_id);
         std::size_t idx = home;
         for (std::size_t probe = 0; probe < MaxOrders; ++probe) {
-            if (!active_orders_[idx].occupied) {
+            if (!slot_occupied(idx)) {
                 return;
             }
-            if (active_orders_[idx].client_order_id == clord_id) {
+            if (slot_key(idx) == clord_id) {
                 recent_terminal_[home] = active_orders_[idx];
 
                 std::size_t hole = idx;
                 std::size_t cur = (hole + 1U) & kMask;
-                while (active_orders_[cur].occupied) {
+                while (slot_occupied(cur)) {
                     const std::size_t cur_home =
-                        OrderIdCodec::slot_index<MaxOrders>(active_orders_[cur].client_order_id);
+                        OrderIdCodec::slot_index<MaxOrders>(slot_key(cur));
                     const std::size_t dist_cur = (cur - cur_home) & kMask;
                     const std::size_t dist_hole = (cur - hole) & kMask;
                     if (dist_cur >= dist_hole) {
                         active_orders_[hole] = active_orders_[cur];
+                        if constexpr (KeySoA) {
+                            keys_[hole] = keys_[cur];
+                        }
                         hole = cur;
                     }
                     cur = (cur + 1U) & kMask;
                 }
                 active_orders_[hole] = ManagedOrder{};
+                if constexpr (KeySoA) {
+                    keys_[hole] = 0;
+                }
                 return;
             }
             idx = (idx + 1U) & kMask;
@@ -728,6 +867,9 @@ private:
 
     PreTradeRiskConfig cfg_{};
     std::array<ManagedOrder, MaxOrders> active_orders_{};
+    struct Empty {};
+    // KeySoA: dense probe keys (0 = empty slot). Zero bytes when the switch is off.
+    [[no_unique_address]] std::conditional_t<KeySoA, std::array<uint64_t, MaxOrders>, Empty> keys_{};
     std::array<ManagedOrder, MaxOrders> recent_terminal_{};
     core::ExecIdDedupSet<DedupTableSize> dedup_{};
 

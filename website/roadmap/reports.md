@@ -82,19 +82,34 @@
 | 單線 1% 丟包 A/B 仲裁 | 漏包 `< 0.01%` 或零缺口 | **零缺口**（121,726 訊息）；雙線獨立丟包時宣告遺失數 **恰等於** 雙線同時遺失數；每包 `20.8–21.9 ns` | ✅ |
 | 跨程序 SHM Ring | 半寫不可見 | 120 輪 `kill -9` 抓到 76–120 個未提交半寫 frame，**消費端可見 0**；單向 64B P50 `42 ns`、256B P50 `83 ns`；256B 吞吐 `30–31 M/s` | ✅ |
 | Supervisor Stage 0–5 + 逐程序崩潰 | 依序就緒、隔離、帳本一致 | 開機 `13–57 ms`，Stage 5 前 ARMED `0` 次；kill -9 每類程序 `2.5–10 ms` 重啟；core 崩潰 Session **不斷線**；quiesce 後 core 帳本 == 交易所淨成交、重複委託 `0` | ✅ |
-| 殺死 1 策略 | 只批撤該策略 | 只批撤該策略、他策略持續成交、確認後重新 ARM；SIGSTOP 卡死 `~254 ms` 偵測（看門狗 250 ms）；他策略 P99 劣化未量化 | ⚠️ |
+| 殺死 1 策略 | 只批撤該策略 | 只批撤該策略、他策略持續成交、確認後重新 ARM；SIGSTOP 卡死 `~254 ms` 偵測（看門狗 250 ms）；**Phase 4 補量**：他策略 P99 預設模式 `+0.6% / −1.2%`，`--spin` `+84% / +50%` | ✅ / ⚠️ spin |
 | FIX 4.4 | Fuzz 0 崩潰、序號可恢復 | **100 萬組** fuzz 0 崩潰；0.2% 遺失下 2 萬×2 訊息恰好一次；重啟續號；FIX 編碼 `43–47 ns` / 解碼 `84–87 ns`（OUCH `1.7 / 1.1 ns`） | ✅ |
 | 100 次 HA Failover | `0` 雙主 | **重複 0、遺失 0、epoch 倒退 0**（50 SIGKILL + 50 SIGSTOP），閘道擋下舊 epoch 委託 21,603 筆；failover ≈ 心跳 timeout（2 ms → P50 `2.00 ms`） | ✅ |
 | 節點 Tick-to-Trade（10 程序） | 量測 | 預設 P50 `~44 µs`（idle sleep 主導）；`--spin` P50 `2.1–2.5 µs`、P99 `0.6–1.5 ms`（macOS 無法綁核） | 📏 |
-| 50 萬筆/s 開迴路 10 分鐘、1,000 次急停 P99 ≤ 1 ms | — | **尚未量測** | ⏳ |
+| 50 萬筆/s 開迴路 10 分鐘、1,000 次急停 P99 ≤ 1 ms | 0 未解釋遺失 / P99 ≤ 1 ms | **Phase 4 補量**：600 秒 305,433,002 筆（50.9 萬筆/s）**未解釋遺失 0**；1,000 次急停預設模式 **P99 `64.5 µs`**（`--spin` P99 `1.53 ms` ❌） | ✅ / ⚠️ spin |
 | Debug (ASan+UBSan) / TSan / Release | 0 warnings / 0 data races | **19/19 × 3 全綠，TSan `halt_on_error=1`** | ✅ |
 
 ---
 
 ## Phase 4：OS 調優與 Kernel Bypass {#phase-4}
 
-- **狀態**：待啟動
-- **預計收錄**：Sparse Burst 冷快取壓測與 `dry_run` Cache Warming 前後 P99.9/P50 收斂比對、單變量 A/B 優化晉級表、原生 Linux 實體機 `Socket` vs `AF_XDP` vs `DPDK`/`ef_vi` `Lwire` 實測對照。
+::: tip 狀態：已完成 ✅（macOS 可做的範圍；Linux 實機項目如實列為未做）
+已完成開迴路壓測器（固定速率 / Poisson / Sparse Burst，以排程時間計延遲修正 Coordinated Omission，HDR 輸出）、補量 Phase 3 三個待量測項目、Sparse Burst 冷快取與 `dry_run` Cache Warming、4 個熱路徑微調的單變量 A/B（全部未過門檻並回退）、Kernel-bypass 零拷貝傳輸契約（C1–C6）與 POSIX / SHM / InMemory + ef_vi / DPDK / AF_XDP mock 後端。
+
+👉 **[閱讀完整報告：Phase 4 實作規格與 Apple M3 實測學習筆記](/roadmap/phase-4)**
+:::
+
+| 核心驗收指標 | 門檻目標 | Apple M3 實測結果 | 狀態 |
+| :--- | :--- | :--- | :---: |
+| 開迴路壓測與 CO 修正 | 以排程時間計延遲 | 同一次執行 closed-loop P99 `501 ns` vs 開迴路 P99 `317 µs`（每 20 ms 卡 500 µs）；單核管線飽和約 `13.9 M frame/s` | ✅ |
+| 50 萬筆/s 開迴路 10 分鐘 | 0 未解釋遺失 | **305,433,002 筆（50.9 萬筆/s），未解釋 `0`**；P50 `1.0 µs` / P99 `29.6 µs` / P99.9 `479 µs` / max `62 ms` | ✅ |
+| 1,000 次急停 | P99 ≤ 1 ms | 預設 **P99 `64.5 µs`**、0 逾時；`--spin` P50 `0.9 µs` / P99 `1.53 ms` | ✅ / ⚠️ |
+| 殺 1 策略他策略 P99 劣化 | ≤ 20% | 預設 `+0.6% / −1.2%`；`--spin` `+84% / +50%`（P50 不變） | ✅ / ⚠️ |
+| Sparse Burst + `dry_run` | 首筆改善；P99.9/P50 < 2.5–3× | 首筆 P99 `11.1 → 2.0 µs`、P50 `2,815 → 501 ns`，`dry_run` `33 ns`；比值最佳 `11.8×`（持續熱參考也是 `12.9×`，受 41.67 ns tick 量化影響） | ⚠️ |
+| 單變量 A/B 微調 | 最差 P99.9 −20% 或吞吐 +30% | prefetch `−4.2%`、branchless `+0.4%`、key SoA `+0.8%`、hints `−0.7%`：**0/4 通過、全部回退**，皆位元一致 | 📏 |
+| 零拷貝傳輸契約 | 各後端一致 | 6 後端管線 SHA-256 相同；抽象成本 `2–12 ns`/包 vs POSIX loopback 單向 P50 `10 µs` | ✅ |
+| Linux `AF_XDP` / DPDK / `ef_vi` `Lwire` | 降 60%+ / < 2 µs | **未做**（需 Linux 實體機與網卡）；契約、mock 與 API 對照表已就緒 | ⏳ |
+| Debug (ASan+UBSan) / TSan / Release | 0 warnings / 0 data races | **24/24 × 3 全綠，TSan `halt_on_error=1`** | ✅ |
 
 ---
 

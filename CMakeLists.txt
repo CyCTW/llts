@@ -66,6 +66,16 @@ target_compile_definitions(test_supervisor_multiprocess PRIVATE LLTS_NODE_PATH="
 add_dependencies(test_supervisor_multiprocess llts_node)
 set_tests_properties(test_supervisor_multiprocess PROPERTIES TIMEOUT 600)
 
+# Phase 4 Tests
+llts_add_test(test_phase4_open_loop tests/test_phase4_open_loop.cpp)
+llts_add_test(test_phase4_dry_run tests/test_phase4_dry_run.cpp)
+llts_add_test(test_phase4_transport_contract tests/test_phase4_transport_contract.cpp)
+llts_add_test(test_phase4_microopt_equivalence tests/test_phase4_microopt_equivalence.cpp)
+llts_add_test(test_phase4_node_drills tests/test_phase4_node_drills.cpp)
+target_compile_definitions(test_phase4_node_drills PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
+add_dependencies(test_phase4_node_drills llts_node)
+set_tests_properties(test_phase4_node_drills PROPERTIES TIMEOUT 600)
+
 add_executable(test_schema_interop_dump tests/test_schema_interop_dump.cpp)
 target_link_libraries(test_schema_interop_dump PRIVATE llts::core)
 add_test(
@@ -97,3 +107,8 @@ target_link_libraries(bench_phase3 PRIVATE llts::core)
 target_include_directories(bench_phase3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(bench_phase3 PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
 add_dependencies(bench_phase3 llts_node)
+
+add_executable(bench_phase4 benchmarks/bench_phase4.cpp)
+target_link_libraries(bench_phase4 PRIVATE llts::core)
+target_compile_definitions(bench_phase4 PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
+add_dependencies(bench_phase4 llts_node)

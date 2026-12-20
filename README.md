@@ -9,7 +9,7 @@
 - **開發與驗證環境**：macOS（Apple Silicon）全程開發與驗證（強化 ARM64 弱記憶體序驗證、零動態配置、確定性重播、相對加速比與 Verilator RTL 週期精確模擬；Linux 專屬 OS/Kernel Bypass 層預留抽象介面）
 - **軟硬體整合**：HAL 四通道契約 + 軟體模擬 + Verilator SystemVerilog RTL 聯合模擬
 
-完整架構設計與 Phase 0–6 學習路線圖請見 [docs/architecture-plan.md](docs/architecture-plan.md)，Phase 0 / 1 / 2 / 3 實作細節與本機實測數據請見 [docs/phase0-learning-notes.md](docs/phase0-learning-notes.md)、[docs/phase1-learning-notes.md](docs/phase1-learning-notes.md)、[docs/phase2-learning-notes.md](docs/phase2-learning-notes.md)、[docs/phase3-learning-notes.md](docs/phase3-learning-notes.md)。
+完整架構設計與 Phase 0–6 學習路線圖請見 [docs/architecture-plan.md](docs/architecture-plan.md)，Phase 0 / 1 / 2 / 3 / 4 實作細節與本機實測數據請見 [docs/phase0-learning-notes.md](docs/phase0-learning-notes.md)、[docs/phase1-learning-notes.md](docs/phase1-learning-notes.md)、[docs/phase2-learning-notes.md](docs/phase2-learning-notes.md)、[docs/phase3-learning-notes.md](docs/phase3-learning-notes.md)、[docs/phase4-learning-notes.md](docs/phase4-learning-notes.md)。
 
 ## 快速建置與驗證（macOS Apple Silicon / Linux）
 
@@ -35,6 +35,7 @@ ctest --test-dir build-release --output-on-failure
 ./build-release/bench_phase1
 ./build-release/bench_phase2
 ./build-release/bench_phase3   # A/B 仲裁、跨程序 SHM Ring、FIX vs OUCH、HA failover、10 程序節點 T2T
+./build-release/bench_phase4   # 開迴路壓測、Sparse Burst + dry_run、零拷貝 transport、單變量 A/B、節點急停/殺策略/soak
 ```
 
 ## Phase 3：多程序節點
@@ -51,3 +52,21 @@ ctest --test-dir build-release --output-on-failure
 ```
 
 選項：`--run-dir DIR`（journal 與 boot_epoch 所在目錄，預設 `/tmp/llts-run-<tag>`）、`--tag HEX`（SHM 名稱前綴，6 個十六進位字元）。
+
+## Phase 4：開迴路壓測、Cache Warming、Kernel-Bypass 抽象
+
+```bash
+# 開迴路 ~50 萬筆/s 行情（420k 步/s × ~1.2 msg/步）連跑 10 分鐘，結尾印出 drained 對帳與開迴路延遲
+./build-release/llts_node supervisor --md-rate 420000 --quote-interval-us 2000 --duration-ms 600000
+
+# 1,000 次急停（一半走 ctrl 指令、一半直接寫 SHM trading_state），量 ord-gw 兩個出口閘門鎖住的延遲
+./build-release/llts_node supervisor --duration-ms 500 --kill-drill 1000
+
+# 殺 strategy0 10 次，量 strategy1 在故障窗內/外的 P99
+./build-release/llts_node supervisor --duration-ms 500 --strategy-kill-drill 10
+
+# 基準：--sections 12345 --trials 9 --soak-ms 30000 --md-rate 420000 --kill-drill 1000
+./build-release/bench_phase4
+```
+
+新選項：`--md-rate STEPS_PER_SEC`（模擬交易所改為開迴路排程）、`--quote-interval-us N`（策略報價節流）、`--kill-drill N`、`--strategy-kill-drill K`。

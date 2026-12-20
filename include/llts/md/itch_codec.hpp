@@ -284,19 +284,26 @@ public:
     }
 };
 
+// Phase 4 A/B switch: Hints=true marks every validation failure as unlikely
+// (__builtin_expect, what [[unlikely]] lowers to). Clang folds the constant ternary at codegen,
+// so each instantiation carries exactly one form.
+#define LLTS_HINTED_UNLIKELY(H, c) ((H) ? __builtin_expect(!!(c), 0) : !!(c))
+#define LLTS_HINTED_LIKELY(H, c) ((H) ? __builtin_expect(!!(c), 1) : !!(c))
+
 class ItchDecoder {
 public:
+    template <bool Hints = false>
     [[nodiscard]] static ItchDecodeStatus decode(
         const uint8_t* data, std::size_t len, ItchDecoded& out,
         uint64_t seq = 0, uint64_t recv_ts_ns = 0, uint16_t src_id = 0,
         uint16_t flags = protocol::FLAG_END_OF_PACKET) noexcept {
-        if (data == nullptr || len == 0) {
+        if (LLTS_HINTED_UNLIKELY(Hints, data == nullptr || len == 0)) {
             return ItchDecodeStatus::EMPTY_BUFFER;
         }
         const auto msg_type = static_cast<ItchMsgType>(data[0]);
         switch (msg_type) {
             case ItchMsgType::SYSTEM_EVENT: {
-                if (len < kItchSystemEventSize) {
+                if (LLTS_HINTED_UNLIKELY(Hints, len < kItchSystemEventSize)) {
                     return ItchDecodeStatus::TRUNCATED;
                 }
                 out.type = ItchMsgType::SYSTEM_EVENT;
@@ -309,11 +316,11 @@ public:
                 return ItchDecodeStatus::OK;
             }
             case ItchMsgType::ADD_ORDER: {
-                if (len < kItchAddOrderSize) {
+                if (LLTS_HINTED_UNLIKELY(Hints, len < kItchAddOrderSize)) {
                     return ItchDecodeStatus::TRUNCATED;
                 }
                 const auto side = wire_to_side(data[19]);
-                if (side == protocol::Side::NONE) {
+                if (LLTS_HINTED_UNLIKELY(Hints, side == protocol::Side::NONE)) {
                     return ItchDecodeStatus::INVALID_FIELD;
                 }
                 out.type = ItchMsgType::ADD_ORDER;
@@ -330,7 +337,7 @@ public:
                 return ItchDecodeStatus::OK;
             }
             case ItchMsgType::ORDER_EXECUTED: {
-                if (len < kItchOrderExecutedSize) {
+                if (LLTS_HINTED_UNLIKELY(Hints, len < kItchOrderExecutedSize)) {
                     return ItchDecodeStatus::TRUNCATED;
                 }
                 out.type = ItchMsgType::ORDER_EXECUTED;
@@ -345,7 +352,7 @@ public:
                 return ItchDecodeStatus::OK;
             }
             case ItchMsgType::ORDER_CANCEL: {
-                if (len < kItchOrderCancelSize) {
+                if (LLTS_HINTED_UNLIKELY(Hints, len < kItchOrderCancelSize)) {
                     return ItchDecodeStatus::TRUNCATED;
                 }
                 out.type = ItchMsgType::ORDER_CANCEL;
@@ -359,7 +366,7 @@ public:
                 return ItchDecodeStatus::OK;
             }
             case ItchMsgType::ORDER_DELETE: {
-                if (len < kItchOrderDeleteSize) {
+                if (LLTS_HINTED_UNLIKELY(Hints, len < kItchOrderDeleteSize)) {
                     return ItchDecodeStatus::TRUNCATED;
                 }
                 out.type = ItchMsgType::ORDER_DELETE;
@@ -372,7 +379,7 @@ public:
                 return ItchDecodeStatus::OK;
             }
             case ItchMsgType::ORDER_REPLACE: {
-                if (len < kItchOrderReplaceSize) {
+                if (LLTS_HINTED_UNLIKELY(Hints, len < kItchOrderReplaceSize)) {
                     return ItchDecodeStatus::TRUNCATED;
                 }
                 out.type = ItchMsgType::ORDER_REPLACE;
@@ -388,11 +395,11 @@ public:
                 return ItchDecodeStatus::OK;
             }
             case ItchMsgType::NON_BOOK_TRADE: {
-                if (len < kItchNonBookTradeSize) {
+                if (LLTS_HINTED_UNLIKELY(Hints, len < kItchNonBookTradeSize)) {
                     return ItchDecodeStatus::TRUNCATED;
                 }
                 const auto side = wire_to_side(data[19]);
-                if (side == protocol::Side::NONE) {
+                if (LLTS_HINTED_UNLIKELY(Hints, side == protocol::Side::NONE)) {
                     return ItchDecodeStatus::INVALID_FIELD;
                 }
                 out.type = ItchMsgType::NON_BOOK_TRADE;
@@ -410,12 +417,12 @@ public:
                 return ItchDecodeStatus::OK;
             }
             case ItchMsgType::BOOK5_SNAPSHOT: {
-                if (len < kItchBook5SnapshotSize) {
+                if (LLTS_HINTED_UNLIKELY(Hints, len < kItchBook5SnapshotSize)) {
                     return ItchDecodeStatus::TRUNCATED;
                 }
                 const uint8_t bid_lvls = data[1];
                 const uint8_t ask_lvls = data[2];
-                if (bid_lvls > 5U || ask_lvls > 5U) {
+                if (LLTS_HINTED_UNLIKELY(Hints, bid_lvls > 5U || ask_lvls > 5U)) {
                     return ItchDecodeStatus::INVALID_FIELD;
                 }
                 out.type = ItchMsgType::BOOK5_SNAPSHOT;

@@ -715,6 +715,33 @@ public:
                                         ctrl_->read_idx.load(std::memory_order_acquire));
     }
 
+    // ---- Phase 4 multi-record lending (zero-copy transport contract) ----
+    // Bytes a record of `len` payload bytes occupies in the ring.
+    [[nodiscard]] static constexpr std::size_t record_bytes(std::size_t len) noexcept {
+        return (kRecordHeader + len + 7U) & ~static_cast<std::size_t>(7U);
+    }
+    [[nodiscard]] uint64_t read_pos() const noexcept { return ctrl_->read_idx.load(std::memory_order_relaxed); }
+
+    // Zero-copy read of the record at absolute position `pos` (read_pos() <= pos). Lets a consumer
+    // hold several records at once; nothing is freed until release_to().
+    [[nodiscard]] const uint8_t* peek_at(uint64_t pos, std::size_t& len, uint32_t& tag) noexcept {
+        if (pos >= cached_write_) {
+            cached_write_ = ctrl_->write_idx.load(std::memory_order_acquire);
+            if (pos >= cached_write_) {
+                return nullptr;
+            }
+        }
+        const uint8_t* p = region_.data() + static_cast<std::size_t>(pos & mask_);
+        uint32_t len32 = 0;
+        std::memcpy(&len32, p, 4);
+        std::memcpy(&tag, p + 4, 4);
+        len = len32;
+        return p + kRecordHeader;
+    }
+
+    // Hand every record before absolute position `pos` back to the writer.
+    void release_to(uint64_t pos) noexcept { ctrl_->read_idx.store(pos, std::memory_order_release); }
+
 private:
     void bind_locals() noexcept {
         cap_ = static_cast<std::size_t>(ctrl_->capacity);

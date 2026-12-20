@@ -42,6 +42,7 @@ struct AbArbiterStats {
     uint64_t single_line_gaps_filled{0};
     uint64_t gaps_declared{0};         // holes neither line filled -> handed to GapRecoveryManager
     uint64_t gap_msgs_declared{0};     // sequence numbers inside declared holes
+    uint64_t snapshot_skipped_msgs{0}; // sequence numbers jumped over by resync() (covered by a snapshot)
     uint64_t content_mismatches{0};    // same seq, different bytes across A/B
     uint64_t held_overflow{0};
 };
@@ -86,6 +87,7 @@ public:
     // Re-anchor after downstream recovered from a snapshot (all seq < next_seq are covered).
     void resync(uint64_t next_seq) noexcept {
         if (next_seq > next_seq_) {
+            stats_.snapshot_skipped_msgs += next_seq - next_seq_;
             next_seq_ = next_seq;
         }
         drop_held_below(next_seq_);
