@@ -148,4 +148,80 @@ flowchart TB
 
 ---
 
+---
+
+## 七、已拍板之延伸架構定案（Phase 0 起生效）
+
+經架構審閱拍板，以下兩大定案作為全系統（Phase 0–6）之統一契約，自 Phase 0 起即落實於資料結構與介面抽象中：
+
+### 7.1 多程序拓撲、6 階段生命週期與單一重啟容錯
+
+Phase 0–2 採單程序事件迴圈直通模式以簡化除錯與確保 100% 確定性重播；Phase 3 啟用 Shared Memory（SHM）多程序部署。兩者共用編譯期 **`ChannelConcept`** 抽象，業務核心（OrderBook / Strategy / Risk / OMS）程式碼零改動切換。
+
+#### 程序角色拓撲（1 個內建 Supervisor + 7 類工作程序）
+| 程序名稱 | 實例數 | 職責與邊界 |
+| :--- | :--- | :--- |
+| **`llts-supervisor`** | `1`（內建） | 系統總管：建立/初始化 SHM 區域與單調遞增 `boot_epoch`、依階段順序拉起與監控所有工作程序、執行健康檢查、單一程序重啟與異常連鎖隔離。 |
+| **`llts-journald`** | `1` | 旁路掛載各 Ring Tap，負責將所有事件以 append-only 方式寫入分段 `mmap` Event Journal 並管理週期性 Snapshot（絕不反壓快路徑）。 |
+| **`llts-telemetryd`** | `1` | 旁路消費 Probe Ring 與監控指標，彙整 T0–T5 HDR 延遲直方圖、環形緩衝區水位與系統健康度。 |
+| **`llts-ctrl`** | `1` | 控制面伺服器（CLI / gRPC）：處理認證、稽核日誌、RCU 參數熱更新指令、全域 `ARM_TRADING` 狀態與獨立 OOB Kill Switch。 |
+| **`llts-md-gw`** | `×M`（依市場/頻道） | 行情閘道：負責交易所網路連線、A/B 雙線仲裁、協定解碼，於邊界轉換為內部通用事件後寫入 SPMC 行情匯流排。 |
+| **`llts-ord-gw`** | `×K`（依交易所/Session） | 報單閘道：負責 OUCH/FIX Session 序號維護、協定編解碼、斷線保護（Cancel-on-Disconnect）與交易所回報轉譯。 |
+| **`llts-core`** | `×帳戶風控域` | 核心執行分片：單一寫者維護委託簿視圖、Pre-trade 同步風控（最壞曝險預留）、跨策略 STP、OMS 狀態機與對帳引擎。 |
+| **`llts-strategy`** | `×N`（策略隔離） | 獨立策略程序：訂閱行情與回報，輸出 `OrderIntent` 交由 `llts-core` 審批與路由；單一策略崩潰或逾時不影響其他策略與核心風控。 |
+
+#### 6 階段啟動順序（預設全程 `TRADING = LOCKED`）
+```mermaid
+flowchart LR
+    S0["Stage 0<br/>llts-supervisor<br/>建 SHM 與 boot_epoch"] --> S1["Stage 1<br/>journald / telemetryd / ctrl<br/>掛載 Tap 與控制面"]
+    S1 --> S2["Stage 2<br/>md-gw / ord-gw<br/>建立連線、Session 與初簿"]
+    S2 --> S3["Stage 3<br/>llts-core<br/>重播 Journal + 三方對帳<br/>清零 Unknown 單"]
+    S3 --> S4["Stage 4<br/>llts-strategy<br/>載入模型與冷快取暖機"]
+    S4 --> S5["Stage 5<br/>ARM_TRADING<br/>人工/規則解鎖送單"]
+```
+- **Stage 0**：`llts-supervisor` 建立 SHM 區段、寫入新 `boot_epoch`，初始化全域交易閘門為 `TRADING = LOCKED`。
+- **Stage 1**：拉起 `llts-journald`、`llts-telemetryd`、`llts-ctrl`，確認旁路 Tap 與控制指令通道就緒，確保後續所有事件完整留痕。
+- **Stage 2**：拉起 `llts-md-gw (×M)` 與 `llts-ord-gw (×K)`，完成行情建簿（Snapshot + Incremental 對齊）與報單 Session 登入（仍鎖定新單送出）。
+- **Stage 3**：拉起 `llts-core (×帳戶風控域)`，重播 Event Journal 重建本地狀態，並與 `ord-gw` / 交易所執行三方對帳，直到所有 `Unknown` 委託與持倉差異完全清零。
+- **Stage 4**：拉起 `llts-strategy (×N)`，完成參數載入與歷史/即時行情暖機（此階段送出的意圖僅驗證或丟棄，不放行上交易所）。
+- **Stage 5**：前置健康檢查全綠後，由 `llts-ctrl` 下發 `ARM_TRADING` 指令解除鎖定，正式進入實盤交易。
+
+#### 單一程序重啟、崩潰隔離與 `producer_epoch`
+- **所有工作程序皆支援單一重啟**：無須整機重開即可獨立復原單一故障節點。
+- **單一 `llts-strategy` 崩潰隔離**：`llts-supervisor` 與 `llts-core` 偵測心跳逾時或程序退出後，`llts-core` 立即鎖定該策略通道並批次撤銷其所有在途殘單，其餘策略與核心服務零中斷。
+- **`llts-core` 崩潰處置**：監測到 `llts-core` 異常時，優先通知 `llts-ord-gw` 立即鎖定新單入口（`LOCK_NEW_ORDERS`）但**刻意保留既有交易所連線與 Session**；待 `llts-core` 重啟完成 Journal 重播後即可在毫秒～秒級內透過既有連線完成三方對帳並恢復運作，避免不必要的斷線重連與 Session 序號重置風險。
+- **SHM 生產者世代隔離（`producer_epoch`）**：每條 SHM Ring 標頭皆內嵌單調遞增之 `producer_epoch`。當生產者程序崩潰並由 `supervisor` 重啟時，新實例遞增 `producer_epoch` 並重置發佈水位；消費者可立即偵測世代切換，隔離舊程序可能殘留的半寫（torn write）狀態並觸發重同步/對帳流程。
+
+---
+
+### 7.2 內部通用訊息格式（Canonical Format & Multi-Slot Spanning）
+
+遵循**「邊界轉換、核心統一（Translate at the Edge, Canonical at the Core）」**原則：外部各交易所協定（ITCH / OUCH / FIX / SBE 等）僅在 `md-gw` / `ord-gw` 邊界進行解碼與封裝，系統內部所有 Ring、Journal、Core、Strategy、Replay 一律使用統一的二進位通用事件格式（由單一事實來源 `schema/canonical_events.yaml` 自動生成 C++ 與 Python 定義）。
+
+#### 基本布局與編碼規約
+- **64-byte Block 基本單位**：Ring 儲存區由 2 的冪次個 64B Block 構成；所有訊息皆為 `Trivially Copyable` POD 結構、嚴禁指標（零 pointer）、固定 **Little-Endian** 編碼，價格一律採 `int64_t` 定點整數 ticks。
+- **統一 `EventHeader`（24 Bytes）**：
+  - `seq` (`uint64_t`)：頻道內單調遞增事件序號
+  - `ts_ns` (`uint64_t`)：事件奈秒時間戳（硬體時鐘校正或模擬時鐘）
+  - `type` (`uint16_t`)：事件型別列舉
+  - `flags` (`uint16_t`)：位元旗標，核心定義包含：
+    - `FLAG_END_OF_PACKET`：標示交易所單一封包/撮合交易之最後一筆事件，策略僅於此邊界觸發 `on_book()`，防止讀到半更新的 Torn Book
+    - `FLAG_BATCH_CONT`：標示批次事件尚未結束，仍有後續同原子批次事件緊隨其後
+    - `FLAG_REPLAY`：標示該事件來自歷史重播或 Journal 復原
+    - `FLAG_STALE`：標示上游行情過期、缺口或連線異常降級狀態
+  - `src_id` (`uint16_t`)：來源市場/閘道/策略識別碼
+  - `schema_ver` (`uint8_t`)：訊息結構版本號
+  - `slot_count` (`uint8_t`)：本幀佔用之連續 64B Block 數量（`1` 或 `4`）
+- **編譯期 Schema 雜湊（`SCHEMA_HASH`）**：由 YAML 規格計算產生 64-bit 雜湊常數，嵌入 C++/Python 程式碼、SHM Ring 標頭與 Event Journal 檔頭，於啟動、掛載與重播時強制校驗，徹底杜絕版本錯配造成的靜默解碼錯誤。
+
+#### 跨槽連續幀（Multi-Slot Spanning）與零拷貝環形映射
+| 槽數 (`slot_count`) | 總大小 | 對齊特性 | 涵蓋訊息型別 |
+| :---: | :---: | :--- | :--- |
+| **`1`** | **64 Bytes** | 單一 64B Block（半條 Apple Silicon Cache Line） | 逐筆與控制事件：`MarketDeltaEvent`（L3/L2 單筆增量與成交）、`OrderIntent`、`ExecutionReport`、`ControlCommand`、`HwAuditEvent` |
+| **`4`** | **256 Bytes** | 4 × 64B = **2 × 128B Apple Silicon Cache Lines** | 原生五檔快照：`MarketBook5Snapshot`（買五/賣五 `PriceQty[5]`、有效買賣檔位計數/遮罩、當包最新成交價量與累計成交量摘要） |
+
+- **跨尾端零拷貝（Magic Ring Buffer）**：為使佔用 4 個 64B 槽（256B）的 `MarketBook5Snapshot` 即使落在環形緩衝區尾端折返處，依然能以連續指標直接零拷貝讀寫，SHM/Ring 底層於 macOS 採用 `mach_vm_remap`（Linux 採用 `mmap`）將同一塊頁對齊緩衝區（如 Apple Silicon 16KB page = 256 × 64B slots 的整數倍）雙倍連續映射至相鄰虛擬位址空間；對於無虛擬記憶體鏡像的受限環境，則提供自動填入 Padding Slot 的安全回退路徑。
+
+---
+
 *附註：三位規劃者的原始完整對話（`Astra` / `Gemini Carbon` / `Opus`）皆保留在這次規劃中，若想針對任一子題（例如 L3 OrderBook 記憶體設計、FIX/OUCH 狀態機細節、或 Verilator RTL 模組介面）請特定模型繼續深挖，直接告訴我即可透過原對話追問。*
