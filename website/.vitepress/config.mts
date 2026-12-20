@@ -1,0 +1,164 @@
+import { defineConfig } from 'vitepress'
+import { withMermaid } from 'vitepress-plugin-mermaid'
+
+export default withMermaid(
+  defineConfig({
+    base: '/llts/',
+    lang: 'zh-Hant',
+    title: 'LLTS 架構規格書',
+    description: '低延遲交易系統框架 — 架構規格與漸進式工程學習紀錄',
+    cleanUrls: true,
+    lastUpdated: true,
+
+    head: [
+      ['meta', { name: 'theme-color', content: '#0f766e' }],
+      ['meta', { property: 'og:type', content: 'website' }],
+      ['meta', { property: 'og:title', content: 'LLTS 架構規格書' }],
+      [
+        'meta',
+        {
+          property: 'og:description',
+          content: '低延遲交易系統框架 — 架構規格、內部二進位協定、軟硬體協同與漸進式工程學習紀錄',
+        },
+      ],
+    ],
+
+    markdown: {
+      lineNumbers: false,
+      math: false,
+    },
+
+    themeConfig: {
+      siteTitle: 'LLTS 架構規格書',
+      nav: [
+        { text: '首頁', link: '/' },
+        {
+          text: '系統架構',
+          activeMatch: '/architecture/',
+          items: [
+            { text: '總體架構與四執行平面', link: '/architecture/overview' },
+            { text: '多程序拓撲與崩潰隔離', link: '/architecture/process-lifecycle' },
+          ],
+        },
+        {
+          text: '核心規格',
+          activeMatch: '/specs/',
+          items: [
+            { text: '內部通用二進位訊息格式', link: '/specs/canonical-protocol' },
+            { text: '核心子系統、風控與 OMS', link: '/specs/core-modules' },
+            { text: '軟硬體整合 HAL 與 RTL', link: '/specs/hw-sw-codesign' },
+          ],
+        },
+        {
+          text: '實作路線',
+          activeMatch: '/roadmap/',
+          items: [
+            { text: 'Phase 0–6 路線與量測尺規', link: '/roadmap/phases' },
+            { text: '各階段實測報告索引', link: '/roadmap/reports' },
+          ],
+        },
+      ],
+
+      sidebar: [
+        {
+          text: '導覽',
+          items: [{ text: '專案定位與架構總覽', link: '/' }],
+        },
+        {
+          text: '一、系統架構設計',
+          collapsed: false,
+          items: [
+            { text: '總體架構與四執行平面', link: '/architecture/overview' },
+            { text: '多程序拓撲、生命週期與崩潰隔離', link: '/architecture/process-lifecycle' },
+          ],
+        },
+        {
+          text: '二、核心工程規格',
+          collapsed: false,
+          items: [
+            { text: '內部通用二進位訊息格式規格', link: '/specs/canonical-protocol' },
+            { text: '核心子系統、風控、OMS 與對帳', link: '/specs/core-modules' },
+            { text: '軟硬體整合 HAL 與 Verilator RTL', link: '/specs/hw-sw-codesign' },
+          ],
+        },
+        {
+          text: '三、實作路線與驗證紀律',
+          collapsed: false,
+          items: [
+            { text: 'Phase 0–6 學習路線、尺規與避坑指南', link: '/roadmap/phases' },
+            { text: '各階段實測報告與學習紀錄', link: '/roadmap/reports' },
+          ],
+        },
+      ],
+
+      outline: {
+        level: [2, 3],
+        label: '本頁目錄',
+      },
+
+      search: {
+        provider: 'local',
+        options: {
+          translations: {
+            button: {
+              buttonText: '搜尋文件',
+              buttonAriaLabel: '搜尋文件',
+            },
+            modal: {
+              noResultsText: '找不到符合條件的文件',
+              resetButtonTitle: '清除搜尋條件',
+              footer: {
+                selectText: '選擇',
+                navigateText: '切換',
+                closeText: '關閉',
+              },
+            },
+          },
+        },
+      },
+
+      socialLinks: [{ icon: 'github', link: 'https://github.com/CyCTW/llts' }],
+
+      docFooter: {
+        prev: '上一章',
+        next: '下一章',
+      },
+
+      darkModeSwitchLabel: '外觀主題',
+      lightModeSwitchTitle: '切換為淺色模式',
+      darkModeSwitchTitle: '切換為深色模式',
+      sidebarMenuLabel: '章節目錄',
+      returnToTopLabel: '回到頂部',
+      lastUpdated: {
+        text: '最後更新',
+        formatOptions: {
+          dateStyle: 'medium',
+          timeStyle: 'short',
+        },
+      },
+
+      footer: {
+        message: 'Low-Latency Trading System Framework (LLTS) — 工程規格與學習文件',
+        copyright: 'Copyright © CyCTW',
+      },
+    },
+
+    mermaid: {
+      theme: 'neutral',
+      securityLevel: 'loose',
+    },
+
+    mermaidPlugin: {
+      class: 'llts-mermaid',
+    },
+
+    vite: {
+      optimizeDeps: {
+        include: ['mermaid'],
+      },
+      ssr: {
+        noExternal: ['mermaid', 'vitepress-plugin-mermaid'],
+      },
+    },
+  })
+)
