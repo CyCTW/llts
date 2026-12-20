@@ -59,6 +59,9 @@ public:
         now_ns_ = 0;
         audit_seq_ = 0;
         last_mold_seq_ = 0;
+        contig_mold_seq_ = 0;
+        session_latched_ = false;
+        expected_session_.fill(0);
         std::memset(static_cast<void*>(rules_.data()), 0, sizeof(rules_));
         std::memset(static_cast<void*>(templates_.data()), 0, sizeof(templates_));
     }
@@ -109,7 +112,7 @@ public:
                 bank_ = static_cast<uint32_t>(v & 1U);
                 bank_version_ = static_cast<uint32_t>(v >> 32);
                 emit_audit(protocol::HwAuditCode::BANK_COMMIT, audit_rule_key(bank_version_, kHalBankCommitRule),
-                           last_mold_seq_, 0, 0, 0, static_cast<uint8_t>(bank_));
+                           last_mold_seq_, static_cast<int64_t>(contig_mold_seq_), 0, 0, static_cast<uint8_t>(bank_));
                 return;
             case kHalAddrHeartbeat:
                 heartbeat_ = v;
@@ -126,6 +129,7 @@ public:
                 return;
             case kHalAddrUdpPort:
                 udp_port_ = static_cast<uint16_t>(v);
+                session_latched_ = false;
                 return;
             default:
                 violation_ = true;  // RO or unmapped
@@ -151,16 +155,39 @@ public:
     void rx_frame(const uint8_t* p, std::size_t len) noexcept {
         last_rx_ts_ = now_ns_;
         const uint32_t bank = bank_;  // latched at SOP
-        if (len >= kIngMoldSeqOff + 8U) {
-            last_mold_seq_ = common::load_be64(p + kIngMoldSeqOff);
+        // C02: validate channel (Eth/IPv4/UDP/port + MoldUDP64 session + header) before touching
+        // sequence watermarks; unrelated packets, retransmits, or old sequences never move watermarks back.
+        if (len < kIngMoldCountOff + 2U) {
+            return;
+        }
+        if (common::load_be16(p + kIngEthertypeOff) != 0x0800 || p[kIngIpProtoOff] != 17 ||
+            common::load_be16(p + kIngUdpDportOff) != udp_port_) {
+            return;
+        }
+        const uint8_t* sess = p + kEthHdr + kIpv4Hdr + kUdpHdr;
+        if (session_latched_ && std::memcmp(sess, expected_session_.data(), expected_session_.size()) != 0) {
+            return;
+        }
+        const uint64_t mseq = common::load_be64(p + kIngMoldSeqOff);
+        const uint16_t mcnt = common::load_be16(p + kIngMoldCountOff);
+        if (mseq == 0 || mcnt == 0 || mcnt == 0xFFFFU) {
+            return;
+        }
+        if (!session_latched_) {
+            std::memcpy(expected_session_.data(), sess, expected_session_.size());
+            session_latched_ = true;
+        }
+        const uint64_t seq_end = mseq + static_cast<uint64_t>(mcnt) - 1ULL;
+        if (seq_end > last_mold_seq_) {
+            last_mold_seq_ = seq_end;
+        }
+        if (mseq <= contig_mold_seq_ + 1ULL && seq_end > contig_mold_seq_) {
+            contig_mold_seq_ = seq_end;
         }
         if (len < kIngMinTriggerFrame) {
             return;
         }
-        if (common::load_be16(p + kIngEthertypeOff) != 0x0800 || p[kIngIpProtoOff] != 17 ||
-            common::load_be16(p + kIngUdpDportOff) != udp_port_ ||
-            common::load_be16(p + kIngMoldCountOff) != 1 ||
-            common::load_be16(p + kIngMsgLenOff) != md::kItchAddOrderSize ||
+        if (mcnt != 1 || common::load_be16(p + kIngMsgLenOff) != md::kItchAddOrderSize ||
             p[kIngItchOff] != static_cast<uint8_t>('A')) {
             return;
         }
@@ -303,6 +330,9 @@ private:
     uint64_t now_ns_{0};
     uint64_t audit_seq_{0};
     uint64_t last_mold_seq_{0};
+    uint64_t contig_mold_seq_{0};
+    bool session_latched_{false};
+    std::array<uint8_t, 10> expected_session_{};
     std::array<std::array<HalTriggerRule, kRulesPerBank>, kNumBanks> rules_{};
     std::array<HalOrderTemplate, kNumTemplates> templates_{};
 };

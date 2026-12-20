@@ -70,6 +70,7 @@ struct IngressHeader {
     uint16_t udp_dst_port{static_cast<uint16_t>(kIngUdpPortDefault)};
     uint16_t mold_count{1};
     uint64_t mold_seq{1};
+    std::array<char, 10> mold_session{'L', 'L', 'T', 'S', 'S', 'E', 'S', 'S', '0', '1'};
 };
 
 // Writes a full ingress frame around `itch` (one ITCH message). Returns frame length.
@@ -92,7 +93,7 @@ inline std::size_t build_ingress_frame(const IngressHeader& h, const uint8_t* it
     common::store_be16(udp + 4, static_cast<uint16_t>(total - kEthHdr - kIpv4Hdr));
     common::store_be16(udp + 6, 0);  // UDP checksum optional over IPv4
     uint8_t* mold = udp + kUdpHdr;
-    std::memcpy(mold, "LLTSSESS01", 10);
+    std::memcpy(mold, h.mold_session.data(), 10);
     common::store_be64(mold + 10, h.mold_seq);
     common::store_be16(mold + 18, h.mold_count);
     common::store_be16(mold + 20, static_cast<uint16_t>(itch_len));

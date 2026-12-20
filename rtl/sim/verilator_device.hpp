@@ -43,6 +43,24 @@ public:
                          uint64_t value) noexcept;
     void idle_cycles(uint32_t n) noexcept;
 
+    // C01 / HAL-04: drive a continuous stream of RX frames with ZERO idle beats between packets
+    // (s_axis_tvalid continuously high), asserting either a held MMIO request (until accepted by
+    // op_ready) or continuous 1 us tick pulses starting at the specified beat index.
+    struct ContinuousRxStats {
+        uint64_t total_beats{0};
+        uint64_t op_ready_cycles{0};
+        uint64_t mmio_wait_cycles{UINT64_MAX};
+        uint64_t wd_trip_beat{UINT64_MAX};
+        uint64_t kill_latch_beat{UINT64_MAX};
+        uint64_t fired_before_gate{0};
+        uint64_t fired_after_gate{0};
+        uint64_t tx_frames_total{0};
+    };
+    [[nodiscard]] ContinuousRxStats run_continuous_rx_burst(
+        const std::vector<std::vector<uint8_t>>& frames,
+        bool assert_tick, uint64_t tick_start_beat,
+        bool assert_mmio, uint64_t mmio_start_beat, uint32_t mmio_addr, uint64_t mmio_value) noexcept;
+
     [[nodiscard]] uint64_t cycles() const noexcept;
     // Per fired order: cycles from the edge accepting RX beat 0 to the edge presenting TX beat 0.
     [[nodiscard]] const std::vector<uint32_t>& fire_latency_cycles() const noexcept;

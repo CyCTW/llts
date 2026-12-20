@@ -247,4 +247,102 @@ LLTS_TEST(four_step_reclaim_waits_for_bank_commit) {
     LLTS_EXPECT_EQ(coord.headroom(1, protocol::Side::BUY), 90);
 }
 
+LLTS_TEST(c02_swmock_unrelated_and_retransmit_do_not_clobber_commit_watermark) {
+    SwMockDevice dev;
+    BufferSink sink;
+    dev.set_sink(&sink);
+    HalDriver drv(dev);
+    QuotaRisk risk;
+    risk.reset();
+    risk.set_global_gate(risk::TradingGateState::ACTIVE);
+    risk.configure_throttle(0, 0, 0, 0);
+    risk::InstrumentRiskConfig rc;
+    rc.max_collar_bps = 0;
+    rc.max_order_qty = 100;
+    rc.max_long_pos = 100;
+    rc.max_short_pos = 100;
+    rc.max_md_age_ns = 0;
+    risk.configure_instrument(1, rc);
+    risk.on_market_data(1, 1000, 1);
+
+    auto templates = scenario_templates();
+    HwQuotaCoordinator coord(drv, risk, templates);
+    drv.configure(kHalWdTimeoutDefault, 0x30000000U, static_cast<uint16_t>(kIngUdpPortDefault));
+    for (const auto& t : templates) {
+        drv.write_template(make_order_template(t.spec));
+    }
+    drv.heartbeat();
+    drv.set_arm(true);
+
+    auto drain_audits = [&]() {
+        std::vector<protocol::HwAuditEvent> all;
+        while (!sink.audits.empty()) {
+            auto batch = std::move(sink.audits);
+            sink.audits.clear();
+            for (const auto& a : batch) {
+                all.push_back(a);
+                coord.on_audit(a);
+            }
+        }
+        return all;
+    };
+    auto send_pkt = [&](const IngressHeader& ih, int64_t price) {
+        md::ItchAddOrder a;
+        a.side = protocol::Side::SELL;
+        a.shares = 50;
+        a.instrument_id = 1;
+        a.price_ticks = price;
+        uint8_t itch[64], f[256];
+        const std::size_t il = md::ItchEncoder::encode_add_order(a, itch, sizeof(itch));
+        const std::size_t fl = build_ingress_frame(ih, itch, il, f, sizeof(f));
+        dev.rx_frame(f, fl);
+    };
+
+    RuleSpec s;
+    s.name = "c02sw";
+    s.instrument_id = 1;
+    s.watch = WatchSide::ASK;
+    s.op = CompareOp::LE;
+    s.trigger_price = 1000;
+    s.order_qty = 10;
+    s.quota = 20;
+    s.one_shot = true;
+    s.tmpl = "buy1";
+    s.clordid_base = 0xC02500ULL;
+    const int h1 = coord.arm(s);
+    LLTS_REQUIRE(h1 >= 0);
+    (void)drain_audits();
+
+    IngressHeader v5;
+    v5.mold_seq = 5;
+    send_pkt(v5, 990);
+    LLTS_EXPECT_EQ(sink.tx.size(), 1U);
+
+    // Unrelated port, wrong session, and old retransmit with seq=2 must not clobber commit watermark 5.
+    IngressHeader bad_port;
+    bad_port.udp_dst_port = 26401;
+    bad_port.mold_seq = 2;
+    send_pkt(bad_port, 990);
+    IngressHeader bad_sess;
+    bad_sess.mold_session = {'O', 'T', 'H', 'E', 'R', 'S', 'E', 'S', 'S', '9'};
+    bad_sess.mold_seq = 2;
+    send_pkt(bad_sess, 990);
+    IngressHeader old2;
+    old2.mold_seq = 2;
+    send_pkt(old2, 1050);
+
+    coord.disarm(h1);
+    const auto auds = drain_audits();
+    uint64_t commits = 0;
+    for (const auto& a : auds) {
+        if (static_cast<protocol::HwAuditCode>(a.audit_code) == protocol::HwAuditCode::BANK_COMMIT) {
+            LLTS_EXPECT_EQ(a.client_order_id, 5ULL);
+            ++commits;
+        }
+    }
+    LLTS_EXPECT_GT(commits, 0ULL);
+    LLTS_EXPECT_TRUE(coord.sw_order(1, WatchSide::ASK, 990, 5, protocol::Side::BUY, 10, 990, 0x53570005ULL, 100) ==
+                     HwQuotaCoordinator::SwResult::SKIPPED_HW_OWNS_SIGNAL);
+}
+
 LLTS_TEST_MAIN()

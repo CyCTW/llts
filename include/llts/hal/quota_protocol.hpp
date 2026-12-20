@@ -134,10 +134,20 @@ public:
             ++stats_.hw_blocked;
         } else if (code == protocol::HwAuditCode::BANK_COMMIT) {
             acked_version_ = static_cast<uint32_t>(e.trigger_rule_id >> 16);
-            const uint64_t commit_seq = e.client_order_id;
+            // C02: BANK_COMMIT carries both the monotonic high watermark (old bank upper bound)
+            // in client_order_id and the contiguous watermark (new bank lower bound) in
+            // price_ticks. Enforce software-side monotonicity as defense-in-depth.
+            const uint64_t commit_high = e.client_order_id;
+            const uint64_t commit_contig = e.price_ticks > 0 ? static_cast<uint64_t>(e.price_ticks) : 0ULL;
+            if (commit_high > max_commit_high_) {
+                max_commit_high_ = commit_high;
+            }
+            if (commit_contig > max_commit_contig_) {
+                max_commit_contig_ = commit_contig;
+            }
             for (auto& in : instances_) {
                 if (in.version == acked_version_) {
-                    in.live_from = commit_seq;
+                    in.live_from = max_commit_contig_;
                 }
             }
             // Drain complete for every instance frozen by a flip <= acked_version_.
@@ -146,7 +156,7 @@ public:
                 if (in.frozen && in.freeze_version <= acked_version_) {
                     release(in, in.quota - in.consumed);
                     ++stats_.reclaims;
-                    in.dead_after = commit_seq;
+                    in.dead_after = max_commit_high_;
                     tombstones_.push_back(in);
                     instances_.erase(instances_.begin() + static_cast<std::ptrdiff_t>(i));
                 } else {
@@ -168,8 +178,12 @@ public:
     // price). Hardware ownership is checked first, then the Phase 2 7-check risk gate.
     SwResult sw_order(uint32_t inst, WatchSide signal_side, int64_t signal_px, uint64_t signal_seq, protocol::Side side,
                       int64_t qty, int64_t price, uint64_t clordid, uint64_t now_ns) {
-        // signals arrive in sequence order: tombstones that ended before this one are done
-        std::erase_if(tombstones_, [&](const Instance& t) { return t.dead_after < signal_seq; });
+        // C02: only prune tombstones once CPU has *contiguously* moved past dead_after, so
+        // out-of-order / gapped signals never prematurely drop pending hardware ownership.
+        if (signal_seq == sw_contig_seq_ + 1ULL) {
+            sw_contig_seq_ = signal_seq;
+        }
+        std::erase_if(tombstones_, [&](const Instance& t) { return t.dead_after < sw_contig_seq_; });
         if (!opt_.naive_no_ownership && hw_owns(inst, signal_side, signal_px, signal_seq)) {
             ++stats_.sw_skipped_owned;
             return SwResult::SKIPPED_HW_OWNS_SIGNAL;
@@ -201,7 +215,7 @@ public:
             }
         }
         for (const auto& t : tombstones_) {
-            if (covers(t) && seq > t.live_from && seq <= t.dead_after) {
+            if (covers(t) && (t.live_from == kUnknownSeq || (seq > t.live_from && seq <= t.dead_after))) {
                 return true;
             }
         }
@@ -387,6 +401,9 @@ private:
     std::vector<HwOrder> hw_orders_;
     Stats stats_{};
     uint32_t acked_version_{0};
+    uint64_t max_commit_high_{0};
+    uint64_t max_commit_contig_{0};
+    uint64_t sw_contig_seq_{0};
     bool dirty_{false};
     int next_handle_{0};
     uint64_t unknown_fires_{0};

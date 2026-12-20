@@ -722,6 +722,7 @@ public:
         wd_timeout_ = wd_timeout;
         tcp_seq_ = tcp_seq;
         udp_port_ = udp_port;
+        session_latched_ = false;
     }
     void set_arm(bool a) noexcept { set_arm_kill(a, kill_); }
     void set_kill(bool k) noexcept { set_arm_kill(arm_, k); }
@@ -736,8 +737,8 @@ public:
         std::sort(live_.begin(), live_.end(), [](const LiveRule& a, const LiveRule& b) { return a.spec.slot < b.spec.slot; });
         bank_ ^= 1U;
         ++version_;
-        audit(protocol::HwAuditCode::BANK_COMMIT, audit_rule_key(version_, kHalBankCommitRule), last_mold_seq_, 0, 0, 0,
-              static_cast<uint8_t>(bank_));
+        audit(protocol::HwAuditCode::BANK_COMMIT, audit_rule_key(version_, kHalBankCommitRule), last_mold_seq_,
+              static_cast<int64_t>(contig_mold_seq_), 0, 0, static_cast<uint8_t>(bank_));
     }
 
     void tick(uint32_t n) noexcept {
@@ -752,10 +753,7 @@ public:
     }
 
     void on_frame(const uint8_t* p, std::size_t len) {
-        if (len >= kEthHdr + kIpv4Hdr + kUdpHdr + kMoldHdr) {
-            last_mold_seq_ = common::load_be64(p + kEthHdr + kIpv4Hdr + kUdpHdr + 10);  // MoldUDP64 sequence
-        }
-        if (len < kEthHdr + kIpv4Hdr + kUdpHdr + kMoldHdr + 2) {
+        if (len < kEthHdr + kIpv4Hdr + kUdpHdr + kMoldHdr) {
             return;
         }
         if (common::load_be16(p + 12) != 0x0800 || p[kEthHdr + 9] != 17) {
@@ -766,7 +764,29 @@ public:
             return;
         }
         const uint8_t* mold = udp + kUdpHdr;
-        if (common::load_be16(mold + 18) != 1) {
+        if (session_latched_ && std::memcmp(mold, expected_session_.data(), expected_session_.size()) != 0) {
+            return;
+        }
+        const uint64_t mseq = common::load_be64(mold + 10);
+        const uint16_t mcnt = common::load_be16(mold + 18);
+        if (mseq == 0 || mcnt == 0 || mcnt == 0xFFFFU) {
+            return;
+        }
+        if (!session_latched_) {
+            std::memcpy(expected_session_.data(), mold, expected_session_.size());
+            session_latched_ = true;
+        }
+        const uint64_t seq_end = mseq + static_cast<uint64_t>(mcnt) - 1ULL;
+        if (seq_end > last_mold_seq_) {
+            last_mold_seq_ = seq_end;
+        }
+        if (mseq <= contig_mold_seq_ + 1ULL && seq_end > contig_mold_seq_) {
+            contig_mold_seq_ = seq_end;
+        }
+        if (len < kEthHdr + kIpv4Hdr + kUdpHdr + kMoldHdr + 2) {
+            return;
+        }
+        if (mcnt != 1) {
             return;
         }
         const std::size_t msg_len = common::load_be16(mold + 20);
@@ -883,6 +903,9 @@ private:
     uint64_t now_{0};
     uint64_t seq_{0};
     uint64_t last_mold_seq_{0};
+    uint64_t contig_mold_seq_{0};
+    bool session_latched_{false};
+    std::array<uint8_t, 10> expected_session_{};
 };
 
 }  // namespace llts::hal

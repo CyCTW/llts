@@ -274,4 +274,309 @@ LLTS_TEST(rtl_cross_stress_quota_protocol) {
     LLTS_EXPECT_EQ(s.hw_blocked, r.hw_blocked);
 }
 
+// ---------------------------------------------------------------------------------------------
+// HAL-04 / C01: continuous back-to-back RX (100 x 100 B packets, 13 beats each, 0 idle beats)
+// must never starve emergency kill MMIO or the hardware watchdog time base.
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(rtl_continuous_rx_kill_and_watchdog_c01) {
+    const auto decls = scenario_templates();
+    auto make_armed_rtl = [&](VerilatorDevice& rtl, TraceHasher& h, uint32_t wd_timeout) {
+        rtl.set_sink(&h);
+        HalDriver drv(rtl);
+        drv.configure(wd_timeout, 0x1000, static_cast<uint16_t>(kIngUdpPortDefault));
+        for (const auto& t : decls) {
+            drv.write_template(make_order_template(t.spec));
+        }
+        RuleProgram prog;
+        prog.templates = decls;
+        RuleSpec r;
+        r.name = "c01";
+        r.instrument_id = 1;
+        r.watch = WatchSide::ASK;
+        r.op = CompareOp::LE;
+        r.trigger_price = 1000;
+        r.order_qty = 1;
+        r.quota = 200;
+        r.one_shot = false;
+        r.allow_repeat = true;
+        r.tmpl = "buy1";
+        r.clordid_base = 0xC01000ULL;
+        prog.rules.push_back(r);
+        CompiledBank bank;
+        std::vector<CompileError> errs;
+        LLTS_REQUIRE(RuleCompiler::compile(prog, bank, errs));
+        drv.stage_and_flip(bank.rules);
+        drv.heartbeat();
+        drv.set_arm(true);
+        rtl.sync();
+    };
+    // Build 100 consecutive 100 B triggering packets (13 beats each, 1300 beats total, 0 idle beats).
+    std::vector<std::vector<uint8_t>> frames;
+    frames.reserve(100);
+    for (uint64_t i = 1; i <= 100; ++i) {
+        md::ItchAddOrder a;
+        a.side = protocol::Side::SELL;
+        a.shares = 10;
+        a.instrument_id = 1;
+        a.price_ticks = 990;
+        uint8_t itch[64], f[256];
+        const std::size_t il = md::ItchEncoder::encode_add_order(a, itch, sizeof(itch));
+        IngressHeader ih;
+        ih.mold_seq = i;
+        const std::size_t fl = build_ingress_frame(ih, itch, il, f, sizeof(f));
+        LLTS_REQUIRE(fl == 100U);
+        frames.emplace_back(f, f + fl);
+    }
+
+    // Round 1a: hold kill MMIO from beat 0 during continuous RX -> immediate latch, 0 fires.
+    {
+        VerilatorDevice rtl;
+        TraceHasher h(512);
+        make_armed_rtl(rtl, h, 2);
+        const uint64_t kill_val = (1ULL << 32) | 1ULL;  // arm=1, kill=1
+        const auto st = rtl.run_continuous_rx_burst(frames, false, 0, true, 0, kHalAddrArmKill, kill_val);
+        LLTS_EXPECT_EQ(st.total_beats, 1300ULL);
+        LLTS_EXPECT_EQ(st.mmio_wait_cycles, 0ULL);
+        LLTS_EXPECT_EQ(st.kill_latch_beat, 0ULL);
+        LLTS_EXPECT_EQ(st.fired_before_gate, 0ULL);
+        LLTS_EXPECT_EQ(st.fired_after_gate, 0ULL);
+        LLTS_EXPECT_EQ(st.tx_frames_total, 0ULL);
+        const auto regs = rtl.read_status();
+        LLTS_EXPECT_NE(regs.hw_status_flags & kHalStatusKilled, 0U);
+        const auto res = h.finish();
+        LLTS_EXPECT_EQ(res.per_code[static_cast<std::size_t>(protocol::HwAuditCode::KILL_ASSERTED)], 1ULL);
+        LLTS_EXPECT_EQ(res.per_code[static_cast<std::size_t>(protocol::HwAuditCode::RISK_BLOCKED)], 100ULL);
+    }
+
+    // Round 1b: assert kill at beat 16 (packet 0 already approved at beat 15 and in TX patcher).
+    {
+        VerilatorDevice rtl;
+        TraceHasher h(512);
+        make_armed_rtl(rtl, h, 2);
+        const uint64_t kill_val = (1ULL << 32) | 1ULL;
+        const auto st = rtl.run_continuous_rx_burst(frames, false, 0, true, 16, kHalAddrArmKill, kill_val);
+        LLTS_EXPECT_EQ(st.mmio_wait_cycles, 0ULL);
+        LLTS_EXPECT_EQ(st.kill_latch_beat, 16ULL);
+        LLTS_EXPECT_EQ(st.fired_before_gate, 1ULL);
+        LLTS_EXPECT_EQ(st.fired_after_gate, 0ULL);
+        LLTS_EXPECT_EQ(st.tx_frames_total, 1ULL);  // already-approved TX finishes cleanly; 0 new orders
+        const auto res = h.finish();
+        LLTS_EXPECT_EQ(res.per_code[static_cast<std::size_t>(protocol::HwAuditCode::KILL_ASSERTED)], 1ULL);
+        LLTS_EXPECT_EQ(res.per_code[static_cast<std::size_t>(protocol::HwAuditCode::RULE_FIRED)], 1ULL);
+        LLTS_EXPECT_EQ(res.per_code[static_cast<std::size_t>(protocol::HwAuditCode::RISK_BLOCKED)], 99ULL);
+    }
+
+    // Round 2a: continuous tick from beat 0 with wd_timeout=2 during continuous RX -> trips on tick 2 (beat 1).
+    {
+        VerilatorDevice rtl;
+        TraceHasher h(512);
+        make_armed_rtl(rtl, h, 2);
+        const auto st = rtl.run_continuous_rx_burst(frames, true, 0, false, 0, 0, 0);
+        LLTS_EXPECT_EQ(st.total_beats, 1300ULL);
+        LLTS_EXPECT_EQ(st.wd_trip_beat, 1ULL);  // beat 0 = tick 1, beat 1 = tick 2 -> trip
+        LLTS_EXPECT_EQ(st.fired_before_gate, 0ULL);
+        LLTS_EXPECT_EQ(st.fired_after_gate, 0ULL);
+        LLTS_EXPECT_EQ(st.tx_frames_total, 0ULL);
+        const auto regs = rtl.read_status();
+        LLTS_EXPECT_NE(regs.hw_status_flags & kHalStatusWdTripped, 0U);
+        const auto res = h.finish();
+        LLTS_EXPECT_EQ(res.per_code[static_cast<std::size_t>(protocol::HwAuditCode::WATCHDOG_TRIP)], 1ULL);
+        LLTS_EXPECT_EQ(res.per_code[static_cast<std::size_t>(protocol::HwAuditCode::RISK_BLOCKED)], 100ULL);
+    }
+
+    // Round 2b: continuous tick from beat 15 (packet 0 approved at beat 15) -> trips on beat 16, 1 TX total.
+    {
+        VerilatorDevice rtl;
+        TraceHasher h(512);
+        make_armed_rtl(rtl, h, 2);
+        const auto st = rtl.run_continuous_rx_burst(frames, true, 15, false, 0, 0, 0);
+        LLTS_EXPECT_EQ(st.wd_trip_beat, 16ULL);
+        LLTS_EXPECT_EQ(st.fired_before_gate, 1ULL);
+        LLTS_EXPECT_EQ(st.fired_after_gate, 0ULL);
+        LLTS_EXPECT_EQ(st.tx_frames_total, 1ULL);
+        const auto res = h.finish();
+        LLTS_EXPECT_EQ(res.per_code[static_cast<std::size_t>(protocol::HwAuditCode::WATCHDOG_TRIP)], 1ULL);
+        LLTS_EXPECT_EQ(res.per_code[static_cast<std::size_t>(protocol::HwAuditCode::RULE_FIRED)], 1ULL);
+        LLTS_EXPECT_EQ(res.per_code[static_cast<std::size_t>(protocol::HwAuditCode::RISK_BLOCKED)], 99ULL);
+    }
+    std::printf("  C01 continuous RX (100 x 13 beats, 0 idle): kill wait=0 cyc, wd trip@tick2, 0 post-gate fires\n");
+}
+
+// ---------------------------------------------------------------------------------------------
+// C02: unrelated packets (wrong port / ethertype / IP proto / MoldUDP64 session), retransmits,
+// and old sequences must never clobber or regress BANK_COMMIT watermarks; lagging CPU must
+// never double-send the same signal (verified on both SwMockDevice and VerilatorDevice).
+// ---------------------------------------------------------------------------------------------
+namespace {
+
+void run_c02_regression(HalDevice& dev) {
+    BufferSink sink;
+    dev.set_sink(&sink);
+    HalDriver drv(dev);
+    QuotaRisk risk;
+    risk.reset();
+    risk.set_global_gate(risk::TradingGateState::ACTIVE);
+    risk.configure_throttle(0, 0, 0, 0);
+    risk::InstrumentRiskConfig rc;
+    rc.max_collar_bps = 0;
+    rc.max_order_qty = 100;
+    rc.max_long_pos = 100;
+    rc.max_short_pos = 100;
+    rc.max_md_age_ns = 0;
+    risk.configure_instrument(1, rc);
+    risk.on_market_data(1, 1000, 1);
+
+    auto templates = scenario_templates();
+    HwQuotaCoordinator coord(drv, risk, templates);
+    drv.configure(kHalWdTimeoutDefault, 0x30000000U, static_cast<uint16_t>(kIngUdpPortDefault));
+    for (const auto& t : templates) {
+        drv.write_template(make_order_template(t.spec));
+    }
+    drv.heartbeat();
+    drv.set_arm(true);
+    dev.sync();
+
+    auto drain_audits = [&]() {
+        std::vector<protocol::HwAuditEvent> all;
+        while (!sink.audits.empty()) {
+            auto batch = std::move(sink.audits);
+            sink.audits.clear();
+            for (const auto& a : batch) {
+                all.push_back(a);
+                coord.on_audit(a);
+            }
+            dev.sync();
+        }
+        return all;
+    };
+    auto send_pkt = [&](const IngressHeader& ih, protocol::Side side, int64_t price) {
+        md::ItchAddOrder a;
+        a.side = side;
+        a.shares = 50;
+        a.instrument_id = 1;
+        a.price_ticks = price;
+        uint8_t itch[64], f[256];
+        const std::size_t il = md::ItchEncoder::encode_add_order(a, itch, sizeof(itch));
+        const std::size_t fl = build_ingress_frame(ih, itch, il, f, sizeof(f));
+        dev.rx_frame(f, fl);
+        dev.sync();
+    };
+
+    // Subtest A: exact C02 scenario (HW fires on seq=5 -> unrelated wrong-port / wrong-session /
+    // old retransmit seq=2 -> disarm + BANK_COMMIT -> lagging CPU decides on seq=5).
+    RuleSpec s;
+    s.name = "c02a";
+    s.instrument_id = 1;
+    s.watch = WatchSide::ASK;
+    s.op = CompareOp::LE;
+    s.trigger_price = 1000;
+    s.order_qty = 10;
+    s.quota = 20;
+    s.one_shot = true;
+    s.tmpl = "buy1";
+    s.clordid_base = 0xC02000ULL;
+    const int h1 = coord.arm(s);
+    LLTS_REQUIRE(h1 >= 0);
+    dev.sync();
+    (void)drain_audits();
+
+    // 1. Valid feed packet seq=5 triggers HW order.
+    IngressHeader valid5;
+    valid5.mold_seq = 5;
+    send_pkt(valid5, protocol::Side::SELL, 990);
+    LLTS_EXPECT_EQ(sink.tx.size(), 1U);
+
+    // 2. Unrelated packets with seq=2 (wrong UDP port, wrong ethertype, wrong IP proto, wrong MoldUDP64 session)
+    //    AND valid-channel old retransmit seq=2: NONE may overwrite or regress commit watermark (5)!
+    IngressHeader wrong_port;
+    wrong_port.udp_dst_port = 26401;
+    wrong_port.mold_seq = 2;
+    send_pkt(wrong_port, protocol::Side::SELL, 990);
+
+    IngressHeader wrong_eth;
+    wrong_eth.ethertype = 0x86DD;
+    wrong_eth.mold_seq = 2;
+    send_pkt(wrong_eth, protocol::Side::SELL, 990);
+
+    IngressHeader wrong_proto;
+    wrong_proto.ip_proto = 6;
+    wrong_proto.mold_seq = 2;
+    send_pkt(wrong_proto, protocol::Side::SELL, 990);
+
+    IngressHeader wrong_sess;
+    wrong_sess.mold_session = {'O', 'T', 'H', 'E', 'R', 'S', 'E', 'S', 'S', '9'};
+    wrong_sess.mold_seq = 2;
+    send_pkt(wrong_sess, protocol::Side::SELL, 990);
+
+    IngressHeader old_retrans;
+    old_retrans.mold_seq = 2;
+    send_pkt(old_retrans, protocol::Side::SELL, 1050);  // non-triggering retransmit of old seq=2
+
+    // 3. Disarm rule and drain BANK_COMMIT (note: one_shot fire already scheduled a retire flip;
+    //    check every BANK_COMMIT emitted after seq=5 reports watermark == 5, never 2!).
+    coord.disarm(h1);
+    dev.sync();
+    const auto auds_a = drain_audits();
+    uint64_t commit_seen = 0;
+    for (const auto& a : auds_a) {
+        if (static_cast<protocol::HwAuditCode>(a.audit_code) == protocol::HwAuditCode::BANK_COMMIT) {
+            LLTS_EXPECT_EQ(a.client_order_id, 5ULL);
+            ++commit_seen;
+        }
+    }
+    LLTS_EXPECT_GT(commit_seen, 0ULL);
+
+    // 4. Lagging CPU now evaluates seq=5: MUST be SKIPPED_HW_OWNS_SIGNAL (0 double-send!).
+    const auto sw5 = coord.sw_order(1, WatchSide::ASK, 990, 5, protocol::Side::BUY, 10, 990, 0x53570005ULL, 100);
+    LLTS_EXPECT_TRUE(sw5 == HwQuotaCoordinator::SwResult::SKIPPED_HW_OWNS_SIGNAL);
+    LLTS_EXPECT_EQ(sink.tx.size(), 1U);  // exactly 1 order total for seq=5
+
+    // Subtest B: gap / out-of-order across bank flip!
+    // Feed saw seq=5 (gap at 1..4 -> contig_seq == 0, high_seq == 5). Now arm a NEW rule in
+    // the next bank -> live_from must be contig_seq (0), NOT high_seq (5), so delayed seq=4
+    // hitting the new bank is STILL owned by hardware when lagging CPU evaluates seq=4!
+    sink.tx.clear();
+    RuleSpec s2 = s;
+    s2.name = "c02b";
+    s2.clordid_base = 0xC02100ULL;
+    const int h2 = coord.arm(s2);
+    LLTS_REQUIRE(h2 >= 0);
+    dev.sync();
+    const auto auds_b = drain_audits();
+    bool saw_b_commit = false;
+    for (const auto& a : auds_b) {
+        if (static_cast<protocol::HwAuditCode>(a.audit_code) == protocol::HwAuditCode::BANK_COMMIT) {
+            LLTS_EXPECT_EQ(a.client_order_id, 5ULL);  // high_seq == 5
+            LLTS_EXPECT_EQ(a.price_ticks, 0LL);       // contig_seq == 0 (gap 1..4 unresolved!)
+            saw_b_commit = true;
+        }
+    }
+    LLTS_EXPECT_TRUE(saw_b_commit);
+
+    // Delayed packet seq=4 arrives out-of-order and triggers the NEW bank!
+    IngressHeader delayed4;
+    delayed4.mold_seq = 4;
+    send_pkt(delayed4, protocol::Side::SELL, 990);
+    LLTS_EXPECT_EQ(sink.tx.size(), 1U);
+    (void)drain_audits();
+
+    // Lagging CPU evaluates seq=4: MUST be SKIPPED_HW_OWNS_SIGNAL (0 double-send across gap!).
+    const auto sw4 = coord.sw_order(1, WatchSide::ASK, 990, 4, protocol::Side::BUY, 10, 990, 0x53570004ULL, 200);
+    LLTS_EXPECT_TRUE(sw4 == HwQuotaCoordinator::SwResult::SKIPPED_HW_OWNS_SIGNAL);
+}
+
+}  // namespace
+
+LLTS_TEST(rtl_and_swmock_c02_commit_watermark_immune_to_unrelated_and_retransmits) {
+    {
+        SwMockDevice sw;
+        run_c02_regression(sw);
+    }
+    {
+        VerilatorDevice rtl;
+        run_c02_regression(rtl);
+    }
+    std::printf("  C02 SwMock + VerilatorRTL: unrelated/wrong-session/retransmit/OOO preserve watermark, 0 double-send\n");
+}
+
 LLTS_TEST_MAIN()
