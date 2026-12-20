@@ -1,0 +1,748 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+
+#include "llts/common/fixed_point_price.hpp"
+#include "llts/common/platform.hpp"
+#include "llts/core/book_view.hpp"
+#include "llts/core/oms_risk.hpp"
+#include "llts/exec/order_id_codec.hpp"
+#include "llts/exec/ouch_codec.hpp"
+#include "llts/protocol/canonical_events.hpp"
+
+namespace llts::exec {
+
+// Extended pre-trade risk configuration including Price Collar & Kill Flag.
+struct PreTradeRiskConfig {
+    int64_t max_long_pos{1000};
+    int64_t max_short_pos{-1000};
+    int64_t max_order_qty{500};
+    int64_t max_notional_ticks{100'000'000'000LL};
+    int64_t price_collar_bps{500};  // 500 bps = 5.00% max deviation from ref_price (0 = disabled)
+    bool trading_armed{true};
+    bool kill_flag{false};
+};
+
+enum class OrderState : uint8_t {
+    EMPTY = 0,
+    PENDING_NEW = 1,
+    WORKING = 2,
+    PARTIALLY_FILLED = 3,
+    PENDING_CANCEL = 4,
+    PENDING_REPLACE = 5,
+    FILLED = 6,
+    CANCELED = 7,
+    REJECTED = 8,
+    REPLACED = 9,
+    UNKNOWN = 10,
+};
+
+[[nodiscard]] inline constexpr bool is_terminal_state(OrderState s) noexcept {
+    return s == OrderState::FILLED || s == OrderState::CANCELED ||
+           s == OrderState::REJECTED || s == OrderState::REPLACED;
+}
+
+enum class OmsEventKind : uint8_t {
+    ACCEPTED = 0,
+    EXECUTED = 1,
+    CANCELED = 2,
+    REPLACED = 3,
+    REJECTED = 4,
+    CANCEL_REJECTED = 5,
+    REPLACE_REJECTED = 6,
+};
+
+inline constexpr std::size_t kOrderStateCount = 11;
+inline constexpr std::size_t kOmsEventKindCount = 7;
+
+// Transition actions for the table-driven Out-of-Order Fault-Tolerant OMS state machine.
+enum class TransitionAction : uint8_t {
+    IGNORE = 0,
+    ACK_LIVE,          // PendingNew -> Working (or absorb late Ack if already filled/pending!)
+    APPLY_FILL,        // Works even in PendingNew (Fill before Ack!), PendingCancel, PendingReplace!
+    APPLY_CANCEL,      // Terminal cancel, release exact reserved_exposure
+    APPLY_REPLACE,     // Link old -> new ClOrdID, adjust leaves_qty = max(0, new_qty - cum_qty)
+    APPLY_REJECT,      // Terminal reject on New
+    APPLY_CANCEL_REJ,  // Revert PendingCancel -> Working / PartiallyFilled (keep exposure!)
+    APPLY_REPLACE_REJ, // Revert PendingReplace -> Working / PartiallyFilled, release extra reserve!
+};
+
+// Compile-time 11 x 7 State Transition Table (zero heap, cache-resident, fully auditable).
+inline constexpr std::array<std::array<TransitionAction, kOmsEventKindCount>, kOrderStateCount>
+    kOmsTransitionTable = {{
+        // EMPTY
+        {TransitionAction::IGNORE, TransitionAction::IGNORE, TransitionAction::IGNORE,
+         TransitionAction::IGNORE, TransitionAction::IGNORE, TransitionAction::IGNORE,
+         TransitionAction::IGNORE},
+        // PENDING_NEW  (Fill-before-Accepted supported!)
+        {TransitionAction::ACK_LIVE, TransitionAction::APPLY_FILL, TransitionAction::APPLY_CANCEL,
+         TransitionAction::IGNORE, TransitionAction::APPLY_REJECT, TransitionAction::IGNORE,
+         TransitionAction::IGNORE},
+        // WORKING
+        {TransitionAction::IGNORE, TransitionAction::APPLY_FILL, TransitionAction::APPLY_CANCEL,
+         TransitionAction::APPLY_REPLACE, TransitionAction::IGNORE, TransitionAction::IGNORE,
+         TransitionAction::IGNORE},
+        // PARTIALLY_FILLED (Late Accepted safely absorbed!)
+        {TransitionAction::ACK_LIVE, TransitionAction::APPLY_FILL, TransitionAction::APPLY_CANCEL,
+         TransitionAction::APPLY_REPLACE, TransitionAction::IGNORE, TransitionAction::IGNORE,
+         TransitionAction::IGNORE},
+        // PENDING_CANCEL (In-flight Fill + late CancelReject supported!)
+        {TransitionAction::ACK_LIVE, TransitionAction::APPLY_FILL, TransitionAction::APPLY_CANCEL,
+         TransitionAction::IGNORE, TransitionAction::IGNORE, TransitionAction::APPLY_CANCEL_REJ,
+         TransitionAction::IGNORE},
+        // PENDING_REPLACE (In-flight Fill during Replace + Replaced/ReplaceReject supported!)
+        {TransitionAction::ACK_LIVE, TransitionAction::APPLY_FILL, TransitionAction::APPLY_CANCEL,
+         TransitionAction::APPLY_REPLACE, TransitionAction::IGNORE, TransitionAction::IGNORE,
+         TransitionAction::APPLY_REPLACE_REJ},
+        // FILLED (Terminal: late Ack or CancelReject absorbed without mutating state!)
+        {TransitionAction::IGNORE, TransitionAction::IGNORE, TransitionAction::IGNORE,
+         TransitionAction::IGNORE, TransitionAction::IGNORE, TransitionAction::IGNORE,
+         TransitionAction::IGNORE},
+        // CANCELED (Terminal)
+        {TransitionAction::IGNORE, TransitionAction::IGNORE, TransitionAction::IGNORE,
+         TransitionAction::IGNORE, TransitionAction::IGNORE, TransitionAction::IGNORE,
+         TransitionAction::IGNORE},
+        // REJECTED (Terminal)
+        {TransitionAction::IGNORE, TransitionAction::IGNORE, TransitionAction::IGNORE,
+         TransitionAction::IGNORE, TransitionAction::IGNORE, TransitionAction::IGNORE,
+         TransitionAction::IGNORE},
+        // REPLACED (Terminal on old ClOrdID)
+        {TransitionAction::IGNORE, TransitionAction::IGNORE, TransitionAction::IGNORE,
+         TransitionAction::IGNORE, TransitionAction::IGNORE, TransitionAction::IGNORE,
+         TransitionAction::IGNORE},
+        // UNKNOWN (Accepts late fills/cancels for reconciliation)
+        {TransitionAction::ACK_LIVE, TransitionAction::APPLY_FILL, TransitionAction::APPLY_CANCEL,
+         TransitionAction::APPLY_REPLACE, TransitionAction::APPLY_REJECT,
+         TransitionAction::APPLY_CANCEL_REJ, TransitionAction::APPLY_REPLACE_REJ},
+    }};
+
+struct ManagedOrder {
+    uint64_t client_order_id{0};
+    uint64_t pending_replace_clord_id{0};
+    uint64_t exchange_order_ref{0};
+    uint32_t instrument_id{0};
+    protocol::Side side{protocol::Side::NONE};
+    OrderState state{OrderState::EMPTY};
+    int64_t price_ticks{0};
+    int64_t pending_replace_price_ticks{0};
+    int64_t orig_qty{0};
+    int64_t pending_replace_qty{0};
+    int64_t cum_qty{0};
+    int64_t leaves_qty{0};
+    // Exact exposure currently reserved in Risk ledger for this order slot!
+    // During PENDING_REPLACE, reserved_qty covers worst-case max(leaves_qty, replace_qty - cum_qty).
+    int64_t reserved_qty{0};
+    bool ack_received{false};
+    bool occupied{false};
+
+    [[nodiscard]] bool is_terminal() const noexcept { return is_terminal_state(state); }
+};
+
+// Table-driven, out-of-order fault-tolerant OMS + worst-case exposure Pre-trade Risk Gate.
+// Direct O(1) indexing via OrderIdCodec::slot_index<MaxOrders>(clord_id) with linear probing fallback.
+template <std::size_t MaxOrders = 4096, std::size_t DedupTableSize = 16384>
+class OrderStateMachine {
+    static_assert(is_power_of_two(MaxOrders));
+    static_assert(is_power_of_two(DedupTableSize));
+
+public:
+    explicit OrderStateMachine(PreTradeRiskConfig cfg = {}) noexcept { reset(cfg); }
+
+    void reset(PreTradeRiskConfig cfg = {}) noexcept {
+        cfg_ = cfg;
+        active_orders_.fill(ManagedOrder{});
+        recent_terminal_.fill(ManagedOrder{});
+        dedup_.clear();
+        net_position_ = 0;
+        pending_buy_qty_ = 0;
+        pending_sell_qty_ = 0;
+        cash_ticks_ = 0;
+        total_filled_buy_ = 0;
+        total_filled_sell_ = 0;
+        active_order_count_ = 0;
+        total_orders_submitted_ = 0;
+        total_orders_rejected_ = 0;
+        total_fills_ = 0;
+        duplicate_execs_ = 0;
+        out_of_order_events_ = 0;
+    }
+
+    void trip_kill_flag() noexcept { cfg_.kill_flag = true; }
+    void clear_kill_flag() noexcept { cfg_.kill_flag = false; }
+    void set_trading_armed(bool armed) noexcept { cfg_.trading_armed = armed; }
+
+    // Pre-trade Risk Gate + register new order in PENDING_NEW.
+    // `ref_price_ticks` (optional BBO mid): when > 0 and price_collar_bps > 0, enforces Price Collar.
+    [[nodiscard]] protocol::RejectReason submit_new(
+        uint64_t clord_id, uint32_t instrument_id, protocol::Side side,
+        int64_t price_ticks, int64_t qty, int64_t ref_price_ticks = 0) noexcept {
+        if (cfg_.kill_flag) {
+            ++total_orders_rejected_;
+            return protocol::RejectReason::KILL_SWITCH;
+        }
+        if (!cfg_.trading_armed) {
+            ++total_orders_rejected_;
+            return protocol::RejectReason::TRADING_LOCKED;
+        }
+        if (clord_id == 0 || find_order(clord_id) != nullptr) {
+            ++total_orders_rejected_;
+            return protocol::RejectReason::DUPLICATE_ORDER;
+        }
+        if (price_ticks <= 0) {
+            ++total_orders_rejected_;
+            return protocol::RejectReason::INVALID_PRICE;
+        }
+        if (qty <= 0 || qty > cfg_.max_order_qty ||
+            (side != protocol::Side::BUY && side != protocol::Side::SELL)) {
+            ++total_orders_rejected_;
+            return protocol::RejectReason::INVALID_QTY;
+        }
+        // Price Collar check (pure integer arithmetic, zero float!)
+        if (ref_price_ticks > 0 && cfg_.price_collar_bps > 0) {
+            const int64_t diff = (price_ticks > ref_price_ticks)
+                                     ? (price_ticks - ref_price_ticks)
+                                     : (ref_price_ticks - price_ticks);
+            const __int128 max_dev = (static_cast<__int128>(ref_price_ticks) *
+                                      static_cast<__int128>(cfg_.price_collar_bps)) /
+                                     10'000;
+            if (static_cast<__int128>(diff) > max_dev) {
+                ++total_orders_rejected_;
+                return protocol::RejectReason::INVALID_PRICE;
+            }
+        }
+        // Notional check (__int128 overflow-safe)
+        const auto notional =
+            common::FixedPointPrice::from_ticks(price_ticks).checked_notional_ticks(qty);
+        if (!notional.has_value() || *notional > cfg_.max_notional_ticks) {
+            ++total_orders_rejected_;
+            return protocol::RejectReason::RISK_LIMIT;
+        }
+        // Worst-Case Position Limit check & reserve
+        if (!try_reserve_exposure(side, qty)) {
+            ++total_orders_rejected_;
+            return protocol::RejectReason::RISK_LIMIT;
+        }
+
+        ManagedOrder* slot = allocate_slot(clord_id);
+        if (slot == nullptr) {
+            release_exposure(side, qty);
+            ++total_orders_rejected_;
+            return protocol::RejectReason::RISK_LIMIT;
+        }
+
+        *slot = ManagedOrder{
+            .client_order_id = clord_id,
+            .pending_replace_clord_id = 0,
+            .exchange_order_ref = 0,
+            .instrument_id = instrument_id,
+            .side = side,
+            .state = OrderState::PENDING_NEW,
+            .price_ticks = price_ticks,
+            .pending_replace_price_ticks = 0,
+            .orig_qty = qty,
+            .pending_replace_qty = 0,
+            .cum_qty = 0,
+            .leaves_qty = qty,
+            .reserved_qty = qty,
+            .ack_received = false,
+            .occupied = true,
+        };
+        ++active_order_count_;
+        ++total_orders_submitted_;
+        return protocol::RejectReason::NONE;
+    }
+
+    // Request Cancel: transitions to PENDING_CANCEL WITHOUT releasing any reserved exposure!
+    [[nodiscard]] protocol::RejectReason request_cancel(uint64_t orig_clord_id) noexcept {
+        ManagedOrder* ord = find_order(orig_clord_id);
+        if (ord == nullptr) {
+            return protocol::RejectReason::UNKNOWN_ORDER;
+        }
+        if (ord->is_terminal()) {
+            return protocol::RejectReason::NONE;
+        }
+        ord->state = OrderState::PENDING_CANCEL;
+        return protocol::RejectReason::NONE;
+    }
+
+    // Request Replace (Cancel/Replace):
+    // Reserves additional worst-case exposure if new_qty > orig_qty (or worst-case old/new overlap).
+    [[nodiscard]] protocol::RejectReason request_replace(
+        uint64_t orig_clord_id, uint64_t new_clord_id, int64_t new_price_ticks,
+        int64_t new_qty, int64_t ref_price_ticks = 0) noexcept {
+        if (cfg_.kill_flag) {
+            return protocol::RejectReason::KILL_SWITCH;
+        }
+        if (!cfg_.trading_armed) {
+            return protocol::RejectReason::TRADING_LOCKED;
+        }
+        ManagedOrder* ord = find_order(orig_clord_id);
+        if (ord == nullptr || ord->is_terminal()) {
+            return protocol::RejectReason::UNKNOWN_ORDER;
+        }
+        if (new_clord_id == 0 || find_order(new_clord_id) != nullptr) {
+            return protocol::RejectReason::DUPLICATE_ORDER;
+        }
+        if (new_price_ticks <= 0) {
+            return protocol::RejectReason::INVALID_PRICE;
+        }
+        if (new_qty <= 0 || new_qty > cfg_.max_order_qty) {
+            return protocol::RejectReason::INVALID_QTY;
+        }
+        if (ref_price_ticks > 0 && cfg_.price_collar_bps > 0) {
+            const int64_t diff = (new_price_ticks > ref_price_ticks)
+                                     ? (new_price_ticks - ref_price_ticks)
+                                     : (ref_price_ticks - new_price_ticks);
+            const __int128 max_dev = (static_cast<__int128>(ref_price_ticks) *
+                                      static_cast<__int128>(cfg_.price_collar_bps)) /
+                                     10'000;
+            if (static_cast<__int128>(diff) > max_dev) {
+                return protocol::RejectReason::INVALID_PRICE;
+            }
+        }
+        const auto notional =
+            common::FixedPointPrice::from_ticks(new_price_ticks).checked_notional_ticks(new_qty);
+        if (!notional.has_value() || *notional > cfg_.max_notional_ticks) {
+            return protocol::RejectReason::RISK_LIMIT;
+        }
+
+        // Worst-case exposure during Replace transition:
+        // Target remaining qty if replace succeeds is max(0, new_qty - cum_qty);
+        // Worst-case exposure must cover max(current_reserved, target_remaining).
+        const int64_t target_leaves = (new_qty > ord->cum_qty) ? (new_qty - ord->cum_qty) : 0;
+        const int64_t worst_case_need =
+            (target_leaves > ord->reserved_qty) ? target_leaves : ord->reserved_qty;
+        const int64_t extra_reserve = worst_case_need - ord->reserved_qty;
+        if (extra_reserve > 0) {
+            if (!try_reserve_exposure(ord->side, extra_reserve)) {
+                return protocol::RejectReason::RISK_LIMIT;
+            }
+            ord->reserved_qty += extra_reserve;
+        }
+
+        ord->pending_replace_clord_id = new_clord_id;
+        ord->pending_replace_price_ticks = new_price_ticks;
+        ord->pending_replace_qty = new_qty;
+        ord->state = OrderState::PENDING_REPLACE;
+        return protocol::RejectReason::NONE;
+    }
+
+    // ---------------- Inbound Exchange Events (OUCH or Canonical) ----------------
+
+    bool on_accepted(const OuchAccepted& msg) noexcept {
+        ManagedOrder* ord = find_order(msg.client_order_id);
+        if (ord == nullptr) {
+            return false;
+        }
+        const auto act = table_action(ord->state, OmsEventKind::ACCEPTED);
+        if (act == TransitionAction::IGNORE) {
+            if (!ord->ack_received) {
+                ord->ack_received = true;
+                ord->exchange_order_ref = msg.exchange_order_ref;
+                ++out_of_order_events_;
+            }
+            return false;
+        }
+        ord->ack_received = true;
+        ord->exchange_order_ref = msg.exchange_order_ref;
+        if (ord->state == OrderState::PENDING_NEW) {
+            ord->state = (ord->cum_qty > 0) ? OrderState::PARTIALLY_FILLED : OrderState::WORKING;
+        } else {
+            // Late Accepted arrived after Fill or PendingCancel/PendingReplace -> keep current state!
+            ++out_of_order_events_;
+        }
+        return true;
+    }
+
+    bool on_executed(const OuchExecuted& msg) noexcept {
+        if (msg.exec_id != 0 && !dedup_.insert_if_new(msg.exec_id)) {
+            ++duplicate_execs_;
+            return false;
+        }
+        ManagedOrder* ord = find_order(msg.client_order_id);
+        if (ord == nullptr) {
+            return false;
+        }
+        const auto act = table_action(ord->state, OmsEventKind::EXECUTED);
+        if (act != TransitionAction::APPLY_FILL) {
+            return false;
+        }
+
+        const int64_t fill_qty = static_cast<int64_t>(msg.exec_qty);
+        if (fill_qty <= 0) {
+            return false;
+        }
+
+        // Detect Fill arriving before Accepted!
+        if (ord->state == OrderState::PENDING_NEW && !ord->ack_received) {
+            ++out_of_order_events_;
+        }
+
+        const int64_t applied = (fill_qty <= ord->leaves_qty) ? fill_qty : ord->leaves_qty;
+        ord->cum_qty += applied;
+        ord->leaves_qty -= applied;
+
+        // Release fill_qty from order's reserved_qty & update net_position + cash_ticks.
+        const int64_t rel_from_res = (applied <= ord->reserved_qty) ? applied : ord->reserved_qty;
+        ord->reserved_qty -= rel_from_res;
+        apply_fill_to_risk(ord->side, applied, rel_from_res, msg.exec_price_ticks);
+        ++total_fills_;
+
+        if (ord->leaves_qty == 0) {
+            // If there was any extra replace reservation remaining, release it on full fill!
+            if (ord->reserved_qty > 0) {
+                release_exposure(ord->side, ord->reserved_qty);
+                ord->reserved_qty = 0;
+            }
+            ord->state = OrderState::FILLED;
+            if (active_order_count_ > 0) {
+                --active_order_count_;
+            }
+            retire_active_order(ord->client_order_id);
+        } else if (ord->state == OrderState::PENDING_NEW || ord->state == OrderState::WORKING) {
+            ord->state = OrderState::PARTIALLY_FILLED;
+        }
+        // Note: if PENDING_CANCEL or PENDING_REPLACE with leaves > 0, stay in PENDING_*!
+        return true;
+    }
+
+    bool on_canceled(const OuchCanceled& msg) noexcept {
+        ManagedOrder* ord = find_order(msg.client_order_id);
+        if (ord == nullptr) {
+            return false;
+        }
+        const auto act = table_action(ord->state, OmsEventKind::CANCELED);
+        if (act != TransitionAction::APPLY_CANCEL) {
+            return false;
+        }
+        if (ord->reserved_qty > 0) {
+            release_exposure(ord->side, ord->reserved_qty);
+            ord->reserved_qty = 0;
+        }
+        ord->leaves_qty = 0;
+        ord->state = OrderState::CANCELED;
+        if (active_order_count_ > 0) {
+            --active_order_count_;
+        }
+        retire_active_order(ord->client_order_id);
+        return true;
+    }
+
+    bool on_replaced(const OuchReplaced& msg) noexcept {
+        ManagedOrder* old_ord = find_order(msg.orig_client_order_id);
+        if (old_ord == nullptr) {
+            return false;
+        }
+        const auto act = table_action(old_ord->state, OmsEventKind::REPLACED);
+        if (act != TransitionAction::APPLY_REPLACE) {
+            return false;
+        }
+
+        // Compute exact new remaining quantity accounting for any fills that occurred in-flight!
+        const int64_t new_total_qty = static_cast<int64_t>(msg.qty);
+        const int64_t new_leaves =
+            (new_total_qty > old_ord->cum_qty) ? (new_total_qty - old_ord->cum_qty) : 0;
+
+        // Reconcile reserved exposure: adjust difference between old_ord->reserved_qty and new_leaves.
+        const int64_t prev_reserved = old_ord->reserved_qty;
+        if (new_leaves < prev_reserved) {
+            release_exposure(old_ord->side, prev_reserved - new_leaves);
+        } else if (new_leaves > prev_reserved) {
+            // Exchange accepted more than reserved (shouldn't happen when request_replace ran,
+            // but keep ledger exact!).
+            force_add_exposure(old_ord->side, new_leaves - prev_reserved);
+        }
+
+        const protocol::Side side = old_ord->side;
+        const uint32_t inst = old_ord->instrument_id;
+        const int64_t cum_qty = old_ord->cum_qty;
+
+        // Transition old order to terminal REPLACED and retire it from active table.
+        old_ord->reserved_qty = 0;
+        old_ord->leaves_qty = 0;
+        old_ord->state = OrderState::REPLACED;
+        retire_active_order(msg.orig_client_order_id);
+
+        if (new_leaves == 0) {
+            if (active_order_count_ > 0) {
+                --active_order_count_;
+            }
+            return true;
+        }
+
+        // Allocate slot for new_client_order_id inheriting cum_qty & exact new_leaves reservation.
+        ManagedOrder* new_ord = allocate_slot(msg.new_client_order_id);
+        if (new_ord == nullptr) {
+            release_exposure(side, new_leaves);
+            if (active_order_count_ > 0) {
+                --active_order_count_;
+            }
+            return false;
+        }
+        *new_ord = ManagedOrder{
+            .client_order_id = msg.new_client_order_id,
+            .pending_replace_clord_id = 0,
+            .exchange_order_ref = msg.exchange_order_ref,
+            .instrument_id = inst,
+            .side = side,
+            .state = (cum_qty > 0) ? OrderState::PARTIALLY_FILLED : OrderState::WORKING,
+            .price_ticks = msg.price_ticks,
+            .pending_replace_price_ticks = 0,
+            .orig_qty = new_total_qty,
+            .pending_replace_qty = 0,
+            .cum_qty = cum_qty,
+            .leaves_qty = new_leaves,
+            .reserved_qty = new_leaves,
+            .ack_received = true,
+            .occupied = true,
+        };
+        return true;
+    }
+
+    bool on_rejected(const OuchRejected& msg) noexcept {
+        ManagedOrder* ord = find_order(msg.client_order_id);
+        if (ord == nullptr) {
+            return false;
+        }
+
+        if (msg.orig_msg_type == static_cast<uint8_t>(OuchInboundType::CANCEL_ORDER)) {
+            const auto act = table_action(ord->state, OmsEventKind::CANCEL_REJECTED);
+            if (act == TransitionAction::APPLY_CANCEL_REJ) {
+                ord->state =
+                    (ord->cum_qty > 0) ? OrderState::PARTIALLY_FILLED : OrderState::WORKING;
+                return true;
+            }
+            return false;
+        }
+
+        if (msg.orig_msg_type == static_cast<uint8_t>(OuchInboundType::REPLACE_ORDER)) {
+            const auto act = table_action(ord->state, OmsEventKind::REPLACE_REJECTED);
+            if (act == TransitionAction::APPLY_REPLACE_REJ) {
+                // Release any extra reservation added for the rejected replace!
+                if (ord->reserved_qty > ord->leaves_qty) {
+                    release_exposure(ord->side, ord->reserved_qty - ord->leaves_qty);
+                    ord->reserved_qty = ord->leaves_qty;
+                }
+                ord->pending_replace_clord_id = 0;
+                ord->pending_replace_qty = 0;
+                ord->pending_replace_price_ticks = 0;
+                ord->state =
+                    (ord->cum_qty > 0) ? OrderState::PARTIALLY_FILLED : OrderState::WORKING;
+                return true;
+            }
+            return false;
+        }
+
+        // New order rejected
+        const auto act = table_action(ord->state, OmsEventKind::REJECTED);
+        if (act != TransitionAction::APPLY_REJECT) {
+            return false;
+        }
+        if (ord->reserved_qty > 0) {
+            release_exposure(ord->side, ord->reserved_qty);
+            ord->reserved_qty = 0;
+        }
+        ord->leaves_qty = 0;
+        ord->state = OrderState::REJECTED;
+        if (active_order_count_ > 0) {
+            --active_order_count_;
+        }
+        retire_active_order(ord->client_order_id);
+        return true;
+    }
+
+    // Unified dispatch from decoded OUCH outbound report.
+    bool on_ouch_outbound(const OuchOutboundDecoded& msg) noexcept {
+        switch (msg.type) {
+            case OuchOutboundType::ACCEPTED:
+                return on_accepted(msg.accepted);
+            case OuchOutboundType::EXECUTED:
+                return on_executed(msg.executed);
+            case OuchOutboundType::CANCELED:
+                return on_canceled(msg.canceled);
+            case OuchOutboundType::REPLACED:
+                return on_replaced(msg.replaced);
+            case OuchOutboundType::REJECTED:
+                return on_rejected(msg.rejected);
+        }
+        return false;
+    }
+
+    // Direct O(1) lookup via OrderIdCodec::slot_index (zero global hash map!)
+    // Checks active_orders_ (backward-shift open-addressed table, load factor ~0.5%) first,
+    // then O(1) direct-mapped recent_terminal_ cache for terminal/late out-of-order lookups.
+    [[nodiscard]] const ManagedOrder* find_order(uint64_t clord_id) const noexcept {
+        if (clord_id == 0) {
+            return nullptr;
+        }
+        const std::size_t home = OrderIdCodec::slot_index<MaxOrders>(clord_id);
+        std::size_t idx = home;
+        for (std::size_t probe = 0; probe < MaxOrders; ++probe) {
+            const ManagedOrder& o = active_orders_[idx];
+            if (!o.occupied) {
+                break;
+            }
+            if (o.client_order_id == clord_id) {
+                return &o;
+            }
+            idx = (idx + 1U) & (MaxOrders - 1U);
+        }
+        const ManagedOrder& term = recent_terminal_[home];
+        if (term.occupied && term.client_order_id == clord_id) {
+            return &term;
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] ManagedOrder* find_order(uint64_t clord_id) noexcept {
+        return const_cast<ManagedOrder*>(
+            static_cast<const OrderStateMachine*>(this)->find_order(clord_id));
+    }
+
+    [[nodiscard]] int64_t net_position() const noexcept { return net_position_; }
+    [[nodiscard]] int64_t pending_buy_qty() const noexcept { return pending_buy_qty_; }
+    [[nodiscard]] int64_t pending_sell_qty() const noexcept { return pending_sell_qty_; }
+    [[nodiscard]] int64_t cash_ticks() const noexcept { return cash_ticks_; }
+    [[nodiscard]] int64_t mark_to_market_pnl_ticks(int64_t mark_price_ticks) const noexcept {
+        return cash_ticks_ + net_position_ * mark_price_ticks;
+    }
+    [[nodiscard]] int64_t total_filled_buy() const noexcept { return total_filled_buy_; }
+    [[nodiscard]] int64_t total_filled_sell() const noexcept { return total_filled_sell_; }
+    [[nodiscard]] uint64_t active_order_count() const noexcept { return active_order_count_; }
+    [[nodiscard]] uint64_t total_orders_submitted() const noexcept {
+        return total_orders_submitted_;
+    }
+    [[nodiscard]] uint64_t total_orders_rejected() const noexcept { return total_orders_rejected_; }
+    [[nodiscard]] uint64_t total_fills() const noexcept { return total_fills_; }
+    [[nodiscard]] uint64_t duplicate_execs() const noexcept { return duplicate_execs_; }
+    [[nodiscard]] uint64_t out_of_order_events() const noexcept { return out_of_order_events_; }
+    [[nodiscard]] const PreTradeRiskConfig& config() const noexcept { return cfg_; }
+
+private:
+    [[nodiscard]] static constexpr TransitionAction table_action(OrderState st,
+                                                                 OmsEventKind ev) noexcept {
+        return kOmsTransitionTable[static_cast<std::size_t>(st)][static_cast<std::size_t>(ev)];
+    }
+
+    [[nodiscard]] bool try_reserve_exposure(protocol::Side side, int64_t qty) noexcept {
+        if (side == protocol::Side::BUY) {
+            const __int128 worst_long = static_cast<__int128>(net_position_) +
+                                        static_cast<__int128>(pending_buy_qty_) +
+                                        static_cast<__int128>(qty);
+            if (worst_long > cfg_.max_long_pos) {
+                return false;
+            }
+            pending_buy_qty_ += qty;
+            return true;
+        }
+        const __int128 worst_short = static_cast<__int128>(net_position_) -
+                                     static_cast<__int128>(pending_sell_qty_) -
+                                     static_cast<__int128>(qty);
+        if (worst_short < cfg_.max_short_pos) {
+            return false;
+        }
+        pending_sell_qty_ += qty;
+        return true;
+    }
+
+    void force_add_exposure(protocol::Side side, int64_t qty) noexcept {
+        if (side == protocol::Side::BUY) {
+            pending_buy_qty_ += qty;
+        } else if (side == protocol::Side::SELL) {
+            pending_sell_qty_ += qty;
+        }
+    }
+
+    void release_exposure(protocol::Side side, int64_t qty) noexcept {
+        if (qty <= 0) {
+            return;
+        }
+        if (side == protocol::Side::BUY) {
+            pending_buy_qty_ = (pending_buy_qty_ >= qty) ? (pending_buy_qty_ - qty) : 0;
+        } else if (side == protocol::Side::SELL) {
+            pending_sell_qty_ = (pending_sell_qty_ >= qty) ? (pending_sell_qty_ - qty) : 0;
+        }
+    }
+
+    void apply_fill_to_risk(protocol::Side side, int64_t filled_qty, int64_t release_qty,
+                            int64_t exec_price_ticks) noexcept {
+        if (side == protocol::Side::BUY) {
+            net_position_ += filled_qty;
+            total_filled_buy_ += filled_qty;
+            cash_ticks_ -= filled_qty * exec_price_ticks;
+        } else if (side == protocol::Side::SELL) {
+            net_position_ -= filled_qty;
+            total_filled_sell_ += filled_qty;
+            cash_ticks_ += filled_qty * exec_price_ticks;
+        }
+        release_exposure(side, release_qty);
+    }
+
+    ManagedOrder* allocate_slot(uint64_t clord_id) noexcept {
+        std::size_t idx = OrderIdCodec::slot_index<MaxOrders>(clord_id);
+        for (std::size_t probe = 0; probe < MaxOrders; ++probe) {
+            if (!active_orders_[idx].occupied) {
+                return &active_orders_[idx];
+            }
+            idx = (idx + 1U) & (MaxOrders - 1U);
+        }
+        return nullptr;
+    }
+
+    // Move terminal order to O(1) direct-mapped recent_terminal_ cache and erase from
+    // active_orders_ via backward-shift deletion (0 tombstones forever -> O(1) probe!).
+    void retire_active_order(uint64_t clord_id) noexcept {
+        constexpr std::size_t kMask = MaxOrders - 1U;
+        const std::size_t home = OrderIdCodec::slot_index<MaxOrders>(clord_id);
+        std::size_t idx = home;
+        for (std::size_t probe = 0; probe < MaxOrders; ++probe) {
+            if (!active_orders_[idx].occupied) {
+                return;
+            }
+            if (active_orders_[idx].client_order_id == clord_id) {
+                recent_terminal_[home] = active_orders_[idx];
+
+                std::size_t hole = idx;
+                std::size_t cur = (hole + 1U) & kMask;
+                while (active_orders_[cur].occupied) {
+                    const std::size_t cur_home =
+                        OrderIdCodec::slot_index<MaxOrders>(active_orders_[cur].client_order_id);
+                    const std::size_t dist_cur = (cur - cur_home) & kMask;
+                    const std::size_t dist_hole = (cur - hole) & kMask;
+                    if (dist_cur >= dist_hole) {
+                        active_orders_[hole] = active_orders_[cur];
+                        hole = cur;
+                    }
+                    cur = (cur + 1U) & kMask;
+                }
+                active_orders_[hole] = ManagedOrder{};
+                return;
+            }
+            idx = (idx + 1U) & kMask;
+        }
+    }
+
+    PreTradeRiskConfig cfg_{};
+    std::array<ManagedOrder, MaxOrders> active_orders_{};
+    std::array<ManagedOrder, MaxOrders> recent_terminal_{};
+    core::ExecIdDedupSet<DedupTableSize> dedup_{};
+
+    int64_t net_position_{0};
+    int64_t pending_buy_qty_{0};
+    int64_t pending_sell_qty_{0};
+    int64_t cash_ticks_{0};
+    int64_t total_filled_buy_{0};
+    int64_t total_filled_sell_{0};
+    uint64_t active_order_count_{0};
+    uint64_t total_orders_submitted_{0};
+    uint64_t total_orders_rejected_{0};
+    uint64_t total_fills_{0};
+    uint64_t duplicate_execs_{0};
+    uint64_t out_of_order_events_{0};
+};
+
+}  // namespace llts::exec

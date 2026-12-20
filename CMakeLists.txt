@@ -39,6 +39,12 @@ llts_add_test(test_lockfree_rings tests/test_lockfree_rings.cpp)
 llts_add_test(test_golden_and_determinism tests/test_golden_and_determinism.cpp)
 llts_add_test(test_concurrency_tsan tests/test_concurrency_tsan.cpp)
 
+# Phase 1 Tests
+llts_add_test(test_codecs_fuzz tests/test_codecs_fuzz.cpp)
+llts_add_test(test_l3_order_book tests/test_l3_order_book.cpp)
+llts_add_test(test_oms_and_exchange tests/test_oms_and_exchange.cpp)
+llts_add_test(test_pipeline_replay_and_sockets tests/test_pipeline_replay_and_sockets.cpp)
+
 add_executable(test_schema_interop_dump tests/test_schema_interop_dump.cpp)
 target_link_libraries(test_schema_interop_dump PRIVATE llts::core)
 add_test(
@@ -47,6 +53,13 @@ add_test(
             $<TARGET_FILE:test_schema_interop_dump>
 )
 
+# Apps
+add_executable(exchange_sim_demo apps/exchange_sim_demo.cpp)
+target_link_libraries(exchange_sim_demo PRIVATE llts::core llts::alloc_guard)
+
 # Benchmarks
 add_executable(bench_phase0 benchmarks/bench_phase0.cpp)
 target_link_libraries(bench_phase0 PRIVATE llts::core llts::alloc_guard)
+
+add_executable(bench_phase1 benchmarks/bench_phase1.cpp)
+target_link_libraries(bench_phase1 PRIVATE llts::core llts::alloc_guard)

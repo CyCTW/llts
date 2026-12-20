@@ -30,8 +30,20 @@
 
 ## Phase 1：最小閉環 MVP 與確定性重播 {#phase-1}
 
-- **狀態**：待啟動（Phase 0 驗收完成，可正式開工）
-- **預計收錄**：`exchange-sim` 協定編解碼 Fuzz 報告、`L3OrderBook` vs `std::map` 1,000 萬筆差分驗證報告、Magic Ring Buffer 256B 五檔快照吞吐量測、直通模式 `Lapp` Tick-to-Trade HDR 分位數。
+::: tip 狀態：已完成 ✅（Apple M3 實測全數達標並合入 `main`）
+已完成 MoldUDP64/ITCH & SoupBinTCP/OUCH 零拷貝編解碼與預組裝樣板、`O(1)` 兩層 64-bit 位元圖 L3 委託簿（對照 `std::map` 1,000 萬筆差分 100% 一致）、高擬真 FIFO 交易所模擬器、64-bit `ClientOrderId`、11×7 表驅動亂序容錯 OMS、庫存偏置做市策略 MVP、1,000 萬筆事件 × 10 次 SHA-256 確定性重播與真實 POSIX UDP+TCP Socket 閉環。
+
+👉 **[閱讀完整報告：Phase 1 實作規格與 Apple M3 實測學習筆記](/roadmap/phase-1)**
+:::
+
+| 核心驗收指標 | 門檻目標 | Apple M3 實測結果 | 狀態 |
+| :--- | :--- | :--- | :---: |
+| 1,000 萬筆 L3 委託簿差分驗證 | 與 `std::map` 100% 一致 | **1,000 萬次 BBO + 100,001 次前五檔雜湊 100% 一致** | ✅ |
+| `L3OrderBook` 更新延遲與加速比 | `P50 < 50–100 ns` / 零配置 | **平均 `14.37 ns/op` (`69.61 M/s`, 較 `std::map` 快 `2.49×`), `P50 = 41 ns`, `P99.9 = 84 ns`, `alloc = 0`** | ✅ |
+| 外部二進位編解碼開銷與 Fuzz | 100 萬+ 畸形封包 0 崩潰 | **ITCH 解碼 `4.67 ns` / OUCH 樣板 `1.04 ns`；120 萬組畸形封包 Fuzz 0 崩潰 / 0 UB / 0 配置** | ✅ |
+| 端到端內部 `Lapp` Tick-to-Trade | `P50 < 500 ns` / `new == 0` | **平均 `74.36 ns/tick` (`13.45 M/s`), `P50 = 83 ns`, `P99.9 = 125 ns`, `operator new = 0`** | ✅ |
+| 1,000 萬事件 × 10 次確定性重播 | Live/Replay SHA-256 100% 一致 | **Live == Replay + 1,000 萬事件 × 10 次 100% Bit-identical SHA-256** | ✅ |
+| POSIX Loopback UDP+TCP 閉環 | 實機 Socket 拆黏包端到端 | **UDP+TCP 閉環全過（含刻意分片拆包），Full RTT `P50 = 22.53 µs`, `P99 = 35.84 µs`** | ✅ |
 
 ---
 
