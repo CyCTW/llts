@@ -2,7 +2,7 @@
 
 > **環境快照**：Apple M3（8 Cores = 4P + 4E, ARM64 / ARMv8.6-A, macOS Darwin 27.0.0）｜計數器更新量子 ≈ **41.67 ns**｜Apple Clang（C++23, `-fno-exceptions -fno-rtti`）｜CMake + Ninja｜**Verilator 5.054**（`brew install verilator`，安裝於 `/opt/homebrew/share/verilator`）
 >
-> 線上完整版：<https://cyctw.github.io/llts/roadmap/phase-5>
+> 線上完整版（唯一事實來源見 [`website/roadmap/phase-5.md`](../website/roadmap/phase-5.md)）：<https://cyctw.github.io/llts/roadmap/phase-5>
 
 Phase 5 把 Phase 1 的 OUCH 樣板與 Phase 2 的前置風控「搬到網卡上」：在 CPU 與一張假想的 FPGA 網卡之間定一份 HAL 契約，再讓三個後端照同一份契約實作：
 
@@ -108,8 +108,8 @@ Verilator 生成的 C++ 無法通過本專案的 `-Wconversion -Wold-style-cast`
 
 | 驗收項目 | 結果 |
 | :--- | :--- |
-| golden / SwMock / ShmDevice(thread) / ShmDevice(process) 1M 封包 | **SHA-256 全相同**：tx=9,637、audits=124,206（fired 9,637 / blocked 114,149 / wd 8 / bank 401 / kill 11）；tx_sha256 `64d87fd243f07956…98088b83c2`、audit_sha256 `d7847af1e509386f…c0b356919c` |
-| + Verilator RTL 1M 封包（seed 不同的另一份 tape） | **golden = SwMock = Shm(process) = RTL**：tx=9,524、audits=120,513；tx_sha256 `64c00028e2688a58…3648ba2`、audit_sha256 `b72e3de7a7103795…c817b30` |
+| golden / SwMock / ShmDevice(thread) / ShmDevice(process) 1M 封包 | **SHA-256 全相同**：tx=9,637、audits=124,206（fired 9,637 / blocked 114,149 / wd 8 / bank 401 / kill 11）；tx_sha256 `64d87fd243f07956…98088b83c2`（不變）、audit_sha256 `ee6178d9ddaa6d1c…c1ec4b83`（C02 修正 `BANK_COMMIT` 雙單調水位後更新，原 `d7847af1…c0b356919c`） |
+| + Verilator RTL 1M 封包（seed 不同的另一份 tape） | **golden = SwMock = Shm(process) = RTL**：tx=9,524、audits=120,513；tx_sha256 `64c00028e2688a58…3648ba2`（不變）、audit_sha256 `83641bd0db45919c…41cab3e`（C02 修正後更新，原 `b72e3de7…c817b30`） |
 | 增量 checksum vs 全量重算 | 160,000 frame 全一致 |
 | 看門狗 | SwMock 468/468、RTL 102/102 次超過 5 ms 的心跳缺口，**恰在第 5000 tick 鎖門**，0 誤觸 |
 | 防雙花交叉壓測（看門狗逾時、CPU/HW 同時下單、額度耗盡、觸發中翻 bank） | SwMock+延遲 10 萬步、SwMock 10 萬步、Shm 2 萬步、**RTL 10 萬步**：`OVER=0 LEDGER=0 DUP=0 DOUBLE=0 UNKNOWN=0`，峰值曝險 ±100 = 上限 |

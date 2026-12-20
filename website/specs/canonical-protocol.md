@@ -45,9 +45,8 @@ static_assert(sizeof(EventHeader) == 24);
 | `0x0001` | **`FLAG_END_OF_PACKET`** | 標記此事件為**交易所同一筆撮合事件或網路封包的最後一筆更新**。策略僅在觀察到此旗標後才觸發報價/套利決策。 |
 | `0x0002` | **`FLAG_BATCH_CONT`** | 標記此事件屬於**原子交易批次的中間片段**（後面仍有同批次事件待套用）。OrderBook 套用變更，但策略抑制立即觸發。 |
 | `0x0004` | **`FLAG_REPLAY`** | 標記事件來自歷史 Journal 重播或啟動恢復階段；策略與風控據此禁止對外真實送單或區分歷史狀態重建。 |
-| `0x0008` | **`FLAG_STALE`** | 標記行情來源心跳超時、A/B 雙線皆缺包或正處於補包重建中；風控收到此旗標立即封鎖依賴該標的之新開倉單。 |
-| `0x0010` | **`FLAG_SNAPSHOT_BOUNDARY`** | 標記增量與 Snapshot 接合點或盤前重置點，供委託簿進行清空或基準對齊。 |
-| `0x0020` | **`FLAG_HW_ORIGINATED`** | 標記該事件由硬體快路徑（HAL / FPGA）觸發或回報，供 OMS 區分軟硬體額度帳本。 |
+| `0x0008` | **`FLAG_STALE`** | 標記行情來源心跳超時、A/B 雙線皆缺包或正處於補包重建中；`md-gw` 於無效簿期間主動發出，風控與策略收到即封鎖新開倉單（仍允許撤單）。 |
+| `0x0010` | **`FLAG_PADDING`** | 標記 Padding 模式 SHM Ring 尾端折返時插入的對齊填充槽位（消費者直接跳過）。*(設計理由：以 `schema/canonical_events.yaml` 為唯一事實來源；硬體事件改以 `EventHeader.src_id = 0x4857` 識別，不再佔用旗標位元。)* |
 
 ::: danger 為何 `FLAG_END_OF_PACKET` / `FLAG_BATCH_CONT` 至關重要？（消滅 Torn Book 假套利）
 想像一筆市價大單一次掃穿賣一與賣二兩檔，或交易所將一組跨檔更新打包於同一個 UDP 封包中送出。如果 `md-gw` 將其拆成數筆 `MarketDeltaEvent` 送入 Ring，而策略在**只讀到第 1 筆事件、還沒讀到第 2 筆事件時**就觸發訊號評估，策略會看到一個真實世界從未存在過的「**半更新委託簿（Torn Book / Crossed Book）**」，進而誤判出現瞬間價差並打出致命的虧損假套利單！
@@ -59,122 +58,134 @@ static_assert(sizeof(EventHeader) == 24);
 
 ### 編譯期 `SCHEMA_HASH` 防錯配保護
 
-YAML 產生器在編譯期對所有欄位名稱、型別、位移量與列舉值計算 64-bit FNV-1a / SHA-256 截斷雜湊，輸出 `constexpr uint64_t SCHEMA_HASH`。
-- `llts-supervisor` 建立 SHM Ring 時將 `SCHEMA_HASH` 寫入共享記憶體控制標頭；
-- 任何子程序掛載 SHM 或開啟 Journal 檔時，若自身編譯的 `SCHEMA_HASH` 與標頭不符，**啟動階段立即拒絕掛載並退出**，徹底杜絕「升級了 `md-gw` 卻忘了重編 `strategy`」造成的靜默記憶體錯位。
+YAML 產生器（`scripts/codegen/gen_schema.py`）對所有欄位名稱、型別、位移量、總長度與列舉值計算 **SHA-256 截斷的 64-bit 雜湊**，輸出 `constexpr uint64_t kSchemaHash`（目前為 `0x9EE341A8130E9FABULL`）。
+- `llts-supervisor` 建立 SHM Ring 與 `NodeControl` 時將 `kSchemaHash` 寫入標頭；
+- 任何子程序掛載 SHM 或開啟 Journal 檔時，若自身編譯的 `kSchemaHash` 與標頭不符，**啟動階段立即拒絕掛載並退出**，徹底杜絕跨程序版本錯位。
 
 ---
 
 ## 三、五大單槽核心訊息規格（64 Bytes, `slot_count = 1`）
 
-### 1. `MarketDeltaEvent`（逐筆增量行情 / 委託簿異動）
+以下結構與位移皆直接對應 **`schema/canonical_events.yaml`**（透過 `scripts/codegen/gen_schema.py` 產出 `include/llts/protocol/canonical_events.hpp`）。共通 `Side` 列舉為 **`NONE = 0`、`BUY = 1`、`SELL = 2`**（以 0 保留為無效預設值，避免未初始化結構被誤認為買單）。
+
+### 1. `MarketDeltaEvent`（逐筆增量行情 / 委託簿異動，`EventType = 10`）
 
 用於 L3 逐筆委託（ITCH Add/Modify/Delete/Execute）或 L2 增量更新。
 
 ```cpp
-struct alignas(64) MarketDeltaEvent {
-    EventHeader hdr;            // [0..23]   24B (slot_count = 1)
-    int64_t     price_ticks;    // [24..31]   8B 定點價格
-    uint64_t    venue_order_id; // [32..39]   8B 交易所原始委託號 (L3 用; L2 填 0)
+struct MarketDeltaEvent {
+    EventHeader header;         // [0..23]   24B (slot_count = 1)
+    uint64_t    order_ref;      // [24..31]   8B 交易所原始委託號 (L3 用; L2 填 0)
+    int64_t     price_ticks;    // [32..39]   8B 定點價格
     int64_t     qty;            // [40..47]   8B 委託數量或成交數量
-    uint32_t    instrument_id;  // [48..51]   4B 內部統一商品 ID
-    uint32_t    venue_seq;      // [52..55]   4B 交易所原始頻道序號
-    uint8_t     action;         // [56]       1B Add/Modify/Delete/Trade/Clear
-    uint8_t     side;           // [57]       1B Bid(0) / Ask(1)
-    uint8_t     level_hint;     // [58]       1B 可選檔位提示 (0=未指定)
-    uint8_t     reserved[5];    // [59..63]   5B 補齊零值
+    uint64_t    exchange_ts_ns; // [48..55]   8B 交易所原始時戳 (ns)
+    uint32_t    instrument_id;  // [56..59]   4B 內部統一商品 ID
+    uint8_t     side;           // [60]       1B NONE(0) / BUY(1) / SELL(2)
+    uint8_t     action;         // [61]       1B ADD/MODIFY/DELETE/TRADE/CLEAR/LEVEL_SET
+    uint8_t     level_idx;      // [62]       1B 可選檔位索引
+    uint8_t     reserved;       // [63]       1B 補齊零值
 };
 static_assert(sizeof(MarketDeltaEvent) == 64);
 ```
 
-### 2. `OrderIntent`（策略下單 / 撤單 / 改單意圖）
+### 2. `OrderIntent`（策略下單 / 撤單 / 改單意圖，`EventType = 20`）
 
-由 `llts-strategy` 寫入至 `llts-core` 的單一規格。關鍵欄位 **`trigger_seq`** 構成完整因果追蹤鏈（Causal Chain），能精準追溯每一筆委託是由哪一筆行情事件或控制事件觸發。
+由 `llts-strategy` 寫入至 `llts-core` 的統一規格。因果追蹤鏈由 **`header.seq`** 承擔（策略將觸發快照的 `snap.header.seq` 寫入 `OrderIntent.header.seq`），省去重複欄位以容納 `orig_client_order_id`（支援撤單／改單關聯）與 64-bit `qty`。
 
 ```cpp
-struct alignas(64) OrderIntent {
-    EventHeader hdr;             // [0..23]   24B (slot_count = 1)
-    uint64_t    client_order_id; // [24..31]   8B 64-bit 位元封裝唯一委託號
-    uint64_t    trigger_seq;     // [32..39]   8B 因果鍵：觸發此意圖的行情/簿事件 seq
-    int64_t     price_ticks;     // [40..47]   8B 委託限價 (市價單填保護價或 0)
-    int32_t     qty;             // [48..51]   4B 委託數量 (正整數)
-    uint32_t    instrument_id;   // [52..55]   4B 商品 ID
-    uint16_t    strategy_id;     // [56..57]   2B 策略識別碼 (供風控與 STP 歸屬)
-    uint16_t    account_id;      // [58..59]   2B 帳戶風控域 ID
-    uint8_t     action;          // [60]       1B New(1) / Cancel(2) / Replace(3)
-    uint8_t     side;            // [61]       1B Buy(0) / Sell(1)
-    uint8_t     tif;             // [62]       1B DAY / IOC / FOK / POST_ONLY
-    uint8_t     ord_type;        // [63]       1B Limit / Market
+struct OrderIntent {
+    EventHeader header;               // [0..23]   24B (header.seq 攜帶觸發行情序號)
+    uint64_t    client_order_id;      // [24..31]   8B 64-bit 位元封裝唯一委託號
+    uint64_t    orig_client_order_id; // [32..39]   8B 撤單 / 改單目標原始委託號
+    int64_t     price_ticks;          // [40..47]   8B 委託限價
+    int64_t     qty;                  // [48..55]   8B 委託數量 (正整數)
+    uint32_t    instrument_id;        // [56..59]   4B 商品 ID
+    uint8_t     side;                 // [60]       1B NONE(0) / BUY(1) / SELL(2)
+    uint8_t     action;               // [61]       1B NEW(1) / CANCEL(2) / REPLACE(3)
+    uint8_t     tif;                  // [62]       1B DAY(0) / IOC(1) / FOK(2) / GTC(3)
+    uint8_t     strategy_id;          // [63]       1B 策略識別碼 (0..255)
 };
 static_assert(sizeof(OrderIntent) == 64);
 ```
 
-### 3. `ExecutionReport`（交易所委託回報與成交確認）
+### 3. `ExecutionReport`（交易所委託回報與成交確認，`EventType = 21`）
 
-由 `llts-ord-gw` 轉換自 OUCH/FIX 回報後寫入 `llts-core`。具備 64-bit `client_order_id` 位元封裝與 **`exec_id` 冪等去重鍵**（防止網路重傳造成重複記帳）。
+由 `llts-ord-gw` 轉換自 OUCH/FIX 回報後寫入 `llts-core`。具備 64-bit `client_order_id` 位元封裝與 **`exec_id` 冪等去重鍵**。
 
 ```cpp
-struct alignas(64) ExecutionReport {
-    EventHeader hdr;              // [0..23]   24B (slot_count = 1)
+struct ExecutionReport {
+    EventHeader header;           // [0..23]   24B (slot_count = 1)
     uint64_t    client_order_id;  // [24..31]   8B 64-bit 位元封裝委託號
-    uint64_t    exec_id;          // [32..39]   8B 交易所成交/回報唯一去重鍵
-    int64_t     fill_price_ticks; // [40..47]   8B 本次成交價格
+    uint64_t    exec_id;          // [32..39]   8B 交易所成交 / 回報唯一去重鍵
+    int64_t     last_price_ticks; // [40..47]   8B 本次成交價格
     int32_t     last_qty;         // [48..51]   4B 本次成交量
     int32_t     leaves_qty;       // [52..55]   4B 交易所端剩餘未成交量
     uint32_t    instrument_id;    // [56..59]   4B 商品 ID
-    uint8_t     exec_type;        // [60]       1B Ack/Reject/PartialFill/Fill/Canceled/CancelReject
-    uint8_t     ord_status;       // [61]       1B 交易所回報之當前狀態
-    uint16_t    reject_code;      // [62..63]   2B 拒單 / 撤單失敗原因碼
+    uint8_t     exec_type;        // [60]       1B NEW_ACK/PARTIAL_FILL/FILL/CANCELED/REJECTED/CANCEL_REJECTED/EXPIRED
+    uint8_t     order_status;     // [61]       1B PENDING_NEW/WORKING/PARTIALLY_FILLED/PENDING_CANCEL/FILLED/CANCELED/REJECTED/UNKNOWN
+    uint8_t     side;             // [62]       1B NONE(0) / BUY(1) / SELL(2)
+    uint8_t     reject_reason;    // [63]       1B 拒單原因碼 (RejectReason)
 };
 static_assert(sizeof(ExecutionReport) == 64);
 ```
 
-#### 64-bit `ClientOrderId` 位元封裝設計（免查表路由與跨重啟防碰撞）
+#### 64-bit `ClientOrderId` 位元封裝設計（免查表路由與跨重啟防碰撞，IPC-04）
+
+`OrderIdCodec`（`include/llts/exec/order_id_codec.hpp`）的通用欄位佈局為：
 
 ```text
-Bit:  63       56 55       44 43       32 31                         0
-     ┌───────────┬───────────┬───────────┬────────────────────────────┐
-     │ boot_epoch│ strategy  │ shard_id  │     monotonic_local_seq    │
-     │  (8 bits) │ (12 bits) │ (12 bits) │         (32 bits)          │
-     └───────────┴───────────┴───────────┴────────────────────────────┘
+Bit:  63    58 57        50 49    44 43                                        0
+     ┌────────┬────────────┬────────┬──────────────────────────────────────────┐
+     │ epoch  │ strategy   │gateway │            seq (44 bits)                 │
+     │(6 bits)│  (8 bits)  │(6 bits)│                                          │
+     └────────┴────────────┴────────┴──────────────────────────────────────────┘
 ```
 
-- 僅憑一個 `uint64_t`，`llts-core` 與 `llts-ord-gw` 在收到回報時**無需查詢雜湊表**即可 `O(1)` 位元移位得知該筆委託屬於哪次啟動代數（防跨重啟撞號）、哪個風控分片與哪個策略子帳本。
-- 單策略單次啟動支援高達 `2³² ≈ 42.9 億` 筆委託不重複。
+在多程序節點（`sup::strategy_order_ids`，`include/llts/supervisor/node_order_ids.hpp`）中，因路由由 `core` 端 SOR 決定而非依 `gateway` 位元分派，故進一步將持久化 `boot_epoch`（12 bits）與策略重啟世代（12 bits）無衝突編入，徹底杜絕同 `--run-dir` 重開機或單策略重啟超過 64 次時的撞號風險：
 
-### 4. `ControlCommand`（控制面參數切換、啟停與急停指令）
+```text
+多程序節點配置（與 OrderIdCodec::strategy_id() 完全相容）：
+Bit:  63    58 57        50 49    44 43          32 31                         0
+     ┌────────┬────────────┬────────┬──────────────┬───────────────────────────┐
+     │boot[5:0│ strategy   │boot    │ incarnation  │   per-incarnation seq     │
+     │(6 bits)│  (8 bits)  │[11:6]  │  (12 bits)   │        (32 bits)          │
+     └────────┴────────────┴────────┴──────────────┴───────────────────────────┘
+```
+
+- 僅憑一個 `uint64_t`，`llts-core` 與 `llts-ord-gw` 即可 `O(1)` 位元移位得知 `strategy_id`，且跨 **4,096 次開機 × 每開機 4,096 次策略重啟 × 每次 2³² 筆委託** 均保證不重複。
+
+### 4. `ControlCommand`（控制面參數切換、啟停與急停指令，`EventType = 30`）
 
 ```cpp
-struct alignas(64) ControlCommand {
-    EventHeader hdr;            // [0..23]   24B (slot_count = 1)
-    uint64_t    cmd_id;         // [24..31]   8B 冪等指令唯一鍵 (防重送重複生效)
-    uint64_t    target_version; // [32..39]   8B 預期設定版號 (樂觀鎖防覆寫)
-    int64_t     param_value;    // [40..47]   8B 內聯數值或 RCU Double-Buffer 槽位索引
-    uint32_t    operator_id;    // [48..51]   4B 操作員 / 自動控制服務稽核 ID
-    uint32_t    target_id;      // [52..55]   4B 目標策略 / 帳戶 / 閘道 ID
-    uint16_t    opcode;         // [56..57]   2B Arm/Disarm/Kill/RcuSwap/HwStage/HwCommit
-    uint16_t    scope;          // [58..59]   2B Global / Account / Strategy / Venue
-    uint32_t    checksum;       // [60..63]   4B 指令完整性校驗碼
+struct ControlCommand {
+    EventHeader header;      // [0..23]   24B (slot_count = 1)
+    uint64_t    command_id;  // [24..31]   8B 單調遞增冪等指令鍵 (防重送重複生效)
+    uint64_t    param0;      // [32..39]   8B 通用參數 0 (如 ARM 授權 token；落盤前清零)
+    uint64_t    param1;      // [40..47]   8B 通用參數 1 (如 operator_id)
+    int64_t     value_ticks; // [48..55]   8B 數值參數或開關值
+    uint32_t    target_id;   // [56..59]   4B 目標策略 / 商品 / 閘道 ID
+    uint16_t    cmd_type;    // [60..61]   2B ControlCmdType (ARM/DISARM/KILL/RECONCILE/...)
+    uint8_t     scope;       // [62]       1B GLOBAL(0) / STRATEGY(1) / INSTRUMENT(2) / GATEWAY(3)
+    uint8_t     reserved;    // [63]       1B 補齊零值
 };
 static_assert(sizeof(ControlCommand) == 64);
 ```
 
-### 5. `HwAuditEvent`（硬體快路徑觸發與風控稽核回報）
+### 5. `HwAuditEvent`（硬體快路徑觸發與風控稽核回報，`EventType = 40`）
 
-由 FPGA / Verilator RTL 經由 DMA Audit Ring 主動推送給 `llts-core`，讓軟體 OMS 與風控總帳能以微秒級精確入帳硬體自主觸發之委託。
+由 FPGA / Verilator RTL / `SwMockDevice` / `ShmDevice` 經由 Channel 4 DMA Audit Ring 主動推送；以 `header.src_id = 0x4857`（`"HW"`）區分硬體來源：
 
 ```cpp
-struct alignas(64) HwAuditEvent {
-    EventHeader hdr;                 // [0..23]   24B (slot_count = 1, FLAG_HW_ORIGINATED)
-    uint64_t    client_order_id;     // [24..31]   8B 硬體樣板填入之委託號
-    uint64_t    hw_rx_ts_ns;         // [32..39]   8B RX MAC 收包硬體時戳
-    uint64_t    hw_tx_ts_ns;         // [40..47]   8B TX MAC 送單硬體時戳
-    int64_t     trigger_price_ticks; // [48..55]   8B 觸發當時觀測之市場價格
-    uint16_t    rule_id;             // [56..57]   2B 命中之 CAM 規則編號
-    uint16_t    bank_version;        // [58..59]   2B 當時生效之 Double-Bank 版號
-    uint8_t     audit_code;          // [60]       1B Fired/BlockedQuota/BlockedKill/WatchdogTripped
-    uint8_t     one_shot_disarmed;   // [61]       1B 1 = 該規則已自動撤防
-    uint16_t    hw_latency_cycles;   // [62..63]   2B RX->TX 實測硬體時脈週期數
+struct HwAuditEvent {
+    EventHeader header;          // [0..23]   24B (slot_count = 1, src_id = 0x4857)
+    uint64_t    hw_ts_ns;        // [24..31]   8B 硬體單調時基時戳 (1 us/tick)
+    uint64_t    trigger_rule_id; // [32..39]   8B [47:16]=bank_version | [15:0]=slot (0xFFFF=BANK_COMMIT)
+    uint64_t    client_order_id; // [40..47]   8B 委託號；BANK_COMMIT 時為舊 bank 單調最高 Mold seq
+    int64_t     price_ticks;     // [48..55]   8B 委託價；BANK_COMMIT 時為連續處理水位 contig_mold_seq
+    int32_t     qty;             // [56..59]   4B 委託量
+    uint16_t    instrument_id;   // [60..61]   2B 商品 ID
+    uint8_t     audit_code;      // [62]       1B RULE_FIRED/RISK_BLOCKED/WATCHDOG_TRIP/BANK_COMMIT/KILL_ASSERTED
+    uint8_t     hw_flags;        // [63]       1B 命中 bank 或 RISK_BLOCKED 攔截原因位元遮罩
 };
 static_assert(sizeof(HwAuditEvent) == 64);
 ```
@@ -193,40 +204,38 @@ static_assert(sizeof(HwAuditEvent) == 64);
 | **反模式 B：放到旁路 Shared Memory Seqlock 覆寫** | ① 旁路覆寫會**直接破壞 Event Sourcing 與確定性重播**（Journal 裡無法精準重現策略在當時讀到的是第幾版 Seqlock 快照）；② 慢消費者在高速波動時容易長期重試（Livelock）。 |
 | **LLTS 正解：Ring 內原生 256B 多槽事件（`slot_count = 4`）** | 單一原子事件直接進定序 Ring 與 Journal：兼顧**確定性重播**、**零 Torn Book**、**2 條 Apple Silicon 128B Cache Line 對齊**與**單次讀取即得全五檔**。 |
 
-### 256-byte（2 × 128B Cache Lines）精確記憶體佈局
+### 256-byte（2 × 128B Cache Lines）精確記憶體佈局（`EventType = 11`）
 
 ```cpp
-struct alignas(128) MarketBook5Snapshot {
-    // === Cache Line 0 (Offsets 0..127, 128 Bytes) ===
-    EventHeader hdr;                    // [0..23]    24B (slot_count = 4, FLAG_END_OF_PACKET)
-    uint32_t    instrument_id;          // [24..27]    4B 內部商品 ID
-    uint32_t    venue_seq;              // [28..31]    4B 交易所行情序號
-    uint64_t    exchange_ts_ns;         // [32..39]    8B 交易所撮合時戳
-    int64_t     last_trade_price_ticks; // [40..47]    8B 當包最新成交價
-    int64_t     total_volume;           // [48..55]    8B 當日累計總成交量
-    int32_t     last_trade_qty;         // [56..59]    4B 當包最新成交量
-    uint8_t     valid_bid_mask;         // [60]        1B bit0..4 標示買1..買5有效 (處理漲跌停空檔)
-    uint8_t     valid_ask_mask;         // [61]        1B bit0..4 標示賣1..賣5有效 (處理漲跌停空檔)
-    uint8_t     market_state;           // [62]        1B Open / Halted / LimitUp / LimitDown / Auction
-    uint8_t     reserved0;              // [63]        1B 對齊填充
-    int64_t     bid_price[5];           // [64..103]  40B 買一至買五定點價格
-    int32_t     bid_qty[5];             // [104..123] 20B 買一至買五委託量
-    uint32_t    reserved1;              // [124..127]  4B 補齊至 128B 邊界
+struct PriceQty {
+    int64_t price_ticks; // [0..7]   8B 定點價格
+    int64_t qty;         // [8..15]  8B 委託量
+};
+static_assert(sizeof(PriceQty) == 16);
 
-    // === Cache Line 1 (Offsets 128..255, 128 Bytes) ===
-    int64_t     ask_price[5];           // [128..167] 40B 賣一至賣五定點價格
-    int64_t     upper_limit_ticks;      // [168..175]  8B 漲停價 (供風控與空檔判斷)
-    int64_t     lower_limit_ticks;      // [176..183]  8B 跌停價
-    int32_t     ask_qty[5];             // [184..203] 20B 賣一至賣五委託量
-    uint32_t    bid_order_count[5];     // [204..223] 20B 買一至買五委託筆數 (無則填 0)
-    uint32_t    ask_order_count[5];     // [224..243] 20B 賣一至賣五委託筆數 (無則填 0)
-    uint32_t    reserved2[3];           // [244..255] 12B 預留延伸欄位
+struct MarketBook5Snapshot {
+    EventHeader header;                 // [0..23]    24B (slot_count = 4, FLAG_END_OF_PACKET)
+    uint32_t    instrument_id;          // [24..27]    4B 內部商品 ID
+    uint8_t     bid_levels;             // [28]        1B 有效買盤檔數 (0..5)
+    uint8_t     ask_levels;             // [29]        1B 有效賣盤檔數 (0..5)
+    uint8_t     bid_valid_mask;         // [30]        1B bit0..4 標示買1..買5有效
+    uint8_t     ask_valid_mask;         // [31]        1B bit0..4 標示賣1..賣5有效
+    uint64_t    exchange_seq;           // [32..39]    8B 交易所行情序號
+    uint64_t    exchange_ts_ns;         // [40..47]    8B 交易所撮合時戳
+    int64_t     last_trade_price_ticks; // [48..55]    8B 最新成交價
+    int64_t     last_trade_qty;         // [56..63]    8B 最新成交量
+    int64_t     total_volume;           // [64..71]    8B 當日累計總成交量
+    int64_t     turnover_ticks;         // [72..79]    8B 當日累計成交額 (ticks)
+    int64_t     open_interest;          // [80..87]    8B 未平倉量 (期貨適用)
+    uint64_t    reserved;               // [88..95]    8B 預留欄位
+    PriceQty    bids[5];                // [96..175]  80B 買一至買五 (PriceQty x 5)
+    PriceQty    asks[5];                // [176..255] 80B 賣一至賣五 (PriceQty x 5)
 };
 static_assert(sizeof(MarketBook5Snapshot) == 256);
 ```
 
-::: tip `valid_bid_mask` / `valid_ask_mask` 如何優雅處理漲跌停鎖死與空檔？
-當標的漲停鎖死時，賣盤五檔全空（`valid_ask_mask == 0x00`），或盤中冷門商品僅有三檔報價（`valid_bid_mask == 0x07`）。透過 5-bit 有效遮罩搭配 `std::popcount(mask)`，策略與風控只需一個位元指令即可得知真實有效深度，絕不會把「價格為 0」誤當作「市價零元賣出」。
+::: tip `bid_valid_mask` / `ask_valid_mask` 與 `bid_levels` / `ask_levels`
+當標的漲跌停鎖死或冷門商品不足五檔時，透過有效位元遮罩與檔位數即可判斷真實有效深度，避免將價格 0 誤讀為有效報價；漲跌停價由風控設定（`InstrumentRiskConfig`）維護而非每包重複攜帶。
 :::
 
 ### Magic Ring Buffer：雙倍虛擬位址鏡像映射（跨尾端零拷貝原理）
@@ -250,83 +259,60 @@ LLTS 採用 **Magic Ring Buffer（Virtual Memory Mirrored Ring）**：將同一�
                         (零分支、零折返判斷、零 memcpy！)
 ```
 
-- **macOS (Apple Silicon) 實作**：以 `mach_vm_allocate` 預留 `2 * N` 虛擬位址區間，再透過 `mach_vm_remap` 將前半段實體頁鏡像映射到 `base + N`（頁大小對齊 16 KiB）。
-- **Linux 實作**：透過 `memfd_create`（或 `shm_open`）建立實體後端，兩次 `mmap(..., MAP_SHARED | MAP_FIXED, ...)` 映射至相鄰虛擬位址。
-- **效果**：無論 256B `MarketBook5Snapshot` 落在 Ring 任何偏移位置，生產者與消費者都能直接取得單一連續 `const MarketBook5Snapshot*` 指標，**完全零拷貝、零尾端折返分支**！
+- **進程內（In-Process）macOS 實作**（`include/llts/memory/mirrored_buffer.hpp`）：以 `mach_vm_allocate` 預留 `2 * N` 虛擬位址區間，再透過 `mach_vm_remap` 將前半段實體頁鏡像映射到 `base + N`（對齊 Apple Silicon 16 KiB 頁）。
+- **跨程序（Cross-Process）SHM 實作**（`include/llts/ipc/shm_region.hpp`）：以 `shm_open` 建立具名共享記憶體物件，再透過兩次 `mmap(..., MAP_SHARED | MAP_FIXED, ...)` 映射到相鄰虛擬位址（macOS 與 Linux 皆適用）。HugePages（`MAP_HUGETLB`）尚未實作，列為 Linux 階段待辦（IPC-06）。
+- **效果**：無論 256B `MarketBook5Snapshot` 落在 Ring 任何偏移位置，生產者與消費者都能直接取得單一連續指標，**完全零拷貝、零尾端折返分支**！
 
-### 統一 `BookView` 唯讀介面（策略層與資料源完全解耦）
+### `BookView` 與策略介面現況（IPC-07，待組 C 拍板）
 
-為讓策略無需在意底層市場送來的是 L3 逐筆增量還是原生五檔快照，LLTS 提供統一的編譯期零開銷介面 `BookView`：
-
-```cpp
-struct LevelQuote {
-    int64_t  price_ticks;
-    int32_t  qty;
-    uint32_t order_count;
-};
-
-template <typename BookImpl>
-concept BookViewConcept = requires(const BookImpl& b, std::size_t depth) {
-    { b.instrument_id() } noexcept -> std::same_as<uint32_t>;
-    { b.best_bid() } noexcept -> std::same_as<LevelQuote>;
-    { b.best_ask() } noexcept -> std::same_as<LevelQuote>;
-    { b.bid_level(depth) } noexcept -> std::same_as<LevelQuote>;
-    { b.ask_level(depth) } noexcept -> std::same_as<LevelQuote>;
-    { b.bid_depth() } noexcept -> std::same_as<uint8_t>;
-    { b.ask_depth() } noexcept -> std::same_as<uint8_t>;
-    { b.is_stale() } noexcept -> std::same_as<bool>;
-};
-```
-
-- 面對 L3 市場，`L3OrderBook` 實作 `BookViewConcept`（內部維護全深度價梯與訂單雜湊表）；
-- 面對五檔快照市場，`Book5SnapshotView` 直接包裝 256B `MarketBook5Snapshot`，實作完全相同的 `BookViewConcept`，讓同一個做市或動能策略可無縫跨市場複用。
+- `include/llts/core/book_view.hpp` 目前為具體類別 `BookView`（用於 Phase 0 的 `DeterministicRuntime`），並未定義 `BookViewConcept`。
+- 單程序管線（`TradingPipeline`）的 `StrategyConcept` 直接接收 `md::TopOfBook` 與 OUCH 解碼結構 `exec::OuchOutboundDecoded`（Phase 1 為縮短路徑的取捨），而多程序節點的策略直接消費 256B `MarketBook5Snapshot` 與 canonical `ExecutionReport`。
+- 是否將策略介面統一為 `BookViewConcept` + canonical `ExecutionReport` 以實現單程序與多程序共用策略程式碼，將與雙拓撲收斂一併**待組 C 拍板**。
 
 ---
 
 ## 五、單一事實來源（Single Source of Truth）：YAML 程式碼生成管線
 
-為徹底消除 C++ 核心、Python 分析工具與 Phase 5 SystemVerilog RTL 之間手工同步 struct 位移量所引發的災難，所有內部二進位協定結構一律定義在 **`schema/canonical_events.yaml`**，由 Python 產生器一次性生成三端契約：
+為消除 C++ 核心、Python 分析工具、HAL 常數與 Phase 5 SystemVerilog RTL 之間手工同步 struct 位移量所引發的風險，所有內部二進位協定結構皆定義在 **`schema/canonical_events.yaml`**，由純標準函式庫 Python 產生器一次性輸出四份產物（IPC-05）：
 
 ```mermaid
 flowchart LR
-    YAML["schema/canonical_events.yaml<br/>(Single Source of Truth)"] --> GEN["tools/gen_schema.py<br/>(驗證對齊 / 計算 SCHEMA_HASH)"]
-    GEN --> CPP["include/llts/protocol/events_gen.hpp<br/>(C++20 POD + static_assert)"]
-    GEN --> PY["python/llts_tools/events_gen.py<br/>(Python struct / numpy dtype 解碼器)"]
-    GEN --> SV["rtl/pkg/llts_pkg.sv<br/>(SystemVerilog packed struct & enum)"]
+    YAML["schema/canonical_events.yaml<br/>(Single Source of Truth)"] --> GEN["scripts/codegen/gen_schema.py<br/>(驗證對齊 / 計算 SHA-256 SCHEMA_HASH)"]
+    GEN --> CPP["include/llts/protocol/canonical_events.hpp<br/>(C++23 POD + offsetof static_assert)"]
+    GEN --> PY["scripts/codegen/llts_events.py<br/>(Python struct 解碼器)"]
+    GEN --> HAL["include/llts/hal/hal_constants.hpp<br/>(Phase 5 HAL 契約常數)"]
+    GEN --> SV["rtl/llts_pkg.sv<br/>(SystemVerilog packed struct & localparam)"]
 ```
 
 ### YAML Schema 宣告範例與靜態驗證規則
 
 ```yaml
 schema_version: 1
-block_size_bytes: 64
-endian: little
+block_size: 64
+max_span_slots: 4
 
-messages:
+events:
   - name: OrderIntent
-    type_id: 2
-    slots: 1
-    align: 64
+    event_type: ORDER_INTENT
+    slot_count: 1
     fields:
-      - { name: hdr,             type: EventHeader }
-      - { name: client_order_id, type: u64 }
-      - { name: trigger_seq,     type: u64 }
-      - { name: price_ticks,     type: i64 }
-      - { name: qty,             type: i32 }
-      - { name: instrument_id,   type: u32 }
-      - { name: strategy_id,     type: u16 }
-      - { name: account_id,      type: u16 }
-      - { name: action,          type: u8 }
-      - { name: side,            type: u8 }
-      - { name: tif,             type: u8 }
-      - { name: ord_type,        type: u8 }
+      - { name: header,               type: EventHeader }
+      - { name: client_order_id,      type: uint64_t }
+      - { name: orig_client_order_id, type: uint64_t }
+      - { name: price_ticks,          type: int64_t }
+      - { name: qty,                  type: int64_t }
+      - { name: instrument_id,        type: uint32_t }
+      - { name: side,                 type: uint8_t }
+      - { name: action,               type: uint8_t }
+      - { name: tif,                  type: uint8_t }
+      - { name: strategy_id,          type: uint8_t }
 ```
 
-`tools/gen_schema.py` 在產生程式碼前強制執行四項靜態檢查，不通過即中斷建置：
+`scripts/codegen/gen_schema.py --check` 已強制納入 CTest（`test_schema_codegen_check`）、`scripts/regression.sh` 與 GitHub Actions CI（`.github/workflows/ci.yml`），執行以下檢查，不通過即中斷建置／CI：
 1. 每個欄位自然對齊（Natural Alignment），**零隱含編譯器 padding**；
-2. 總位元組數嚴格等於 `64 * slots`；
-3. 所有 `type_id` 唯一不重複；
-4. 產生決定性 `SCHEMA_HASH` 同步嵌入 C++ `constexpr`、Python 常數與 SystemVerilog `localparam`，確保軟硬體與離線工具鏈永遠使用完全一致的二進位記憶體視圖。
+2. 總位元組數嚴格等於 `block_size * slot_count`；
+3. 所有 `event_type` 對應的數值唯一不重複；
+4. 產生決定性 SHA-256 截斷 `kSchemaHash` 同步嵌入 C++、Python 與 SystemVerilog，且四份已提交產物與 YAML 100% 一致。
 
 ---
 

@@ -2,7 +2,7 @@
 
 > **環境快照**：Apple M3（8 Cores = 4P + 4E, ARM64 / ARMv8.6-A, macOS Darwin 27.0.0）｜OS Page Size = **16,384 B**｜Cache Line = **128 B**｜`cntfrq_el0` 回報 1 GHz，計數器實際更新量子 ≈ **41.67 ns**｜Apple Clang（C++23, `-fno-exceptions -fno-rtti`）｜CMake + Ninja
 >
-> 線上完整版（含全部表格與 ef_vi / DPDK / AF_XDP API 對照表）：<https://cyctw.github.io/llts/roadmap/phase-4>
+> 線上完整版（含全部表格與 ef_vi / DPDK / AF_XDP API 對照表；唯一事實來源見 [`website/roadmap/phase-4.md`](../website/roadmap/phase-4.md)）：<https://cyctw.github.io/llts/roadmap/phase-4>
 
 Phase 4 的路線圖主題是「OS 調優與 Kernel Bypass」，但其中大部分（`isolcpus`、綁核、HugePages、`AF_XDP`、DPDK、`ef_vi`）只能在 Linux 實體機上做。這份筆記記錄在 M3 上能誠實完成的部分：
 

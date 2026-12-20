@@ -2,7 +2,7 @@
 
 > **環境快照**：Apple M3（8 Cores = 4P + 4E, ARM64 / ARMv8.6-A, macOS Darwin 27.0.0）｜OS Page Size = **16,384 B**｜Cache Line = **128 B**｜`cntfrq_el0` 回報 1 GHz，計數器實際更新量子 ≈ **41.67 ns**｜Apple Clang（C++23, `-fno-exceptions -fno-rtti`）｜CMake + Ninja
 >
-> 線上完整版：<https://cyctw.github.io/llts/roadmap/phase-3>
+> 線上完整版（唯一事實來源見 [`website/roadmap/phase-3.md`](../website/roadmap/phase-3.md)）：<https://cyctw.github.io/llts/roadmap/phase-3>
 
 Phase 3 把單程序系統拆成 10 個程序，並把每個「一個」變成「多個」：兩條行情線、兩個策略、兩個交易所閘道（OUCH / FIX）、兩個核心節點（HA）。這份筆記記下做法、量到的數字，以及踩到的坑。
 

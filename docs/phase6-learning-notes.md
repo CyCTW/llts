@@ -2,7 +2,7 @@
 
 > **環境快照**：Apple M3（8 Cores = 4P + 4E, ARM64 / ARMv8.6-A, macOS Darwin 27.0.0）｜計數器更新量子 ≈ **41.67 ns**｜Apple Clang（C++23, `-fno-exceptions -fno-rtti`）｜CMake + Ninja｜Verilator 5.054
 >
-> 線上完整版：<https://cyctw.github.io/llts/roadmap/phase-6>｜全專案總結：<https://cyctw.github.io/llts/roadmap/summary>
+> 線上完整版（唯一事實來源見 [`website/roadmap/phase-6.md`](../website/roadmap/phase-6.md)）：<https://cyctw.github.io/llts/roadmap/phase-6>｜全專案總結：<https://cyctw.github.io/llts/roadmap/summary>
 
 Phase 6 把前五個階段蓋好的交易系統拿來做兩件事：**用真實的排隊與延遲重新評估策略**，以及**用生產災難去打它，看不變量會不會破**。兩件事都堅持同一個原則：不寫第二份「回測專用」或「測試專用」的交易邏輯，跑的永遠是 Phase 1–5 的那份程式碼。
 

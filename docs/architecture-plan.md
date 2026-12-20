@@ -1,5 +1,7 @@
 # 低延遲交易系統框架（LLTS）— 三方架構規劃彙整與整合藍圖
 
+> **歷史藍圖註記（SUP-05 / BLD-05）**：本文件為 Phase 0 開工前彙整之初始規劃藍圖，已被網站規格書（`website/`，線上版 <https://cyctw.github.io/llts/>）取代為現行唯一事實來源。特別注意：第 7.1 節的 6 階段啟動順序為早期草案，實際 `llts_node` 與現行規格（[多程序生命週期](../website/architecture/process-lifecycle.md)）以 **Stage 2 `core` 重播 → Stage 3 `md-gw`/`ord-gw` 啟動 → Stage 4 閘道視圖對帳 → Stage 5 `strategy` 與 `ARM_TRADING`** 順序為準；且 `TRADING` 狀態名稱為 `LOCKED` / `ARMED`（非 `LOCK_NEW_ORDERS`）。
+
 本報告彙整三位獨立規劃者（**GPT-6.3-Astra**、**Gemini Carbon**、**Claude Opus 5.5**）針對「低延遲交易系統框架（Low-Latency Trading System Framework）」產出的完整規劃，提煉三方共識、各自獨到亮點，並整合成一套可直接開工的**統一推薦架構與 Phase 0–6 漸進式學習路線圖**。
 
 ---
