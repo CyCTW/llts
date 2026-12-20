@@ -26,12 +26,16 @@ struct Framework {
     OuchInboundDecoded order{};
     unsigned sends{0};
     bool tick{false}, fail_send{false}, disconnect{false}, ok{true};
-    std::jthread rx;
+    // std::thread + flag, not std::jthread: Apple libc++ on the CI toolchain lacks jthread/stop_token.
+    std::thread rx;
+    std::atomic<bool> stop{false};
 
     ~Framework() {
-        rx.request_stop();
+        stop.store(true, std::memory_order_release);
         request.release();
-        rx.join();
+        if (rx.joinable()) {
+            rx.join();
+        }
     }
 
     std::size_t poll_md(uint8_t* dst, std::size_t cap) noexcept {
@@ -53,10 +57,10 @@ struct Framework {
     }
 
     void start(auto cb) {
-        rx = std::jthread([this, cb](std::stop_token stop) {
+        rx = std::thread([this, cb] {
             for (;;) {
                 request.acquire();
-                if (stop.stop_requested()) {
+                if (stop.load(std::memory_order_acquire)) {
                     return;
                 }
                 memory::ScopedNoAlloc guard;

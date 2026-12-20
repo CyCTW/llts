@@ -46,6 +46,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdarg>
 #include <new>
@@ -1466,13 +1467,15 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
     // so an ord-gw crash cannot discard the in-process queue's unread prefix.
     using Inbox = exec::GatewayInbox<exec::GatewayFrame>;
     std::unique_ptr<Inbox> rx;
-    std::jthread receiver;
+    // std::thread + flag, not std::jthread: Apple libc++ on the CI toolchain lacks jthread/stop_token.
+    std::thread receiver;
+    std::atomic<bool> receiver_stop{false};
     if (w.nc->split_gateway_rx != 0) {
         rx = std::make_unique<Inbox>();
-        receiver = std::jthread([&vo, cb = rx->callback(), spin = w.spin](std::stop_token stop) {
+        receiver = std::thread([&vo, &receiver_stop, cb = rx->callback(), spin = w.spin] {
             uint64_t cursor = vo.read_pos();
             uint32_t idle = 0;
-            while (!stop.stop_requested()) {
+            while (!receiver_stop.load(std::memory_order_acquire)) {
                 std::size_t len = 0;
                 uint32_t tag = 0;
                 if (const uint8_t* p = vo.peek_at(cursor, len, tag)) {
@@ -1690,7 +1693,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
     alloc_guard.disarm(w);
     if (rx) {
         rx->close();
-        receiver.request_stop();
+        receiver_stop.store(true, std::memory_order_release);
         receiver.join();
         w.nc->session_active[v].store(0, std::memory_order_release);
         if (!w.stop()) {
