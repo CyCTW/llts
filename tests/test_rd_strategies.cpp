@@ -1,0 +1,459 @@
+// RD user validation: example strategies written only from the public docs, run through the
+// backtester (L3 queue venue / full-visibility venue) and the Phase 1 closed loop, plus
+// regression tests for every framework issue the exercise found (docs/rd-user-validation.md).
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "examples/strategies/ema_momentum_taker.hpp"
+#include "examples/strategies/join_touch_mm.hpp"
+#include "llts/backtest/study.hpp"
+#include "llts/strategy/own_order_tracker.hpp"
+#include "tests/test_framework.hpp"
+
+using namespace llts;
+using namespace llts::backtest;
+
+namespace {
+
+std::string hex16(const common::Sha256::Digest& d) {
+    char h[65];
+    common::Sha256::to_hex(d, h);
+    return std::string(h, 16);
+}
+
+// ---------------------------------------------------------------- venue harness
+struct ReportSink {
+    std::vector<exec::OuchOutboundDecoded> reports;
+    std::vector<FillRecord> fills;
+    void emit_md(uint64_t, const uint8_t*, std::size_t) {}
+    void emit_exec(uint64_t, const uint8_t* d, std::size_t n) { decode(d, n); }
+    void on_fill(const FillRecord& f) { fills.push_back(f); }
+    void on_mid(uint64_t, int64_t) {}
+    void decode(const uint8_t* d, std::size_t n) {
+        exec::OuchOutboundDecoded r{};
+        if (n > exec::kSoupHeaderSize &&
+            exec::OuchCodec::decode_outbound(d + exec::kSoupHeaderSize, n - exec::kSoupHeaderSize, r) ==
+                exec::OuchDecodeStatus::OK) {
+            reports.push_back(r);
+        }
+    }
+    [[nodiscard]] int64_t filled(uint64_t clord) const {
+        int64_t q = 0;
+        for (const auto& r : reports) {
+            if (r.type == exec::OuchOutboundType::EXECUTED && r.executed.client_order_id == clord) {
+                q += r.executed.exec_qty;
+            }
+        }
+        return q;
+    }
+    [[nodiscard]] std::size_t count(exec::OuchOutboundType t, uint64_t clord) const {
+        std::size_t c = 0;
+        for (const auto& r : reports) {
+            if (r.type != t) {
+                continue;
+            }
+            const uint64_t id = t == exec::OuchOutboundType::EXECUTED   ? r.executed.client_order_id
+                                : t == exec::OuchOutboundType::CANCELED ? r.canceled.client_order_id
+                                : t == exec::OuchOutboundType::REJECTED ? r.rejected.client_order_id
+                                : t == exec::OuchOutboundType::REPLACED ? r.replaced.orig_client_order_id
+                                                                        : r.accepted.client_order_id;
+            c += id == clord ? 1U : 0U;
+        }
+        return c;
+    }
+};
+
+std::vector<uint8_t> frame_enter(uint64_t clord, protocol::Side s, int64_t px, uint32_t q, exec::OuchTif tif,
+                                 exec::StpMode stp = exec::StpMode::CANCEL_NEWEST) {
+    uint8_t p[exec::kOuchEnterOrderSize];
+    const std::size_t n = exec::OuchCodec::encode_enter(
+        exec::OuchEnterOrder{.client_order_id = clord, .side = s, .qty = q, .instrument_id = 1, .price_ticks = px,
+                             .tif = tif, .order_type = exec::OuchOrderType::LIMIT, .stp_mode = stp,
+                             .strategy_id = 1, .firm_id = 1, .account_id = 1},
+        p, sizeof(p));
+    std::vector<uint8_t> f(exec::kSoupHeaderSize + n);
+    (void)exec::OuchCodec::frame_inbound(p, n, f.data(), f.size());
+    return f;
+}
+
+std::vector<uint8_t> frame_replace(uint64_t orig, uint64_t nid, int64_t px, uint32_t q, exec::OuchTif tif) {
+    uint8_t p[exec::kOuchReplaceOrderSize];
+    const std::size_t n = exec::OuchCodec::encode_replace(
+        exec::OuchReplaceOrder{.orig_client_order_id = orig, .new_client_order_id = nid, .qty = q, .price_ticks = px,
+                               .tif = tif, .instrument_id = 1},
+        p, sizeof(p));
+    std::vector<uint8_t> f(exec::kSoupHeaderSize + n);
+    (void)exec::OuchCodec::frame_inbound(p, n, f.data(), f.size());
+    return f;
+}
+
+// A one-datagram L3 market: bids 99 x 20, asks 101 x 20 (background orders).
+MarketRecording tiny_market() {
+    MarketRecording rec{};
+    rec.instrument_id = 1;
+    rec.min_px = 90;
+    rec.max_px = 110;
+    uint8_t pkt[512];
+    static constexpr char kS[10] = {'R', 'D', 'V', 'A', 'L', 'I', 'D', '0', '0', '1'};
+    md::MoldUdp64PacketBuilder b(pkt, sizeof(pkt), kS, 1);
+    auto add = [&](uint64_t ref, protocol::Side s, int64_t px, uint32_t q) {
+        uint8_t m[md::kItchAddOrderSize];
+        const auto n = md::ItchEncoder::encode_add_order(
+            md::ItchAddOrder{.stock_locate = 1, .tracking_number = 0, .timestamp_ns = 0, .order_ref = ref, .side = s,
+                             .shares = q, .instrument_id = 1, .price_ticks = px},
+            m, sizeof(m));
+        (void)b.append_message(m, static_cast<uint16_t>(n));
+    };
+    add(1, protocol::Side::BUY, 99, 20);
+    add(2, protocol::Side::SELL, 101, 20);
+    const std::size_t n = b.finalize();
+    rec.md.push_back(MdRecord{1000, 0, static_cast<uint16_t>(n), 2});
+    rec.md_bytes.assign(pkt, pkt + n);
+    rec.tape.push_back(FlowOp{.ts_ns = 1000});
+    return rec;
+}
+
+// Same market on the Phase 1 ExchangeSimulator (FULL venue).
+struct SimMarket {
+    sim::ExchangeSimulator ex{1};
+    ReportSink sink;
+    SimMarket() {
+        ex.set_sinks([](const uint8_t*, std::size_t) {}, [this](const uint8_t* d, std::size_t n) { sink.decode(d, n); });
+        bg(1, protocol::Side::BUY, 99, 20);
+        bg(2, protocol::Side::SELL, 101, 20);
+    }
+    void bg(uint64_t id, protocol::Side s, int64_t px, uint32_t q) {
+        ex.submit_enter(exec::OuchEnterOrder{.client_order_id = id, .side = s, .qty = q, .instrument_id = 1,
+                                             .price_ticks = px, .tif = exec::OuchTif::DAY,
+                                             .order_type = exec::OuchOrderType::LIMIT, .stp_mode = exec::StpMode::NONE,
+                                             .strategy_id = 0, .firm_id = sim::ExchangeSimulator::kBackgroundFirmId,
+                                             .account_id = 9999},
+                        1000, false);
+    }
+    void client(const std::vector<uint8_t>& f) { (void)ex.on_client_wire_bytes(f.data(), f.size(), 2000); }
+};
+
+struct QueueMarket {
+    MarketRecording rec = tiny_market();
+    QueueVenue v;
+    ReportSink sink;
+    QueueMarket() {
+        v.reset(rec, QueueVenueConfig{});
+        v.process_market_event(sink);
+    }
+    void client(const std::vector<uint8_t>& f) { v.process_client_frame(2000, f.data(), f.size(), sink); }
+};
+
+}  // namespace
+
+// ============================================================== round 1: venue order-type parity
+
+// FOK for 30 against 20 displayed must be killed with zero fills on BOTH venues.
+LLTS_TEST(rd_r1_fok_is_all_or_none_on_both_venues) {
+    QueueMarket q;
+    q.client(frame_enter(10, protocol::Side::BUY, 101, 30, exec::OuchTif::FOK));
+    SimMarket s;
+    s.client(frame_enter(10, protocol::Side::BUY, 101, 30, exec::OuchTif::FOK));
+    LLTS_EXPECT_EQ(s.sink.filled(10), 0);
+    LLTS_EXPECT_EQ(q.sink.filled(10), 0);  // was 20: QueueVenue treated FOK as IOC
+    LLTS_EXPECT_EQ(q.sink.count(exec::OuchOutboundType::CANCELED, 10), 1U);
+    // A FOK that fits is filled completely on both.
+    q.client(frame_enter(11, protocol::Side::BUY, 101, 20, exec::OuchTif::FOK));
+    s.client(frame_enter(11, protocol::Side::BUY, 101, 20, exec::OuchTif::FOK));
+    LLTS_EXPECT_EQ(q.sink.filled(11), 20);
+    LLTS_EXPECT_EQ(s.sink.filled(11), 20);
+}
+
+// POST_ONLY that would take liquidity is rejected (enter) / refused (replace) with zero fills.
+LLTS_TEST(rd_r1_post_only_never_takes_liquidity_on_both_venues) {
+    QueueMarket q;
+    SimMarket s;
+    q.client(frame_enter(20, protocol::Side::BUY, 101, 5, exec::OuchTif::POST_ONLY));
+    s.client(frame_enter(20, protocol::Side::BUY, 101, 5, exec::OuchTif::POST_ONLY));
+    LLTS_EXPECT_EQ(s.sink.filled(20), 0);
+    LLTS_EXPECT_EQ(q.sink.filled(20), 0);  // was 5 (aggressive fill)
+    LLTS_EXPECT_EQ(q.sink.count(exec::OuchOutboundType::REJECTED, 20), 1U);
+    // Rest a maker-only bid at 100, then try to replace it through the ask.
+    q.client(frame_enter(21, protocol::Side::BUY, 100, 5, exec::OuchTif::POST_ONLY));
+    s.client(frame_enter(21, protocol::Side::BUY, 100, 5, exec::OuchTif::POST_ONLY));
+    q.client(frame_replace(21, 22, 101, 5, exec::OuchTif::POST_ONLY));
+    s.client(frame_replace(21, 22, 101, 5, exec::OuchTif::POST_ONLY));
+    LLTS_EXPECT_EQ(q.sink.filled(22), 0);
+    LLTS_EXPECT_EQ(s.sink.filled(22), 0);  // was 5: ExchangeSimulator replace ignored POST_ONLY
+    LLTS_EXPECT_EQ(q.sink.count(exec::OuchOutboundType::REJECTED, 21), 1U);
+    LLTS_EXPECT_EQ(s.sink.count(exec::OuchOutboundType::REJECTED, 21), 1U);
+    // The original order is still working and can be canceled.
+    LLTS_EXPECT_EQ(s.ex.level_order_clord_ids(protocol::Side::BUY, 100).size(), 1U);
+}
+
+// A replace that crosses our own resting order must not self-trade on the FULL venue.
+LLTS_TEST(rd_r1_crossing_replace_respects_stp_on_exchange_simulator) {
+    SimMarket s;
+    s.client(frame_enter(30, protocol::Side::SELL, 100, 5, exec::OuchTif::DAY));  // own ask 100 (in front)
+    s.client(frame_enter(31, protocol::Side::BUY, 98, 5, exec::OuchTif::DAY));    // own bid 98
+    s.client(frame_replace(31, 32, 100, 5, exec::OuchTif::DAY));                  // bid -> 100 crosses own ask
+    LLTS_EXPECT_EQ(s.sink.filled(30), 0);  // was 5: self-trade through the replace path
+    LLTS_EXPECT_EQ(s.sink.filled(32), 0);
+    LLTS_EXPECT_EQ(s.sink.count(exec::OuchOutboundType::CANCELED, 32), 1U);  // STP cancel-newest
+    LLTS_EXPECT_GE(s.ex.stp_triggers(), 1U);
+    // Queue venue: same outcome.
+    QueueMarket q;
+    q.client(frame_enter(30, protocol::Side::SELL, 100, 5, exec::OuchTif::DAY));
+    q.client(frame_enter(31, protocol::Side::BUY, 98, 5, exec::OuchTif::DAY));
+    q.client(frame_replace(31, 32, 100, 5, exec::OuchTif::DAY));
+    LLTS_EXPECT_EQ(q.sink.filled(30), 0);
+    LLTS_EXPECT_EQ(q.sink.filled(32), 0);
+}
+
+// ============================================================== round 1: pipeline extension points
+
+namespace {
+
+// Emits a scripted batch on the next book update; records every hook call.
+struct ScriptedStrategy {
+    strategy::DecisionBatch next{};
+    std::vector<std::pair<strategy::StrategyDecision, protocol::RejectReason>> rejected;
+    std::vector<uint64_t> submitted;
+    void reset() noexcept {}
+    void on_book_update(const md::TopOfBook&, int64_t, uint64_t, strategy::DecisionBatch& out) noexcept {
+        out = next;
+        next.count = 0;
+    }
+    void on_exec_report(const exec::OuchOutboundDecoded&) noexcept {}
+    void on_order_submitted(protocol::Side, uint64_t id, int64_t, uint32_t) noexcept { submitted.push_back(id); }
+    void on_decision_rejected(const strategy::StrategyDecision& d, protocol::RejectReason why) noexcept {
+        rejected.emplace_back(d, why);
+    }
+};
+static_assert(strategy::StrategyConcept<ScriptedStrategy>);
+static_assert(strategy::HasDecisionRejectHook<ScriptedStrategy>);
+
+struct PipeRig {
+    common::SimulatedClock clock{1000};
+    ScriptedStrategy strat{};
+    BtTransport tr{};
+    std::vector<std::vector<uint8_t>> out;
+    MarketRecording rec = tiny_market();
+    std::unique_ptr<BtPipeline<ScriptedStrategy>> pipe;
+    explicit PipeRig(core::PipelineConfig pc = {}) {
+        tr.bind([](void* c, const uint8_t* d, std::size_t n) {
+            static_cast<std::vector<std::vector<uint8_t>>*>(c)->emplace_back(d, d + n);
+        }, &out);
+        pipe = std::make_unique<BtPipeline<ScriptedStrategy>>(clock, strat, tr, pc);
+    }
+    void tick() { (void)pipe->on_md_datagram(rec.data(rec.md[0]), rec.md[0].len); }
+    [[nodiscard]] exec::OuchInboundDecoded frame(std::size_t i) const {
+        exec::OuchInboundDecoded in{};
+        (void)exec::OuchCodec::decode_inbound(out[i].data() + exec::kSoupHeaderSize,
+                                              out[i].size() - exec::kSoupHeaderSize, in);
+        return in;
+    }
+};
+
+}  // namespace
+
+// StrategyDecision::tif overrides PipelineConfig::default_tif per order (enter and replace);
+// kDefaultTif keeps the configured default.
+LLTS_TEST(rd_r1_per_order_tif_override) {
+    core::PipelineConfig pc{};
+    pc.default_tif = exec::OuchTif::DAY;
+    PipeRig r(pc);
+    r.strat.next.push({.action = strategy::QuoteActionKind::NEW_ORDER, .side = protocol::Side::BUY, .orig_clord_id = 0,
+                       .price_ticks = 101, .qty = 5, .tif = exec::OuchTif::IOC});
+    r.strat.next.push({.action = strategy::QuoteActionKind::NEW_ORDER, .side = protocol::Side::SELL, .orig_clord_id = 0,
+                       .price_ticks = 102, .qty = 5});
+    r.tick();
+    LLTS_REQUIRE(r.out.size() == 2U);
+    LLTS_EXPECT_TRUE(r.frame(0).enter.tif == exec::OuchTif::IOC);
+    LLTS_EXPECT_TRUE(r.frame(1).enter.tif == exec::OuchTif::DAY);  // template restored
+    r.strat.next.push({.action = strategy::QuoteActionKind::REPLACE_ORDER, .side = protocol::Side::SELL,
+                       .orig_clord_id = r.strat.submitted[1], .price_ticks = 103, .qty = 5,
+                       .tif = exec::OuchTif::POST_ONLY});
+    r.tick();
+    LLTS_REQUIRE(r.out.size() == 3U);
+    LLTS_EXPECT_TRUE(r.frame(2).type == exec::OuchInboundType::REPLACE_ORDER);
+    LLTS_EXPECT_TRUE(r.frame(2).replace.tif == exec::OuchTif::POST_ONLY);
+}
+
+// Every decision that never reaches the wire is reported through on_decision_rejected.
+LLTS_TEST(rd_r1_local_rejects_reach_the_strategy) {
+    core::PipelineConfig pc{};
+    pc.risk.max_long_pos = 10;
+    PipeRig r(pc);
+    // 1) position limit: 11 > max_long 10
+    r.strat.next.push({.action = strategy::QuoteActionKind::NEW_ORDER, .side = protocol::Side::BUY, .orig_clord_id = 0,
+                       .price_ticks = 99, .qty = 11});
+    // 2) accepted
+    r.strat.next.push({.action = strategy::QuoteActionKind::NEW_ORDER, .side = protocol::Side::BUY, .orig_clord_id = 0,
+                       .price_ticks = 98, .qty = 5});
+    r.tick();
+    LLTS_REQUIRE(r.strat.rejected.size() == 1U);
+    LLTS_EXPECT_TRUE(r.strat.rejected[0].second == protocol::RejectReason::RISK_LIMIT);
+    LLTS_REQUIRE(r.strat.submitted.size() == 1U);
+    const uint64_t id = r.strat.submitted[0];
+    // 3) replace sent, 4) second change while the first is in flight -> THROTTLED (not sent)
+    r.strat.next.push({.action = strategy::QuoteActionKind::REPLACE_ORDER, .side = protocol::Side::BUY,
+                       .orig_clord_id = id, .price_ticks = 97, .qty = 5});
+    r.strat.next.push({.action = strategy::QuoteActionKind::CANCEL_ORDER, .side = protocol::Side::BUY,
+                       .orig_clord_id = id, .price_ticks = 0, .qty = 0});
+    r.tick();
+    LLTS_REQUIRE(r.strat.rejected.size() == 2U);
+    LLTS_EXPECT_TRUE(r.strat.rejected[1].second == protocol::RejectReason::THROTTLED);
+    LLTS_EXPECT_TRUE(r.strat.rejected[1].first.action == strategy::QuoteActionKind::CANCEL_ORDER);
+    // 5) kill switch
+    r.pipe->oms().trip_kill_flag();
+    r.strat.next.push({.action = strategy::QuoteActionKind::NEW_ORDER, .side = protocol::Side::SELL, .orig_clord_id = 0,
+                       .price_ticks = 105, .qty = 1});
+    r.tick();
+    LLTS_REQUIRE(r.strat.rejected.size() == 3U);
+    LLTS_EXPECT_TRUE(r.strat.rejected[2].second == protocol::RejectReason::KILL_SWITCH);
+    LLTS_EXPECT_EQ(r.out.size(), 2U);  // only the accepted NEW and the first REPLACE hit the wire
+}
+
+// Found by the POST_ONLY market maker under measured latency: the venue rejects a NEW order
+// (maker-only would cross) after the strategy already sent a replace for it. The OMS ignored
+// REJECTED in PENDING_REPLACE / PENDING_CANCEL -> ghost WORKING order, exposure leaked, and after
+// a few hundred ms every new quote failed RISK_LIMIT (strategy silently stopped quoting).
+LLTS_TEST(rd_r1_oms_new_reject_while_change_in_flight_releases_exposure) {
+    for (int variant = 0; variant < 2; ++variant) {
+        exec::OrderStateMachine<> oms(exec::PreTradeRiskConfig{});
+        const uint64_t id = 0x0101'0000'0000'0001ULL;
+        LLTS_REQUIRE(oms.submit_new(id, 1, protocol::Side::BUY, 100, 10) == protocol::RejectReason::NONE);
+        if (variant == 0) {
+            LLTS_REQUIRE(oms.request_replace(id, id + 1, 101, 10) == protocol::RejectReason::NONE);
+        } else {
+            LLTS_REQUIRE(oms.request_cancel(id) == protocol::RejectReason::NONE);
+        }
+        exec::OuchOutboundDecoded r{};
+        r.type = exec::OuchOutboundType::REJECTED;
+        r.rejected = exec::OuchRejected{.timestamp_ns = 1, .client_order_id = id,
+                                        .reason = protocol::RejectReason::INVALID_PRICE,
+                                        .orig_msg_type = static_cast<uint8_t>(exec::OuchInboundType::ENTER_ORDER),
+                                        .instrument_id = 1};
+        (void)oms.on_ouch_outbound(r);
+        LLTS_EXPECT_EQ(oms.active_order_count(), 0U);
+        LLTS_EXPECT_EQ(oms.pending_buy_qty(), 0);
+        // the change is then refused as unknown: benign late reject, nothing resurrected
+        r.rejected.reason = protocol::RejectReason::UNKNOWN_ORDER;
+        r.rejected.orig_msg_type = static_cast<uint8_t>(variant == 0 ? exec::OuchInboundType::REPLACE_ORDER
+                                                                     : exec::OuchInboundType::CANCEL_ORDER);
+        (void)oms.on_ouch_outbound(r);
+        LLTS_EXPECT_EQ(oms.active_order_count(), 0U);
+        LLTS_EXPECT_EQ(oms.pending_buy_qty(), 0);
+        LLTS_EXPECT_EQ(oms.late_change_rejects(), 1U);
+    }
+}
+
+// ============================================================== round 1: strategies end to end
+
+namespace {
+
+struct RunSummary {
+    common::Sha256::Digest sha{};
+    std::size_t fills{0};
+    uint64_t aggressive{0};
+    int64_t max_abs_pos{0};
+    int64_t final_pos{0};
+    uint64_t orders{0};
+    uint64_t risk_rejects{0};
+    bool ledger_consistent{false};
+};
+
+template <typename S, typename V, typename VC>
+RunSummary run_bt(const MarketRecording& rec, const S& proto, const core::PipelineConfig& pc, const VC& vc,
+                  const LatencyScenario& lat) {
+    BacktestConfig cfg{};
+    cfg.pipeline = pc;
+    cfg.latency = lat.cfg;
+    auto bt = std::make_unique<Backtester<S, V>>();
+    bt->reset(rec, cfg, vc, proto);
+    bt->run();
+    RunSummary r{};
+    r.sha = bt->digest().sha;
+    r.fills = bt->fills().size();
+    r.aggressive = bt->stats().aggressive_fills;
+    int64_t pos = 0;
+    for (const auto& f : bt->fills()) {
+        pos += f.side == protocol::Side::BUY ? static_cast<int64_t>(f.qty) : -static_cast<int64_t>(f.qty);
+        r.max_abs_pos = std::max(r.max_abs_pos, pos < 0 ? -pos : pos);
+    }
+    const auto& oms = bt->pipeline().oms();
+    r.final_pos = oms.net_position();
+    r.orders = bt->pipeline().orders_sent();
+    r.risk_rejects = bt->pipeline().risk_rejects();
+    // strategy-side view == OMS view == fill log once everything has been delivered
+    const auto& trk = bt->strategy().tracker();
+    r.ledger_consistent = pos == r.final_pos && trk.live_count() == oms.active_order_count() &&
+                          trk.working_qty(protocol::Side::BUY) == oms.pending_buy_qty() &&
+                          trk.working_qty(protocol::Side::SELL) == oms.pending_sell_qty() &&
+                          trk.untracked_reports() == 0;
+    return r;
+}
+
+}  // namespace
+
+LLTS_TEST(rd_r1_strategies_full_venue_zero_latency_equals_closed_loop) {
+    const auto rec = record_synthetic_market(phase6_recording(60'000, 0xD5'0001ULL));
+    const auto pc = phase6_pipeline_config(1);
+    {
+        const auto cl = run_closed_loop_reference(rec, pc, examples::JoinTouchMarketMaker{});
+        const auto bt = run_bt<examples::JoinTouchMarketMaker, ExchangeVenue>(
+            rec, examples::JoinTouchMarketMaker{}, pc, ExchangeVenueConfig{1}, latency_constant("zero", 0));
+        LLTS_EXPECT_TRUE(cl.digest.sha == bt.sha);
+        LLTS_EXPECT_GT(bt.fills, 1000U);
+        std::printf("  mm   closed-loop == backtest(full, 0 ns): %s fills=%zu\n", hex16(bt.sha).c_str(), bt.fills);
+    }
+    {
+        const auto cl = run_closed_loop_reference(rec, pc, examples::EmaMomentumTaker{});
+        const auto bt = run_bt<examples::EmaMomentumTaker, ExchangeVenue>(
+            rec, examples::EmaMomentumTaker{}, pc, ExchangeVenueConfig{1}, latency_constant("zero", 0));
+        LLTS_EXPECT_TRUE(cl.digest.sha == bt.sha);
+        LLTS_EXPECT_GT(bt.fills, 100U);
+        std::printf("  mom  closed-loop == backtest(full, 0 ns): %s fills=%zu\n", hex16(bt.sha).c_str(), bt.fills);
+    }
+}
+
+LLTS_TEST(rd_r1_strategies_ledger_limits_and_determinism_under_latency) {
+    const auto rec = record_synthetic_market(phase6_recording(120'000, 0xD5'0002ULL));
+    const auto pc = phase6_pipeline_config(1);
+    const LatencyScenario lats[] = {latency_constant("10us", 10'000), latency_measured()};
+    for (const auto& lat : lats) {
+        const auto a = run_bt<examples::JoinTouchMarketMaker, QueueVenue>(rec, examples::JoinTouchMarketMaker{}, pc,
+                                                                         QueueVenueConfig{}, lat);
+        const auto b = run_bt<examples::JoinTouchMarketMaker, QueueVenue>(rec, examples::JoinTouchMarketMaker{}, pc,
+                                                                         QueueVenueConfig{}, lat);
+        const auto f = run_bt<examples::JoinTouchMarketMaker, ExchangeVenue>(rec, examples::JoinTouchMarketMaker{}, pc,
+                                                                            ExchangeVenueConfig{1}, lat);
+        LLTS_EXPECT_TRUE(a.sha == b.sha);
+        for (const auto* r : {&a, &f}) {
+            LLTS_EXPECT_TRUE(r->ledger_consistent);
+            LLTS_EXPECT_EQ(r->aggressive, 0U);                // POST_ONLY quotes never take
+            LLTS_EXPECT_EQ(r->risk_rejects, 0U);              // no leaked exposure
+            LLTS_EXPECT_LE(r->max_abs_pos, 60 + 10);          // cap + one quote in flight
+            LLTS_EXPECT_GT(r->fills, 2000U);
+        }
+        std::printf("  mm  %-8s L3 fills=%zu max|pos|=%lld | full fills=%zu max|pos|=%lld\n", lat.name, a.fills,
+                    static_cast<long long>(a.max_abs_pos), f.fills, static_cast<long long>(f.max_abs_pos));
+
+        const auto m = run_bt<examples::EmaMomentumTaker, QueueVenue>(rec, examples::EmaMomentumTaker{}, pc,
+                                                                     QueueVenueConfig{}, lat);
+        const auto mf = run_bt<examples::EmaMomentumTaker, ExchangeVenue>(rec, examples::EmaMomentumTaker{}, pc,
+                                                                         ExchangeVenueConfig{1}, lat);
+        for (const auto* r : {&m, &mf}) {
+            LLTS_EXPECT_TRUE(r->ledger_consistent);
+            LLTS_EXPECT_LE(r->max_abs_pos, 30);
+            LLTS_EXPECT_GT(r->aggressive, 100U);
+            LLTS_EXPECT_LT(r->aggressive, r->fills);  // passive take-profits fill too
+        }
+        std::printf("  mom %-8s L3 fills=%zu aggr=%llu | full fills=%zu aggr=%llu\n", lat.name, m.fills,
+                    static_cast<unsigned long long>(m.aggressive), mf.fills,
+                    static_cast<unsigned long long>(mf.aggressive));
+    }
+}
+
+LLTS_TEST_MAIN()

@@ -864,6 +864,15 @@ private:
         }
 
         auto ord_it = loc_it->second.it;
+        // Post-Only (GTX) replace that would take liquidity: refuse it, the order stays as it was.
+        if ((req.tif == exec::OuchTif::POST_ONLY || ord_it->tif == exec::OuchTif::POST_ONLY) &&
+            would_cross(ord_it->side, req.price_ticks, exec::OuchOrderType::LIMIT)) {
+            if (is_client) {
+                emit_ouch_rejected(now_ns, req.orig_client_order_id, protocol::RejectReason::INVALID_PRICE,
+                                   static_cast<uint8_t>(exec::OuchInboundType::REPLACE_ORDER));
+            }
+            return;
+        }
         const uint32_t cum_qty = ord_it->orig_qty - ord_it->leaves_qty;
         const uint32_t new_leaves = (req.qty > cum_qty) ? (req.qty - cum_qty) : 0U;
 
@@ -951,11 +960,39 @@ private:
         // If new price crosses, emit ITCH Delete for old order then match aggressively!
         emit_itch_delete(now_ns, old_ref);
         uint32_t remaining = new_leaves;
+        bool replace_canceled_by_stp = false;
         while (remaining > 0 && would_cross(old_copy.side, req.price_ticks, exec::OuchOrderType::LIMIT)) {
             auto match_once = [&](auto& contra_map) {
                 auto lv_it = contra_map.begin();
                 SimLevel& lv = lv_it->second;
                 SimOrder& passive = lv.fifo.front();
+                // Self-Trade Prevention applies to a crossing replace exactly as to a new order.
+                if (old_copy.stp_mode != exec::StpMode::NONE && old_copy.firm_id != 0 &&
+                    passive.firm_id == old_copy.firm_id) {
+                    ++stp_triggers_;
+                    if (old_copy.stp_mode == exec::StpMode::CANCEL_NEWEST) {
+                        replace_canceled_by_stp = true;
+                        return;
+                    }
+                    const uint32_t old_leaves = passive.leaves_qty;
+                    const uint64_t s_ref = passive.exchange_order_ref;
+                    const uint64_t s_clord = passive.client_order_id;
+                    const bool s_client = passive.is_client;
+                    lv.total_qty -= old_leaves;
+                    by_exchange_ref_.erase(s_ref);
+                    if (s_clord != 0) {
+                        clord_to_ref_.erase(s_clord);
+                    }
+                    lv.fifo.pop_front();
+                    if (lv.fifo.empty()) {
+                        contra_map.erase(lv_it);
+                    }
+                    emit_itch_delete(now_ns, s_ref);
+                    if (s_client) {
+                        emit_ouch_canceled(now_ns, s_clord, old_leaves, 0, /*reason=*/5);
+                    }
+                    return;
+                }
                 const uint32_t trade_qty =
                     (remaining < passive.leaves_qty) ? remaining : passive.leaves_qty;
                 const int64_t trade_px = passive.price_ticks;
@@ -998,6 +1035,15 @@ private:
             } else {
                 match_once(bids_);
             }
+            if (replace_canceled_by_stp) {
+                break;
+            }
+        }
+        if (replace_canceled_by_stp) {
+            if (is_client && remaining > 0) {
+                emit_ouch_canceled(now_ns, req.new_client_order_id, remaining, 0, /*reason=*/5);
+            }
+            return;
         }
         if (remaining > 0) {
             SimOrder updated = old_copy;

@@ -797,14 +797,25 @@ private:
 
     [[nodiscard]] std::size_t run_strategy_and_dispatch(uint64_t now_ns) noexcept {
         const md::TopOfBook tob = book_.top_of_book();
-        const int64_t ref_px = tob.mid_price_ticks();
-
         strategy::DecisionBatch batch{};
         strategy_.on_book_update(tob, oms_.net_position(), now_ns, batch);
+        return dispatch_decisions(batch, tob.mid_price_ticks());
+    }
 
+    void notify_decision_rejected(const strategy::StrategyDecision& dec, protocol::RejectReason why) noexcept {
+        if constexpr (strategy::HasDecisionRejectHook<StrategyT>) {
+            strategy_.on_decision_rejected(dec, why);
+        }
+    }
+
+    // Risk / OMS gate + wire encode for one batch of decisions (from on_book_update or from
+    // submit_decisions). Returns the number of frames written to the transport.
+    [[nodiscard]] std::size_t dispatch_decisions(const strategy::DecisionBatch& batch, int64_t ref_px) noexcept {
         std::size_t sent = 0;
         for (std::size_t i = 0; i < batch.count; ++i) {
             const auto& dec = batch.items[i];
+            const bool tif_override = dec.tif != strategy::kDefaultTif;
+            const exec::OuchTif tif = tif_override ? dec.tif : cfg_.default_tif;
             if (dec.action == strategy::QuoteActionKind::NEW_ORDER) {
                 const uint64_t clord_id = id_gen_.next();
                 const auto rej = oms_.submit_new(clord_id, cfg_.instrument_id, dec.side,
@@ -812,12 +823,20 @@ private:
                                                  ref_px);
                 if (rej != protocol::RejectReason::NONE) {
                     ++risk_rejects_;
+                    notify_decision_rejected(dec, rej);
                     continue;
                 }
                 // Ultra-fast Pre-built OUCH/SoupBinTCP Template Patch!
+                if (tif_override) {
+                    enter_template_.set_tif(tif);
+                }
                 const uint8_t* frame =
                     enter_template_.patch(clord_id, dec.side, dec.qty, dec.price_ticks);
-                if (transport_.send_order_wire(frame, exec::OuchEnterOrderTemplate::size())) {
+                const bool ok = transport_.send_order_wire(frame, exec::OuchEnterOrderTemplate::size());
+                if (tif_override) {
+                    enter_template_.set_tif(cfg_.default_tif);
+                }
+                if (ok) {
                     strategy_.on_order_submitted(dec.side, clord_id, dec.price_ticks, dec.qty);
                     ++orders_sent_;
                     ++sent;
@@ -827,10 +846,12 @@ private:
                 const auto rej = oms_.request_replace(dec.orig_clord_id, new_clord, dec.price_ticks,
                                                       static_cast<int64_t>(dec.qty), ref_px);
                 if (rej == protocol::RejectReason::THROTTLED) {
+                    notify_decision_rejected(dec, rej);
                     continue;  // a change is still in flight: re-decided on a later tick (new id)
                 }
                 if (rej != protocol::RejectReason::NONE) {
                     ++risk_rejects_;
+                    notify_decision_rejected(dec, rej);
                     continue;
                 }
                 exec::OuchReplaceOrder rep{
@@ -838,7 +859,7 @@ private:
                     .new_client_order_id = new_clord,
                     .qty = dec.qty,
                     .price_ticks = dec.price_ticks,
-                    .tif = cfg_.default_tif,
+                    .tif = tif,
                     .instrument_id = cfg_.instrument_id,
                 };
                 uint8_t payload[exec::kOuchReplaceOrderSize];
@@ -854,10 +875,12 @@ private:
             } else if (dec.action == strategy::QuoteActionKind::CANCEL_ORDER) {
                 const auto rej = oms_.request_cancel(dec.orig_clord_id);
                 if (rej == protocol::RejectReason::THROTTLED) {
+                    notify_decision_rejected(dec, rej);
                     continue;  // a change is still in flight: re-decided on a later tick
                 }
                 if (rej != protocol::RejectReason::NONE) {
                     ++risk_rejects_;
+                    notify_decision_rejected(dec, rej);
                     continue;
                 }
                 exec::OuchCancelOrder cxl{

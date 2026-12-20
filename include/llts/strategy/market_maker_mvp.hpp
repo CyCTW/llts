@@ -19,12 +19,18 @@ enum class QuoteActionKind : uint8_t {
     REPLACE_ORDER,
 };
 
+// Sentinel for StrategyDecision::tif: use PipelineConfig::default_tif.
+inline constexpr exec::OuchTif kDefaultTif = static_cast<exec::OuchTif>(0xFF);
+
 struct StrategyDecision {
     QuoteActionKind action{QuoteActionKind::NONE};
     protocol::Side side{protocol::Side::NONE};
     uint64_t orig_clord_id{0};
     int64_t price_ticks{0};
     uint32_t qty{0};
+    // Per-order time-in-force for NEW_ORDER / REPLACE_ORDER (ignored for CANCEL_ORDER).
+    // kDefaultTif = PipelineConfig::default_tif, so existing strategies are unchanged.
+    exec::OuchTif tif{kDefaultTif};
 };
 
 // Fixed-capacity batch of at most 2 decisions per book tick (1 bid + 1 ask), zero allocation.
@@ -52,6 +58,17 @@ concept StrategyConcept = requires(S& strat,
     { strat.on_order_submitted(protocol::Side::BUY, uint64_t{0}, int64_t{0}, uint32_t{0}) } noexcept
         -> std::same_as<void>;
     { strat.reset() } noexcept -> std::same_as<void>;
+};
+
+// Optional hook. A strategy that defines
+//     void on_decision_rejected(const StrategyDecision& d, protocol::RejectReason why) noexcept;
+// is told about every decision the pipeline did NOT put on the wire: local pre-trade risk / OMS
+// rejects (RISK_LIMIT, KILL_SWITCH, TRADING_LOCKED, INVALID_PRICE, UNKNOWN_ORDER, ...) and
+// THROTTLED (a cancel / replace for that order is still in flight; re-decide on a later tick).
+// Without it these outcomes are silent: no on_order_submitted and no exec report will follow.
+template <typename S>
+concept HasDecisionRejectHook = requires(S& strat, const StrategyDecision& d, protocol::RejectReason why) {
+    { strat.on_decision_rejected(d, why) } noexcept -> std::same_as<void>;
 };
 
 struct MarketMakerConfig {

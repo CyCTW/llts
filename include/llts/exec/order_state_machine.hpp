@@ -95,12 +95,15 @@ inline constexpr std::array<std::array<TransitionAction, kOmsEventKindCount>, kO
          TransitionAction::APPLY_REPLACE, TransitionAction::IGNORE, TransitionAction::IGNORE,
          TransitionAction::IGNORE},
         // PENDING_CANCEL (In-flight Fill + late CancelReject supported!)
+        // REJECTED: the venue refused the NEW order itself while our cancel was on the wire
+        // (cancel sent before the reject arrived) -> terminal, release the whole reservation.
         {TransitionAction::ACK_LIVE, TransitionAction::APPLY_FILL, TransitionAction::APPLY_CANCEL,
-         TransitionAction::IGNORE, TransitionAction::IGNORE, TransitionAction::APPLY_CANCEL_REJ,
+         TransitionAction::IGNORE, TransitionAction::APPLY_REJECT, TransitionAction::APPLY_CANCEL_REJ,
          TransitionAction::IGNORE},
         // PENDING_REPLACE (In-flight Fill during Replace + Replaced/ReplaceReject supported!)
+        // REJECTED: NEW refused (e.g. POST_ONLY would cross) while a replace was on the wire.
         {TransitionAction::ACK_LIVE, TransitionAction::APPLY_FILL, TransitionAction::APPLY_CANCEL,
-         TransitionAction::APPLY_REPLACE, TransitionAction::IGNORE, TransitionAction::IGNORE,
+         TransitionAction::APPLY_REPLACE, TransitionAction::APPLY_REJECT, TransitionAction::IGNORE,
          TransitionAction::APPLY_REPLACE_REJ},
         // FILLED (Terminal: late Ack or CancelReject absorbed without mutating state!)
         {TransitionAction::IGNORE, TransitionAction::IGNORE, TransitionAction::IGNORE,
@@ -612,6 +615,9 @@ public:
             ord->reserved_qty = 0;
         }
         ord->leaves_qty = 0;
+        ord->pending_replace_clord_id = 0;
+        ord->pending_replace_qty = 0;
+        ord->pending_replace_price_ticks = 0;
         ord->state = OrderState::REJECTED;
         if (active_order_count_ > 0) {
             --active_order_count_;

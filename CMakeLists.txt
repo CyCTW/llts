@@ -164,6 +164,13 @@ target_link_libraries(exchange_sim_demo PRIVATE llts::core llts::alloc_guard)
 add_executable(llts_backtest apps/llts_backtest.cpp)
 target_link_libraries(llts_backtest PRIVATE llts::core)
 
+# RD user-validation: example strategies (examples/strategies) + lab runner + tests
+add_executable(rd_strategy_lab examples/rd_strategy_lab.cpp)
+target_include_directories(rd_strategy_lab PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(rd_strategy_lab PRIVATE llts::core)
+llts_add_test(test_rd_strategies tests/test_rd_strategies.cpp)
+set_tests_properties(test_rd_strategies PROPERTIES TIMEOUT 900)
+
 # Phase 3 multi-process node: llts-supervisor + journald/telemetryd/ctrl/md-gw/ord-gw/core/strategy/exchange-sim
 add_executable(llts_node apps/llts_node.cpp)
 target_link_libraries(llts_node PRIVATE llts::core)
