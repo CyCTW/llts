@@ -114,6 +114,12 @@ public:
         }
     }
 
+    // RSK-02: publish a FLAG_STALE notification snapshot while the book is invalid (header.seq = 0
+    // so it does not consume a capture publication ID).
+    [[nodiscard]] protocol::MarketBook5Snapshot make_stale_snapshot(uint64_t now) const noexcept {
+        return book.to_book5_snapshot(0, now, 0, protocol::FLAG_END_OF_PACKET | protocol::FLAG_STALE);
+    }
+
     uint64_t generation_, published{0}, snapshots{0}, ignored{0};
     md::AbFeedArbiter<> arb;
     md::GapRecoveryManager<4096> gap;

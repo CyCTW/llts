@@ -22,9 +22,11 @@
 
 namespace llts::capture {
 
+inline constexpr uint32_t kHealthMdStale = 1U << 16;
+
 struct Input {
     protocol::OrderIntent order;
-    uint32_t healthy;  // bit v = venue v session up, sampled once per scheduling round
+    uint32_t healthy;  // bit v = venue v session up; kHealthMdStale = md stale / unsynced
     uint16_t ring;     // strategy ring the intent was taken from
     uint16_t enabled;  // admission gate: ARMED && WAL headroom && !quiesce
 };
@@ -84,6 +86,8 @@ struct Decisions {
     exec::SmartOrderRouter<2> sor;
     uint64_t local_seq{0};
     uint64_t ghosts{0}, orphans{0};
+    int64_t last_quote_mid{0};
+    uint64_t last_quote_ns{0};
 
     struct Recon {
         bool active{false};
@@ -101,6 +105,21 @@ struct Decisions {
         }
         eng.set_account_limits(core::AccountLimits{300, 300});
         eng.set_stp_policy(core::StpPolicy::REJECT_INCOMING);
+        // RSK-01/02: Tier 1 gate in front of every NEW (kill layers, collar, md staleness, hw_reserved).
+        eng.enable_inline_risk(true);
+        eng.configure_instrument_risk(sup::kInstrument, risk::InstrumentRiskConfig{
+                                                            .lower_limit_ticks = 0,
+                                                            .upper_limit_ticks = 0,
+                                                            .max_collar_bps = 500,
+                                                            .max_collar_ticks = 0,
+                                                            .max_order_qty = 1000,
+                                                            .max_order_notional_ticks = 1'000'000'000'000LL,
+                                                            .max_long_pos = 300,
+                                                            .max_short_pos = 300,
+                                                            .max_md_age_ns = 2'000'000'000ULL,
+                                                            .stp_enabled = false,
+                                                            .atomic_replace = false,
+                                                        });
         sor.set_venue_count(2);
         sor.venue(0).taker_fee_x = 3000;
         sor.venue(1).taker_fee_x = 2000;
@@ -109,8 +128,17 @@ struct Decisions {
     }
 
     void quote(const protocol::MarketBook5Snapshot& ms, uint64_t now) {
+        const bool stale = (ms.header.flags & protocol::FLAG_STALE) != 0;
         if (ms.bid_levels && ms.ask_levels) {
-            sor.update_quote(0, ms.bids[0].price_ticks, ms.bids[0].qty, ms.asks[0].price_ticks, ms.asks[0].qty, now);
+            const int64_t mid = (ms.bids[0].price_ticks + ms.asks[0].price_ticks) / 2;
+            if (!stale) {
+                sor.update_quote(0, ms.bids[0].price_ticks, ms.bids[0].qty, ms.asks[0].price_ticks, ms.asks[0].qty, now);
+                last_quote_mid = mid;
+                last_quote_ns = now;
+            }
+            eng.on_market_data(sup::kInstrument, mid, now, stale);
+        } else if (stale) {
+            eng.set_md_stale(sup::kInstrument);
         }
     }
 
@@ -168,6 +196,11 @@ struct Decisions {
             }
             x.header.src_id = static_cast<uint16_t>(venue);
         }
+        if ((in.healthy & kHealthMdStale) != 0) {
+            eng.set_md_stale(sup::kInstrument);
+        } else if (last_quote_ns != 0) {
+            eng.on_market_data(sup::kInstrument, last_quote_mid, last_quote_ns, false);
+        }
         const auto rej = eng.on_intent(x, now, dispatcher(s));
         if (rej != protocol::RejectReason::NONE) {
             reject(rej);
@@ -217,6 +250,18 @@ struct Decisions {
                 eng.set_trading_armed(false);
                 (void)eng.mass_cancel_all(dispatcher(s));
                 break;
+            case protocol::ControlCmdType::KILL_SWITCH: {
+                const auto g = c.value_ticks == 1 ? risk::TradingGateState::ACTIVE : risk::TradingGateState::HALTED;
+                const auto scope = static_cast<protocol::ControlScope>(c.scope);
+                if (scope == protocol::ControlScope::STRATEGY && c.target_id < sup::kNumStrategies) {
+                    eng.set_strategy_gate(static_cast<uint16_t>(c.target_id), g);
+                } else if (scope == protocol::ControlScope::INSTRUMENT) {
+                    eng.set_instrument_gate(c.target_id, g);
+                } else if (scope == protocol::ControlScope::GLOBAL) {
+                    eng.set_account_gate(g);
+                }
+                break;
+            }
             default:
                 break;  // RECONCILE_REQUEST: the RECON_REQUEST record that follows carries it
         }
@@ -339,12 +384,27 @@ struct Decisions {
                 if (!decode(p, n, c)) {
                     return false;
                 }
-                if (c.scope == static_cast<uint8_t>(protocol::ControlScope::STRATEGY) && c.target_id < sup::kNumStrategies) {
+                {
                     const auto t = static_cast<protocol::ControlCmdType>(c.cmd_type);
-                    if (t == protocol::ControlCmdType::STRATEGY_FAULTED) {
-                        eng.set_strategy_state(static_cast<uint16_t>(c.target_id), core::StrategyState::FAULTED);
-                    } else if (t == protocol::ControlCmdType::ARM_TRADING) {
-                        eng.set_strategy_state(static_cast<uint16_t>(c.target_id), core::StrategyState::ACTIVE);
+                    if (c.scope == static_cast<uint8_t>(protocol::ControlScope::STRATEGY) &&
+                        c.target_id < sup::kNumStrategies) {
+                        if (t == protocol::ControlCmdType::STRATEGY_FAULTED) {
+                            eng.set_strategy_state(static_cast<uint16_t>(c.target_id), core::StrategyState::FAULTED);
+                        } else if (t == protocol::ControlCmdType::ARM_TRADING) {
+                            eng.set_strategy_state(static_cast<uint16_t>(c.target_id), core::StrategyState::ACTIVE);
+                        }
+                    }
+                    if (t == protocol::ControlCmdType::KILL_SWITCH) {
+                        const auto g =
+                            c.value_ticks == 1 ? risk::TradingGateState::ACTIVE : risk::TradingGateState::HALTED;
+                        const auto scope = static_cast<protocol::ControlScope>(c.scope);
+                        if (scope == protocol::ControlScope::STRATEGY && c.target_id < sup::kNumStrategies) {
+                            eng.set_strategy_gate(static_cast<uint16_t>(c.target_id), g);
+                        } else if (scope == protocol::ControlScope::INSTRUMENT) {
+                            eng.set_instrument_gate(c.target_id, g);
+                        } else if (scope == protocol::ControlScope::GLOBAL) {
+                            eng.set_account_gate(g);
+                        }
                     }
                 }
                 return true;

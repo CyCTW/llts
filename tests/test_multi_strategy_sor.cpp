@@ -355,6 +355,82 @@ LLTS_TEST(ms_randomized_invariants) {
     LLTS_EXPECT_GT(c->duplicate_execs(), 0ULL);
 }
 
+// RSK-01/02: the Tier 1 inline gate inside the node core (kill layers, collar, md staleness,
+// hw_reserved). Budget / STP / throttle stay in the budget layer.
+std::unique_ptr<Core> make_tier1_core() {
+    auto c = make_core();
+    c->enable_inline_risk(true);
+    risk::InstrumentRiskConfig cfg{};
+    cfg.max_collar_bps = 500;      // 5 % around the reference price
+    cfg.max_long_pos = 120;
+    cfg.max_short_pos = 120;
+    cfg.max_md_age_ns = 1'000'000;  // 1 ms
+    c->configure_instrument_risk(1, cfg);
+    return c;
+}
+
+LLTS_TEST(ms_tier1_blocks_new_orders_without_fresh_market_data) {
+    auto c = make_tier1_core();
+    Sink s;
+    // no market data yet -> stale
+    LLTS_EXPECT_EQ(c->on_intent(intent(1, 0, Side::BUY, 100, 1), 10, s), RejectReason::RISK_LIMIT);
+    LLTS_EXPECT_EQ(c->stats(0).rejected_stale_md, 1ULL);
+    c->on_market_data(1, 100, 10, false);
+    LLTS_EXPECT_EQ(c->on_intent(intent(2, 0, Side::BUY, 100, 1), 20, s), RejectReason::NONE);
+    // FLAG_STALE snapshot (gap / md-gw down): opening orders blocked, cancels still flow
+    c->on_market_data(1, 100, 30, true);
+    LLTS_EXPECT_EQ(c->on_intent(intent(3, 0, Side::BUY, 100, 1), 40, s), RejectReason::RISK_LIMIT);
+    protocol::OrderIntent cx = intent(2, 0, Side::BUY, 100, 1);
+    cx.action = static_cast<uint8_t>(protocol::OrderAction::CANCEL);
+    cx.orig_client_order_id = 2;
+    LLTS_EXPECT_EQ(c->on_intent(cx, 41, s), RejectReason::NONE);
+    LLTS_EXPECT_EQ(s.cancels(), 1U);
+    // fresh again, then too old (> 1 ms without an update)
+    c->on_market_data(1, 100, 50, false);
+    LLTS_EXPECT_EQ(c->on_intent(intent(4, 0, Side::BUY, 100, 1), 60, s), RejectReason::NONE);
+    LLTS_EXPECT_EQ(c->on_intent(intent(5, 0, Side::BUY, 100, 1), 50 + 2'000'000, s), RejectReason::RISK_LIMIT);
+    c->set_md_stale(1);
+    LLTS_EXPECT_EQ(c->on_intent(intent(6, 0, Side::BUY, 100, 1), 50 + 2'000'001, s), RejectReason::RISK_LIMIT);
+    LLTS_EXPECT_EQ(c->stats(0).rejected_stale_md, 4ULL);
+}
+
+LLTS_TEST(ms_tier1_price_collar_and_kill_layers) {
+    auto c = make_tier1_core();
+    Sink s;
+    c->on_market_data(1, 1000, 1, false);
+    LLTS_EXPECT_EQ(c->on_intent(intent(1, 0, Side::BUY, 1051, 1), 2, s), RejectReason::INVALID_PRICE);  // +5.1 %
+    LLTS_EXPECT_EQ(c->on_intent(intent(2, 0, Side::SELL, 949, 1), 2, s), RejectReason::INVALID_PRICE);
+    LLTS_EXPECT_EQ(c->on_intent(intent(3, 0, Side::BUY, 1050, 1), 2, s), RejectReason::NONE);
+    LLTS_EXPECT_EQ(c->stats(0).rejected_collar, 2ULL);
+    // strategy kill: only strategy 1 is halted
+    c->set_strategy_gate(1, risk::TradingGateState::HALTED);
+    LLTS_EXPECT_EQ(c->on_intent(intent(4, 1, Side::BUY, 1000, 1), 3, s), RejectReason::KILL_SWITCH);
+    LLTS_EXPECT_EQ(c->on_intent(intent(5, 0, Side::BUY, 1000, 1), 3, s), RejectReason::NONE);
+    c->set_strategy_gate(1, risk::TradingGateState::ACTIVE);
+    // instrument kill / account kill block everyone
+    c->set_instrument_gate(1, risk::TradingGateState::HALTED);
+    LLTS_EXPECT_EQ(c->on_intent(intent(6, 0, Side::BUY, 1000, 1), 4, s), RejectReason::KILL_SWITCH);
+    c->set_instrument_gate(1, risk::TradingGateState::ACTIVE);
+    c->set_account_gate(risk::TradingGateState::HALTED);
+    LLTS_EXPECT_EQ(c->on_intent(intent(7, 2, Side::BUY, 1000, 1), 5, s), RejectReason::KILL_SWITCH);
+    c->set_account_gate(risk::TradingGateState::ACTIVE);
+    LLTS_EXPECT_EQ(c->on_intent(intent(8, 2, Side::BUY, 1000, 1), 6, s), RejectReason::NONE);
+    LLTS_EXPECT_EQ(c->stats(1).rejected_kill + c->stats(0).rejected_kill + c->stats(2).rejected_kill, 3ULL);
+}
+
+LLTS_TEST(ms_tier1_worst_case_includes_hw_reserved) {
+    auto c = make_tier1_core();
+    Sink s;
+    c->on_market_data(1, 1000, 1, false);
+    LLTS_EXPECT_EQ(c->on_intent(intent(1, 0, Side::BUY, 1000, 50), 2, s), RejectReason::NONE);
+    // the budget layer alone would allow +50 more (account 150); hardware already reserves 30
+    c->set_hw_reserved(1, 30, 0);
+    LLTS_EXPECT_EQ(c->on_intent(intent(2, 1, Side::BUY, 1000, 50), 3, s), RejectReason::RISK_LIMIT);  // 50+30+50 > 120
+    LLTS_EXPECT_EQ(c->on_intent(intent(3, 1, Side::BUY, 1000, 40), 3, s), RejectReason::NONE);         // 50+30+40 = 120
+    c->set_hw_reserved(1, 0, 0);
+    LLTS_EXPECT_EQ(c->on_intent(intent(4, 2, Side::BUY, 1000, 30), 4, s), RejectReason::NONE);         // 90+30 = 120
+}
+
 LLTS_TEST(ms_fair_scheduler_flooder_cannot_starve) {
     core::FairIntentScheduler<4> sch(4);
     for (uint16_t i = 0; i < 3; ++i) {

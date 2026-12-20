@@ -2,6 +2,7 @@
 //   RSK-06  ARM authorization (token, command_id versioning, unknown/recon/md/OOB gates) and an
 //           independent, sticky OOB kill word that core cannot override
 //   ARC-06  strategies map NodeControl read-only (own ProcSlot page writable only)
+//   RSK-02  md-gw produces FLAG_STALE while its book is not valid
 // Later spec-alignment items add their node-level regressions here as well.
 
 #include <fcntl.h>
@@ -277,6 +278,31 @@ LLTS_TEST(NodeOobKillIsStickyAndCoreCannotOverrideIt) {
     // operator reset of the OOB word: trading resumes
     n.nc->oob_kill.store(0);
     LLTS_EXPECT_TRUE(wait_for(20'000, [&] { return n.sent() > sent_locked + 10; }));
+    LLTS_EXPECT_EQ(n.stop(), 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// RSK-02 end to end: md-gw is the producer of FLAG_STALE. A restarted md-gw (book not yet valid)
+// publishes FLAG_STALE snapshots until its snapshot resync; trading resumes afterwards.
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(NodeMdGwPublishesFlagStaleWhileBookInvalid) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0x8U));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 50; }));
+    const int32_t pid = n.nc->procs[sup::kSlotMdGw].pid.load();
+    const uint32_t restarts = n.nc->procs[sup::kSlotMdGw].restarts.load();
+    LLTS_REQUIRE(pid > 0);
+    ::kill(pid, SIGKILL);
+    LLTS_REQUIRE(wait_for(30'000, [&] {
+        return n.nc->procs[sup::kSlotMdGw].restarts.load() > restarts && n.nc->md_synced.load() != 0;
+    }));
+    // the restarted md-gw started from an invalid book: at least one FLAG_STALE snapshot
+    LLTS_EXPECT_TRUE(wait_for(5'000, [&] { return n.nc->md_stale_published.load() > 0; }));
+    const uint64_t sent = n.sent();
+    LLTS_EXPECT_TRUE(wait_for(20'000, [&] { return n.sent() > sent + 10; }));
+    std::printf("  md-gw restart: FLAG_STALE snapshots=%llu core stale-md rejects=%llu\n",
+                static_cast<unsigned long long>(n.nc->md_stale_published.load()),
+                static_cast<unsigned long long>(n.nc->core_stale_md_rejects.load()));
     LLTS_EXPECT_EQ(n.stop(), 0);
 }
 

@@ -333,6 +333,10 @@ struct NodeControl {
     std::atomic<uint64_t> strategy_cancel_done[kNumStrategies]{};
     std::atomic<uint64_t> strategy_cancel_done_ns[kNumStrategies]{};
     std::atomic<uint64_t> core_stp_rejects{0};
+    // RSK-01/02: Tier 1 rejects in core (md stale / collar / kill layer)
+    std::atomic<uint64_t> core_stale_md_rejects{0};
+    std::atomic<uint64_t> core_collar_rejects{0};
+    std::atomic<uint64_t> core_kill_rejects{0};
     std::atomic<uint64_t> core_recon_runs{0};
 
     // Exchange-side truth published by exchange-sim
@@ -370,6 +374,7 @@ struct NodeControl {
     std::atomic<uint64_t> md_snapshots{0};
     std::atomic<uint64_t> md_snap_skipped_msgs{0};
     std::atomic<uint64_t> md_dup_msgs{0};
+    std::atomic<uint64_t> md_stale_published{0};  // RSK-02: FLAG_STALE snapshots published by md-gw
     // md-gw open-loop latency: scheduled time (ITCH timestamp) -> applied to the book
     std::atomic<uint64_t> md_lat_count{0};
     std::atomic<uint64_t> md_lat_p50{0};

@@ -19,7 +19,12 @@ namespace llts::core {
 //   - cross-strategy self-trade prevention (STP) against all of the account's resting orders;
 //   - mass cancel of one strategy (crash / watchdog) without touching the others;
 //   - exec_id de-duplication and worst-case exposure accounting identical to Phase 2:
-//     cancel sent != canceled; exposure is released only on a terminal report.
+//     cancel sent != canceled; exposure is released only on a terminal report;
+//   - RSK-01/02: optional Tier 1 gate (enable_inline_risk): every NEW additionally passes the
+//     Phase 2 InlinePreTradeRisk checks the budget layer does not cover - multi-layer kill gates
+//     (global / account / strategy / instrument), price collar + limit up/down, market-data
+//     staleness (FLAG_STALE / age) and worst-case exposure including hw_reserved. llts_node
+//     always enables it; the budget layer keeps position / STP / throttle bookkeeping.
 // ---------------------------------------------------------------------------------------------
 
 enum class StrategyState : uint8_t {
@@ -88,6 +93,9 @@ struct StrategyStats {
     uint64_t rejected_stp{0};
     uint64_t rejected_throttle{0};
     uint64_t rejected_state{0};
+    uint64_t rejected_kill{0};      // Tier 1: multi-layer kill / halt gate
+    uint64_t rejected_collar{0};    // Tier 1: price collar / limit up-down
+    uint64_t rejected_stale_md{0};  // Tier 1: FLAG_STALE / md age
     uint64_t stp_cancels{0};
     uint64_t fills{0};
     uint64_t mass_canceled{0};
@@ -108,8 +116,11 @@ public:
     static constexpr std::size_t kHashCap = MaxOrders * 2U;
     static constexpr std::size_t kDedupCap = 65536;
 
+    using Tier1Risk = risk::InlinePreTradeRisk<MaxInstruments, 1, MaxStrategies>;
+
     MultiStrategyCore()
-        : orders_(std::make_unique<CoreOrder[]>(MaxOrders)),
+        : tier1_(std::make_unique<Tier1Risk>()),
+          orders_(std::make_unique<CoreOrder[]>(MaxOrders)),
           index_(std::make_unique<int32_t[]>(kHashCap)),
           index_keys_(std::make_unique<uint64_t[]>(kHashCap)),
           dedup_(std::make_unique<uint64_t[]>(kDedupCap)) {
@@ -142,6 +153,8 @@ public:
             b = -1;
         }
         armed_ = false;
+        tier1_->reset();
+        tier1_->set_global_gate(risk::TradingGateState::HALTED);
         duplicate_execs_ = 0;
         unknown_reports_ = 0;
         live_orders_ = 0;
@@ -159,8 +172,36 @@ public:
 
     void set_account_limits(const AccountLimits& l) noexcept { acct_limits_ = l; }
     void set_stp_policy(StpPolicy p) noexcept { stp_policy_ = p; }
-    void set_trading_armed(bool armed) noexcept { armed_ = armed; }
+    void set_trading_armed(bool armed) noexcept {
+        armed_ = armed;
+        tier1_->set_global_gate(armed ? risk::TradingGateState::ACTIVE : risk::TradingGateState::HALTED);
+    }
     [[nodiscard]] bool trading_armed() const noexcept { return armed_; }
+
+    // ---------------- RSK-01/02: Tier 1 inline pre-trade gate ----------------
+    void enable_inline_risk(bool on) noexcept { tier1_on_ = on; }
+    [[nodiscard]] bool inline_risk_enabled() const noexcept { return tier1_on_; }
+    // Collar / limit band / size / worst-case position (incl. hw_reserved) / md age per
+    // instrument. STP and throttling stay in the budget layer (the Tier 1 copies are disabled).
+    void configure_instrument_risk(uint32_t inst, risk::InstrumentRiskConfig cfg) noexcept {
+        cfg.stp_enabled = false;
+        tier1_->configure_instrument(inst, cfg);
+    }
+    // Reference price + freshness. `stale` = FLAG_STALE seen or the feed is not BOOK_SYNCED.
+    void on_market_data(uint32_t inst, int64_t ref_price_ticks, uint64_t now_ns, bool stale) noexcept {
+        tier1_->on_market_data(inst, ref_price_ticks, now_ns,
+                               stale ? risk::MdHealthState::STALE : risk::MdHealthState::VALID);
+    }
+    void set_md_stale(uint32_t inst) noexcept { tier1_->set_md_health(inst, risk::MdHealthState::STALE); }
+    void set_hw_reserved(uint32_t inst, int64_t hw_buy, int64_t hw_sell) noexcept {
+        tier1_->set_hw_reserved(inst, hw_buy, hw_sell);
+    }
+    void set_account_gate(risk::TradingGateState st) noexcept { tier1_->set_account_gate(0, st); }
+    void set_strategy_gate(uint16_t sid, risk::TradingGateState st) noexcept { tier1_->set_strategy_gate(sid, st); }
+    void set_instrument_gate(uint32_t inst, risk::TradingGateState st) noexcept {
+        tier1_->set_instrument_gate(inst, st);
+    }
+    [[nodiscard]] const Tier1Risk& inline_risk() const noexcept { return *tier1_; }
 
     void set_strategy_state(uint16_t sid, StrategyState st) noexcept {
         if (sid < MaxStrategies) {
@@ -223,6 +264,36 @@ public:
         } else {
             if (sp.pos - sp.pending_sell - qty < -s.budget.max_short ||
                 ap.pos - ap.pending_sell - qty < -acct_limits_.max_short) {
+                return reject(s, protocol::RejectReason::RISK_LIMIT, s.stats.rejected_risk);
+            }
+        }
+        if (tier1_on_) {
+            // Tier 1 sees the account's exposure as tracked here (single account 0).
+            tier1_->set_position_state(in.instrument_id, ap.pos, ap.pending_buy, ap.pending_sell);
+            const risk::RiskOrderRequest req{
+                .client_order_id = in.client_order_id,
+                .orig_client_order_id = 0,
+                .now_ns = now_ns,
+                .price_ticks = in.price_ticks,
+                .qty = qty,
+                .orig_order_leaves_qty = 0,
+                .instrument_id = in.instrument_id,
+                .account_id = 0,
+                .strategy_id = sid,
+                .side = side,
+                .action = protocol::OrderAction::NEW,
+            };
+            const risk::RiskRejectMask m = tier1_->evaluate(req);
+            if (m != risk::kRiskOk) {
+                if ((m & (risk::kRiskRejectHalted | risk::kRiskRejectReduceOnly)) != 0) {
+                    return reject(s, protocol::RejectReason::KILL_SWITCH, s.stats.rejected_kill);
+                }
+                if ((m & risk::kRiskRejectStaleMd) != 0) {
+                    return reject(s, protocol::RejectReason::RISK_LIMIT, s.stats.rejected_stale_md);
+                }
+                if ((m & risk::kRiskRejectPriceCollar) != 0) {
+                    return reject(s, protocol::RejectReason::INVALID_PRICE, s.stats.rejected_collar);
+                }
                 return reject(s, protocol::RejectReason::RISK_LIMIT, s.stats.rejected_risk);
             }
         }
@@ -724,6 +795,8 @@ private:
         return true;
     }
 
+    std::unique_ptr<Tier1Risk> tier1_;
+    bool tier1_on_{false};
     std::unique_ptr<CoreOrder[]> orders_;
     std::unique_ptr<int32_t[]> index_;
     std::unique_ptr<uint64_t[]> index_keys_;

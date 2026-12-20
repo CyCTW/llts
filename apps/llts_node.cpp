@@ -511,7 +511,8 @@ int run_md_gw(WorkerCtx& w) {
     uint64_t snap_req_ns = 0;
     bool snap_inflight = false;
     uint64_t next_pub = 0, md_pub_ticks = 0;
-    bool ready = false;
+    uint64_t last_stale_pub_ns = 0, stale_published = 0;
+    bool ready = false, was_valid = false;  // also covers a restarted md-gw before its first snapshot
     while (!w.stop()) {
         bool work = false;
         const uint64_t now = xproc_now_ns();
@@ -558,6 +559,16 @@ int run_md_gw(WorkerCtx& w) {
         }
         const bool valid = gap.is_book_valid();
         w.nc->md_synced.store(valid ? 1U : 0U, std::memory_order_relaxed);
+        // RSK-02: while the book is not valid (gap declared, waiting for a snapshot) publish a
+        // FLAG_STALE snapshot on the transition and then every 50 ms, so core blocks new
+        // opening orders and strategies stop quoting on that instrument.
+        if (!valid && (was_valid || now - last_stale_pub_ns > 50'000'000ULL)) {
+            const auto snap = market->make_stale_snapshot(now);
+            (void)mkt.publish(snap);
+            ++stale_published;
+            last_stale_pub_ns = now;
+        }
+        was_valid = valid;
         if (valid && !ready) {
             ready = true;
             w.set_ready();
@@ -577,6 +588,7 @@ int run_md_gw(WorkerCtx& w) {
             w.nc->md_snapshots.store(market->snapshots, std::memory_order_relaxed);
             w.nc->md_snap_skipped_msgs.store(st.snapshot_skipped_msgs, std::memory_order_relaxed);
             w.nc->md_dup_msgs.store(st.line[0].msgs_duplicate + st.line[1].msgs_duplicate, std::memory_order_relaxed);
+            w.nc->md_stale_published.store(stale_published, std::memory_order_relaxed);
             if ((++md_pub_ticks & 15U) == 0) {
                 w.nc->md_lat_count.store(md_lat->count(), std::memory_order_relaxed);
                 w.nc->md_lat_p50.store(md_lat->percentile(50.0), std::memory_order_relaxed);
@@ -925,6 +937,7 @@ int run_core(WorkerCtx& w) {
     bool pressure = false, recovery_started = false;
     uint64_t recovery_barrier = 0, recovery_started_ns = 0, pressure_ns = 0;
     bool flat_seen = false;
+    bool md_ring_stale = false;
     auto venues_flat = [&] {
         return eng->live_orders() == 0 && w.nc->venue_live_client_orders[0].load() == 0 &&
                w.nc->venue_live_client_orders[1].load() == 0 &&
@@ -1009,6 +1022,16 @@ int run_core(WorkerCtx& w) {
                 } else if (t == protocol::ControlCmdType::DISARM_TRADING) {
                     (void)arm.on_disarm(cmd_src, c.command_id);
                     apply = true;
+                } else if (t == protocol::ControlCmdType::KILL_SWITCH) {
+                    // RSK-01: multi-layer kill gates inside Tier 1. value_ticks 0 = halt (always
+                    // applied), 1 = restore (authorized + versioned like ARM).
+                    const bool restore = c.value_ticks == 1;
+                    const uint32_t m = restore ? arm.on_strategy_arm(cmd_src, c) : 0U;
+                    if (m != 0) {
+                        arm_rejected(m);
+                    } else {
+                        apply = true;
+                    }
                 } else if (t == protocol::ControlCmdType::RECONCILE_REQUEST && c.target_id < sup::kNumVenues) {
                     apply = true;
                 }
@@ -1118,8 +1141,13 @@ int run_core(WorkerCtx& w) {
             for (int k = 0; k < 64; ++k) {
                 const Status st = mkt.try_read(mcur, &ms, sizeof(ms), bytes);
                 if (st == Status::OK) {
+                    if ((ms.header.flags & protocol::FLAG_STALE) != 0) {
+                        md_ring_stale = true;
+                        continue;
+                    }
                     ++consumed;
                     if (ms.bid_levels > 0 && ms.ask_levels > 0) {
+                        md_ring_stale = false;
                         use = ms;
                         have = true;
                     }
@@ -1142,8 +1170,10 @@ int run_core(WorkerCtx& w) {
         // 4. strategy intents, deficit round robin. The intent, its source ring, the clock
         //    sample, the venue health and the admission decision are recorded as one input.
         if (reconciled) {
+            const bool md_stale = md_ring_stale || w.nc->md_synced.load(std::memory_order_acquire) == 0;
             const uint32_t health = (w.nc->session_active[0].load(std::memory_order_relaxed) != 0 ? 1U : 0U) |
-                                    (w.nc->session_active[1].load(std::memory_order_relaxed) != 0 ? 2U : 0U);
+                                    (w.nc->session_active[1].load(std::memory_order_relaxed) != 0 ? 2U : 0U) |
+                                    (md_stale ? capture::kHealthMdStale : 0U);
             uint16_t source = 0;
             const uint32_t served = fair.run_round(
                 [&](uint16_t sid, protocol::OrderIntent& out) noexcept {
@@ -1175,9 +1205,12 @@ int run_core(WorkerCtx& w) {
         }
 
         if (now >= next_pub || last_pass) {
-            uint64_t acc = 0, rej = 0, stp = 0, mc = 0;
+            uint64_t acc = 0, rej = 0, stp = 0, mc = 0, stale_rej = 0, collar_rej = 0, kill_rej = 0;
             for (uint16_t s = 0; s < sup::kNumStrategies; ++s) {
                 const auto& st = eng->stats(s);
+                stale_rej += st.rejected_stale_md;
+                collar_rej += st.rejected_collar;
+                kill_rej += st.rejected_kill;
                 acc += st.accepted;
                 rej += st.rejected;
                 stp += st.rejected_stp;
@@ -1194,6 +1227,9 @@ int run_core(WorkerCtx& w) {
             w.stat(sup::stat::kCoreReconGhosts, decisions->ghosts);
             w.stat(sup::stat::kCoreReconOrphans, decisions->orphans);
             w.nc->core_stp_rejects.store(stp, std::memory_order_relaxed);
+            w.nc->core_stale_md_rejects.store(stale_rej, std::memory_order_relaxed);
+            w.nc->core_collar_rejects.store(collar_rej, std::memory_order_relaxed);
+            w.nc->core_kill_rejects.store(kill_rej, std::memory_order_relaxed);
             w.nc->core_position.store(eng->account_position(sup::kInstrument), std::memory_order_relaxed);
             w.nc->core_pending_buy.store(eng->account_pending_buy(sup::kInstrument), std::memory_order_relaxed);
             w.nc->core_pending_sell.store(eng->account_pending_sell(sup::kInstrument), std::memory_order_relaxed);
