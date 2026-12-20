@@ -148,7 +148,7 @@
 | 確定性 | 同輸入 + 設定 → 同 SHA-256 | 重跑、每個 bench trial、回歸腳本兩次比對：**全部相同** | ✅ |
 | 單核 L3 重播吞吐 | > 500 萬 events/s | 佇列回測 L3 **6.12 M events/s**、L2 6.17 M；全可見（真撮合）3.86 M | ✅ |
 | Markout 成本 | 量測 | **58 ns / fill**（6 個 horizon + 分組） | 📏 |
-| 延遲與佇列假設敏感度 | 呈現結論如何改變 | 做市 1 s markout：0 延遲 +0.61 → 100 µs −0.25 → 1 ms −0.87（L3）；實測延遲下 L2 FRONT MTM −1.4k vs BACK −11.4k ticks；吃單對佇列假設不敏感 | ✅ |
+| 延遲與佇列假設敏感度 | 呈現結論如何改變 | 做市 1 s markout：0 延遲 +0.61 → 100 µs −0.25 → 1 ms −0.87（L3）；改單互斥後，實測延遲下 L2 FRONT MTM +2,382、BACK −5,013 ticks；吃單對佇列假設不敏感 | ✅ |
 | 15+ 混沌情境 | 100% 自動通過、零風控穿透 | **21/21**（Release / Debug(ASan+UBSan) / TSan），0 重複單、0 超限、0 無效資料下單、對帳一致；負向對照抓到 260 筆 | ✅ |
 | 混沌套件總時間 | 量測 | Release **2.6 s** | 📏 |
 | Debug (ASan+UBSan) / TSan / Release + RTL lint | 0 warnings / 0 data races | **31/31 × 3 全綠**，乾淨建置 0 warning，`verilator --lint-only -Wall` 0 warning | ✅ |

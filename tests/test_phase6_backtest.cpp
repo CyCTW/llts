@@ -272,6 +272,7 @@ LLTS_TEST(phase6_queue_backtest_bit_identical_reruns_with_latency) {
             LLTS_EXPECT_EQ(bt.venue().stats().unknown_refs, 0ULL);
         }
     }
+    LLTS_EXPECT_TRUE(hex(shas[0]) == "9c0fa3f815ae5d512f4f463e1bd4f82c12624edfac78c48b326e3c5a436c1034");
     LLTS_EXPECT_TRUE(shas[0] == shas[1]);
     LLTS_EXPECT_TRUE(shas[1] == shas[2]);
     // a different latency seed must change the outcome (the latency model is actually used)
@@ -280,6 +281,48 @@ LLTS_TEST(phase6_queue_backtest_bit_identical_reruns_with_latency) {
     bt.reset(rec, cfg, QueueVenueConfig{}, mm);
     bt.run();
     LLTS_EXPECT_TRUE(bt.digest().sha != shas[0]);
+}
+
+// Phase 6 finding, end to end: market maker re-quoting every 20 us over a 400 us order link.
+// Before the OMS fix, 35,058 of 37,589 REPLACEs got UNKNOWN_ORDER: 32,641 named an already
+// replaced id, 2,417 a filled id. Now the OMS keeps one change in flight per order; the
+// only UNKNOWN_ORDER rejects left are replaces that genuinely crossed a fill, and the OMS
+// attributes every one of them to an order it already holds as terminal.
+LLTS_TEST(phase6_chained_replaces_under_latency_no_late_unknown_order) {
+    const auto rec = record_synthetic_market(small_recording(60'000, 11));
+    const strategy::InventorySkewedMarketMaker mm(phase6_mm_config());
+    BacktestConfig cfg{};
+    cfg.pipeline = mm_pcfg();
+    cfg.latency.md = LatencyDistribution::constant(100'000);
+    cfg.latency.order = LatencyDistribution::constant(400'000);
+    cfg.latency.exec = LatencyDistribution::constant(100'000);
+    Backtester<strategy::InventorySkewedMarketMaker, QueueVenue> bt;
+    bt.reset(rec, cfg, QueueVenueConfig{}, mm);
+    bt.run();
+    const auto& v = bt.venue().stats();
+    const auto& oms = bt.pipeline().oms();
+    std::printf("  400 us link: replaces=%llu venue UNKNOWN_ORDER (replace %llu, cancel %llu) deferred=%llu "
+                "late(benign)=%llu unattributed=%llu/%llu fills=%zu\n",
+                static_cast<unsigned long long>(v.own_replaces), static_cast<unsigned long long>(v.own_replace_unknown),
+                static_cast<unsigned long long>(v.own_cancel_unknown),
+                static_cast<unsigned long long>(oms.changes_deferred()),
+                static_cast<unsigned long long>(oms.late_change_rejects()),
+                static_cast<unsigned long long>(oms.unattributed_rejects()),
+                static_cast<unsigned long long>(oms.unattributed_reports()), bt.fills().size());
+    LLTS_EXPECT_GT(oms.changes_deferred(), 1'000ULL);  // the chained-replace timing really occurred
+    LLTS_EXPECT_EQ(v.own_replaces, 2'837ULL);
+    LLTS_EXPECT_EQ(v.own_replace_unknown, 306ULL);
+    LLTS_EXPECT_EQ(v.own_cancel_unknown, 0ULL);
+    // every venue UNKNOWN_ORDER is a cancel/replace that crossed a fill of an order the OMS knows is done
+    LLTS_EXPECT_EQ(v.own_replace_unknown + v.own_cancel_unknown, oms.late_change_rejects());
+    LLTS_EXPECT_LE(oms.late_change_rejects(), static_cast<uint64_t>(bt.fills().size()));
+    LLTS_EXPECT_EQ(oms.unattributed_rejects(), 0ULL);
+    LLTS_EXPECT_EQ(oms.unattributed_reports(), 0ULL);
+    LLTS_EXPECT_EQ(bt.pipeline().risk_rejects(), 0ULL);
+    const auto digest = bt.digest();
+    LLTS_EXPECT_EQ(digest.fills, 507ULL);
+    LLTS_EXPECT_EQ(digest.position, -20LL);
+    LLTS_EXPECT_TRUE(hex(digest.sha) == "697e1c6dd86de74cd61584f0a23f9a8220708271ba46b7262eb6bfab14555239");
 }
 
 LLTS_TEST(phase6_queue_model_join_behind_and_cancel_assumptions) {

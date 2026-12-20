@@ -39,9 +39,10 @@ for cfg in $CONFIGS; do
   if [ "$cfg" = "TSan" ]; then export TSAN_OPTIONS="halt_on_error=1"; else unset TSAN_OPTIONS; fi
   ctest_log="$bdir/regression_ctest.log"
   if [ "$build_ok" = 1 ]; then
-    # serial by default: the multi-process node tests (Phase 3/4) measure open-loop timing and are
-    # not meant to share 8 cores with sanitizer-instrumented neighbours (CTEST_JOBS=8 to override)
-    ctest --test-dir "$bdir" --output-on-failure -j "${CTEST_JOBS:-1}" >"$ctest_log" 2>&1
+    # parallel (one job per core): every multi-process test uses its own SHM tag namespace and run
+    # directory, and the node drills wait on events (md drain handshake, gate observations), not
+    # on fixed sleeps, so they hold under sanitizer slow-down + 8 neighbours. CTEST_JOBS=1 = serial.
+    ctest --test-dir "$bdir" --output-on-failure -j "${CTEST_JOBS:-$JOBS}" >"$ctest_log" 2>&1
     ctest_rc=$?
   else
     ctest_rc=1; echo "build failed" >"$ctest_log"
@@ -51,11 +52,23 @@ for cfg in $CONFIGS; do
   replay="n/a"
   if [ "$build_ok" = 1 ] && [ -x "$bdir/llts_backtest" ]; then
     rec="$bdir/regression_rec.bin"
-    steps=200000; [ "$cfg" != "Release" ] && steps=50000
+    if [ "$cfg" = "Release" ]; then
+      steps=200000
+      golden=8676b92b72cd755de9caae6710579557b6ab3673ae567e79462916a5706a2549
+    else
+      steps=50000
+      golden=0f43fc67b9d62b9ffa9fc1c7971a4d6bca53b74dd393b9b76138a482049f3891
+    fi
     "$bdir/llts_backtest" record --out "$rec" --steps $steps >/dev/null 2>&1
     s1=$("$bdir/llts_backtest" run --in "$rec" --venue L2-prorata --latency measured | sed -n 's/.*sha256=\([0-9a-f]*\).*/\1/p')
     s2=$("$bdir/llts_backtest" run --in "$rec" --venue L2-prorata --latency measured | sed -n 's/.*sha256=\([0-9a-f]*\).*/\1/p')
-    if [ -n "$s1" ] && [ "$s1" = "$s2" ]; then replay="identical ${s1:0:16}"; else replay="MISMATCH"; ctest_rc=1; fi
+    if [ "$s1" = "$golden" ] && [ "$s2" = "$golden" ]; then
+      replay="identical ${s1:0:16}"
+    else
+      echo "[$cfg] expected $golden, got '$s1' and '$s2'" >&2
+      replay="MISMATCH"
+      ctest_rc=1
+    fi
     rm -f "$rec"
   fi
   chaos="n/a"

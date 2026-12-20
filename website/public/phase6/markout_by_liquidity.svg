@@ -20,20 +20,20 @@
 <text x="610.0" y="384" font-size="11" text-anchor="middle" fill="#666666">+1s</text>
 <text x="340.0" y="408" font-size="12" text-anchor="middle" fill="#666666">horizon after fill</text>
 <text transform="translate(18,214.0) rotate(-90)" font-size="12" text-anchor="middle" fill="#666666">markout (ticks / share)</text>
-<path d="M70.0,90.6 L178.0,91.3 L286.0,110.6 L394.0,124.2 L502.0,130.2 L610.0,134.6" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round"/>
-<circle cx="70.0" cy="90.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>MM passive: +0.646 ticks</title></circle>
-<circle cx="178.0" cy="91.3" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>MM passive: +0.636 ticks</title></circle>
-<circle cx="286.0" cy="110.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>MM passive: +0.379 ticks</title></circle>
-<circle cx="394.0" cy="124.2" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>MM passive: +0.197 ticks</title></circle>
-<circle cx="502.0" cy="130.2" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>MM passive: +0.118 ticks</title></circle>
-<circle cx="610.0" cy="134.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>MM passive: +0.058 ticks</title></circle>
-<path d="M70.0,179.1 L178.0,177.6 L286.0,222.1 L394.0,280.9 L502.0,301.5 L610.0,160.0" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round"/>
-<circle cx="70.0" cy="179.1" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>MM aggressive: -0.535 ticks</title></circle>
-<circle cx="178.0" cy="177.6" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>MM aggressive: -0.514 ticks</title></circle>
-<circle cx="286.0" cy="222.1" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>MM aggressive: -1.108 ticks</title></circle>
-<circle cx="394.0" cy="280.9" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>MM aggressive: -1.892 ticks</title></circle>
-<circle cx="502.0" cy="301.5" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>MM aggressive: -2.167 ticks</title></circle>
-<circle cx="610.0" cy="160.0" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>MM aggressive: -0.280 ticks</title></circle>
+<path d="M70.0,90.1 L178.0,90.6 L286.0,110.0 L394.0,121.5 L502.0,125.9 L610.0,131.8" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="70.0" cy="90.1" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>MM passive: +0.652 ticks</title></circle>
+<circle cx="178.0" cy="90.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>MM passive: +0.645 ticks</title></circle>
+<circle cx="286.0" cy="110.0" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>MM passive: +0.387 ticks</title></circle>
+<circle cx="394.0" cy="121.5" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>MM passive: +0.233 ticks</title></circle>
+<circle cx="502.0" cy="125.9" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>MM passive: +0.175 ticks</title></circle>
+<circle cx="610.0" cy="131.8" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>MM passive: +0.096 ticks</title></circle>
+<path d="M70.0,179.5 L178.0,178.5 L286.0,232.0 L394.0,320.8 L502.0,309.7 L610.0,196.2" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="70.0" cy="179.5" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>MM aggressive: -0.540 ticks</title></circle>
+<circle cx="178.0" cy="178.5" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>MM aggressive: -0.526 ticks</title></circle>
+<circle cx="286.0" cy="232.0" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>MM aggressive: -1.240 ticks</title></circle>
+<circle cx="394.0" cy="320.8" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>MM aggressive: -2.423 ticks</title></circle>
+<circle cx="502.0" cy="309.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>MM aggressive: -2.276 ticks</title></circle>
+<circle cx="610.0" cy="196.2" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>MM aggressive: -0.762 ticks</title></circle>
 <path d="M70.0,192.7 L178.0,184.4 L286.0,185.9 L394.0,192.4 L502.0,220.1 L610.0,211.0" fill="none" stroke="#00b894" stroke-width="2" stroke-linejoin="round"/>
 <circle cx="70.0" cy="192.7" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>taker aggressive: -0.715 ticks</title></circle>
 <circle cx="178.0" cy="184.4" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>taker aggressive: -0.605 ticks</title></circle>
@@ -41,10 +41,10 @@
 <circle cx="394.0" cy="192.4" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>taker aggressive: -0.712 ticks</title></circle>
 <circle cx="502.0" cy="220.1" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>taker aggressive: -1.081 ticks</title></circle>
 <circle cx="610.0" cy="211.0" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>taker aggressive: -0.960 ticks</title></circle>
-<rect x="620" y="129.6" width="10" height="10" rx="2" fill="#257de0"/>
-<text x="635" y="138.6" font-size="12" fill="#191919">MM passive</text>
-<rect x="620" y="155.0" width="10" height="10" rx="2" fill="#f47230"/>
-<text x="635" y="164.0" font-size="12" fill="#191919">MM aggressive</text>
+<rect x="620" y="126.8" width="10" height="10" rx="2" fill="#257de0"/>
+<text x="635" y="135.8" font-size="12" fill="#191919">MM passive</text>
+<rect x="620" y="191.2" width="10" height="10" rx="2" fill="#f47230"/>
+<text x="635" y="200.2" font-size="12" fill="#191919">MM aggressive</text>
 <rect x="620" y="206.0" width="10" height="10" rx="2" fill="#00b894"/>
 <text x="635" y="215.0" font-size="12" fill="#191919">taker aggressive</text>
 </svg>

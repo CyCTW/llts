@@ -164,6 +164,198 @@ LLTS_TEST(OutOfOrderOmsRacesAndWorstCaseExposure) {
     LLTS_EXPECT_GE(oms.out_of_order_events(), 2ULL);
 }
 
+// Minimal reproduction of the Phase 6 "late UNKNOWN_ORDER after chained replaces" finding.
+// One-way latency 400 us, strategy re-quotes every 20 us (the Phase 6 chaos/backtest timing):
+//   t=   0  NEW A                       venue t= 400 ACCEPTED A       -> node t= 800
+//   t=1000  REPLACE A->B                venue t=1400 REPLACED A->B    -> node t=1800
+//   t=1020  REPLACE A->C (A still PENDING_REPLACE: the strategy only learns B at t=1800)
+//                                       venue t=1420 A is gone -> REJECTED(A, UNKNOWN_ORDER)
+// Root cause: the OMS admitted a second change while the first was unanswered; every link after
+// the first of such a chain names an id the venue has already retired. Fixed: one cancel/replace
+// in flight per order (THROTTLED = retry later against the surviving id).
+LLTS_TEST(ChainedReplaceUnderLatencyOneChangeInFlight) {
+    ExchangeSimulator ex(1);
+    std::vector<OuchOutboundDecoded> to_node;
+    SoupBinTcpStreamParser<16384> soup;
+    ex.set_sinks([](const uint8_t*, std::size_t) {},
+                 [&](const uint8_t* data, std::size_t len) {
+                     (void)soup.feed(data, len, [&](SoupPacketType pt, const uint8_t* p, std::size_t plen) {
+                         OuchOutboundDecoded d{};
+                         if (pt == SoupPacketType::SEQUENCED_DATA &&
+                             OuchCodec::decode_outbound(p, plen, d) == OuchDecodeStatus::OK) {
+                             to_node.push_back(d);
+                         }
+                     });
+                 });
+    auto deliver_all = [&](OrderStateMachine<1024, 4096>& oms) {
+        for (const auto& r : to_node) {
+            (void)oms.on_ouch_outbound(r);
+        }
+        to_node.clear();
+    };
+    constexpr uint64_t kLat = 400'000;
+    OrderStateMachine<1024, 4096> oms(PreTradeRiskConfig{});
+    const uint64_t a = 0xA, b = 0xB, c = 0xC, d = 0xD;
+
+    LLTS_EXPECT_EQ(oms.submit_new(a, 1, Side::BUY, 100'000, 10, 100'000), RejectReason::NONE);
+    ex.submit_enter(OuchEnterOrder{a, Side::BUY, 10, 1, 100'000, OuchTif::DAY, OuchOrderType::LIMIT,
+                                   StpMode::NONE, 1, 1, 1},
+                    0 + kLat, true);
+    deliver_all(oms);  // t=800: ACCEPTED
+    LLTS_EXPECT_EQ(oms.find_order(a)->state, OrderState::WORKING);
+
+    // t=1000: first replace goes out
+    LLTS_EXPECT_EQ(oms.request_replace(a, b, 100'001, 10, 100'000), RejectReason::NONE);
+    ex.submit_replace(OuchReplaceOrder{a, b, 10, 100'001, OuchTif::DAY, 1}, 1'000'000 + kLat, true);
+    // t=1020: the strategy still quotes on A -> second change is refused locally (nothing on the wire)
+    LLTS_EXPECT_EQ(oms.request_replace(a, c, 100'002, 10, 100'000), RejectReason::THROTTLED);
+    LLTS_EXPECT_EQ(oms.request_cancel(a), RejectReason::THROTTLED);
+    LLTS_EXPECT_EQ(oms.changes_deferred(), 2ULL);
+    LLTS_EXPECT_EQ(oms.find_order(a)->pending_replace_clord_id, b);  // first request untouched
+
+    LLTS_EXPECT_FALSE(oms.on_replaced(OuchReplaced{1, a, c, 501, 10, 100'002, 10}));
+    LLTS_EXPECT_EQ(oms.find_order(a)->state, OrderState::PENDING_REPLACE);
+    LLTS_EXPECT_EQ(oms.find_order(a)->pending_replace_clord_id, b);
+
+    // What the venue does with the second link if it had been sent (pre-fix behaviour):
+    ExchangeSimulator probe(1);
+    std::vector<OuchOutboundDecoded> probe_out;
+    probe.set_sinks([](const uint8_t*, std::size_t) {},
+                    [&](const uint8_t* data, std::size_t len) {
+                        OuchOutboundDecoded r{};
+                        if (OuchCodec::decode_outbound(data + kSoupHeaderSize, len - kSoupHeaderSize, r) ==
+                            OuchDecodeStatus::OK) {
+                            probe_out.push_back(r);
+                        }
+                    });
+    probe.submit_enter(OuchEnterOrder{a, Side::BUY, 10, 1, 100'000, OuchTif::DAY, OuchOrderType::LIMIT,
+                                      StpMode::NONE, 1, 1, 1},
+                       kLat, true);
+    probe.submit_replace(OuchReplaceOrder{a, b, 10, 100'001, OuchTif::DAY, 1}, 1'000'000 + kLat, true);
+    probe.submit_replace(OuchReplaceOrder{a, c, 10, 100'002, OuchTif::DAY, 1}, 1'020'000 + kLat, true);
+    LLTS_REQUIRE(probe_out.size() == 3U);
+    LLTS_EXPECT_EQ(probe_out[1].type, OuchOutboundType::REPLACED);
+    LLTS_EXPECT_EQ(probe_out[2].type, OuchOutboundType::REJECTED);
+    LLTS_EXPECT_EQ(probe_out[2].rejected.client_order_id, a);
+    LLTS_EXPECT_EQ(probe_out[2].rejected.reason, RejectReason::UNKNOWN_ORDER);
+
+    // t=1800: REPLACED A->B reaches the node; the next re-quote now targets B and goes out.
+    LLTS_REQUIRE(to_node.size() == 1U);
+    LLTS_EXPECT_EQ(to_node[0].type, OuchOutboundType::REPLACED);
+    deliver_all(oms);
+    LLTS_EXPECT_EQ(oms.find_order(a)->state, OrderState::REPLACED);
+    LLTS_EXPECT_EQ(oms.find_order(b)->state, OrderState::WORKING);
+    LLTS_EXPECT_EQ(oms.request_replace(b, c, 100'002, 10, 100'000), RejectReason::NONE);
+    ex.submit_replace(OuchReplaceOrder{b, c, 10, 100'002, OuchTif::DAY, 1}, 1'820'000 + kLat, true);
+    deliver_all(oms);
+    LLTS_EXPECT_EQ(oms.find_order(c)->state, OrderState::WORKING);
+    LLTS_EXPECT_EQ(oms.find_order(c)->price_ticks, 100'002LL);
+    // The venue never saw a change for an id it had already retired.
+    LLTS_EXPECT_EQ(oms.late_change_rejects() + oms.unattributed_rejects(), 0ULL);
+    LLTS_EXPECT_EQ(oms.pending_buy_qty(), 10LL);
+    LLTS_EXPECT_EQ(oms.active_order_count(), 1ULL);
+
+    // A cancel/replace that genuinely crosses a fill is still answered with UNKNOWN_ORDER: the
+    // OMS attributes it to the order it already holds as FILLED (benign), not as a business reject.
+    LLTS_EXPECT_EQ(oms.request_replace(c, d, 100'003, 10, 100'000), RejectReason::NONE);
+    LLTS_EXPECT_TRUE(oms.on_executed(OuchExecuted{1, c, 9001, 10, 100'002, 0, 1}));
+    LLTS_EXPECT_FALSE(oms.on_rejected(OuchRejected{2, c, RejectReason::UNKNOWN_ORDER,
+                                                   static_cast<uint8_t>(OuchInboundType::REPLACE_ORDER), 1}));
+    LLTS_EXPECT_FALSE(oms.on_rejected(OuchRejected{3, c, RejectReason::INVALID_PRICE,
+                                                   static_cast<uint8_t>(OuchInboundType::REPLACE_ORDER), 1}));
+    LLTS_EXPECT_EQ(oms.late_change_rejects(), 1ULL);  // business rejection was not exempted
+    LLTS_EXPECT_EQ(oms.unattributed_rejects(), 0ULL);
+    // An order id the OMS never owned must still count towards the breaker.
+    LLTS_EXPECT_FALSE(oms.on_rejected(OuchRejected{4, 0xFF, RejectReason::UNKNOWN_ORDER,
+                                                   static_cast<uint8_t>(OuchInboundType::REPLACE_ORDER), 1}));
+    LLTS_EXPECT_EQ(oms.unattributed_rejects(), 1ULL);
+    LLTS_EXPECT_EQ(oms.late_change_rejects(), 1ULL);
+    LLTS_EXPECT_EQ(oms.net_position(), 10LL);
+    LLTS_EXPECT_EQ(oms.pending_buy_qty(), 0LL);
+}
+
+// With one change in flight, the remaining replace-link races come from a reordering exec path
+// (Phase 6 chaos S06): reports about the two ClOrdIDs of one replace can arrive in either order.
+LLTS_TEST(ReplaceLinkReportsAttributedAcrossReordering) {
+    // (a) fill on the NEW id overtakes REPLACED: applied through an implicit replace, then the
+    //     late REPLACED is absorbed.
+    {
+        OrderStateMachine<1024, 4096> oms(PreTradeRiskConfig{});
+        LLTS_EXPECT_EQ(oms.submit_new(1, 1, Side::BUY, 100'000, 10, 100'000), RejectReason::NONE);
+        LLTS_EXPECT_TRUE(oms.on_accepted(OuchAccepted{1, 1, 501, Side::BUY, 10, 1, 100'000, OuchTif::DAY, 1}));
+        LLTS_EXPECT_EQ(oms.request_replace(1, 2, 100'001, 10, 100'000), RejectReason::NONE);
+        LLTS_EXPECT_TRUE(oms.on_executed(OuchExecuted{2, 2, 7001, 10, 100'001, 0, 1}));  // venue: REPLACED, then fill
+        LLTS_EXPECT_EQ(oms.implicit_replaces(), 1ULL);
+        LLTS_EXPECT_EQ(oms.unattributed_reports(), 0ULL);
+        LLTS_EXPECT_EQ(oms.find_order(1)->state, OrderState::REPLACED);
+        LLTS_EXPECT_EQ(oms.find_order(2)->state, OrderState::FILLED);
+        LLTS_EXPECT_EQ(oms.net_position(), 10LL);
+        LLTS_EXPECT_EQ(oms.cash_ticks(), -1'000'010LL);
+        LLTS_EXPECT_FALSE(oms.on_replaced(OuchReplaced{3, 1, 2, 502, 10, 100'001, 10}));  // absorbed
+        LLTS_EXPECT_EQ(oms.active_order_count(), 0ULL);
+        LLTS_EXPECT_EQ(oms.pending_buy_qty(), 0LL);
+        LLTS_EXPECT_EQ(oms.net_position(), 10LL);
+    }
+    // (b) partial fill on the OLD id (executed before the replace) arrives after REPLACED: booked
+    //     and carried to the replacement, whose leaves the venue computed with that fill included.
+    {
+        OrderStateMachine<1024, 4096> oms(PreTradeRiskConfig{});
+        LLTS_EXPECT_EQ(oms.submit_new(1, 1, Side::SELL, 100'010, 10, 100'000), RejectReason::NONE);
+        LLTS_EXPECT_TRUE(oms.on_accepted(OuchAccepted{1, 1, 501, Side::SELL, 10, 1, 100'010, OuchTif::DAY, 1}));
+        LLTS_EXPECT_EQ(oms.request_replace(1, 2, 100'009, 10, 100'000), RejectReason::NONE);
+        // venue order: EXEC(1, 4) then REPLACED(1->2, leaves 6); node receives them swapped
+        LLTS_EXPECT_TRUE(oms.on_replaced(OuchReplaced{3, 1, 2, 502, 10, 100'009, 6}));
+        LLTS_EXPECT_EQ(oms.find_order(2)->leaves_qty, 10LL);  // fill not known yet
+        LLTS_EXPECT_TRUE(oms.on_executed(OuchExecuted{2, 1, 7001, 4, 100'010, 6, 1}));
+        const auto* r = oms.find_order(2);
+        LLTS_REQUIRE(r != nullptr);
+        LLTS_EXPECT_EQ(r->cum_qty, 4LL);
+        LLTS_EXPECT_EQ(r->leaves_qty, 6LL);
+        LLTS_EXPECT_EQ(r->reserved_qty, 6LL);
+        LLTS_EXPECT_EQ(oms.pending_sell_qty(), 6LL);
+        LLTS_EXPECT_EQ(oms.net_position(), -4LL);
+        LLTS_EXPECT_TRUE(oms.on_executed(OuchExecuted{4, 2, 7002, 6, 100'009, 0, 1}));
+        LLTS_EXPECT_EQ(oms.find_order(2)->state, OrderState::FILLED);
+        LLTS_EXPECT_EQ(oms.net_position(), -10LL);
+        LLTS_EXPECT_EQ(oms.pending_sell_qty(), 0LL);
+        LLTS_EXPECT_EQ(oms.active_order_count(), 0ULL);
+    }
+    // A fill on A can also cross two successful replacements A -> B -> C.
+    {
+        OrderStateMachine<1024, 4096> oms;
+        LLTS_EXPECT_EQ(oms.submit_new(1, 1, Side::SELL, 100'010, 10), RejectReason::NONE);
+        LLTS_EXPECT_EQ(oms.request_replace(1, 2, 100'009, 10), RejectReason::NONE);
+        LLTS_EXPECT_TRUE(oms.on_replaced(OuchReplaced{3, 1, 2, 502, 10, 100'009, 6}));
+        LLTS_EXPECT_EQ(oms.request_replace(2, 3, 100'008, 15), RejectReason::NONE);
+        LLTS_EXPECT_TRUE(oms.on_replaced(OuchReplaced{4, 2, 3, 503, 15, 100'008, 11}));
+        const OuchExecuted late{2, 1, 7001, 4, 100'010, 6, 1};
+        LLTS_EXPECT_TRUE(oms.on_executed(late));
+        LLTS_EXPECT_FALSE(oms.on_executed(late));
+        LLTS_EXPECT_EQ(oms.find_order(3)->cum_qty, 4LL);
+        LLTS_EXPECT_EQ(oms.find_order(3)->leaves_qty, 11LL);
+        LLTS_EXPECT_EQ(oms.pending_sell_qty(), 11LL);
+        LLTS_EXPECT_EQ(oms.cash_ticks(), 400'040LL);
+        LLTS_EXPECT_EQ(oms.net_position(), -4LL);
+        LLTS_EXPECT_EQ(oms.request_cancel(3), RejectReason::NONE);
+        LLTS_EXPECT_EQ(oms.request_replace(3, 4, 100'011, 30), RejectReason::THROTTLED);
+        LLTS_EXPECT_EQ(oms.request_cancel(3), RejectReason::THROTTLED);
+        LLTS_EXPECT_EQ(oms.pending_sell_qty(), 11LL);
+    }
+    // (c) a cancel-on-disconnect of the new id overtakes REPLACED
+    {
+        OrderStateMachine<1024, 4096> oms(PreTradeRiskConfig{});
+        LLTS_EXPECT_EQ(oms.submit_new(1, 1, Side::BUY, 100'000, 10, 100'000), RejectReason::NONE);
+        LLTS_EXPECT_TRUE(oms.on_accepted(OuchAccepted{1, 1, 501, Side::BUY, 10, 1, 100'000, OuchTif::DAY, 1}));
+        LLTS_EXPECT_EQ(oms.request_replace(1, 2, 100'001, 20, 100'000), RejectReason::NONE);
+        LLTS_EXPECT_EQ(oms.pending_buy_qty(), 20LL);
+        LLTS_EXPECT_TRUE(oms.on_canceled(OuchCanceled{2, 2, 20, 0, 1, 1}));
+        LLTS_EXPECT_EQ(oms.find_order(2)->state, OrderState::CANCELED);
+        LLTS_EXPECT_EQ(oms.pending_buy_qty(), 0LL);
+        LLTS_EXPECT_EQ(oms.active_order_count(), 0ULL);
+        LLTS_EXPECT_EQ(oms.unattributed_reports(), 0ULL);
+    }
+}
+
 LLTS_TEST(ExchangeSimulatorFifoOrderTypesReplacePriorityAndStp) {
     ExchangeSimulator ex(1);
     std::vector<OuchOutboundDecoded> client_reports;

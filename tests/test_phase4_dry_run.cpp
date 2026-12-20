@@ -19,8 +19,11 @@ using Pipe = core::TradingPipeline<common::SimulatedClock, Strat, Wire>;
 
 namespace {
 
-// Pre-Phase-4 golden digests (captured from commit b63cdfe before any Phase 4 change).
-constexpr const char* kGoldenSeedA = "7789ecec426aa015e37f475001e03d45aa211bfe842c5adfabf7f09716602be4";
+// Golden digest of record_closed_loop(20'000, kSeedA). Originally captured from commit b63cdfe
+// (pre-Phase 4: 7789ecec...); re-captured after the OMS "one change in flight per order" fix,
+// which removed the chained replaces the venue answered with UNKNOWN_ORDER (see
+// test_phase4_microopt_equivalence.cpp for the before/after event counts).
+constexpr const char* kGoldenSeedA = "e74372af3c041d26bbefcd9b05fefa9aba21d5bef11aef217055aa4ca92a1bb4";
 constexpr uint64_t kSeedA = 0x9E3779B97F4A7C15ULL;
 
 struct Snapshot {
@@ -78,9 +81,20 @@ LLTS_TEST(DryRunNeverTransmitsAndMutatesNothing) {
     wire->reset();
     Strat strat(loadgen::golden_mm_config());
     auto pipe = std::make_unique<Pipe>(clock, strat, *wire, loadgen::golden_pipeline_config());
-    // Warm the pipeline to a realistic mid-session state (orders live, positions open).
+    // Warm the pipeline to a realistic mid-session state (orders live, positions open), stopping
+    // at a point where the strategy has something to decide (so the dry runs evaluate real
+    // decisions rather than an all-quiet book).
+    std::size_t fed = 0;
     for (const auto& f : w.frames) {
         loadgen::feed_frame(*pipe, clock, w, f);
+        if (++fed >= w.frames.size() * 3 / 4 && !f.is_exec) {
+            Strat shadow = pipe->strategy();
+            strategy::DecisionBatch b{};
+            shadow.on_book_update(pipe->book().top_of_book(), pipe->oms().net_position(), clock.now_ns(), b);
+            if (b.count > 0) {
+                break;
+            }
+        }
     }
     // Drain whatever the real path sent so "no transmission" is unambiguous.
     uint8_t buf[256];

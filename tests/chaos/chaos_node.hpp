@@ -133,6 +133,7 @@ struct NodeReport {
     uint64_t exec_dups_oms{0};
     uint64_t exec_frames_lost_link_down{0};
     uint64_t oms_out_of_order{0};
+    uint64_t oms_unattributed{0};
     uint64_t replayed{0};
     uint64_t cod_canceled{0};
     uint64_t status_resolved{0};
@@ -582,8 +583,10 @@ private:
         const std::vector<uint8_t>& fr = sess_log_[seq - 1];
         clock_.set_ns(wall(t));
         const uint64_t dup_before = pipe_->oms().duplicate_execs();
+        const uint64_t late_before = pipe_->oms().late_change_rejects();
         (void)pipe_->on_exec_wire_bytes(fr.data(), fr.size());
         rep_.exec_dups_oms += pipe_->oms().duplicate_execs() - dup_before;
+        const bool late_reject = pipe_->oms().late_change_rejects() != late_before;
         ++rep_.exec_frames_applied;
         exec::OuchOutboundDecoded r{};
         if (fr.size() > exec::kSoupHeaderSize &&
@@ -597,14 +600,13 @@ private:
                     mon_.on_order_acked(r.replaced.orig_client_order_id);
                     break;
                 case exec::OuchOutboundType::REJECTED:
-                    // Breaker counts business rejects of NEW / REPLACE. "Too late to replace"
-                    // (UNKNOWN_ORDER: the original was already replaced or filled) and cancel
-                    // rejects are benign races, not a reject storm.
-                    if (r.rejected.orig_msg_type != static_cast<uint8_t>(exec::OuchInboundType::CANCEL_ORDER) &&
-                        r.rejected.reason != protocol::RejectReason::UNKNOWN_ORDER) {
-                        mon_.on_order_rejected(r.rejected.client_order_id);
-                    } else {
+                    // The breaker counts every reject except the ones the OMS attributed to a
+                    // benign race: UNKNOWN_ORDER on a cancel/replace for a known terminal id.
+                    // Business rejects and genuinely unknown ids still count.
+                    if (late_reject) {
                         ++rep_.benign_rejects;
+                    } else {
+                        mon_.on_order_rejected(r.rejected.client_order_id);
                     }
                     break;
                 case exec::OuchOutboundType::EXECUTED:
@@ -972,6 +974,7 @@ private:
         rep_.venue_cash = venue_cash_;
         rep_.venue_live = venue_orders_.size();
         rep_.oms_out_of_order = oms.out_of_order_events();
+        rep_.oms_unattributed = oms.unattributed_reports() + oms.unattributed_rejects();
         rep_.final_book_match = gap_->is_book_valid() && gbook_->top5_hash() == truth_->top5_hash() &&
                                 pipe_->book().top5_hash() == truth_->top5_hash();
         rep_.reconciled = rep_.oms_pos == rep_.venue_pos && rep_.oms_cash == rep_.venue_cash && rep_.oms_live == 0 &&

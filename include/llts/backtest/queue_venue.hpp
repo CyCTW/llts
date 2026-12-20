@@ -66,6 +66,8 @@ struct QueueVenueStats {
     uint64_t own_cancels{0};
     uint64_t own_replaces{0};
     uint64_t own_rejects{0};
+    uint64_t own_replace_unknown{0};  // REPLACE for an id that is no longer live here (too late)
+    uint64_t own_cancel_unknown{0};   // CANCEL for an id that is no longer live here (too late)
     uint64_t passive_fills{0};
     uint64_t aggressive_fills{0};
     uint64_t trade_through_fills{0};
@@ -638,6 +640,7 @@ private:
         ++stats_.own_cancels;
         OwnOrder* o = find_own(req.orig_client_order_id);
         if (o == nullptr) {
+            ++stats_.own_cancel_unknown;
             emit_rejected(req.orig_client_order_id, protocol::RejectReason::UNKNOWN_ORDER,
                           exec::OuchInboundType::CANCEL_ORDER, sink);
             return;
@@ -663,6 +666,7 @@ private:
         OwnOrder* o = find_own(req.orig_client_order_id);
         if (o == nullptr || req.new_client_order_id == 0 || find_own(req.new_client_order_id) != nullptr ||
             req.price_ticks <= 0 || req.qty == 0) {
+            ++stats_.own_replace_unknown;
             emit_rejected(req.orig_client_order_id, protocol::RejectReason::UNKNOWN_ORDER,
                           exec::OuchInboundType::REPLACE_ORDER, sink);
             return;

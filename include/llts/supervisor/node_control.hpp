@@ -303,7 +303,11 @@ struct NodeControl {
     // ---- Phase 4: open-loop soak, kill-switch drill, strategy-kill isolation drill ----
     uint64_t md_rate_steps_per_sec{0};       // 0 = Phase 3 behaviour (50k steps/s, resetting)
     uint64_t strat_quote_interval_ns{0};     // per-strategy min gap between new quotes (0 = off)
-    std::atomic<uint32_t> sim_pause{0};      // supervisor: stop generating MD (drain before shutdown)
+    // supervisor -> exchange-sim drain handshake (--md-rate soak):
+    // Stop both the flow schedule and client-order processing, then publish final counters.
+    // Continue sending idle MoldUDP64 heartbeats to expose any loss at the tail.
+    std::atomic<uint32_t> sim_pause{0};
+    std::atomic<uint32_t> sim_frozen{0};     // exchange-sim: final counters published, no more MD
     std::atomic<uint64_t> sim_msgs{0};       // ITCH messages generated (venue 0 feed)
     std::atomic<uint64_t> sim_packets{0};
     std::atomic<uint64_t> sim_lost_both_msgs{0};  // messages lost on BOTH lines (drop and/or pipe full)

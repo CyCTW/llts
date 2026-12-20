@@ -77,12 +77,15 @@ flowchart LR
 
 ## 三、已知限制與未完成事項（彙整自各階段報告）
 
+[Phase 6 後續修正](/roadmap/phase-6) 已完成兩項重驗。OMS 在 `PENDING_REPLACE` 或 `PENDING_CANCEL` 時保留第一筆異動與預留額度，並將亂序成交歸回替換鏈。400 µs 委託延遲測例中，指向已替換 ID 的拒單由 32,641 降至 0。Phase 4 演練改為等待兩個出口確認 ARMED 與行情帳本閉合，TSan 八路平行重跑 240/240 通過，9,600 次急停零逾時。回歸預設恢復平行執行。黃金雜湊與前後事件數見 Phase 6 驗證結果。
+
 | 類別 | 限制 | 出處 |
 | :--- | :--- | :--- |
 | 平台 | **macOS 無法綁核 / 隔離核心**（Apple Silicon 忽略 affinity tag），沒有 `isolcpus` / `nohz_full` / C-states / NUMA / HugePages；`--spin` 模式尾延遲受排程影響（急停 P99 1.53 ms、殺策略他策略 P99 +84%） | Phase 3、4 |
 | 平台 | `perf` / `perf c2c` / `osnoise`、LTO/PGO **未做** | Phase 4 |
 | 量測 | 所有延遲都是軟體時戳的 `Lapp`；沒有 NIC 硬體時戳、沒有 `Lwire`；M3 計數器 41.67 ns 量化使 < 100 ns 的分位數只能批次計時 | Phase 0–6 |
 | 量測 | Sparse Burst P99.9/P50 < 2.5–3× **未達成**（最佳 11.8×，持續熱參考也是 12.9×） | Phase 4 |
+| 測試 | 混沌 S15 要求快讀者全數收齊訊息。CTest 保留套件的 `RUN_SERIAL`，另開 CTest 同跑八份 TSan 節點演練時仍可能因排程延遲丟訊息。 | Phase 6 |
 | 網路 | **Kernel bypass 只有 mock 後端**（ef_vi / DPDK / AF_XDP 只實作契約與一致性測試）；`AF_XDP` 降 60%、`ef_vi` < 2 µs wire-to-wire 未驗證 | Phase 4 |
 | 網路 | 行情 A/B 是兩條 SHM 位元組管道、ord-gw 與交易所之間是 SHM pipe，不是真正的 multicast / TCP；HA 兩個 core 在同一台機器、共用 SHM 控制區，沒有跨機網路分割 | Phase 3 |
 | 耐久 | **`StrictWal` 不保證斷電耐久**：macOS `msync(MS_SYNC)`/`fsync` 只交給磁碟控制器，需 `F_FULLFSYNC`（毫秒級）；`kill -9` 模型（OS 存活）下不遺失 | Phase 2 |
@@ -91,7 +94,6 @@ flowchart LR
 | 硬體 | **RTL 未合成、未做時序收斂**，250 / 322.26 MHz 是假設；TX 假設 MAC 永遠 ready；cut-through 觸發前不檢查 FCS；一包最多一單；沒有實體 FPGA | Phase 5 |
 | 硬體 | CI（GitHub Actions）不跑 Verilator，只有本機完整跑 RTL 目標 | Phase 5 |
 | 回測 | 行情為合成資料；佇列回測沒有市場衝擊；交易所內部處理時間假設為 0；延遲分佈來自 M3 `Lapp` | Phase 6 |
-| OMS | 允許對 `PENDING_REPLACE` 的單再改價，延遲大於改價間隔時產生大量 too-late 拒單（修正會改變黃金雜湊，列為後續） | Phase 6 |
 | 時鐘 | 時鐘跳動只靠牆鐘 vs 單調鐘偵測，沒有 PTP / 交易所時戳交叉檢查 | Phase 6 |
 
 ---
@@ -105,9 +107,8 @@ flowchart LR
 3. **真實 kernel bypass 後端**：先 `AF_XDP`（zero-copy、`XDP_REDIRECT`），再 `ef_vi`（Solarflare/AMD X2/X3）或 DPDK；同一份傳輸契約（C1–C6）與 Phase 4 一致性測試直接沿用，目標是 SHA-256 與 mock 後端相同。
 4. **耐久性**：Linux 上 `O_DIRECT` + `fdatasync` 或 NVMe 帶 PLP 的裝置；對 `StrictWal` 做真實斷電（或 `dm-flakey`）測試；磁碟滿 / EIO 用 `dm-error` 注入，取代 `RLIMIT_FSIZE`。
 5. **真實行情回測**：接 NASDAQ ITCH 5.0 歷史檔（或加密貨幣交易所 L3），用 Phase 6 `llts_backtest` 跑佇列與延遲矩陣；用 `ExchangeVenue` 與 `QueueVenue` 的差距估計市場衝擊。延遲分佈改用 Linux 實測 `Lwire`。
-6. **OMS 一單一改價**：在 OMS 加「`PENDING_REPLACE` 時拒絕再改價」或在策略端排隊改價，更新黃金雜湊並重跑 Phase 1–6 全部回歸。
-7. **FPGA 實板**：Phase 5 RTL 在 Vivado / Quartus 合成並做時序收斂（目標 322.26 MHz），接 Corundum 或 Alveo 的 MAC + PCIe DMA；HAL 契約、Rule Compiler、額度協定與 Verilator 測試向量全部沿用，`VerilatorDevice` 換成 PCIe BAR 的 `HalDevice` 實作。
-8. **跨機 HA**：兩台機器、真實網路分割（`tc netem` / 拔線），fencing 改由交易所端 session epoch 或外部仲裁（例如共享儲存上的租約）提供。
+6. **FPGA 實板**：Phase 5 RTL 在 Vivado / Quartus 合成並做時序收斂（目標 322.26 MHz），接 Corundum 或 Alveo 的 MAC + PCIe DMA；HAL 契約、Rule Compiler、額度協定與 Verilator 測試向量全部沿用，`VerilatorDevice` 換成 PCIe BAR 的 `HalDevice` 實作。
+7. **跨機 HA**：兩台機器、真實網路分割（`tc netem` / 拔線），fencing 改由交易所端 session epoch 或外部仲裁（例如共享儲存上的租約）提供。
 
 ---
 

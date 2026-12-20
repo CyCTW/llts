@@ -73,11 +73,16 @@ int main() {
         clock.advance_ns(500);
         flow.step(exchange, clock.now_ns());
 
-        // Drain all MD & Exec frames in sequenced core-ingress order and route client orders back
+        // Drain all MD & Exec frames in sequenced core-ingress order, then route this step's client
+        // orders to the venue (one step of venue latency, as in the Phase 1 closed loop). Routing
+        // inside the drain loop would be a zero-latency loop: every accepted REPLACE echoes back
+        // as ITCH in the same instant, moves the microprice the strategy quotes off, and triggers
+        // the next REPLACE without the clock advancing (it only terminated before because the OMS
+        // let chained REPLACEs through and the venue rejected them).
         while (pipeline->poll_once(record_ingress) > 0) {
-            while (const std::size_t n = transport.pop_client_order_wire(order_buf, sizeof(order_buf))) {
-                (void)exchange.on_client_wire_bytes(order_buf, n, clock.now_ns());
-            }
+        }
+        while (const std::size_t n = transport.pop_client_order_wire(order_buf, sizeof(order_buf))) {
+            (void)exchange.on_client_wire_bytes(order_buf, n, clock.now_ns());
         }
     }
 

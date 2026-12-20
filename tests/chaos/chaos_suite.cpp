@@ -234,6 +234,9 @@ void s06(Result& r) {
     c.f.exec_jitter_ns = 400'000;
     const auto n = run_node(c);
     common_node_invariants(r, n);
+    check(r, "all fills, cancels and rejects attributed across replacements", n.oms_unattributed == 0,
+          fmt("unattributed=%llu", static_cast<U>(n.oms_unattributed)));
+    check(r, "no false reject breaker trip", n.kill_trips == 0);
     check(r, "reports really arrived out of order", n.oms_out_of_order > 0, fmt("%llu", static_cast<U>(n.oms_out_of_order)));
     r.metrics = node_metrics(n) + fmt(" ooo=%llu", static_cast<U>(n.oms_out_of_order));
 }
@@ -741,9 +744,10 @@ struct NodeFixture {
             return booted;
         }
         tried = true;
-        const unsigned tag = static_cast<unsigned>(::getpid()) & 0xFFFFFFU;
+        // SHM tag namespace: family 0x2 + pid (disjoint from the other llts_node tests).
+        const unsigned tag = 0x200000U | (static_cast<unsigned>(::getpid()) & 0xFFFFFU);
         char tag_hex[16];
-        std::snprintf(tag_hex, sizeof(tag_hex), "%06x", tag ^ 0xC40U);
+        std::snprintf(tag_hex, sizeof(tag_hex), "%06x", tag);
         run_dir = std::string("/tmp/llts-chaos-node-") + tag_hex;
         (void)std::system(("rm -rf " + run_dir).c_str());
         sup = test::spawn_exe(LLTS_NODE_PATH, {"supervisor", "--tag", tag_hex, "--run-dir", run_dir});

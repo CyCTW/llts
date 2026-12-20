@@ -76,6 +76,7 @@
 [`include/llts/exec/order_state_machine.hpp`](../include/llts/exec/order_state_machine.hpp) 以編譯期常數表 `kOmsTransitionTable[11][7]` 驅動，完整通過全部實盤競態測試：
 - **`Fill` 早於 `Accepted` 抵達**：於 `PENDING_NEW` 即正確記帳並轉為 `PARTIALLY_FILLED`/`FILLED`，遲來的 `Accepted` 安全吸收而不回退狀態或重置 `leaves_qty`。
 - **`PendingCancel` 期間成交 + 重複 `exec_id` + 遲來 `CancelReject`**：`PENDING_CANCEL` 嚴禁提前釋放曝險；重複 `exec_id` 由 O(1) `ExecIdDedupSet` 冪等過濾；全成交後的 `CancelReject` 安全忽略。
+- **同一張單只容許一次在途異動。** 送出改單或撤單後，直到收到回報才可再次異動。若新 ID 的成交或撤單先抵達，OMS 依原請求建立後繼單。舊 ID 的遲到成交沿替換鏈扣抵現存餘量，成交價與 `exec_id` 維持原值。
 - **`PendingReplace` 期間在途成交 + 最壞曝險預留**：送出加量 Replace 時立即補提最壞情境曝險 `max(current_reserved, new_qty - cum_qty)`；收到 `Replaced` 時以 `max(0, new_qty - cum_qty)` 精準計入在途成交並歸還溢扣；收到 `ReplaceRejected` 時立即釋放多預留額度並回退至真實活單狀態。
 
 ---
@@ -99,7 +100,7 @@
 - **現象**：初版在 `ExchangeSimulator` 產出端各自記錄 MD 與 Exec 至 Event Journal，結果離線重播的 SHA-256 與實盤不符。
 - **根因**：實盤中行情（UDP）與執行回報（TCP）走兩條獨立通道，`TradingPipeline::poll_once()` 優先輪詢 Exec 再輪詢 MD；產出端的先後順序不等於核心實際消費的定序順序！
 - **解法**：將 Journal 錄製點前移至核心入口 `poll_once(record_ingress)`，精準記錄每一筆真正進入交易核心的定序事件流。
-- **成果**：Live 與 Offline Replay 產出的 SHA-256 達成 **100% Bit-identical**（`fc59fed07436ee9cd59ad70720332a5622df4df445110ca27c1be6f692fbd304`）；1,000 萬筆 ITCH 事件連跑 10 次重播亦 10/10 Bit-identical！
+- **重驗 Live 與 Replay。** 改單互斥後，示範程式改為每步先排空核心輸入，再送單，避免同一時刻的自我報價回音。Live 與 Replay 皆為 `9d4ded7dce2dc0218f94da0d0ae8b22052320dc76d577dd07384a61db499da97`。另一份僅有行情、沒有委託回報的 1,000 萬筆重播每輪只送出 2 筆新單與 2 筆改單，10 輪均為 `2d5c6180b966b8401eb608908e9fc7ca6a2eee111735149542a52db743b620da`。詳見 [Phase 6 事件與雜湊比對](phase6-learning-notes.md)。
 
 ---
 

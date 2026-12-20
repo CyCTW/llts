@@ -71,6 +71,8 @@ enum class TransitionAction : uint8_t {
     APPLY_REJECT,      // Terminal reject on New
     APPLY_CANCEL_REJ,  // Revert PendingCancel -> Working / PartiallyFilled (keep exposure!)
     APPLY_REPLACE_REJ, // Revert PendingReplace -> Working / PartiallyFilled, release extra reserve!
+    APPLY_FILL_TO_SUCCESSOR,  // Late fill on a REPLACED id: executed at the venue BEFORE the replace;
+                              // book it and carry it to the replacement order (cum/leaves/reserve).
 };
 
 // Compile-time 11 x 7 State Transition Table (zero heap, cache-resident, fully auditable).
@@ -112,8 +114,9 @@ inline constexpr std::array<std::array<TransitionAction, kOmsEventKindCount>, kO
         {TransitionAction::IGNORE, TransitionAction::IGNORE, TransitionAction::IGNORE,
          TransitionAction::IGNORE, TransitionAction::IGNORE, TransitionAction::IGNORE,
          TransitionAction::IGNORE},
-        // REPLACED (Terminal on old ClOrdID)
-        {TransitionAction::IGNORE, TransitionAction::IGNORE, TransitionAction::IGNORE,
+        // REPLACED (Terminal on old ClOrdID; a fill that crossed the REPLACED on a reordering exec
+        // path is still real: carried to the successor ClOrdID)
+        {TransitionAction::IGNORE, TransitionAction::APPLY_FILL_TO_SUCCESSOR, TransitionAction::IGNORE,
          TransitionAction::IGNORE, TransitionAction::IGNORE, TransitionAction::IGNORE,
          TransitionAction::IGNORE},
         // UNKNOWN (Accepts late fills/cancels for reconciliation)
@@ -180,6 +183,11 @@ public:
         total_orders_rejected_ = 0;
         total_fills_ = 0;
         duplicate_execs_ = 0;
+        changes_deferred_ = 0;
+        late_change_rejects_ = 0;
+        unattributed_rejects_ = 0;
+        unattributed_reports_ = 0;
+        implicit_replaces_ = 0;
         out_of_order_events_ = 0;
     }
 
@@ -244,14 +252,27 @@ public:
         return protocol::RejectReason::NONE;
     }
 
+    // At most ONE change request (cancel or replace) may be in flight per order. While the venue
+    // has not answered the previous one, the order's identity at the venue is undetermined: a
+    // second REPLACE/CANCEL would still name the old ClOrdID, and once the first replace lands the
+    // venue no longer knows that id -> a late "too late to replace/cancel" UNKNOWN_ORDER reject
+    // (and, for cancel-during-replace, a REPLACED that PENDING_CANCEL would have to ignore,
+    // orphaning the replacement at the venue). The caller must retry against whatever id
+    // survives the in-flight change (REPLACED -> new id, REPLACE_REJ -> same id).
+    [[nodiscard]] static constexpr bool change_in_flight(OrderState s) noexcept {
+        return s == OrderState::PENDING_REPLACE || s == OrderState::PENDING_CANCEL;
+    }
+
     // Request Cancel: transitions to PENDING_CANCEL WITHOUT releasing any reserved exposure!
+    // THROTTLED = a cancel/replace for this order is already in flight (nothing to send).
     [[nodiscard]] protocol::RejectReason request_cancel(uint64_t orig_clord_id) noexcept {
         ManagedOrder* ord = find_order(orig_clord_id);
-        if (ord == nullptr) {
+        if (ord == nullptr || ord->is_terminal()) {
             return protocol::RejectReason::UNKNOWN_ORDER;
         }
-        if (ord->is_terminal()) {
-            return protocol::RejectReason::NONE;
+        if (change_in_flight(ord->state)) {
+            ++changes_deferred_;
+            return protocol::RejectReason::THROTTLED;
         }
         ord->state = OrderState::PENDING_CANCEL;
         return protocol::RejectReason::NONE;
@@ -259,6 +280,7 @@ public:
 
     // Request Replace (Cancel/Replace):
     // Reserves additional worst-case exposure if new_qty > orig_qty (or worst-case old/new overlap).
+    // THROTTLED = a cancel/replace for this order is already in flight (see change_in_flight).
     [[nodiscard]] protocol::RejectReason request_replace(
         uint64_t orig_clord_id, uint64_t new_clord_id, int64_t new_price_ticks,
         int64_t new_qty, int64_t ref_price_ticks = 0) noexcept {
@@ -271,6 +293,10 @@ public:
         ManagedOrder* ord = find_order(orig_clord_id);
         if (ord == nullptr || ord->is_terminal()) {
             return protocol::RejectReason::UNKNOWN_ORDER;
+        }
+        if (change_in_flight(ord->state)) {
+            ++changes_deferred_;
+            return protocol::RejectReason::THROTTLED;
         }
         if (new_clord_id == 0 || find_order(new_clord_id) != nullptr) {
             return protocol::RejectReason::DUPLICATE_ORDER;
@@ -353,15 +379,34 @@ public:
         }
         ManagedOrder* ord = find_order(msg.client_order_id);
         if (ord == nullptr) {
+            // Fill on a replacement ClOrdID whose REPLACED is still behind it on the exec path.
+            ord = adopt_pending_replacement(msg.client_order_id, msg.timestamp_ns);
+            if (ord == nullptr) {
+                ++unattributed_reports_;
+                return false;
+            }
+        }
+        const int64_t fill_qty = static_cast<int64_t>(msg.exec_qty);
+        if (fill_qty <= 0) {
             return false;
         }
         const auto act = table_action(ord->state, OmsEventKind::EXECUTED);
-        if (act != TransitionAction::APPLY_FILL) {
-            return false;
-        }
-
-        const int64_t fill_qty = static_cast<int64_t>(msg.exec_qty);
-        if (fill_qty <= 0) {
+        if (act == TransitionAction::APPLY_FILL_TO_SUCCESSOR) {
+            // A pre-replace fill may arrive even after A -> B -> C. Follow the retired
+            // links and apply it once to the live descendant, using the original fill price.
+            ++out_of_order_events_;
+            const auto side = ord->side;
+            for (std::size_t i = 0; i < MaxOrders && ord != nullptr && ord->state == OrderState::REPLACED; ++i) {
+                ord->cum_qty += fill_qty;
+                ord = find_order(ord->pending_replace_clord_id);
+            }
+            if (ord == nullptr || ord->is_terminal()) {
+                // The successor has since closed. There is no live reserve left to release.
+                apply_fill_to_risk(side, fill_qty, 0, msg.exec_price_ticks);
+                ++total_fills_;
+                return true;
+            }
+        } else if (act != TransitionAction::APPLY_FILL) {
             return false;
         }
 
@@ -401,7 +446,12 @@ public:
     bool on_canceled(const OuchCanceled& msg) noexcept {
         ManagedOrder* ord = find_order(msg.client_order_id);
         if (ord == nullptr) {
-            return false;
+            // Cancel (e.g. cancel-on-disconnect) of a replacement whose REPLACED is still behind it.
+            ord = adopt_pending_replacement(msg.client_order_id, msg.timestamp_ns);
+            if (ord == nullptr) {
+                ++unattributed_reports_;
+                return false;
+            }
         }
         const auto act = table_action(ord->state, OmsEventKind::CANCELED);
         if (act != TransitionAction::APPLY_CANCEL) {
@@ -427,7 +477,21 @@ public:
         }
         const auto act = table_action(old_ord->state, OmsEventKind::REPLACED);
         if (act != TransitionAction::APPLY_REPLACE) {
+            if (old_ord->state == OrderState::REPLACED &&
+                old_ord->pending_replace_clord_id == msg.new_client_order_id) {
+                // Already applied implicitly (a report on the new id overtook this REPLACED):
+                // only the venue's order reference was unknown until now.
+                if (ManagedOrder* succ = find_order(msg.new_client_order_id); succ != nullptr) {
+                    succ->exchange_order_ref = msg.exchange_order_ref;
+                }
+            }
             return false;
+        }
+
+        if (old_ord->state == OrderState::PENDING_REPLACE &&
+            old_ord->pending_replace_clord_id != msg.new_client_order_id) {
+            ++unattributed_reports_;
+            return false;  // stale/mismatched acknowledgement must not steal the pending link
         }
 
         // Compute exact new remaining quantity accounting for any fills that occurred in-flight!
@@ -449,9 +513,11 @@ public:
         const uint32_t inst = old_ord->instrument_id;
         const int64_t cum_qty = old_ord->cum_qty;
 
-        // Transition old order to terminal REPLACED and retire it from active table.
+        // Transition old order to terminal REPLACED and retire it from active table. The retired
+        // record keeps its successor id, so a late fill on the old id can be carried over.
         old_ord->reserved_qty = 0;
         old_ord->leaves_qty = 0;
+        old_ord->pending_replace_clord_id = msg.new_client_order_id;
         old_ord->state = OrderState::REPLACED;
         retire_active_order(msg.orig_client_order_id);
 
@@ -495,6 +561,16 @@ public:
     bool on_rejected(const OuchRejected& msg) noexcept {
         ManagedOrder* ord = find_order(msg.client_order_id);
         if (ord == nullptr) {
+            ++unattributed_rejects_;
+            return false;
+        }
+        const bool is_change = msg.orig_msg_type == static_cast<uint8_t>(OuchInboundType::CANCEL_ORDER) ||
+                               msg.orig_msg_type == static_cast<uint8_t>(OuchInboundType::REPLACE_ORDER);
+        if (is_change && msg.reason == protocol::RejectReason::UNKNOWN_ORDER && ord->is_terminal()) {
+            // Cancel/replace that crossed a fill / cancel / replace of the same order on the
+            // wire: the venue had already retired the id (FIFO exec path -> the OMS has already
+            // seen that terminal report). Benign race, not a business reject.
+            ++late_change_rejects_;
             return false;
         }
 
@@ -622,10 +698,57 @@ public:
     [[nodiscard]] uint64_t total_orders_rejected() const noexcept { return total_orders_rejected_; }
     [[nodiscard]] uint64_t total_fills() const noexcept { return total_fills_; }
     [[nodiscard]] uint64_t duplicate_execs() const noexcept { return duplicate_execs_; }
+    // cancel/replace requests refused because another change for the order was still in flight
+    [[nodiscard]] uint64_t changes_deferred() const noexcept { return changes_deferred_; }
+    // UNKNOWN_ORDER on a cancel/replace whose order the OMS already holds as terminal (benign)
+    [[nodiscard]] uint64_t late_change_rejects() const noexcept { return late_change_rejects_; }
+    // venue rejects naming a ClOrdID the OMS cannot find at all
+    [[nodiscard]] uint64_t unattributed_rejects() const noexcept { return unattributed_rejects_; }
+    // fills / cancels naming a ClOrdID the OMS cannot attribute to any order (should stay 0)
+    [[nodiscard]] uint64_t unattributed_reports() const noexcept { return unattributed_reports_; }
+    // REPLACED applied implicitly because a report on the replacement id arrived first
+    [[nodiscard]] uint64_t implicit_replaces() const noexcept { return implicit_replaces_; }
     [[nodiscard]] uint64_t out_of_order_events() const noexcept { return out_of_order_events_; }
     [[nodiscard]] const PreTradeRiskConfig& config() const noexcept { return cfg_; }
 
 private:
+    // A report names `new_id`, unknown to the table: if it is the replacement requested by an
+    // order still in PENDING_REPLACE, the venue has already executed that replace and its
+    // REPLACED is behind on the (reordering) exec path. Apply the replace now from the requested
+    // terms (the same computation the REPLACED would trigger) and return the new order; the late
+    // REPLACED is then absorbed by the REPLACED-state row. Rare path: linear scan.
+    [[nodiscard]] ManagedOrder* adopt_pending_replacement(uint64_t new_id, uint64_t ts_ns) noexcept {
+        if (new_id == 0) {
+            return nullptr;
+        }
+        for (std::size_t i = 0; i < MaxOrders; ++i) {
+            if (!slot_occupied(i)) {
+                continue;
+            }
+            const ManagedOrder& o = active_orders_[i];
+            if (o.state != OrderState::PENDING_REPLACE || o.pending_replace_clord_id != new_id) {
+                continue;
+            }
+            const int64_t leaves = o.pending_replace_qty > o.cum_qty ? o.pending_replace_qty - o.cum_qty : 0;
+            const OuchReplaced implicit{
+                .timestamp_ns = ts_ns,
+                .orig_client_order_id = o.client_order_id,
+                .new_client_order_id = new_id,
+                .exchange_order_ref = 0,
+                .qty = static_cast<uint32_t>(o.pending_replace_qty),
+                .price_ticks = o.pending_replace_price_ticks,
+                .leaves_qty = static_cast<uint32_t>(leaves),
+            };
+            if (!on_replaced(implicit)) {
+                return nullptr;
+            }
+            ++implicit_replaces_;
+            ++out_of_order_events_;
+            return find_order(new_id);
+        }
+        return nullptr;
+    }
+
     [[nodiscard]] static constexpr TransitionAction table_action(OrderState st,
                                                                  OmsEventKind ev) noexcept {
         return kOmsTransitionTable[static_cast<std::size_t>(st)][static_cast<std::size_t>(ev)];
@@ -884,6 +1007,11 @@ private:
     uint64_t total_orders_rejected_{0};
     uint64_t total_fills_{0};
     uint64_t duplicate_execs_{0};
+    uint64_t changes_deferred_{0};
+    uint64_t late_change_rejects_{0};
+    uint64_t unattributed_rejects_{0};
+    uint64_t unattributed_reports_{0};
+    uint64_t implicit_replaces_{0};
     uint64_t out_of_order_events_{0};
 };
 

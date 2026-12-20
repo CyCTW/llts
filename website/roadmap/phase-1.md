@@ -102,13 +102,15 @@ flowchart LR
 
 ### 4.2 11 × 7 表驅動亂序容錯狀態轉移表（`OrderStateMachine`）
 
-所有執行回報經由編譯期常數表 `kOmsTransitionTable[OrderState][OmsEventKind]` 派發，針對實盤最致命的四類競態皆通過自動化單元測試：
+所有執行回報經由編譯期常數表 `kOmsTransitionTable[OrderState][OmsEventKind]` 派發，以下競態由自動化單元測試覆蓋。
 
 | 真實競態場景 | 觸發順序 | OMS 處理與風控曝險不變量 |
 | :--- | :--- | :--- |
 | **Fill 早於 Accepted** | `PENDING_NEW` → `Executed(4)` → `Accepted` → `Executed(6)` | 在 `PENDING_NEW` 即扣減 `leaves_qty` 與 `pending_buy` 並加計 `net_position`；遲來 `Accepted` 安全標記 `ack_received` 不覆蓋狀態與餘量。 |
 | **PendingCancel 在途全成交 + CancelReject** | `WORKING(10)` → `Cancel` → `Fill(4)` → `Dup Fill(4)` → `Fill(6)` → `CancelReject` | `PENDING_CANCEL` 期間**絕不提前釋放額度**；重複 `exec_id` 冪等攔截；全成交後遲來 `CancelReject` 靜默吸收不復活已終結委託。 |
 | **PendingReplace 加量 + 在途成交 + Replaced** | `WORKING(10)` → `Replace(25)` → `Fill(4)` → `Replaced(25)` | 送出 `Replace(25)` 時即刻補扣最壞情境曝險至 `25`；在途成交 `4` 後保留曝險降為 `21`；`Replaced` 抵達精算 `new_leaves = 25 - 4 = 21` 並移交新 `ClOrdID`。 |
+| **連續改單與撤單** | `Replace(A→B)` → `Replace(A→C)` 或 `Cancel(A)` | 第二次異動在本地回傳 `THROTTLED`，不覆蓋 B，也不重複預留。策略等回報後再依行情決定。 |
+| **跨 ID 亂序成交** | `Fill(B)` 先於 `Replaced(A→B)`，或 `Fill(A)` 晚於 `Replaced(B→C)` | 前者依在途請求建立 B，後者沿替換鏈扣抵 C 的餘量。相同 `exec_id` 只入帳一次。 |
 | **PendingReplace 加量遭拒（ReplaceReject）** | `WORKING(10)` → `Replace(30)` → `ReplaceReject` | 立即釋放多預扣的 `+20` 曝險並精準回退為 `WORKING(10)`，無任何額度洩漏。 |
 
 ---
@@ -159,10 +161,8 @@ flowchart LR
 ## 七、確定性重播證據與全組態驗證矩陣
 
 ### 7.1 確定性重播 SHA-256 證據
-- **Live vs Replay 實盤模擬閉環（`exchange_sim_demo`）**：7,133 個 MoldUDP64 封包（7,897 筆 ITCH）、3,120 筆策略下單、3,228 筆執行回報、2,090 筆撮合成交，最終持倉 `-30`、MTM PnL `-3,501 ticks`：
-  - Live SHA-256：`fc59fed07436ee9cd59ad70720332a5622df4df445110ca27c1be6f692fbd304`
-  - Replay SHA-256：`fc59fed07436ee9cd59ad70720332a5622df4df445110ca27c1be6f692fbd304`（**100% Bit-identical ✅**）
-- **1,000 萬筆 ITCH 事件 × 10 次離線重播（`test_pipeline_replay_and_sockets`）**：累計重播 1 億筆事件、每輪產出 993,250 筆下單封包，10/10 輪 SHA-256 全數鎖定為 `d25121d7487237083a688a03530985228067466f017fe27eb2e8b5018de717d7`（**100% Bit-identical ✅**）。
+- **Live 與 Replay 閉環**（`exchange_sim_demo`）處理 6,403 個 MoldUDP64 封包、7,164 筆 ITCH、1,241 筆下單、1,348 筆回報及 2,088 筆撮合成交。最終持倉 −30，MTM −3,439 ticks。兩者 SHA-256 均為 `9d4ded7dce2dc0218f94da0d0ae8b22052320dc76d577dd07384a61db499da97`。示範程式每步先排空輸入再送單，避免改價引發的 ITCH 回音讓虛擬時間停住。
+- **1,000 萬筆 ITCH × 10 輪**（`test_pipeline_replay_and_sockets`）只重播行情，完全沒有委託回報。買賣各一次新單與一次改單後，OMS 仍在等回報，後續 993,246 次異動不會上線。每輪均送 4 筆，SHA-256 均為 `2d5c6180b966b8401eb608908e9fc7ca6a2eee111735149542a52db743b620da`。有回報的高流量驗證見 [Phase 4](/roadmap/phase-4)，前後差異見 [Phase 6](/roadmap/phase-6)。
 
 ### 7.2 多組態編譯與 Sanitizer 驗證矩陣
 

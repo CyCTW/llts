@@ -21,15 +21,19 @@ using Wire = core::InMemoryWireTransport<1024>;
 
 namespace {
 
-// Pre-Phase-4 golden digests, captured from commit b63cdfe (before any Phase 4 change) with
-// loadgen::record_closed_loop(20'000, seed) + replay_digest.
+// Golden digests of loadgen::record_closed_loop(20'000, seed) + replay_digest. Originally captured
+// from commit b63cdfe (before any Phase 4 change): 7789ecec... / b6c602ed... . Re-captured after the
+// OMS "one cancel/replace in flight per order" fix: the closed loop no longer sends a second
+// REPLACE for an id whose first REPLACE is unanswered, so the order stream changes (seed A:
+// 9,958 -> 5,182 REPLACEs, venue UNKNOWN_ORDER rejects 5,410 -> 130, all remaining ones being
+// replace-vs-fill races). All 16 tuning variants still agree with each other.
 struct Golden {
     uint64_t seed;
     const char* sha;
 };
 constexpr Golden kGolden[] = {
-    {0x9E3779B97F4A7C15ULL, "7789ecec426aa015e37f475001e03d45aa211bfe842c5adfabf7f09716602be4"},
-    {0x12345678ULL, "b6c602edf5f6528b025598877eb919b21603af4500021d4eb8b0d1ad01b1c2f2"},
+    {0x9E3779B97F4A7C15ULL, "e74372af3c041d26bbefcd9b05fefa9aba21d5bef11aef217055aa4ca92a1bb4"},
+    {0x12345678ULL, "7ac6e298a4b4b1b08517084162eae350d6db5837d35d64dfbc683d8f26a83686"},
 };
 
 std::string hex(const common::Sha256::Digest& d) {

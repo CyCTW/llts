@@ -367,10 +367,15 @@ private:
     void declare_gap(ForwardFn&& forward, uint64_t now_ns) noexcept {
         ++stats_.gaps_declared;
         if (held_count_ == 0) {
-            // Heartbeat-only gap: nothing parked. Advance to the lowest line high water so the
-            // downstream heartbeat check sees the jump.
+            // Heartbeat-only gap: nothing parked, the lines only advertised a higher next sequence
+            // number (the tail of the feed was lost on both). Declare it and move past it: the next
+            // heartbeat is forwarded, so the downstream heartbeat check sees the jump and recovers.
+            // (Not advancing re-opened the same gap on every heartbeat and declared it again.)
             const uint64_t hw = line_hw_[0] < line_hw_[1] ? line_hw_[1] : line_hw_[0];
-            stats_.gap_msgs_declared += hw > next_seq_ ? hw - next_seq_ : 0U;
+            if (hw > next_seq_) {
+                stats_.gap_msgs_declared += hw - next_seq_;
+                next_seq_ = hw;
+            }
             gap_open_ = false;
             return;
         }

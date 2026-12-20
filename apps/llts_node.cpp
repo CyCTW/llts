@@ -2,7 +2,8 @@
 //
 //   llts_node supervisor [--run-dir DIR] [--tag HEX] [--duration-ms N] [--spin] [--chaos]
 //                        [--md-rate STEPS_PER_SEC] [--quote-interval-us N]
-//                        [--kill-drill N] [--strategy-kill-drill K]
+//                        [--md-min-messages N] [--md-min-samples N]
+//                        [--kill-drill N] [--strategy-kill-drill K] [--strategy-leash-ms MS]
 //   llts_node worker <role-slot> <tag> <run-dir>          (spawned by the supervisor)
 //   llts_node hw-sim <shm-prefix>                          (Phase 5 ShmDevice: HAL device process)
 //
@@ -15,6 +16,8 @@
 //                          each timed until BOTH ord-gw exit gates observe TRADING=LOCKED.
 //   --strategy-kill-drill K  K x kill -9 strategy0; strategy-1 T2T P50/P99 inside vs outside
 //                          the fault windows.
+//   --md-min-messages N / --md-min-samples N  wait for event counts before draining a timed soak.
+//   --strategy-leash-ms MS heartbeat watchdog timeout for strategies (default 250 ms).
 //
 // The supervisor creates every SHM segment (Stage 0), starts the workers in Stage 1..5 order,
 // runs the zero-syscall heartbeat watchdog, and applies the per-role crash policy:
@@ -317,6 +320,7 @@ int run_exchange_sim(WorkerCtx& w) {
                                                             .start_ns = xproc_now_ns()});
     uint64_t next_sched = sched.next();
     uint64_t max_lag = 0, late_steps = 0;
+    uint64_t next_idle_hb = 0;
     std::vector<uint8_t> snapbuf;
     // One extra pass after shutdown so the final ledger is published (summary / tests).
     for (bool last_pass = false; !last_pass;) {
@@ -349,9 +353,16 @@ int run_exchange_sim(WorkerCtx& w) {
             }
             work = true;
         }
+        const bool frozen = w.nc->sim_pause.load(std::memory_order_acquire) != 0;
+        if (frozen && now >= next_idle_hb) {
+            // Drain: MoldUDP64 idle heartbeat (next sequence number) on both lines, so md-gw can
+            // see - and declare - a loss of the last packets before the feed went quiet.
+            v0->emit_md_heartbeat();
+            next_idle_hb = now + 1'000'000;
+        }
         std::size_t len = 0;
         uint32_t tag = 0;
-        for (unsigned v = 0; v < 2; ++v) {
+        for (unsigned v = 0; v < 2 && !frozen; ++v) {
             for (int k = 0; k < 64; ++k) {
                 const uint8_t* p = vi[v].peek(len, tag);
                 if (p == nullptr) {
@@ -412,6 +423,10 @@ int run_exchange_sim(WorkerCtx& w) {
                 w.nc->venue_live_client_orders[v].store(truth[v].live.size(), std::memory_order_relaxed);
             }
             next_pub = now + 1'000'000;
+            if (frozen) {
+                // Counters above are final (no flow, no client orders): release them.
+                w.nc->sim_frozen.store(1, std::memory_order_release);
+            }
         }
         w.idle(work);
     }
@@ -493,8 +508,10 @@ int run_md_gw(WorkerCtx& w) {
             }
             work = true;
         }
-        recv_ns = now;
-        arb->poll(now, downstream);
+        // on_packet() above may have opened a gap *after* the start of this batch.
+        // Polling with the earlier time would underflow the unsigned elapsed time.
+        recv_ns = xproc_now_ns();
+        arb->poll(recv_ns, downstream);
 
         // Snapshot recovery (both lines missed the same range, or fresh start mid-stream).
         if (gap->needs_snapshot() && (!snap_inflight || now - snap_req_ns > 200'000'000ULL)) {
@@ -568,6 +585,12 @@ int run_md_gw(WorkerCtx& w) {
         }
         w.idle(work);
     }
+    // Final ledger for the summary: what was accounted for up to shutdown, not up to 1 ms before.
+    const auto& st = arb->stats();
+    w.nc->md_fwd_msgs.store(st.msgs_forwarded, std::memory_order_relaxed);
+    w.nc->md_gap_msgs.store(st.gap_msgs_declared, std::memory_order_relaxed);
+    w.nc->md_snapshots.store(snaps_applied, std::memory_order_relaxed);
+    w.nc->md_snap_skipped_msgs.store(st.snapshot_skipped_msgs, std::memory_order_relaxed);
     return 0;
 }
 
@@ -1620,6 +1643,9 @@ struct Supervisor {
     uint64_t quote_interval_us{0};
     uint64_t kill_drill{0};
     uint64_t strategy_kill_drill{0};
+    uint64_t strategy_leash_ms{250};
+    uint64_t md_min_messages{0};
+    uint64_t md_min_samples{0};
     ipc::ShmRegion ctl;
     NodeControl* nc{nullptr};
     ipc::ShmBytePipe md_a, md_b, snq, sns, vi[2], vo[2];
@@ -1764,7 +1790,7 @@ struct Supervisor {
     uint64_t heartbeat_timeout_ns(std::size_t slot) const {
         const Role r = sup::kSlotSpecs[slot].role;
         if (r == Role::STRATEGY) {
-            return 250'000'000ULL;  // strategies: shortest leash
+            return strategy_leash_ms * 1'000'000ULL;  // strategies: shortest leash (default 250 ms)
         }
         return 2'000'000'000ULL;
     }
@@ -1988,15 +2014,37 @@ struct Supervisor {
             sleep_us(200);
         }
         if (md_rate > 0) {
-            // Stop generating, let md-gw drain both lines and publish final counters.
-            nc->sim_pause.store(1, std::memory_order_release);
-            run_for_ms(300);
+            if (!wait_until(30'000, [&] {
+                    return nc->sim_msgs.load() >= md_min_messages && nc->md_lat_count.load() >= md_min_samples;
+                })) {
+                return fail("MD sample target timeout");
+            }
+            if (!drain_md()) {
+                return fail("MD drain timeout or inconsistent counters");
+            }
         }
         return shutdown_all(0);
     }
 
     void run_for_ms(uint64_t ms) {
         (void)wait_until(ms, [] { return false; });
+    }
+
+    // Freeze both sources of ITCH (the schedule AND incoming client orders). The simulator
+    // still serves snapshots and idle heartbeats, so even a lost tail is detectable. Only
+    // compare against the final message count once the producer has acknowledged the freeze.
+    bool drain_md() {
+        nc->sim_pause.store(1, std::memory_order_release);
+        auto accounted = [&] {
+            return nc->md_fwd_msgs.load() + nc->md_gap_msgs.load() + nc->md_snap_skipped_msgs.load();
+        };
+        const bool caught_up = wait_until(30'000, [&] {
+            return nc->sim_frozen.load(std::memory_order_acquire) != 0 && accounted() >= nc->sim_msgs.load();
+        });
+        const bool ok = caught_up && accounted() == nc->sim_msgs.load();
+        log("md drain: %s after freeze (generated=%llu accounted=%llu)", ok ? "complete" : "FAILED",
+            static_cast<unsigned long long>(nc->sim_msgs.load()), static_cast<unsigned long long>(accounted()));
+        return ok;
     }
 
     // ---- Phase 4: emergency-stop drill -------------------------------------------------------
@@ -2012,6 +2060,17 @@ struct Supervisor {
         sim::FastPrng rng(0xD1E5ULL);
         log("kill drill: %llu emergency stops (alternating ctrl path / out-of-band SHM gate)",
             static_cast<unsigned long long>(count));
+        // The exit gates stamp state *transitions*. Stage 5 only waits for TRADING=ARMED in SHM;
+        // a gate that has not polled since then would see LOCKED -> LOCKED for the first stop and
+        // never stamp it. Every stop must start from ARMED as observed by both gates (the drill
+        // re-establishes this itself after each stop with the re-arm wait).
+        if (!wait_until(10'000, [&] {
+                return nc->gate_arm_seen_ns[0].load(std::memory_order_acquire) != 0 &&
+                       nc->gate_arm_seen_ns[1].load(std::memory_order_acquire) != 0;
+            })) {
+            log("kill drill: exit gates never observed ARMED");
+            return;
+        }
         for (uint64_t i = 0; i < count && nc->shutdown.load() == 0; ++i) {
             const bool oob = (i & 1U) != 0;
             const uint64_t ts0 = xproc_now_ns();
@@ -2077,11 +2136,16 @@ struct Supervisor {
             }
             const uint64_t ts0 = xproc_now_ns();
             nc->fault_window.store(1, std::memory_order_release);
+            const auto& generation = nc->procs[sup::kSlotStrategy0].generation;
+            const auto old_generation = generation.load();
             ::kill(pid, SIGKILL);
-            run_for_ms(20);  // let waitpid + isolation policy fire
-            (void)wait_until(5'000, [&] {
-                return !pending_strategy_rearm[0] && slot_ready(sup::kSlotStrategy0);
-            });
+            if (!wait_until(10'000, [&] {
+                    return generation.load() != old_generation && !pending_strategy_rearm[0] &&
+                           slot_ready(sup::kSlotStrategy0);
+                })) {
+                log("strategy-kill drill: restart timeout");
+                break;
+            }
             run_for_ms(300);
             nc->fault_window.store(0, std::memory_order_release);
             window_ns += xproc_now_ns() - ts0;
@@ -2228,6 +2292,12 @@ int supervisor_main(int argc, char** argv) {
             s.kill_drill = std::strtoull(argv[++i], nullptr, 10);
         } else if (a == "--strategy-kill-drill" && i + 1 < argc) {
             s.strategy_kill_drill = std::strtoull(argv[++i], nullptr, 10);
+        } else if (a == "--md-min-messages" && i + 1 < argc) {
+            s.md_min_messages = std::strtoull(argv[++i], nullptr, 10);
+        } else if (a == "--md-min-samples" && i + 1 < argc) {
+            s.md_min_samples = std::strtoull(argv[++i], nullptr, 10);
+        } else if (a == "--strategy-leash-ms" && i + 1 < argc) {
+            s.strategy_leash_ms = std::strtoull(argv[++i], nullptr, 10);
         }
     }
     s.names.n.set(tag);
@@ -2260,7 +2330,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage:\n  %s supervisor [--run-dir DIR] [--tag HEX] [--duration-ms N] [--spin] [--chaos]\n"
                  "              [--md-rate STEPS_PER_SEC] [--quote-interval-us N] [--kill-drill N]\n"
-                 "              [--strategy-kill-drill K]\n"
+                 "              [--md-min-messages N] [--md-min-samples N]\n"
+                 "              [--strategy-kill-drill K] [--strategy-leash-ms MS]\n"
                  "  %s hw-sim <shm-prefix>\n",
                  argv[0], argv[0]);
     return 1;

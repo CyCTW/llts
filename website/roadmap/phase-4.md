@@ -82,7 +82,7 @@ Closed-loop 壓測器「等上一筆做完才送下一筆」。系統卡住時�
 ./build-release/llts_node supervisor --md-rate 420000 --quote-interval-us 2000 --duration-ms 600000
 ```
 
-exchange-sim 改用 `OpenLoopSchedule` 產生行情：每步的 ITCH timestamp 就是**排程時間**，落後時一次最多補 256 步。A/B 兩線各自隨機丟 1% 封包，ring 滿時照 UDP 語意直接丟（`pipe-full`）。md-gw 以「排程時間 → 寫入委託簿」計延遲。結束時先停產生器，等 300 ms 讓管線排空，再做 drained 對帳：
+exchange-sim 改用 `OpenLoopSchedule` 產生行情：每步的 ITCH timestamp 就是**排程時間**，落後時一次最多補 256 步。A/B 兩線各自隨機丟 1% 封包，ring 滿時照 UDP 語意直接丟（`pipe-full`）。md-gw 以「排程時間 → 寫入委託簿」計延遲。原本停排程後等待 300 ms，客戶單仍可能產生行情。現在模擬器同時凍結排程與客戶單輸入，發布最終筆數，並持續送出 MoldUDP64 心跳。若末包雙線都遺失，仲裁器依心跳序號宣告缺口並前移一次。監督程序等待以下等式成立，超時或超額即失敗。下表保留 Phase 4 當時的 10 分鐘效能量測。
 
 ```text
 generated = forwarded + gap-declared + snapshot-skipped   （差值 = unexplained）
@@ -113,7 +113,7 @@ generated = forwarded + gap-declared + snapshot-skipped   （差值 = unexplaine
 - **ctrl 路徑**（偶數次）：supervisor 送 `DISARM_TRADING` → core 處理 → 寫 SHM `trading_state = LOCKED`。
 - **帶外閘門**（奇數次）：supervisor 直接寫 SHM `trading_state`，不經過 core。
 
-延遲 = 發出急停 → 兩個 ord-gw 迴圈**都**第一次看到 `LOCKED` 的時間（取較晚者）。ord-gw 每送一筆單前都會讀閘門，看到 `LOCKED` 之後就不會再有新單出口。每次急停後經 core 重新 ARM，等兩個閘門都看到 ARMED 才做下一次。
+延遲 = 發出急停 → 兩個 ord-gw 迴圈**都**第一次看到 `LOCKED` 的時間（取較晚者）。ord-gw 每送一筆單前都會讀閘門，看到 `LOCKED` 之後就不會再有新單出口。首次急停與每次重新 ARM 後都要先等兩個閘門看到 ARMED，避免閘門跳過狀態轉換。
 
 | 模式 | ctrl 路徑 P50 / P99 / P99.9 | 帶外閘門 P50 / P99 / P99.9 | 全部 1,000 次 P50 / **P99** / max | 逾時 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -167,7 +167,7 @@ generated = forwarded + gap-declared + snapshot-skipped   （差值 = unexplaine
 | 參考：持續熱（無間隔） | P50 42 / P99 501 / P99.9 543 | — | 12.9× | — |
 
 - `dry_run` 單次成本 **33.2 ns**（批次 20 萬次計時）。
-- 6 種變體的 SHA-256 前綴都是 `8e1e68694624f0da`：暖機不影響任何輸出。
+- 原量測使用的 100,000 步閉環雜湊前綴為 `8e1e68694624f0da`。加入 OMS 改單互斥後，同種子錄製共 163,476 個 frame，送出 27,273 筆委託，重播前綴為 `2c7f6ac00af4527b`。上方延遲數字保留原量測條件。
 
 > 誠實解讀：
 > - **`dry_run` 有效**：sleep 情境首筆 P50 降 5.6×（2,815 → 501 ns），P99 降 5.5×（11.1 → 2.0 µs）；有快取汙染時首筆 P50 降 41%。
@@ -185,9 +185,9 @@ generated = forwarded + gap-declared + snapshot-skipped   （差值 = unexplaine
 
 - 每個開關單獨打開（B），其他全關（A）。
 - 每組 9 輪、A/B 順序逐輪交替，取 median、[min..max] 與 bootstrap 95% CI。
-- 每輪跑完整的 183,989 frame。
+- 原效能量測每輪跑完整的 183,989 frame。改單互斥後的事件差異見 [Phase 6](/roadmap/phase-6)。
 - **晉級門檻（Astra gate）**：最差輪 P99.9 降 ≥ 20%，**或**吞吐增 ≥ 30%。
-- 每個開關都必須保持 SHA-256 位元一致：`test_phase4_microopt_equivalence` 驗證全部 16 種組合 × 2 個 seed 都等於 Phase 3 golden digest，並做 30 萬次隨機 OMS 操作的 4 變體差分。
+- 每個開關都必須保持 SHA-256 位元一致：`test_phase4_microopt_equivalence` 驗證全部 16 種組合 × 2 個 seed 都等於更新後的 golden digest，並做 30 萬次隨機 OMS 操作的 4 變體差分。
 
 | 開關 | 想法 | A ns/frame（CI95） | B ns/frame（CI95） | 吞吐 | 最差 P99.9 | 位元一致 | 判定 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -295,8 +295,8 @@ generated = forwarded + gap-declared + snapshot-skipped   （差值 = unexplaine
 | `test_phase4_open_loop`（8 項） | 固定速率排程精確且不漂移；Poisson 決定性且 CV ≈ 1；Sparse Burst 結構正確；CO 模擬（上表）；飽和；零配置；硬體時鐘；HDR 輸出格式。 |
 | `test_phase4_dry_run` | `dry_run` 前後 frame 數 / bytes / OMS / 風控 / 委託簿 / 序號快照完全相同；每 1 / 7 / 64 frame 穿插 `dry_run` 的重播 SHA-256 等於 golden；零配置；畸形輸入不崩潰。 |
 | `test_phase4_transport_contract` | 4 描述子後端 C1–C6；6 後端管線位元一致。 |
-| `test_phase4_microopt_equivalence` | 16 種開關組合 × 2 seed 等於 golden digest（`7789ecec…`、`b6c602ed…`）；30 萬次隨機 OMS 操作 4 變體 0 差異；解碼 hint / two-pass fuzz；偽共享變體計數精確。 |
-| `test_phase4_node_drills` | 真實 `llts_node`：40 次急停 0 逾時；殺策略 2 次 restarts = 2；`--md-rate 100000` 2 秒 soak unexplained = 0。 |
+| `test_phase4_microopt_equivalence` | 16 種開關組合 × 2 seed 等於 golden digest（`e74372af…`、`7ac6e298…`）；30 萬次隨機 OMS 操作 4 變體 0 差異；解碼 hint / two-pass fuzz；偽共享變體計數精確。 |
+| `test_phase4_node_drills` | 真實 `llts_node`：40 次急停 0 逾時；殺策略 2 次 restarts = 2；`--md-rate 100000` 至少 2 秒，超過 10 萬筆訊息及 1 萬個樣本後凍結並排空，`unexplained = 0`。 |
 
 **Debug（ASan + UBSan）24/24、TSan（`halt_on_error=1`）24/24、Release 24/24，三種組態皆 0 compiler warnings。**
 

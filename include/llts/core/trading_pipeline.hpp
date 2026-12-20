@@ -621,10 +621,23 @@ public:
                 exec::OuchOutboundDecoded rpt{};
                 if (exec::OuchCodec::decode_outbound(payload, plen, rpt) ==
                     exec::OuchDecodeStatus::OK) {
-                    (void)oms_.on_ouch_outbound(rpt);
-                    strategy_.on_exec_report(rpt);
                     ++exec_reports_processed_;
                     ++reports;
+                    const bool applied = oms_.on_ouch_outbound(rpt);
+                    if (!applied && rpt.type == exec::OuchOutboundType::REPLACED) {
+                        const auto* prior = oms_.find_order(rpt.replaced.orig_client_order_id);
+                        if (prior == nullptr || prior->state != exec::OrderState::REPLACED ||
+                            prior->pending_replace_clord_id != rpt.replaced.new_client_order_id) {
+                            return;  // mismatched reply: neither the OMS nor the strategy may switch ids
+                        }
+                        // A terminal report on the successor can overtake REPLACED. Tell the
+                        // strategy about the id change without resurrecting the completed quote.
+                        const auto* successor = oms_.find_order(rpt.replaced.new_client_order_id);
+                        if (successor != nullptr && successor->is_terminal()) {
+                            rpt.replaced.leaves_qty = 0;
+                        }
+                    }
+                    strategy_.on_exec_report(rpt);
                 }
             });
         return reports;
@@ -813,6 +826,9 @@ private:
                 const uint64_t new_clord = id_gen_.next();
                 const auto rej = oms_.request_replace(dec.orig_clord_id, new_clord, dec.price_ticks,
                                                       static_cast<int64_t>(dec.qty), ref_px);
+                if (rej == protocol::RejectReason::THROTTLED) {
+                    continue;  // a change is still in flight: re-decided on a later tick (new id)
+                }
                 if (rej != protocol::RejectReason::NONE) {
                     ++risk_rejects_;
                     continue;
@@ -837,6 +853,9 @@ private:
                 }
             } else if (dec.action == strategy::QuoteActionKind::CANCEL_ORDER) {
                 const auto rej = oms_.request_cancel(dec.orig_clord_id);
+                if (rej == protocol::RejectReason::THROTTLED) {
+                    continue;  // a change is still in flight: re-decided on a later tick
+                }
                 if (rej != protocol::RejectReason::NONE) {
                     ++risk_rejects_;
                     continue;

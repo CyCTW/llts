@@ -24,6 +24,32 @@ using namespace llts::protocol;
 using namespace llts::sim;
 using namespace llts::strategy;
 
+LLTS_TEST(ReorderedReplaceDoesNotResurrectQuote) {
+    llts::common::SimulatedClock clock(0);
+    InventorySkewedMarketMaker mm;
+    InMemoryWireTransport<64> wire;
+    wire.reset();
+    using Pipe = TradingPipeline<llts::common::SimulatedClock, InventorySkewedMarketMaker, InMemoryWireTransport<64>>;
+    auto pipe = std::make_unique<Pipe>(clock, mm, wire);
+    LLTS_EXPECT_EQ(pipe->oms().submit_new(1, 1, Side::BUY, 100'000, 10), RejectReason::NONE);
+    mm.on_order_submitted(Side::BUY, 1, 100'000, 10);
+    LLTS_EXPECT_EQ(pipe->oms().request_replace(1, 2, 100'001, 10), RejectReason::NONE);
+    uint8_t payload[128], frame[160];
+    auto send = [&](std::size_t len) {
+        const auto n = OuchCodec::frame_outbound(payload, len, frame, sizeof(frame));
+        LLTS_EXPECT_EQ(pipe->on_exec_wire_bytes(frame, n), 1U);
+    };
+    // A stale reply must not move the strategy away from the pending link.
+    send(OuchCodec::encode_replaced({1, 1, 3, 501, 10, 100'002, 10}, payload, sizeof(payload)));
+    LLTS_EXPECT_EQ(mm.active_bid_id(), 1ULL);
+    send(OuchCodec::encode_executed({3, 2, 7001, 10, 100'001, 0, 1}, payload, sizeof(payload)));
+    send(OuchCodec::encode_replaced({2, 1, 2, 502, 10, 100'001, 10}, payload, sizeof(payload)));
+    LLTS_EXPECT_EQ(mm.active_bid_id(), 0ULL);
+    LLTS_EXPECT_EQ(pipe->oms().active_order_count(), 0ULL);
+    LLTS_EXPECT_EQ(pipe->oms().net_position(), 10LL);
+    LLTS_EXPECT_EQ(pipe->oms().find_order(2)->exchange_order_ref, 502ULL);
+}
+
 LLTS_TEST(InMemoryClosedLoopZeroAllocHotPath) {
     llts::common::SimulatedClock clock(1'000'000);
     ExchangeSimulator exchange(1);
@@ -330,7 +356,15 @@ LLTS_TEST(TenMillionEventDeterministicReplayTenRuns) {
             baseline_orders = pipe->orders_sent();
             baseline_book_hash = pipe->book().top5_hash();
             baseline_pos = pipe->oms().net_position();
-            LLTS_EXPECT_GT(baseline_orders, 1000ULL);
+            // This journal contains only market data. With no REPLACED/REJECTED replies
+            // we can send exactly two NEWs and the first REPLACE on each side. All further
+            // quote changes stay local until the venue establishes which ids are live.
+            LLTS_EXPECT_EQ(baseline_orders, 4ULL);
+            LLTS_EXPECT_EQ(pipe->oms().changes_deferred(), 993'246ULL);
+            LLTS_EXPECT_EQ(pipe->oms().active_order_count(), 2ULL);
+            LLTS_EXPECT_EQ(pipe->oms().pending_buy_qty(), 10LL);
+            LLTS_EXPECT_EQ(pipe->oms().pending_sell_qty(), 10LL);
+            LLTS_EXPECT_EQ(pipe->risk_rejects(), 0ULL);
         } else {
             LLTS_EXPECT_TRUE(digest == baseline_digest);
             LLTS_EXPECT_EQ(pipe->orders_sent(), baseline_orders);
@@ -341,6 +375,7 @@ LLTS_TEST(TenMillionEventDeterministicReplayTenRuns) {
 
     char hex[65];
     llts::common::Sha256::to_hex(baseline_digest, hex);
+    LLTS_EXPECT_TRUE(std::strcmp(hex, "2d5c6180b966b8401eb608908e9fc7ca6a2eee111735149542a52db743b620da") == 0);
     std::printf("  [Replay] 10,000,000 ITCH events x %d runs: 100%% BIT-IDENTICAL "
                 "(orders=%llu, SHA-256=%s)\n",
                 kReplayRuns, static_cast<unsigned long long>(baseline_orders), hex);

@@ -81,7 +81,9 @@ bool kill_and_wait_restart(NodeControl* nc, std::size_t slot, int sig, double& m
 }  // namespace
 
 LLTS_TEST(supervisor_staged_boot_kill_each_process_type_and_quiesce) {
-    const unsigned tag = static_cast<unsigned>(::getpid()) & 0xFFFFFFU;
+    // SHM tag namespace: family 0x1 in the top nibble, pid below (macOS pids < 2^17) - disjoint
+    // from every other test that boots llts_node, so concurrent ctest jobs never share a segment.
+    const unsigned tag = 0x100000U | (static_cast<unsigned>(::getpid()) & 0xFFFFFU);
     char tag_hex[16];
     std::snprintf(tag_hex, sizeof(tag_hex), "%06x", tag);
     const std::string run_dir = std::string("/tmp/llts-suptest-") + tag_hex;

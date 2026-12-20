@@ -293,4 +293,50 @@ LLTS_TEST(ab_malformed_datagrams_rejected) {
     LLTS_EXPECT_EQ(arb.stats().line[0].malformed + arb.stats().line[1].malformed, 2ULL);
 }
 
+// The last packet of a burst is lost on BOTH lines and the feed then goes quiet: only the idle
+// MoldUDP64 heartbeats (next sequence number) reveal it. The arbiter must declare that tail gap
+// exactly once - every heartbeat after the declaration is forwarded, not a new gap - so that
+// generated == forwarded + gap-declared holds (Phase 4 soak drain accounting).
+LLTS_TEST(ab_heartbeat_reveals_tail_loss_declared_once) {
+    sim::ExchangeSimulator ex(1);
+    sim::SyntheticFlowGenerator flow{sim::SyntheticFlowConfig{1, 100'000, 1, 0x7A11}};
+    std::vector<std::vector<uint8_t>> pkts;
+    ex.set_sinks([&](const uint8_t* d, std::size_t n) { pkts.emplace_back(d, d + n); }, [](const uint8_t*, std::size_t) {});
+    uint64_t t = 1'000;
+    flow.seed_initial_book(ex, t);
+    for (int i = 0; i < 200; ++i) {
+        flow.step(ex, t += 1'000);
+    }
+    LLTS_REQUIRE(pkts.size() > 10U);
+    uint64_t total = 0;
+    for (const auto& p : pkts) {
+        total += common::load_be16(p.data() + 18);
+    }
+    const uint64_t lost = common::load_be16(pkts.back().data() + 18);
+    md::AbFeedArbiter<> arb;
+    uint64_t fwd_hb = 0;
+    auto fwd = [&](const uint8_t* d, std::size_t) { fwd_hb += common::load_be16(d + 18) == 0 ? 1U : 0U; };
+    uint64_t now = 0;
+    for (std::size_t i = 0; i + 1 < pkts.size(); ++i) {  // tail packet lost on both lines
+        arb.on_packet(md::FeedLine::A, pkts[i].data(), pkts[i].size(), now += 1'000, fwd);
+        arb.on_packet(md::FeedLine::B, pkts[i].data(), pkts[i].size(), now += 1'000, fwd);
+    }
+    pkts.clear();
+    ex.emit_md_heartbeat();  // the venue's idle heartbeat: next sequence number = after the lost tail
+    LLTS_REQUIRE(pkts.size() == 1U);
+    const std::vector<uint8_t> hb = pkts[0];
+    for (int k = 0; k < 20; ++k) {  // one heartbeat per ms on both lines, well past the gap timeout
+        now += 1'000'000;
+        arb.on_packet(md::FeedLine::A, hb.data(), hb.size(), now, fwd);
+        arb.on_packet(md::FeedLine::B, hb.data(), hb.size(), now + 10, fwd);
+        arb.poll(now + 20, fwd);
+    }
+    const auto& st = arb.stats();
+    LLTS_EXPECT_EQ(st.gaps_declared, 1ULL);
+    LLTS_EXPECT_EQ(st.gap_msgs_declared, lost);
+    LLTS_EXPECT_EQ(st.msgs_forwarded + st.gap_msgs_declared, total);
+    LLTS_EXPECT_EQ(arb.next_seq(), common::load_be64(hb.data() + 10));
+    LLTS_EXPECT_GT(fwd_hb, 10ULL);  // downstream sees the jump (and liveness) via the heartbeats
+}
+
 LLTS_TEST_MAIN()

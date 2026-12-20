@@ -274,7 +274,7 @@ LLTS_TEST(PipelineBitIdenticalAcrossDescriptorBackends) {
     const auto w = loadgen::record_closed_loop(20'000, 0x9E3779B97F4A7C15ULL);
     const auto ref = loadgen::replay_digest<Pipe0>(w);
     const std::string golden = hex(ref.sha);
-    LLTS_EXPECT_TRUE(golden == "7789ecec426aa015e37f475001e03d45aa211bfe842c5adfabf7f09716602be4");
+    LLTS_EXPECT_TRUE(golden == "e74372af3c041d26bbefcd9b05fefa9aba21d5bef11aef217055aa4ca92a1bb4");
     const auto a = pipeline_through<InMem>(w);
     const auto b = pipeline_through<EfVi>(w);
     const auto c = pipeline_through<Dpdk>(w);

@@ -52,6 +52,8 @@ generated 305,433,002 = forwarded 304,851,592 + gap-declared 35,624 + snapshot-s
 
 第一次跑時出現大量「未解釋遺失」，原因是 Snapshot 重同步跳過的訊息沒有計數器。**一個看不見的計數器，就足以讓「0 遺失」無法被證明。**
 
+Phase 6 併行重驗另找到結束時序問題。固定等待 300 ms 時，客戶單還可能產生新行情，md-gw 的統計也可能尚未發布。現在凍結兩種來源，透過 MoldUDP64 心跳揭露雙線尾端遺失，等上述等式成立才收尾。急停前也先等兩個出口都看見 ARMED。重現與並行壓測紀錄見 [Phase 6](phase6-learning-notes.md)。
+
 ### 3. 尾延遲是排程問題，不是程式問題
 
 | 項目 | P50 / 主要結果 | 尾端 |
@@ -128,7 +130,7 @@ POSIX / SHM / InMemory 三個真實後端加上 ef_vi / DPDK / AF_XDP 三個 moc
 ## 三、驗證
 
 - Debug（ASan + UBSan）24/24、TSan（`halt_on_error=1`）24/24、Release 24/24，0 compiler warnings。
-- 所有微調組合（16 種 × 2 seed）、`dry_run` 穿插、所有傳輸後端，重播 SHA-256 都等於 Phase 3 golden：`7789ecec…`、`b6c602ed…`。
+- 改單互斥後，20,000 步的兩個 seed 改為 `e74372af…`、`7ac6e298…`。16 種微調組合皆一致，`dry_run` 穿插與所有傳輸後端仍符合第一組基準。
 
 ## 四、沒做的事
 
