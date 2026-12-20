@@ -254,6 +254,7 @@ struct NodeControl {
     uint64_t boot_epoch{0};
     int32_t supervisor_pid{0};
     uint32_t spin_mode{0};
+    uint32_t split_gateway_rx{0};  // immutable after Stage 0
 
     std::atomic<uint32_t> stage{0};
     std::atomic<uint32_t> trading_state{0};
