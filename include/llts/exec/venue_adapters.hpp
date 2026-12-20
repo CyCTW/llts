@@ -115,6 +115,10 @@ public:
                 logged_in_ = true;
                 return;
             }
+            if (t == SoupPacketType::END_OF_SESSION || t == SoupPacketType::LOGIN_REJECTED) {
+                logged_in_ = false;
+                return;
+            }
             if (t != SoupPacketType::SEQUENCED_DATA) {
                 return;
             }

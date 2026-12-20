@@ -804,6 +804,13 @@ private:
 
         std::size_t sent = 0;
         for (std::size_t i = 0; i < batch.count; ++i) {
+            // A callback may seal the connection during the preceding send.
+            // Do not reserve another decision in this batch after that point.
+            if constexpr (requires { transport_.can_send(); }) {
+                if (!transport_.can_send()) {
+                    break;
+                }
+            }
             const auto& dec = batch.items[i];
             if (dec.action == strategy::QuoteActionKind::NEW_ORDER) {
                 const uint64_t clord_id = id_gen_.next();

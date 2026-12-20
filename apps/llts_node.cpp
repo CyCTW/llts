@@ -1,6 +1,6 @@
 // llts_node — Phase 3 multi-process trading node.
 //
-//   llts_node supervisor [--run-dir DIR] [--tag HEX] [--duration-ms N] [--spin] [--chaos]
+//   llts_node supervisor [--run-dir DIR] [--tag HEX] [--duration-ms N] [--spin] [--chaos] [--split-gateway-rx]
 //                        [--md-rate STEPS_PER_SEC] [--quote-interval-us N]
 //                        [--md-min-messages N] [--md-min-samples N]
 //                        [--kill-drill N] [--strategy-kill-drill K] [--strategy-leash-ms MS]
@@ -45,6 +45,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -55,6 +56,7 @@
 
 #include "llts/hal/shm_device.hpp"
 #include "llts/core/multi_strategy_core.hpp"
+#include "llts/exec/gateway_inbox.hpp"
 #include "llts/exec/order_id_codec.hpp"
 #include "llts/exec/smart_order_router.hpp"
 #include "llts/exec/venue_adapters.hpp"
@@ -1269,7 +1271,42 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
     }
     uint32_t last_gate = static_cast<uint32_t>(sup::TradingState::LOCKED);
 
-    std::vector<uint8_t> fix_scratch(4096);
+    // Optional stand-in for a framework-owned RX thread. Only RX touches
+    // peek_at's cached write cursor. Only the owner commits the SHM read cursor,
+    // so an ord-gw crash cannot discard the in-process queue's unread prefix.
+    using Inbox = exec::GatewayInbox<exec::GatewayFrame>;
+    std::unique_ptr<Inbox> rx;
+    std::jthread receiver;
+    if (w.nc->split_gateway_rx != 0) {
+        rx = std::make_unique<Inbox>();
+        receiver = std::jthread([&vo, cb = rx->callback(), spin = w.spin](std::stop_token stop) {
+            uint64_t cursor = vo.read_pos();
+            uint32_t idle = 0;
+            while (!stop.stop_requested()) {
+                std::size_t len = 0;
+                uint32_t tag = 0;
+                if (const uint8_t* p = vo.peek_at(cursor, len, tag)) {
+                    const auto posted = cb.try_bytes(p, len);
+                    if (posted == exec::GatewayPost::ACCEPTED) {
+                        cursor += ipc::ShmBytePipe::record_bytes(len);
+                        idle = 0;
+                        continue;
+                    }
+                    if (posted != exec::GatewayPost::FULL) {
+                        break;
+                    }
+                    // FULL: retry the same loan. Never consume ahead of the owner.
+                }
+                if (!spin && ++idle > 256) {
+                    sleep_us(20);
+                    idle = 0;
+                } else {
+                    cpu_relax();
+                }
+            }
+        });
+    }
+    std::vector<uint8_t> fix_scratch(rx ? 0 : 4096);
     ad.on_connect();
     ad.logon(xproc_now_ns());
     bool ready = false;
@@ -1300,6 +1337,24 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
         std::size_t len = 0;
         uint32_t tag = 0;
         for (int k = 0; k < 64; ++k) {
+            if (rx) {
+                const auto* frame = rx->front();
+                if (frame == nullptr) {
+                    break;
+                }
+                // As below, FIX commits before processing (ResendRequest)
+                // and OUCH after processing (at-least-once).
+                if (v == 1) {
+                    vo.consume(frame->size);
+                }
+                ad.on_bytes(frame->bytes.data(), frame->size, now, on_exec);
+                if (v == 0) {
+                    vo.consume(frame->size);
+                }
+                rx->consume();
+                work = true;
+                continue;
+            }
             const uint8_t* p = vo.peek(len, tag);
             if (p == nullptr) {
                 break;
@@ -1319,13 +1374,25 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
             }
             work = true;
         }
-        const bool active = ad.logged_in();
+        if (rx && ready && !ad.logged_in()) {
+            rx->callback().on_disconnect();
+        }
+        const bool active = ad.logged_in() && (!rx || rx->state() == exec::GatewayState::OPEN);
         w.nc->session_active[v].store(active ? 1U : 0U, std::memory_order_release);
+        if (rx && rx->state() != exec::GatewayState::OPEN) {
+            if (rx->drained()) {
+                break;  // supervisor fences ex, restarts the session and reconciles
+            }
+            continue;
+        }
         if (active && !ready) {
             ready = true;
             w.set_ready();
         }
         for (int k = 0; k < 64 && active; ++k) {
+            if (rx && rx->state() != exec::GatewayState::OPEN) {
+                break;
+            }
             const protocol::EventHeader* h = orq.peek();
             if (h == nullptr) {
                 break;
@@ -1428,6 +1495,17 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
             next_pub = now + 10'000'000;
         }
         w.idle(work);
+    }
+    if (rx) {
+        rx->close();
+        receiver.request_stop();
+        receiver.join();
+        w.nc->session_active[v].store(0, std::memory_order_release);
+        if (!w.stop()) {
+            std::fprintf(stderr, "[ord-gw %u] receive session stopped (reason %u), reconnecting\n",
+                         v, static_cast<unsigned>(rx->state()));
+            return 4;
+        }
     }
     return 0;
 }
@@ -1638,6 +1716,7 @@ struct Supervisor {
     Names names{};
     bool spin{false};
     bool chaos{false};
+    bool split_gateway_rx{false};
     uint64_t duration_ms{0};
     uint64_t md_rate{0};
     uint64_t quote_interval_us{0};
@@ -1694,6 +1773,7 @@ struct Supervisor {
         nc->boot_epoch = epoch;
         nc->supervisor_pid = static_cast<int32_t>(::getpid());
         nc->spin_mode = spin ? 1U : 0U;
+        nc->split_gateway_rx = split_gateway_rx ? 1U : 0U;
         nc->md_rate_steps_per_sec = md_rate;
         nc->strat_quote_interval_ns = quote_interval_us * 1'000ULL;
         bool ok = md_a.create(names.get(sup::kShmMdLineA), kMdPipeBytes, epoch) &&
@@ -2282,6 +2362,8 @@ int supervisor_main(int argc, char** argv) {
             s.duration_ms = std::strtoull(argv[++i], nullptr, 10);
         } else if (a == "--spin") {
             s.spin = true;
+        } else if (a == "--split-gateway-rx") {
+            s.split_gateway_rx = true;
         } else if (a == "--chaos") {
             s.chaos = true;
         } else if (a == "--md-rate" && i + 1 < argc) {
@@ -2328,7 +2410,7 @@ int main(int argc, char** argv) {
         return worker_main(slot, argv[3], argv[4]);
     }
     std::fprintf(stderr,
-                 "usage:\n  %s supervisor [--run-dir DIR] [--tag HEX] [--duration-ms N] [--spin] [--chaos]\n"
+                 "usage:\n  %s supervisor [--run-dir DIR] [--tag HEX] [--duration-ms N] [--spin] [--chaos] [--split-gateway-rx]\n"
                  "              [--md-rate STEPS_PER_SEC] [--quote-interval-us N] [--kill-drill N]\n"
                  "              [--md-min-messages N] [--md-min-samples N]\n"
                  "              [--strategy-kill-drill K] [--strategy-leash-ms MS]\n"

@@ -38,6 +38,7 @@ export default withMermaid(
           items: [
             { text: '總體架構與四執行平面', link: '/architecture/overview' },
             { text: '多程序拓撲與崩潰隔離', link: '/architecture/process-lifecycle' },
+            { text: '訂單閘道的送單與回報執行緒', link: '/architecture/gateway-callbacks' },
           ],
         },
         {
@@ -78,6 +79,7 @@ export default withMermaid(
           items: [
             { text: '總體架構與四執行平面', link: '/architecture/overview' },
             { text: '多程序拓撲、生命週期與崩潰隔離', link: '/architecture/process-lifecycle' },
+            { text: '訂單閘道的送單與回報執行緒', link: '/architecture/gateway-callbacks' },
           ],
         },
         {
