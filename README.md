@@ -9,7 +9,7 @@
 - **開發與驗證環境**：macOS（Apple Silicon）全程開發與驗證（強化 ARM64 弱記憶體序驗證、零動態配置、確定性重播、相對加速比與 Verilator RTL 週期精確模擬；Linux 專屬 OS/Kernel Bypass 層預留抽象介面）
 - **軟硬體整合**：HAL 四通道契約 + 軟體模擬 + Verilator SystemVerilog RTL 聯合模擬
 
-完整架構設計與 Phase 0–6 學習路線圖請見 [docs/architecture-plan.md](docs/architecture-plan.md)，Phase 0 / 1 / 2 / 3 / 4 / 5 實作細節與本機實測數據請見 [docs/phase0-learning-notes.md](docs/phase0-learning-notes.md)、[docs/phase1-learning-notes.md](docs/phase1-learning-notes.md)、[docs/phase2-learning-notes.md](docs/phase2-learning-notes.md)、[docs/phase3-learning-notes.md](docs/phase3-learning-notes.md)、[docs/phase4-learning-notes.md](docs/phase4-learning-notes.md)、[docs/phase5-learning-notes.md](docs/phase5-learning-notes.md)。
+完整架構設計與 Phase 0–6 學習路線圖請見 [docs/architecture-plan.md](docs/architecture-plan.md)，Phase 0 / 1 / 2 / 3 / 4 / 5 / 6 實作細節與本機實測數據請見 [docs/phase0-learning-notes.md](docs/phase0-learning-notes.md)、[docs/phase1-learning-notes.md](docs/phase1-learning-notes.md)、[docs/phase2-learning-notes.md](docs/phase2-learning-notes.md)、[docs/phase3-learning-notes.md](docs/phase3-learning-notes.md)、[docs/phase4-learning-notes.md](docs/phase4-learning-notes.md)、[docs/phase5-learning-notes.md](docs/phase5-learning-notes.md)、[docs/phase6-learning-notes.md](docs/phase6-learning-notes.md)；全專案總結見 <https://cyctw.github.io/llts/roadmap/summary>。
 
 ## 快速建置與驗證（macOS Apple Silicon / Linux）
 
@@ -92,4 +92,28 @@ ctest --test-dir build-release -R phase5 --output-on-failure
 ./build-release/bench_phase5_rtl --waveform /tmp/wave.txt --vcd /tmp/wave.vcd
 ```
 
-實測（M3）：首 RX byte → 首 TX byte **18 cycles**（@322.26 MHz 假設 55.9 ns）；SwMock 13.9 ns/op；Verilator 8.1 M cycles/s。詳見 [docs/phase5-learning-notes.md](docs/phase5-learning-notes.md)。
+實測（M3）：首 RX byte → 首 TX byte **18 cycles**（@322.26 MHz 假設 55.9 ns）；SwMock 13.9 ns/op；Verilator 8.1 M cycles/s。詳見 [docs/phase5-learning-notes.md](docs/phase5-learning-notes.md)、[docs/phase6-learning-notes.md](docs/phase6-learning-notes.md)；全專案總結見 <https://cyctw.github.io/llts/roadmap/summary>。
+
+## Phase 6：微結構回測、Markout、混沌套件、一鍵回歸
+
+```bash
+# 錄製 L3 行情（Phase 1 合成流量 -> ExchangeSimulator -> ITCH），再用同一份交易程式碼回測
+./build-release/llts_backtest record --out /tmp/rec.bin --steps 1000000
+./build-release/llts_backtest run --in /tmp/rec.bin --strategy mm --venue L2-prorata --latency measured
+#   --venue full|L3|L2-front|L2-prorata|L2-back   --latency zero|measured|<ns>   --fills-csv PATH
+
+# 完整研究矩陣（2 策略 x 延遲 x 5 種佇列模型 + 延遲掃描）-> fills.csv / runs.csv -> SVG markout 曲線
+./build-release/llts_backtest study --steps 1000000 --out-dir /tmp/p6
+python3 tools/markout/markout_report.py --fills /tmp/p6/fills.csv --out-dir /tmp/p6 --md-out /tmp/p6/summary.md
+
+# 21 個生產災難混沌情境（注入 + 不變量 + 自動判定），輸出摘要表
+scripts/chaos/run_chaos.sh                 # 或 ./build-release/llts_chaos --list / --only S04,S10
+
+# 一個指令跑完 Debug(ASan+UBSan) / TSan / Release：乾淨建置、0 warning、Phase 0-6 全部 CTest、
+# RTL 共模擬 + lint、確定性重播比對、混沌套件 -> regression_summary.md
+scripts/regression.sh
+
+./build-release/bench_phase6               # 回測吞吐、每筆 markout 成本、混沌套件時間
+```
+
+實測（M3）：零延遲全可見回測與 Phase 1 閉環 SHA-256 逐位元相同；佇列回測 6.12 M events/s；21/21 混沌情境通過。詳見 [docs/phase6-learning-notes.md](docs/phase6-learning-notes.md) 與 [全專案總結](https://cyctw.github.io/llts/roadmap/summary)。

@@ -136,5 +136,19 @@
 
 ## Phase 6：微結構回測、混沌工程與延伸 {#phase-6}
 
-- **狀態**：待啟動
-- **預計收錄**：單核 500 萬+ events/s 歷史重播基準、Markout Curve 與延遲敏感度分析報告、15+ 劇本 `ChaosTestSuite` 全自動通過紀錄。
+::: tip 狀態：已完成 ✅（Apple M3 實測並合入 `main`）
+已完成確定性微結構回測器（同一份 Phase 1 交易程式碼、三條可設定延遲路徑、L3 / L2 佇列位置模型與 FRONT / BACK / PRORATA 撤單假設、全可見交易所交叉驗證）、markout / 逆向選擇分析與 SVG 曲線工具、21 個生產災難混沌情境（注入方法 + 不變量 + 自動判定 + 一鍵摘要表），以及一個指令跑完 Phase 0–6 的回歸腳本。
+
+👉 **[閱讀完整報告：Phase 6 實作規格與 Apple M3 實測學習筆記](/roadmap/phase-6)**｜**[全專案總結](/roadmap/summary)**
+:::
+
+| 核心驗收指標 | 門檻目標 | Apple M3 實測結果 | 狀態 |
+| :--- | :--- | :--- | :---: |
+| 回測與 Phase 1 閉環交叉驗證 | 零延遲 + 全可見必須一致 | MM 與 Taker **SHA-256 逐位元相同**（MM：374 筆成交、6,230 單） | ✅ |
+| 確定性 | 同輸入 + 設定 → 同 SHA-256 | 重跑、每個 bench trial、回歸腳本兩次比對：**全部相同** | ✅ |
+| 單核 L3 重播吞吐 | > 500 萬 events/s | 佇列回測 L3 **6.12 M events/s**、L2 6.17 M；全可見（真撮合）3.86 M | ✅ |
+| Markout 成本 | 量測 | **58 ns / fill**（6 個 horizon + 分組） | 📏 |
+| 延遲與佇列假設敏感度 | 呈現結論如何改變 | 做市 1 s markout：0 延遲 +0.61 → 100 µs −0.25 → 1 ms −0.87（L3）；實測延遲下 L2 FRONT MTM −1.4k vs BACK −11.4k ticks；吃單對佇列假設不敏感 | ✅ |
+| 15+ 混沌情境 | 100% 自動通過、零風控穿透 | **21/21**（Release / Debug(ASan+UBSan) / TSan），0 重複單、0 超限、0 無效資料下單、對帳一致；負向對照抓到 260 筆 | ✅ |
+| 混沌套件總時間 | 量測 | Release **2.6 s** | 📏 |
+| Debug (ASan+UBSan) / TSan / Release + RTL lint | 0 warnings / 0 data races | **31/31 × 3 全綠**，乾淨建置 0 warning，`verilator --lint-only -Wall` 0 warning | ✅ |

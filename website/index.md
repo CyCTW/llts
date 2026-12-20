@@ -15,6 +15,9 @@ hero:
     - theme: alt
       text: Phase 0–6 實作路線
       link: /roadmap/phases
+    - theme: alt
+      text: 全專案總結
+      link: /roadmap/summary
 
 features:
   - icon: "⚡"
@@ -96,4 +99,5 @@ features:
 | **04. 核心子系統規格** | [核心子系統、風控、OMS 與對帳](/specs/core-modules) | 12 大模組完整規格：`TscClock`、SPSC/SPMC、`SlabObjectPool`、A/B 仲裁、O(1) OrderBook、7 項同步風控、6 層 Kill Switch、OMS/SOR、RCU、Journal 三方對帳 |
 | **05. 軟硬體整合設計** | [軟硬體整合 HAL 與 Verilator RTL](/specs/hw-sw-codesign) | HAL 四通道記憶體佈局、CPU/FPGA 額度硬分割防雙花、One-Shot 與 5ms 硬體看門狗、4 模組 SystemVerilog RTL 與 Verilator 聯合模擬 |
 | **06. 路線圖與量測尺規** | [Phase 0–6 學習路線、尺規與避坑指南](/roadmap/phases) | `Lapp`/`Lwire`/`RTT` 量測紀律、Day-1 黃金撤單競態歷程、Phase 0–6 量化驗收門檻、10 大避坑指南與書單 |
-| **07. 實測報告索引** | [各階段實測報告與學習紀錄](/roadmap/reports) | Phase 0（已完成 ✅，[實測報告](/roadmap/phase-0)）、Phase 1（已完成 ✅，[實測報告](/roadmap/phase-1)）、Phase 2（已完成 ✅，[實測報告](/roadmap/phase-2)）、Phase 3（已完成 ✅，[實測報告](/roadmap/phase-3)）、Phase 4（已完成 ✅，[實測報告](/roadmap/phase-4)）、Phase 5（已完成 ✅，[實測報告](/roadmap/phase-5)）至 Phase 6 實驗數據、學習筆記與基準測試結果索引 |
+| **07. 實測報告索引** | [各階段實測報告與學習紀錄](/roadmap/reports) | Phase 0（已完成 ✅，[實測報告](/roadmap/phase-0)）、Phase 1（已完成 ✅，[實測報告](/roadmap/phase-1)）、Phase 2（已完成 ✅，[實測報告](/roadmap/phase-2)）、Phase 3（已完成 ✅，[實測報告](/roadmap/phase-3)）、Phase 4（已完成 ✅，[實測報告](/roadmap/phase-4)）、Phase 5（已完成 ✅，[實測報告](/roadmap/phase-5)）、Phase 6（已完成 ✅，[實測報告](/roadmap/phase-6)）實驗數據、學習筆記與基準測試結果索引 |
+| **08. 全專案總結** | [Phase 0–6 架構、M3 實測與未完成事項](/roadmap/summary) | 架構總覽圖、各階段 Apple M3 關鍵數據、彙整所有已知限制，以及換到 Linux / 真實硬體時建議的下一步 |

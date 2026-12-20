@@ -1335,6 +1335,10 @@ struct SyntheticFlowConfig {
     int64_t initial_mid_ticks{100'000};
     int64_t tick_size{1};
     uint64_t seed{0x51A7'C0DE'1234ULL};
+    // Per-step probability (percent) of a +1 / -1 tick move of the fair mid (Phase 6: tunable so
+    // that markout horizons are not dominated by the random walk).
+    uint32_t walk_up_pct{15};
+    uint32_t walk_down_pct{15};
 };
 
 // Deterministic synthetic background market-maker flow generator for ExchangeSimulator.
@@ -1346,7 +1350,10 @@ public:
         : cfg_(cfg), rng_(cfg.seed), mid_ticks_(cfg.initial_mid_ticks) {}
 
     // Seed initial 5 levels on each side so the book starts healthy & two-sided.
-    void seed_initial_book(ExchangeSimulator& ex, uint64_t& now_ns) {
+    // VenueT is ExchangeSimulator or any type with the same submit_enter / submit_cancel
+    // signatures (Phase 6 records the exogenous order flow through a tape recorder).
+    template <typename VenueT>
+    void seed_initial_book(VenueT& ex, uint64_t& now_ns) {
         for (int lv = 1; lv <= 5; ++lv) {
             const uint32_t qty = static_cast<uint32_t>(50 + lv * 20);
             submit_bg_limit(ex, protocol::Side::BUY, mid_ticks_ - lv * cfg_.tick_size, qty, now_ns);
@@ -1357,12 +1364,13 @@ public:
     }
 
     // Generate one realistic market event (limit add, aggressive cross, or cancel).
-    void step(ExchangeSimulator& ex, uint64_t now_ns) {
+    template <typename VenueT>
+    void step(VenueT& ex, uint64_t now_ns) {
         // Gentle random walk on fair mid-price
         const uint64_t r_walk = rng_.uniform(100);
-        if (r_walk < 15) {
+        if (r_walk < cfg_.walk_up_pct) {
             mid_ticks_ += cfg_.tick_size;
-        } else if (r_walk < 30 && mid_ticks_ > 20 * cfg_.tick_size) {
+        } else if (r_walk < cfg_.walk_up_pct + cfg_.walk_down_pct && mid_ticks_ > 20 * cfg_.tick_size) {
             mid_ticks_ -= cfg_.tick_size;
         }
 
@@ -1422,7 +1430,8 @@ public:
     [[nodiscard]] int64_t mid_ticks() const noexcept { return mid_ticks_; }
 
 private:
-    void submit_bg_limit(ExchangeSimulator& ex, protocol::Side side, int64_t px, uint32_t qty,
+    template <typename VenueT>
+    void submit_bg_limit(VenueT& ex, protocol::Side side, int64_t px, uint32_t qty,
                          uint64_t now_ns) {
         if (px <= 0) {
             return;

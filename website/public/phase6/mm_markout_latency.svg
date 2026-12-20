@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 420" width="760" height="420" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="Market maker markout vs one-way latency (L3 queue model)">
+<rect width="760" height="420" fill="#ffffff"/>
+<text x="70" y="26" font-size="16" font-weight="600" fill="#191919">Market maker markout vs one-way latency (L3 queue model)</text>
+<text x="70" y="46" font-size="12" fill="#666666">constant one-way latency on md, order and exec paths</text>
+<line x1="70" x2="610" y1="364.0" y2="364.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="368.0" font-size="11" text-anchor="end" fill="#666666">-1.50</text>
+<line x1="70" x2="610" y1="304.0" y2="304.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="308.0" font-size="11" text-anchor="end" fill="#666666">-1.00</text>
+<line x1="70" x2="610" y1="244.0" y2="244.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="248.0" font-size="11" text-anchor="end" fill="#666666">-0.50</text>
+<line x1="70" x2="610" y1="184.0" y2="184.0" stroke="#b3b3b3" stroke-width="1"/>
+<text x="62" y="188.0" font-size="11" text-anchor="end" fill="#666666">0.00</text>
+<line x1="70" x2="610" y1="124.0" y2="124.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="128.0" font-size="11" text-anchor="end" fill="#666666">0.50</text>
+<line x1="70" x2="610" y1="64.0" y2="64.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="68.0" font-size="11" text-anchor="end" fill="#666666">1.00</text>
+<text x="70.0" y="384" font-size="11" text-anchor="middle" fill="#666666">+0</text>
+<text x="178.0" y="384" font-size="11" text-anchor="middle" fill="#666666">+100us</text>
+<text x="286.0" y="384" font-size="11" text-anchor="middle" fill="#666666">+1ms</text>
+<text x="394.0" y="384" font-size="11" text-anchor="middle" fill="#666666">+10ms</text>
+<text x="502.0" y="384" font-size="11" text-anchor="middle" fill="#666666">+100ms</text>
+<text x="610.0" y="384" font-size="11" text-anchor="middle" fill="#666666">+1s</text>
+<text x="340.0" y="408" font-size="12" text-anchor="middle" fill="#666666">horizon after fill</text>
+<text transform="translate(18,214.0) rotate(-90)" font-size="12" text-anchor="middle" fill="#666666">markout (ticks / share)</text>
+<path d="M70.0,87.9 L178.0,89.5 L286.0,112.0 L394.0,118.2 L502.0,117.3 L610.0,110.3" fill="none" stroke="#6ea6eb" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="70.0" cy="87.9" r="4" fill="#6ea6eb" stroke="#ffffff" stroke-width="2"><title>latency zero: +0.801 ticks</title></circle>
+<circle cx="178.0" cy="89.5" r="4" fill="#6ea6eb" stroke="#ffffff" stroke-width="2"><title>latency zero: +0.788 ticks</title></circle>
+<circle cx="286.0" cy="112.0" r="4" fill="#6ea6eb" stroke="#ffffff" stroke-width="2"><title>latency zero: +0.600 ticks</title></circle>
+<circle cx="394.0" cy="118.2" r="4" fill="#6ea6eb" stroke="#ffffff" stroke-width="2"><title>latency zero: +0.548 ticks</title></circle>
+<circle cx="502.0" cy="117.3" r="4" fill="#6ea6eb" stroke="#ffffff" stroke-width="2"><title>latency zero: +0.556 ticks</title></circle>
+<circle cx="610.0" cy="110.3" r="4" fill="#6ea6eb" stroke="#ffffff" stroke-width="2"><title>latency zero: +0.614 ticks</title></circle>
+<path d="M70.0,90.4 L178.0,91.5 L286.0,112.1 L394.0,123.2 L502.0,119.0 L610.0,113.1" fill="none" stroke="#4189e0" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="70.0" cy="90.4" r="4" fill="#4189e0" stroke="#ffffff" stroke-width="2"><title>latency 1us: +0.780 ticks</title></circle>
+<circle cx="178.0" cy="91.5" r="4" fill="#4189e0" stroke="#ffffff" stroke-width="2"><title>latency 1us: +0.771 ticks</title></circle>
+<circle cx="286.0" cy="112.1" r="4" fill="#4189e0" stroke="#ffffff" stroke-width="2"><title>latency 1us: +0.599 ticks</title></circle>
+<circle cx="394.0" cy="123.2" r="4" fill="#4189e0" stroke="#ffffff" stroke-width="2"><title>latency 1us: +0.507 ticks</title></circle>
+<circle cx="502.0" cy="119.0" r="4" fill="#4189e0" stroke="#ffffff" stroke-width="2"><title>latency 1us: +0.542 ticks</title></circle>
+<circle cx="610.0" cy="113.1" r="4" fill="#4189e0" stroke="#ffffff" stroke-width="2"><title>latency 1us: +0.591 ticks</title></circle>
+<path d="M70.0,96.7 L178.0,95.8 L286.0,116.6 L394.0,131.7 L502.0,131.0 L610.0,128.7" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="70.0" cy="96.7" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>latency 10us: +0.727 ticks</title></circle>
+<circle cx="178.0" cy="95.8" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>latency 10us: +0.735 ticks</title></circle>
+<circle cx="286.0" cy="116.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>latency 10us: +0.561 ticks</title></circle>
+<circle cx="394.0" cy="131.7" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>latency 10us: +0.436 ticks</title></circle>
+<circle cx="502.0" cy="131.0" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>latency 10us: +0.442 ticks</title></circle>
+<circle cx="610.0" cy="128.7" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>latency 10us: +0.461 ticks</title></circle>
+<path d="M70.0,128.4 L178.0,130.5 L286.0,174.1 L394.0,210.1 L502.0,215.0 L610.0,213.7" fill="none" stroke="#1b5fae" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="70.0" cy="128.4" r="4" fill="#1b5fae" stroke="#ffffff" stroke-width="2"><title>latency 100us: +0.463 ticks</title></circle>
+<circle cx="178.0" cy="130.5" r="4" fill="#1b5fae" stroke="#ffffff" stroke-width="2"><title>latency 100us: +0.446 ticks</title></circle>
+<circle cx="286.0" cy="174.1" r="4" fill="#1b5fae" stroke="#ffffff" stroke-width="2"><title>latency 100us: +0.082 ticks</title></circle>
+<circle cx="394.0" cy="210.1" r="4" fill="#1b5fae" stroke="#ffffff" stroke-width="2"><title>latency 100us: -0.218 ticks</title></circle>
+<circle cx="502.0" cy="215.0" r="4" fill="#1b5fae" stroke="#ffffff" stroke-width="2"><title>latency 100us: -0.258 ticks</title></circle>
+<circle cx="610.0" cy="213.7" r="4" fill="#1b5fae" stroke="#ffffff" stroke-width="2"><title>latency 100us: -0.248 ticks</title></circle>
+<path d="M70.0,193.1 L178.0,201.0 L286.0,262.9 L394.0,323.0 L502.0,311.3 L610.0,287.9" fill="none" stroke="#123f75" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="70.0" cy="193.1" r="4" fill="#123f75" stroke="#ffffff" stroke-width="2"><title>latency 1ms: -0.076 ticks</title></circle>
+<circle cx="178.0" cy="201.0" r="4" fill="#123f75" stroke="#ffffff" stroke-width="2"><title>latency 1ms: -0.142 ticks</title></circle>
+<circle cx="286.0" cy="262.9" r="4" fill="#123f75" stroke="#ffffff" stroke-width="2"><title>latency 1ms: -0.658 ticks</title></circle>
+<circle cx="394.0" cy="323.0" r="4" fill="#123f75" stroke="#ffffff" stroke-width="2"><title>latency 1ms: -1.158 ticks</title></circle>
+<circle cx="502.0" cy="311.3" r="4" fill="#123f75" stroke="#ffffff" stroke-width="2"><title>latency 1ms: -1.061 ticks</title></circle>
+<circle cx="610.0" cy="287.9" r="4" fill="#123f75" stroke="#ffffff" stroke-width="2"><title>latency 1ms: -0.866 ticks</title></circle>
+<rect x="620" y="105.3" width="10" height="10" rx="2" fill="#6ea6eb"/>
+<text x="635" y="114.3" font-size="12" fill="#191919">latency zero</text>
+<rect x="620" y="119.3" width="10" height="10" rx="2" fill="#4189e0"/>
+<text x="635" y="128.3" font-size="12" fill="#191919">latency 1us</text>
+<rect x="620" y="133.3" width="10" height="10" rx="2" fill="#257de0"/>
+<text x="635" y="142.3" font-size="12" fill="#191919">latency 10us</text>
+<rect x="620" y="208.7" width="10" height="10" rx="2" fill="#1b5fae"/>
+<text x="635" y="217.7" font-size="12" fill="#191919">latency 100us</text>
+<rect x="620" y="282.9" width="10" height="10" rx="2" fill="#123f75"/>
+<text x="635" y="291.9" font-size="12" fill="#191919">latency 1ms</text>
+</svg>

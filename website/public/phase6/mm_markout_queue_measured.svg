@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 420" width="760" height="420" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="Market maker markout by queue model — latency: measured">
+<rect width="760" height="420" fill="#ffffff"/>
+<text x="70" y="26" font-size="16" font-weight="600" fill="#191919">Market maker markout by queue model — latency: measured</text>
+<text x="70" y="46" font-size="12" fill="#666666">volume-weighted, all fills; same recording, same strategy code</text>
+<line x1="70" x2="610" y1="364.0" y2="364.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="368.0" font-size="11" text-anchor="end" fill="#666666">-0.40</text>
+<line x1="70" x2="610" y1="314.0" y2="314.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="318.0" font-size="11" text-anchor="end" fill="#666666">-0.20</text>
+<line x1="70" x2="610" y1="264.0" y2="264.0" stroke="#b3b3b3" stroke-width="1"/>
+<text x="62" y="268.0" font-size="11" text-anchor="end" fill="#666666">0.00</text>
+<line x1="70" x2="610" y1="214.0" y2="214.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="218.0" font-size="11" text-anchor="end" fill="#666666">0.20</text>
+<line x1="70" x2="610" y1="164.0" y2="164.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="168.0" font-size="11" text-anchor="end" fill="#666666">0.40</text>
+<line x1="70" x2="610" y1="114.0" y2="114.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="118.0" font-size="11" text-anchor="end" fill="#666666">0.60</text>
+<line x1="70" x2="610" y1="64.0" y2="64.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="68.0" font-size="11" text-anchor="end" fill="#666666">0.80</text>
+<text x="70.0" y="384" font-size="11" text-anchor="middle" fill="#666666">+0</text>
+<text x="178.0" y="384" font-size="11" text-anchor="middle" fill="#666666">+100us</text>
+<text x="286.0" y="384" font-size="11" text-anchor="middle" fill="#666666">+1ms</text>
+<text x="394.0" y="384" font-size="11" text-anchor="middle" fill="#666666">+10ms</text>
+<text x="502.0" y="384" font-size="11" text-anchor="middle" fill="#666666">+100ms</text>
+<text x="610.0" y="384" font-size="11" text-anchor="middle" fill="#666666">+1s</text>
+<text x="340.0" y="408" font-size="12" text-anchor="middle" fill="#666666">horizon after fill</text>
+<text transform="translate(18,214.0) rotate(-90)" font-size="12" text-anchor="middle" fill="#666666">markout (ticks / share)</text>
+<path d="M70.0,129.3 L178.0,136.6 L286.0,208.6 L394.0,263.7 L502.0,265.2 L610.0,244.9" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="70.0" cy="129.3" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>full (true impact): +0.539 ticks</title></circle>
+<circle cx="178.0" cy="136.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>full (true impact): +0.510 ticks</title></circle>
+<circle cx="286.0" cy="208.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>full (true impact): +0.222 ticks</title></circle>
+<circle cx="394.0" cy="263.7" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>full (true impact): +0.001 ticks</title></circle>
+<circle cx="502.0" cy="265.2" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>full (true impact): -0.005 ticks</title></circle>
+<circle cx="610.0" cy="244.9" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>full (true impact): +0.076 ticks</title></circle>
+<path d="M70.0,124.8 L178.0,126.8 L286.0,197.5 L394.0,254.2 L502.0,278.0 L610.0,255.9" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="70.0" cy="124.8" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>L3 exact queue: +0.557 ticks</title></circle>
+<circle cx="178.0" cy="126.8" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>L3 exact queue: +0.549 ticks</title></circle>
+<circle cx="286.0" cy="197.5" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>L3 exact queue: +0.266 ticks</title></circle>
+<circle cx="394.0" cy="254.2" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>L3 exact queue: +0.039 ticks</title></circle>
+<circle cx="502.0" cy="278.0" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>L3 exact queue: -0.056 ticks</title></circle>
+<circle cx="610.0" cy="255.9" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>L3 exact queue: +0.032 ticks</title></circle>
+<path d="M70.0,115.5 L178.0,116.0 L286.0,183.5 L394.0,229.2 L502.0,257.2 L610.0,239.8" fill="none" stroke="#00b894" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="70.0" cy="115.5" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>L2 cancel=front: +0.594 ticks</title></circle>
+<circle cx="178.0" cy="116.0" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>L2 cancel=front: +0.592 ticks</title></circle>
+<circle cx="286.0" cy="183.5" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>L2 cancel=front: +0.322 ticks</title></circle>
+<circle cx="394.0" cy="229.2" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>L2 cancel=front: +0.139 ticks</title></circle>
+<circle cx="502.0" cy="257.2" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>L2 cancel=front: +0.027 ticks</title></circle>
+<circle cx="610.0" cy="239.8" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>L2 cancel=front: +0.097 ticks</title></circle>
+<path d="M70.0,132.9 L178.0,136.7 L286.0,211.2 L394.0,253.0 L502.0,270.2 L610.0,253.9" fill="none" stroke="#f2a600" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="70.0" cy="132.9" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"><title>L2 cancel=prorata: +0.525 ticks</title></circle>
+<circle cx="178.0" cy="136.7" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"><title>L2 cancel=prorata: +0.509 ticks</title></circle>
+<circle cx="286.0" cy="211.2" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"><title>L2 cancel=prorata: +0.211 ticks</title></circle>
+<circle cx="394.0" cy="253.0" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"><title>L2 cancel=prorata: +0.044 ticks</title></circle>
+<circle cx="502.0" cy="270.2" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"><title>L2 cancel=prorata: -0.025 ticks</title></circle>
+<circle cx="610.0" cy="253.9" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"><title>L2 cancel=prorata: +0.040 ticks</title></circle>
+<path d="M70.0,138.0 L178.0,142.0 L286.0,213.9 L394.0,288.5 L502.0,299.8 L610.0,286.7" fill="none" stroke="#ee7fac" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="70.0" cy="138.0" r="4" fill="#ee7fac" stroke="#ffffff" stroke-width="2"><title>L2 cancel=back: +0.504 ticks</title></circle>
+<circle cx="178.0" cy="142.0" r="4" fill="#ee7fac" stroke="#ffffff" stroke-width="2"><title>L2 cancel=back: +0.488 ticks</title></circle>
+<circle cx="286.0" cy="213.9" r="4" fill="#ee7fac" stroke="#ffffff" stroke-width="2"><title>L2 cancel=back: +0.200 ticks</title></circle>
+<circle cx="394.0" cy="288.5" r="4" fill="#ee7fac" stroke="#ffffff" stroke-width="2"><title>L2 cancel=back: -0.098 ticks</title></circle>
+<circle cx="502.0" cy="299.8" r="4" fill="#ee7fac" stroke="#ffffff" stroke-width="2"><title>L2 cancel=back: -0.143 ticks</title></circle>
+<circle cx="610.0" cy="286.7" r="4" fill="#ee7fac" stroke="#ffffff" stroke-width="2"><title>L2 cancel=back: -0.091 ticks</title></circle>
+<rect x="620" y="234.8" width="10" height="10" rx="2" fill="#00b894"/>
+<text x="635" y="243.8" font-size="12" fill="#191919">L2 cancel=front</text>
+<rect x="620" y="248.8" width="10" height="10" rx="2" fill="#257de0"/>
+<text x="635" y="257.8" font-size="12" fill="#191919">full (true impact)</text>
+<rect x="620" y="262.8" width="10" height="10" rx="2" fill="#f2a600"/>
+<text x="635" y="271.8" font-size="12" fill="#191919">L2 cancel=prorata</text>
+<rect x="620" y="276.8" width="10" height="10" rx="2" fill="#f47230"/>
+<text x="635" y="285.8" font-size="12" fill="#191919">L3 exact queue</text>
+<rect x="620" y="290.8" width="10" height="10" rx="2" fill="#ee7fac"/>
+<text x="635" y="299.8" font-size="12" fill="#191919">L2 cancel=back</text>
+</svg>

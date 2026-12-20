@@ -126,6 +126,28 @@ else()
     message(STATUS "LLTS RTL: Verilator not found -> RTL targets skipped (brew install verilator)")
 endif()
 
+# Phase 6 Tests
+llts_add_test(test_phase6_backtest tests/test_phase6_backtest.cpp)
+set_tests_properties(test_phase6_backtest PROPERTIES TIMEOUT 900)
+
+# Phase 6 chaos suite: 21 production-disaster scenarios (one executable, one ctest entry).
+add_executable(llts_chaos tests/chaos/chaos_suite.cpp)
+target_include_directories(llts_chaos PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(llts_chaos PRIVATE llts::core llts::alloc_guard)
+target_compile_definitions(llts_chaos PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
+add_dependencies(llts_chaos llts_node)
+if(verilator_FOUND)
+    target_link_libraries(llts_chaos PRIVATE llts_rtl)
+    target_compile_definitions(llts_chaos PRIVATE LLTS_CHAOS_HAVE_RTL=1)
+endif()
+add_test(NAME test_phase6_chaos_suite
+         COMMAND llts_chaos --json ${CMAKE_CURRENT_BINARY_DIR}/chaos_summary.json
+                            --md ${CMAKE_CURRENT_BINARY_DIR}/chaos_summary.md)
+set_tests_properties(test_phase6_chaos_suite PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
+if(LLTS_ENABLE_TSAN)
+    set_tests_properties(test_phase6_chaos_suite PROPERTIES ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1")
+endif()
+
 add_executable(test_schema_interop_dump tests/test_schema_interop_dump.cpp)
 target_link_libraries(test_schema_interop_dump PRIVATE llts::core)
 add_test(
@@ -137,6 +159,10 @@ add_test(
 # Apps
 add_executable(exchange_sim_demo apps/exchange_sim_demo.cpp)
 target_link_libraries(exchange_sim_demo PRIVATE llts::core llts::alloc_guard)
+
+# Phase 6 deterministic microstructure backtester CLI
+add_executable(llts_backtest apps/llts_backtest.cpp)
+target_link_libraries(llts_backtest PRIVATE llts::core)
 
 # Phase 3 multi-process node: llts-supervisor + journald/telemetryd/ctrl/md-gw/ord-gw/core/strategy/exchange-sim
 add_executable(llts_node apps/llts_node.cpp)
@@ -163,6 +189,12 @@ target_link_libraries(bench_phase5 PRIVATE llts::core)
 target_include_directories(bench_phase5 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(bench_phase5 PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
 add_dependencies(bench_phase5 llts_node)
+
+add_executable(bench_phase6 benchmarks/bench_phase6.cpp)
+target_link_libraries(bench_phase6 PRIVATE llts::core)
+target_include_directories(bench_phase6 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(bench_phase6 PRIVATE LLTS_CHAOS_PATH="$<TARGET_FILE:llts_chaos>")
+add_dependencies(bench_phase6 llts_chaos)
 
 add_executable(bench_phase4 benchmarks/bench_phase4.cpp)
 target_link_libraries(bench_phase4 PRIVATE llts::core)

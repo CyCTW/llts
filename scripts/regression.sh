@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Phase 6: full regression in one command.
+#
+#   scripts/regression.sh            # Debug(ASan+UBSan) + TSan + Release + RTL + replay + chaos
+#   CONFIGS="Release" scripts/regression.sh
+#
+# For every build type: configure, build (warnings are counted from a clean rebuild of the
+# project's own sources), run ctest (Phase 0-6 incl. RTL co-sim + RTL lint when Verilator is
+# installed, and the Phase 6 chaos suite), then a deterministic-replay check (the same recording
+# + config run twice through the queue backtester must give the same SHA-256).
+# Writes regression_summary.md in the repo root; exit 0 iff everything passed.
+set -uo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CONFIGS="${CONFIGS:-Debug TSan Release}"
+JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc)}"
+SUMMARY="$ROOT/regression_summary.md"
+overall=0
+rows=()
+
+dir_for() {
+  case "$1" in
+    Debug) echo "$ROOT/build-debug" ;;
+    TSan) echo "$ROOT/build-tsan" ;;
+    Release) echo "$ROOT/build-release" ;;
+  esac
+}
+
+for cfg in $CONFIGS; do
+  bdir="$(dir_for "$cfg")"
+  t0=$(date +%s)
+  # fresh build directory: every translation unit is recompiled, so every warning is seen
+  rm -rf "$bdir"
+  mkdir -p "$bdir"
+  log="$bdir/regression_build.log"
+  cmake -S "$ROOT" -B "$bdir" -G Ninja -DCMAKE_BUILD_TYPE="$cfg" -Wno-dev >"$log" 2>&1
+  if cmake --build "$bdir" -j "$JOBS" >>"$log" 2>&1; then build_ok=1; else build_ok=0; fi
+  # warnings from our own sources (Verilator-generated model is compiled with -w)
+  warnings=$(grep -E "warning:" "$log" | grep -v "^ld: warning" | grep -c . || true)
+  if [ "$cfg" = "TSan" ]; then export TSAN_OPTIONS="halt_on_error=1"; else unset TSAN_OPTIONS; fi
+  ctest_log="$bdir/regression_ctest.log"
+  if [ "$build_ok" = 1 ]; then
+    # serial by default: the multi-process node tests (Phase 3/4) measure open-loop timing and are
+    # not meant to share 8 cores with sanitizer-instrumented neighbours (CTEST_JOBS=8 to override)
+    ctest --test-dir "$bdir" --output-on-failure -j "${CTEST_JOBS:-1}" >"$ctest_log" 2>&1
+    ctest_rc=$?
+  else
+    ctest_rc=1; echo "build failed" >"$ctest_log"
+  fi
+  tests_line=$(grep -E "tests passed" "$ctest_log" | tail -1)
+  # deterministic replay: same input + config twice -> identical SHA-256
+  replay="n/a"
+  if [ "$build_ok" = 1 ] && [ -x "$bdir/llts_backtest" ]; then
+    rec="$bdir/regression_rec.bin"
+    steps=200000; [ "$cfg" != "Release" ] && steps=50000
+    "$bdir/llts_backtest" record --out "$rec" --steps $steps >/dev/null 2>&1
+    s1=$("$bdir/llts_backtest" run --in "$rec" --venue L2-prorata --latency measured | sed -n 's/.*sha256=\([0-9a-f]*\).*/\1/p')
+    s2=$("$bdir/llts_backtest" run --in "$rec" --venue L2-prorata --latency measured | sed -n 's/.*sha256=\([0-9a-f]*\).*/\1/p')
+    if [ -n "$s1" ] && [ "$s1" = "$s2" ]; then replay="identical ${s1:0:16}"; else replay="MISMATCH"; ctest_rc=1; fi
+    rm -f "$rec"
+  fi
+  chaos="n/a"
+  if [ -f "$bdir/chaos_summary.md" ]; then chaos=$(grep -E "scenarios passed" "$bdir/chaos_summary.md" | tr -d '*'); fi
+  t1=$(date +%s)
+  status=PASS
+  if [ "$build_ok" != 1 ] || [ "$ctest_rc" != 0 ] || [ "$warnings" != 0 ]; then status=FAIL; overall=1; fi
+  rows+=("| $cfg | $build_ok | $warnings | ${tests_line:-none} | $replay | $chaos | $((t1 - t0)) s | $status |")
+  echo "[$cfg] build_ok=$build_ok warnings=$warnings | ${tests_line:-no ctest summary} | replay: $replay | chaos: $chaos | $status"
+done
+
+{
+  echo "# LLTS regression summary ($(date -u +%Y-%m-%dT%H:%M:%SZ), $(uname -sm))"
+  echo
+  echo "| Build | Build OK | Warnings | ctest | Deterministic replay | Chaos suite | Time | Verdict |"
+  echo "|---|---|---|---|---|---|---|---|"
+  printf '%s\n' "${rows[@]}"
+} >"$SUMMARY"
+cat "$SUMMARY"
+exit $overall
