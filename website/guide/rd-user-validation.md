@@ -76,7 +76,7 @@
 | R2-2 | 中 | `Backtester::run()` 只能一次跑完，無法在指定時間做營運動作（急停、手動下單） | — | **已修**：`run_until(ts)` 與可寫的 `pipeline()` |
 | R2-3 | 中 | `TradingPipeline` 的 OMS 只實作規格 7 項檢查的 1–4；當日虧損、頻率限制、STP 只存在於 `InlinePreTradeRisk` / `MultiStrategyCore`（`llts_node` 使用）。回測時的風控比實盤弱 | — | **部分修正**：`PipelineRiskGuard`（`max_loss_ticks`、`max_msgs_per_sec` + `burst`、`local_stp`），預設關閉、不改黃金 hash。`rd_r2_local_stp_guard`、`rd_r2_loss_and_rate_guards_in_backtest`。**兩套風控引擎是否統一，待 owner 決定** |
 | R2-4 | 中 | 沒有工具能確認策略在真實 socket 上與回測一致 | — | **已修**：`run_socket_lockstep()`，三個策略的 SHA-256 與閉環相同。`rd_r2_socket_paper_trading_equals_closed_loop` |
-| R2-5 | 高（設計） | `apps/llts_node.cpp:603` 的 `run_strategy` 寫死兩個示範策略，多程序節點**無法載入使用者策略**，回測過的策略不能直接放上模擬盤節點 | — | **待 owner 決定**：節點的策略程序是否改為可插拔（例如以樣板參數或註冊表載入 `StrategyConcept`），以及意圖環的格式 |
+| R2-5 | 高（設計） | `apps/llts_node.cpp:603` 的 `run_strategy` 寫死兩個示範策略，多程序節點**無法載入使用者策略**，回測過的策略不能直接放上模擬盤節點 | — | **已修（owner 決定：可插拔）**：編譯期註冊表 `apps/llts_node_strategies.hpp` + `sup::hosted<S>()`，以 `--strategy <sid>=<name>` 選擇；`StrategyHost<S>` 轉譯行情／意圖／回報，意圖環格式見[節點策略程序與意圖環格式](/architecture/node-strategies#intent-ring)。`run_node_lockstep()` 證明 `EmaMomentumTaker`、`DepthImbalanceTaker`、`TwapSlicer`、`ImbalanceTaker` 在節點路徑的成交與回測逐筆相同；改單以先撤後下模擬。`tests/test_node_strategies.cpp`（含真實節點兩槽位 + `llts_node replay`） |
 | R2-6 | 低（設計） | 空方上限的正負號三處不同：`PreTradeRiskConfig::max_short_pos` 是負數（`-1000`），`InlinePreTradeRisk` 的 `max_short_pos` 與 `StrategyBudget::max_short` 是正數 | 在 `PipelineConfig` 填 `+150` 會讓所有賣單被拒 | 指南已標註；**是否統一待 owner 決定** |
 | R2-7 | 低（設計） | 一個回測只能跑一個策略；跨策略 STP 與子帳本只在 `MultiStrategyCore` | — | **待 owner 決定**；目前可用 `RiskGuarded` 這類包裝或多腿協調者組合 |
 
@@ -84,7 +84,7 @@
 
 | ID | 嚴重度 | 問題與重現 | 預期 / 實際 | 處置 |
 | :--- | :--- | :--- | :--- | :--- |
-| R3-1 | 高 | 一個 `TradingPipeline` 只有一個商品、一個 venue；策略只看到一個 `TopOfBook`，也不能對另一條管線下單。配對與跨 venue 套利寫不出來 | — | **已修（回測）**：`MultiLegBacktester`、`LegRouter`、`TradingPipeline::submit_decisions()`。一腿時與 `Backtester` 逐位元相同（`rd_r3_multileg_one_leg_equals_backtester`）。實盤多腿屬 R2-5 的範圍 |
+| R3-1 | 高 | 一個 `TradingPipeline` 只有一個商品、一個 venue；策略只看到一個 `TopOfBook`，也不能對另一條管線下單。配對與跨 venue 套利寫不出來 | — | **已修（回測）**：`MultiLegBacktester`、`LegRouter`、`TradingPipeline::submit_decisions()`。一腿時與 `Backtester` 逐位元相同（`rd_r3_multileg_one_leg_equals_backtester`）。R2-5 已讓單腿策略上節點；實盤多腿仍未支援 |
 | R3-2 | 中 | 第二腿的 `instrument_id` 忘了改（沿用預設 1），送到商品 2 的 venue 仍照常成交 | 預期拒絕 | **已修**：兩種 venue 對不屬於自己的商品回 `NO_ROUTE`。`rd_r3_venue_refuses_orders_for_another_instrument` |
 | R3-3 | 低 | `QueueVenue` 同時最多 64 張自己的在場單（`kMaxOwn`），超過時以 `INVALID_QTY` 拒絕，原因碼容易誤解 | — | 限制，寫入本紀錄 |
 | R3-4 | 低 | 規格頁 OMS 狀態圖沒有 R1-1 新增的 `PendingCancel/PendingReplace → Rejected` 轉移 | — | 留給規格對齊審查處理（見第六節） |
@@ -147,7 +147,7 @@
 
 ## 六、待 owner 決定
 
-1. **R2-5**：`llts_node` 的策略程序是否改為可插拔，讓 `StrategyConcept` 策略能直接放上多程序節點。
+1. ~~**R2-5**：`llts_node` 的策略程序是否改為可插拔~~ → owner 決定可插拔，已實作（編譯期註冊表，不用 `dlopen`），見[節點策略程序與意圖環格式](/architecture/node-strategies)。單腿策略已可放上節點；多腿協調者上節點仍未支援。
 2. **R2-3**：`TradingPipeline` 的 `PreTradeRiskConfig` + `PipelineRiskGuard` 與 `InlinePreTradeRisk` / `MultiStrategyCore` 是否統一成同一個風控引擎。
 3. **R2-6**：空方上限的正負號慣例是否統一。
 4. **R2-7**：回測是否需要原生支援多策略同帳戶（子帳本與跨策略 STP）。

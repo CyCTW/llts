@@ -91,6 +91,7 @@ inline constexpr std::size_t kMaxProcs = 16;
 inline constexpr std::size_t kNumStrategies = 2;
 inline constexpr std::size_t kNumVenues = 2;
 inline constexpr uint32_t kInstrument = 1;
+inline constexpr std::size_t kStrategyNameLen = 32;
 
 // Fixed process table layout.
 inline constexpr std::size_t kSlotJournald = 0;
@@ -397,6 +398,9 @@ struct NodeControl {
     // ---- Phase 4: open-loop soak, kill-switch drill, strategy-kill isolation drill ----
     uint64_t md_rate_steps_per_sec{0};       // 0 = Phase 3 behaviour (50k steps/s, resetting)
     uint64_t strat_quote_interval_ns{0};     // per-strategy min gap between new quotes (0 = off)
+    // R2-5: registry entry each strategy slot runs (--strategy <sid>=<name>), written once by
+    // the supervisor in Stage 0, read-only for the workers. NUL-terminated.
+    char strategy_name[kNumStrategies][kStrategyNameLen]{};
     // supervisor -> exchange-sim drain handshake (--md-rate soak):
     // Stop both the flow schedule and client-order processing, then publish final counters.
     // Continue sending idle MoldUDP64 heartbeats to expose any loss at the tail.

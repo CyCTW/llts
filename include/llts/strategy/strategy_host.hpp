@@ -1,0 +1,574 @@
+#pragma once
+
+// StrategyHost<S>: runs an unmodified StrategyConcept strategy against the llts_node intent /
+// fill rings (R2-5). It is the node-side twin of what TradingPipeline does around a strategy in
+// a backtest, and it is deliberately transport free (no SHM, no clock, no allocation) so the
+// same code runs inside the strategy process, in the deterministic node lockstep harness
+// (backtest/node_lockstep.hpp) and in unit tests.
+//
+//   MarketBook5Snapshot ──► TopOfBook / BookDepth<5> ──► on_book_update / on_book_depth
+//   DecisionBatch       ──► OrderIntent (intent ring, format: website architecture/intent-ring)
+//   ExecutionReport     ──► OuchOutboundDecoded ──► on_exec_report
+//   local refusals      ──► on_decision_rejected (optional hook, same reasons as the pipeline)
+//
+// What the strategy sees is the same contract as in TradingPipeline:
+//   * net_pos = signed sum of this strategy's fills (the pipeline passes oms().net_position());
+//   * on_order_submitted(side, clord, px, qty) after a NEW was accepted for sending; px is the
+//     limit price, or the BBO mid for a MARKET order (as the pipeline's eval price);
+//   * a REPLACE / NEW always consumes one client order id, also when it is refused locally, so
+//     the id sequence matches a backtest of the same decisions;
+//   * CANCEL / REPLACE of an order whose change is still in flight -> THROTTLED; of an unknown
+//     order -> UNKNOWN_ORDER; both are local, nothing is sent.
+//
+// Node specific translations (documented in website/architecture/intent-ring.md):
+//   * REPLACE_ORDER is emulated as cancel-then-new: CANCEL(orig) goes out; when the venue
+//     confirms the cancel the host sends NEW(new id, price, qty) and reports
+//     OuchReplaced{orig -> new} to the strategy (the CANCELED of orig and the ACCEPTED of the
+//     replacement are not forwarded). If orig fills completely or the cancel is refused first,
+//     the strategy gets OuchRejected{orig, 'U'} - exactly what a refused native replace looks
+//     like. Queue priority is lost (it is on most venues for a price change anyway).
+//   * OuchOrderType::MARKET becomes a marketable limit with protection: IOC (or FOK) at the
+//     worst visible opposite level of the last snapshot +/- market_protection_ticks. With no
+//     opposite level it is refused locally with INVALID_PRICE.
+//   * Pre-trade risk is enforced by the core process; its refusals arrive asynchronously as
+//     OuchRejected{clord, 'O'} exec reports instead of a synchronous on_decision_rejected.
+
+#include <array>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+
+#include "llts/exec/order_id_codec.hpp"
+#include "llts/exec/ouch_codec.hpp"
+#include "llts/md/l3_order_book.hpp"
+#include "llts/protocol/canonical_events.hpp"
+#include "llts/strategy/market_maker_mvp.hpp"
+
+namespace llts::strategy {
+
+// Optional hook. A strategy that defines
+//     void on_timer(const md::TopOfBook& tob, int64_t net_pos, uint64_t now_ns, DecisionBatch& out) noexcept;
+// is called by the node every HostConfig::timer_interval_ns while trading is armed (in a
+// backtest the harness drives it via Backtester::run_until() + submit_decisions()).
+template <typename S>
+concept HasTimerHook = requires(S& strat, const md::TopOfBook& tob, int64_t net_pos, uint64_t now_ns,
+                                DecisionBatch& out) {
+    { strat.on_timer(tob, net_pos, now_ns, out) } noexcept -> std::same_as<void>;
+};
+
+// Where intents go: the strategy's SPSC intent ring in the node, a queue in the lockstep harness.
+template <typename T>
+concept IntentSink = requires(T& sink, const protocol::OrderIntent& in) {
+    { sink.push(in) } -> std::same_as<bool>;
+};
+
+struct HostConfig {
+    uint32_t instrument_id{1};
+    uint8_t strategy_id{0};
+    exec::OuchTif default_tif{exec::OuchTif::DAY};  // resolves StrategyDecision::tif == kDefaultTif
+    int64_t market_protection_ticks{0};              // MARKET -> limit beyond the worst visible level
+    uint64_t timer_interval_ns{1'000'000};           // HasTimerHook cadence in the node loop
+};
+
+struct HostStats {
+    uint64_t snapshots{0};
+    uint64_t decisions{0};
+    uint64_t intents{0};
+    uint64_t reports{0};
+    uint64_t local_rejects{0};
+    uint64_t ring_full{0};
+    uint64_t replaces_emulated{0};
+    uint64_t replaces_refused{0};
+    uint64_t markets_converted{0};
+    uint64_t untracked_reports{0};
+    uint64_t timer_calls{0};
+};
+
+[[nodiscard]] inline md::BookDepth<5> book_depth_from_snapshot(const protocol::MarketBook5Snapshot& s) noexcept {
+    md::BookDepth<5> d{};
+    d.bid_levels = s.bid_levels > 5 ? 5 : s.bid_levels;
+    d.ask_levels = s.ask_levels > 5 ? 5 : s.ask_levels;
+    for (std::size_t i = 0; i < 5; ++i) {
+        if (i < d.bid_levels) {
+            d.bids[i] = s.bids[i];
+        }
+        if (i < d.ask_levels) {
+            d.asks[i] = s.asks[i];
+        }
+    }
+    if (d.bid_levels > 0) {
+        d.tob.bid_price = d.bids[0].price_ticks;
+        d.tob.bid_qty = d.bids[0].qty;
+    }
+    if (d.ask_levels > 0) {
+        d.tob.ask_price = d.asks[0].price_ticks;
+        d.tob.ask_qty = d.asks[0].qty;
+    }
+    // bid_order_count / ask_order_count are not carried by the snapshot: always 0 on the node.
+    return d;
+}
+
+template <StrategyConcept S, std::size_t MaxOrders = 256>
+class StrategyHost {
+public:
+    StrategyHost(S& strat, HostConfig cfg, exec::OrderIdGenerator ids) noexcept
+        : strat_(strat), cfg_(cfg), ids_(ids) {}
+
+    // Every end-of-packet snapshot while trading is allowed. Returns intents pushed.
+    template <IntentSink Sink>
+    std::size_t on_snapshot(const protocol::MarketBook5Snapshot& snap, Sink& sink) noexcept {
+        observe(snap);
+        ++stats_.snapshots;
+        DecisionBatch batch{};
+        if constexpr (HasBookDepthHook<S>) {
+            strat_.on_book_depth(depth_, position_, snap.header.ts_ns, batch);
+        } else {
+            strat_.on_book_update(depth_.tob, position_, snap.header.ts_ns, batch);
+        }
+        return dispatch(batch, snap.header, sink);
+    }
+
+    // Remember the book without asking the strategy (trading locked / stale feed).
+    void observe(const protocol::MarketBook5Snapshot& snap) noexcept {
+        depth_ = book_depth_from_snapshot(snap);
+        trigger_ = snap.header;
+        have_book_ = true;
+    }
+
+    // HasTimerHook strategies only; a no-op (0) otherwise.
+    template <IntentSink Sink>
+    std::size_t on_timer(uint64_t now_ns, Sink& sink) noexcept {
+        if constexpr (HasTimerHook<S>) {
+            ++stats_.timer_calls;
+            DecisionBatch batch{};
+            strat_.on_timer(depth_.tob, position_, now_ns, batch);
+            protocol::EventHeader trig = trigger_;
+            trig.ts_ns = now_ns;
+            return dispatch(batch, trig, sink);
+        } else {
+            (void)now_ns;
+            (void)sink;
+            return 0;
+        }
+    }
+
+    // Decisions produced outside a market callback (operator / harness), same path as above.
+    template <IntentSink Sink>
+    std::size_t submit(const DecisionBatch& batch, uint64_t now_ns, Sink& sink) noexcept {
+        protocol::EventHeader trig = trigger_;
+        trig.ts_ns = now_ns;
+        return dispatch(batch, trig, sink);
+    }
+
+    // One report from the fill ring. May push intents (the NEW of an emulated replace).
+    template <IntentSink Sink>
+    void on_report(const protocol::ExecutionReport& r, Sink& sink) noexcept {
+        ++stats_.reports;
+        const auto et = static_cast<protocol::ExecType>(r.exec_type);
+        Slot* o = find(r.client_order_id);
+        if (o == nullptr) {
+            ++stats_.untracked_reports;
+            if (et == protocol::ExecType::CANCEL_REJECTED) {
+                return;  // a cancel that raced the order's last fill: nothing left to tell
+            }
+            deliver_untracked(r);
+            return;
+        }
+        switch (et) {
+            case protocol::ExecType::NEW_ACK:
+                o->acked = true;
+                if (!o->replacement) {
+                    exec::OuchOutboundDecoded d{};
+                    d.type = exec::OuchOutboundType::ACCEPTED;
+                    d.accepted = exec::OuchAccepted{.timestamp_ns = r.header.ts_ns,
+                                                    .client_order_id = o->clord,
+                                                    .exchange_order_ref = 0,
+                                                    .side = o->side,
+                                                    .qty = static_cast<uint32_t>(o->leaves),
+                                                    .instrument_id = r.instrument_id,
+                                                    .price_ticks = o->price,
+                                                    .tif = o->tif,
+                                                    .order_state = 1};
+                    strat_.on_exec_report(d);
+                }
+                return;
+            case protocol::ExecType::PARTIAL_FILL:
+            case protocol::ExecType::FILL: {
+                const int64_t q = r.last_qty;
+                position_ += o->side == protocol::Side::BUY ? q : -q;
+                o->leaves = r.leaves_qty;
+                o->acked = true;
+                exec::OuchOutboundDecoded d{};
+                d.type = exec::OuchOutboundType::EXECUTED;
+                d.executed = exec::OuchExecuted{.timestamp_ns = r.header.ts_ns,
+                                                .client_order_id = o->clord,
+                                                .exec_id = r.exec_id,
+                                                .exec_qty = static_cast<uint32_t>(r.last_qty),
+                                                .exec_price_ticks = r.last_price_ticks,
+                                                .leaves_qty = static_cast<uint32_t>(r.leaves_qty < 0 ? 0 : r.leaves_qty),
+                                                .instrument_id = r.instrument_id};
+                const uint64_t orig = o->clord;
+                const bool done = r.leaves_qty <= 0 || et == protocol::ExecType::FILL;
+                const bool refused_replace = done && o->replace_pending;
+                if (done) {
+                    release(*o);
+                }
+                strat_.on_exec_report(d);
+                if (refused_replace) {
+                    ++stats_.replaces_refused;
+                    deliver_rejected(orig, protocol::RejectReason::UNKNOWN_ORDER, exec::OuchInboundType::REPLACE_ORDER,
+                                     r);
+                }
+                return;
+            }
+            case protocol::ExecType::CANCELED:
+            case protocol::ExecType::EXPIRED: {
+                if (o->replace_pending) {
+                    complete_replace(*o, r, sink);
+                    return;
+                }
+                exec::OuchOutboundDecoded d{};
+                d.type = exec::OuchOutboundType::CANCELED;
+                d.canceled = exec::OuchCanceled{.timestamp_ns = r.header.ts_ns,
+                                                .client_order_id = o->clord,
+                                                .canceled_qty = static_cast<uint32_t>(r.last_qty < 0 ? 0 : r.last_qty),
+                                                .leaves_qty = 0,
+                                                .reason = 0,
+                                                .instrument_id = r.instrument_id};
+                release(*o);
+                strat_.on_exec_report(d);
+                return;
+            }
+            case protocol::ExecType::REJECTED: {
+                const uint64_t id = o->clord;
+                release(*o);
+                deliver_rejected(id, reason_of(r), exec::OuchInboundType::ENTER_ORDER, r);
+                return;
+            }
+            case protocol::ExecType::CANCEL_REJECTED: {
+                const bool was_replace = o->replace_pending;
+                o->cancel_pending = false;
+                o->replace_pending = false;
+                if (was_replace) {
+                    ++stats_.replaces_refused;
+                }
+                deliver_rejected(o->clord, reason_of(r),
+                                 was_replace ? exec::OuchInboundType::REPLACE_ORDER : exec::OuchInboundType::CANCEL_ORDER,
+                                 r);
+                return;
+            }
+            case protocol::ExecType::NONE:
+                return;
+        }
+    }
+
+    // A restarted strategy process inherits the position the core holds for it.
+    void set_position(int64_t pos) noexcept { position_ = pos; }
+
+    [[nodiscard]] int64_t net_position() const noexcept { return position_; }
+    [[nodiscard]] std::size_t live_orders() const noexcept { return live_; }
+    [[nodiscard]] const HostStats& stats() const noexcept { return stats_; }
+    [[nodiscard]] const md::BookDepth<5>& book() const noexcept { return depth_; }
+    [[nodiscard]] bool has_book() const noexcept { return have_book_; }
+    [[nodiscard]] const HostConfig& config() const noexcept { return cfg_; }
+
+private:
+    struct Slot {
+        uint64_t clord{0};
+        int64_t price{0};
+        int64_t leaves{0};
+        protocol::Side side{protocol::Side::NONE};
+        exec::OuchTif tif{exec::OuchTif::DAY};
+        bool used{false};
+        bool acked{false};
+        bool cancel_pending{false};
+        bool replace_pending{false};
+        bool replacement{false};  // NEW of an emulated replace: its ACCEPTED is not forwarded
+        uint64_t repl_clord{0};
+        int64_t repl_price{0};
+        uint32_t repl_qty{0};
+        exec::OuchTif repl_tif{exec::OuchTif::DAY};
+    };
+
+    [[nodiscard]] exec::OuchTif resolve_tif(exec::OuchTif t) const noexcept {
+        return t == kDefaultTif ? cfg_.default_tif : t;
+    }
+
+    Slot* find(uint64_t clord) noexcept {
+        if (clord == 0) {
+            return nullptr;
+        }
+        for (auto& s : slots_) {
+            if (s.used && s.clord == clord) {
+                return &s;
+            }
+        }
+        return nullptr;
+    }
+
+    Slot* alloc() noexcept {
+        for (auto& s : slots_) {
+            if (!s.used) {
+                s = Slot{};
+                s.used = true;
+                ++live_;
+                return &s;
+            }
+        }
+        return nullptr;
+    }
+
+    void release(Slot& s) noexcept {
+        s = Slot{};
+        if (live_ > 0) {
+            --live_;
+        }
+    }
+
+    [[nodiscard]] protocol::OrderIntent make_intent(const protocol::EventHeader& trig, protocol::OrderAction action,
+                                                    uint64_t clord, uint64_t orig, protocol::Side side, int64_t px,
+                                                    int64_t qty, exec::OuchTif tif) const noexcept {
+        protocol::OrderIntent in{};
+        in.header = protocol::make_header<protocol::OrderIntent>(trig.seq, trig.ts_ns, 0);
+        in.client_order_id = clord;
+        in.orig_client_order_id = orig;
+        in.price_ticks = px;
+        in.qty = qty;
+        in.instrument_id = cfg_.instrument_id;
+        in.side = static_cast<uint8_t>(side);
+        in.action = static_cast<uint8_t>(action);
+        in.tif = static_cast<uint8_t>(tif);
+        in.strategy_id = cfg_.strategy_id;
+        return in;
+    }
+
+    void refuse(const StrategyDecision& d, protocol::RejectReason why) noexcept {
+        ++stats_.local_rejects;
+        if constexpr (HasDecisionRejectHook<S>) {
+            strat_.on_decision_rejected(d, why);
+        }
+    }
+
+    template <IntentSink Sink>
+    bool push(Sink& sink, const protocol::OrderIntent& in) noexcept {
+        if (!sink.push(in)) {
+            ++stats_.ring_full;
+            return false;
+        }
+        ++stats_.intents;
+        return true;
+    }
+
+    template <IntentSink Sink>
+    std::size_t dispatch(const DecisionBatch& batch, const protocol::EventHeader& trig, Sink& sink) noexcept {
+        std::size_t pushed = 0;
+        for (std::size_t i = 0; i < batch.count; ++i) {
+            const StrategyDecision& d = batch.items[i];
+            if (d.action == QuoteActionKind::NONE) {
+                continue;
+            }
+            ++stats_.decisions;
+            switch (d.action) {
+                case QuoteActionKind::NEW_ORDER:
+                    pushed += send_new(d, trig, sink);
+                    break;
+                case QuoteActionKind::CANCEL_ORDER:
+                    pushed += send_cancel(d, trig, sink);
+                    break;
+                case QuoteActionKind::REPLACE_ORDER:
+                    pushed += send_replace(d, trig, sink);
+                    break;
+                case QuoteActionKind::NONE:
+                    break;
+            }
+        }
+        return pushed;
+    }
+
+    template <IntentSink Sink>
+    std::size_t send_new(const StrategyDecision& d, const protocol::EventHeader& trig, Sink& sink) noexcept {
+        const uint64_t id = ids_.next();  // consumed even when refused, as in TradingPipeline
+        if ((d.side != protocol::Side::BUY && d.side != protocol::Side::SELL) || d.qty == 0) {
+            refuse(d, protocol::RejectReason::INVALID_QTY);
+            return 0;
+        }
+        exec::OuchTif tif = resolve_tif(d.tif);
+        int64_t px = d.price_ticks;
+        int64_t eval_px = px;
+        if (d.order_type == exec::OuchOrderType::MARKET) {
+            const bool buy = d.side == protocol::Side::BUY;
+            const uint8_t n = buy ? depth_.ask_levels : depth_.bid_levels;
+            if (n == 0) {
+                refuse(d, protocol::RejectReason::INVALID_PRICE);
+                return 0;
+            }
+            px = buy ? depth_.asks[n - 1U].price_ticks + cfg_.market_protection_ticks
+                     : depth_.bids[n - 1U].price_ticks - cfg_.market_protection_ticks;
+            if (px <= 0) {
+                px = 1;
+            }
+            if (tif != exec::OuchTif::FOK) {
+                tif = exec::OuchTif::IOC;
+            }
+            if (d.price_ticks <= 0) {
+                eval_px = depth_.tob.mid_price_ticks();
+            }
+            ++stats_.markets_converted;
+        }
+        Slot* s = alloc();
+        if (s == nullptr) {
+            refuse(d, protocol::RejectReason::RISK_LIMIT);
+            return 0;
+        }
+        if (!push(sink, make_intent(trig, protocol::OrderAction::NEW, id, 0, d.side, px, d.qty, tif))) {
+            release(*s);
+            refuse(d, protocol::RejectReason::THROTTLED);
+            return 0;
+        }
+        s->clord = id;
+        s->price = px;
+        s->leaves = d.qty;
+        s->side = d.side;
+        s->tif = tif;
+        strat_.on_order_submitted(d.side, id, eval_px, d.qty);
+        return 1;
+    }
+
+    // Shared checks for CANCEL and REPLACE: the order must be ours and have no change in flight.
+    Slot* changeable(const StrategyDecision& d) noexcept {
+        Slot* o = find(d.orig_clord_id);
+        if (o == nullptr) {
+            refuse(d, protocol::RejectReason::UNKNOWN_ORDER);
+            return nullptr;
+        }
+        if (o->cancel_pending || o->replace_pending) {
+            refuse(d, protocol::RejectReason::THROTTLED);
+            return nullptr;
+        }
+        return o;
+    }
+
+    template <IntentSink Sink>
+    std::size_t send_cancel(const StrategyDecision& d, const protocol::EventHeader& trig, Sink& sink) noexcept {
+        Slot* o = changeable(d);
+        if (o == nullptr) {
+            return 0;
+        }
+        if (!push(sink, make_intent(trig, protocol::OrderAction::CANCEL, o->clord, o->clord, o->side, o->price, 0,
+                                    o->tif))) {
+            refuse(d, protocol::RejectReason::THROTTLED);
+            return 0;
+        }
+        o->cancel_pending = true;
+        return 1;
+    }
+
+    template <IntentSink Sink>
+    std::size_t send_replace(const StrategyDecision& d, const protocol::EventHeader& trig, Sink& sink) noexcept {
+        const uint64_t new_id = ids_.next();  // consumed even when refused, as in TradingPipeline
+        Slot* o = changeable(d);
+        if (o == nullptr) {
+            return 0;
+        }
+        if (d.qty == 0) {
+            refuse(d, protocol::RejectReason::INVALID_QTY);
+            return 0;
+        }
+        if (!push(sink, make_intent(trig, protocol::OrderAction::CANCEL, o->clord, o->clord, o->side, o->price, 0,
+                                    o->tif))) {
+            refuse(d, protocol::RejectReason::THROTTLED);
+            return 0;
+        }
+        o->cancel_pending = true;
+        o->replace_pending = true;
+        o->repl_clord = new_id;
+        o->repl_price = d.price_ticks;
+        o->repl_qty = d.qty;
+        o->repl_tif = resolve_tif(d.tif);
+        return 1;
+    }
+
+    template <IntentSink Sink>
+    void complete_replace(Slot& o, const protocol::ExecutionReport& r, Sink& sink) noexcept {
+        const uint64_t orig = o.clord;
+        protocol::EventHeader trig = trigger_;
+        trig.ts_ns = r.header.ts_ns;
+        const auto in = make_intent(trig, protocol::OrderAction::NEW, o.repl_clord, 0, o.side, o.repl_price, o.repl_qty,
+                                    o.repl_tif);
+        if (!push(sink, in)) {
+            // Could not send the replacement: report the plain cancel (the order is gone).
+            exec::OuchOutboundDecoded d{};
+            d.type = exec::OuchOutboundType::CANCELED;
+            d.canceled = exec::OuchCanceled{.timestamp_ns = r.header.ts_ns,
+                                            .client_order_id = orig,
+                                            .canceled_qty = static_cast<uint32_t>(r.last_qty < 0 ? 0 : r.last_qty),
+                                            .leaves_qty = 0,
+                                            .reason = 0,
+                                            .instrument_id = r.instrument_id};
+            ++stats_.replaces_refused;
+            release(o);
+            strat_.on_exec_report(d);
+            return;
+        }
+        ++stats_.replaces_emulated;
+        exec::OuchOutboundDecoded d{};
+        d.type = exec::OuchOutboundType::REPLACED;
+        d.replaced = exec::OuchReplaced{.timestamp_ns = r.header.ts_ns,
+                                        .orig_client_order_id = orig,
+                                        .new_client_order_id = o.repl_clord,
+                                        .exchange_order_ref = 0,
+                                        .qty = o.repl_qty,
+                                        .price_ticks = o.repl_price,
+                                        .leaves_qty = o.repl_qty};
+        const protocol::Side side = o.side;
+        Slot repl{};
+        repl.used = true;
+        repl.clord = o.repl_clord;
+        repl.price = o.repl_price;
+        repl.leaves = o.repl_qty;
+        repl.side = side;
+        repl.tif = o.repl_tif;
+        repl.replacement = true;
+        o = repl;  // the slot now tracks the replacement (live count unchanged)
+        strat_.on_exec_report(d);
+    }
+
+    [[nodiscard]] static protocol::RejectReason reason_of(const protocol::ExecutionReport& r) noexcept {
+        const auto why = static_cast<protocol::RejectReason>(r.reject_reason);
+        return why == protocol::RejectReason::NONE ? protocol::RejectReason::NO_ROUTE : why;
+    }
+
+    void deliver_rejected(uint64_t clord, protocol::RejectReason why, exec::OuchInboundType orig_msg,
+                          const protocol::ExecutionReport& r) noexcept {
+        exec::OuchOutboundDecoded d{};
+        d.type = exec::OuchOutboundType::REJECTED;
+        d.rejected = exec::OuchRejected{.timestamp_ns = r.header.ts_ns,
+                                        .client_order_id = clord,
+                                        .reason = why,
+                                        .orig_msg_type = static_cast<uint8_t>(orig_msg),
+                                        .instrument_id = r.instrument_id};
+        strat_.on_exec_report(d);
+    }
+
+    // Reports for ids the host does not track (e.g. a core refusal of a cancel it already
+    // finished). Forwarded with the canonical meaning so the strategy's own tracker decides.
+    void deliver_untracked(const protocol::ExecutionReport& r) noexcept {
+        const auto et = static_cast<protocol::ExecType>(r.exec_type);
+        if (et == protocol::ExecType::REJECTED) {
+            deliver_rejected(r.client_order_id, reason_of(r), exec::OuchInboundType::ENTER_ORDER, r);
+        }
+    }
+
+    S& strat_;
+    HostConfig cfg_{};
+    exec::OrderIdGenerator ids_{};
+    md::BookDepth<5> depth_{};
+    protocol::EventHeader trigger_{};
+    bool have_book_{false};
+    int64_t position_{0};
+    std::array<Slot, MaxOrders> slots_{};
+    std::size_t live_{0};
+    HostStats stats_{};
+};
+
+}  // namespace llts::strategy

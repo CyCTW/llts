@@ -154,6 +154,7 @@ flowchart LR
 | **故障隔離與權限邊界** | 單一模組崩潰拖垮整個程序，共用同一個 OS Process 權限 | 單策略崩潰不影響 core / ord-gw，`core` 自動批撤殘單；策略以 `PROT_READ` 映射 `NodeControl`（僅自身 `ProcSlot` 頁可寫）且無對外連線；OS 層 seccomp/sandbox 列為 Linux 待辦 |
 | **共用的部分（現況）** | 領域模組：L3 book、A/B 仲裁、gap 補包、`InlinePreTradeRisk`、SOR、OUCH/FIX codec；64 B / 256 B POD 訊息格式 | 同左（`MultiStrategyCore` 已串接 Tier 1 `InlinePreTradeRisk`） |
 | **不同的部分（現況）** | 組裝碼（事件迴圈、`OrderStateMachine`）各自一份 | 組裝碼各自一份；多程序版另有 supervisor、SHM fence、WAL 反壓與線上閘道對帳 |
+| **策略（現況）** | 任何 `StrategyConcept` 型別，以樣板參數內聯 | 同一批 `StrategyConcept` 型別經編譯期註冊表與 `StrategyHost<S>` 放上策略程序（`--strategy <sid>=<name>`），見[節點策略程序與意圖環格式](/architecture/node-strategies) |
 | **確定性重播（現況）** | `DeterministicReplayRunner` / 回測器在程序內重跑 `TradingPipeline` | live core 與 `llts_node replay` 共用 `capture::Decisions` 與 `capture::Market`，以注入的 Sink 區分「寫 WAL + ring」與「比對 WAL」，**不經 `ChannelConcept`** |
 
 ::: warning 規劃，尚未實作（待組 C 拍板）

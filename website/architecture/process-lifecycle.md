@@ -80,6 +80,8 @@ flowchart TB
 | **`exchange-sim`** *(輔助)* | 測試用（Stage 1 啟動） | Test Harness | 獨立程序 FIFO 撮合引擎，提供模擬 A/B ITCH 行情與 OUCH/FIX 雙場撮合 | 僅存在於開發、CI 與壓測環境 |
 | **`llts-hw-sim`** *(輔助)* | Phase 5+（獨立執行） | HW Sim Plane | 實作 HAL `ShmDevice` 跨程序硬體模擬裝置（`llts_node hw-sim`）；尚未接入 `llts_node` supervisor 樹（待組 C 拍板） | 透過 HAL 4 通道 SHM 介面與測試主機銜接 |
 
+`llts_node` 的每個策略槽位執行編譯期註冊表中的一個項目（`--strategy <sid>=<name>`，預設 `demo` 為原本的示範策略）；回測過的 `StrategyConcept` 策略不需修改即可放上節點，意圖環與 fill ring 的格式見[節點策略程序與意圖環格式](/architecture/node-strategies)。
+
 ---
 
 ## 二、為何採用「`llts-supervisor` + OS（`launchd`/`systemd`）」兩層管理？
