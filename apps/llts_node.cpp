@@ -286,7 +286,9 @@ int run_exchange_sim(WorkerCtx& w) {
     uint64_t next_flow = xproc_now_ns();
     uint64_t next_pub = 0, next_fix_timer = 0, flow_steps = 0;
     std::vector<uint8_t> snapbuf;
-    while (!w.stop()) {
+    // One extra pass after shutdown so the final ledger is published (summary / tests).
+    for (bool last_pass = false; !last_pass;) {
+        last_pass = w.stop();
         bool work = false;
         now = xproc_now_ns();
         w.heartbeat();
@@ -345,7 +347,7 @@ int run_exchange_sim(WorkerCtx& w) {
             v1->on_timer(now);
             next_fix_timer = now + 100'000'000;
         }
-        if (now >= next_pub) {
+        if (now >= next_pub || last_pass) {
             w.stat(sup::stat::kSimMdPackets, md_packets);
             w.stat(sup::stat::kSimDropA, drop_a);
             w.stat(sup::stat::kSimDropB, drop_b);
@@ -883,7 +885,9 @@ int run_core(WorkerCtx& w) {
     w.set_ready();
     uint64_t next_pub = 0;
 
-    while (!w.stop()) {
+    // One extra pass after shutdown so the final ledger is published (summary / tests).
+    for (bool last_pass = false; !last_pass;) {
+        last_pass = w.stop();
         bool work = false;
         const uint64_t now = xproc_now_ns();
         w.heartbeat();
@@ -1037,7 +1041,7 @@ int run_core(WorkerCtx& w) {
             (void)eng->mass_cancel_all(dispatch);
         }
 
-        if (now >= next_pub) {
+        if (now >= next_pub || last_pass) {
             uint64_t acc = 0, rej = 0, stp = 0, mc = 0;
             for (uint16_t s = 0; s < sup::kNumStrategies; ++s) {
                 const auto& st = eng->stats(s);
@@ -1871,7 +1875,8 @@ struct Supervisor {
         const ProcSlot& gw1 = nc->procs[sup::kSlotOrdGw1];
         const ProcSlot& md = nc->procs[sup::kSlotMdGw];
         const ProcSlot& sim = nc->procs[sup::kSlotExchangeSim];
-        log("summary: crashes=%llu hangs=%llu arms=%llu core_pos=%lld venue_net=%lld dup_orders=%llu stp_rejects=%llu",
+        log("summary: crashes=%llu hangs=%llu arms=%llu core_pos=%lld venue_net=%lld (not quiesced: fills in flight at "
+            "shutdown may differ) dup_orders=%llu stp_rejects=%llu",
             static_cast<unsigned long long>(nc->crashes_handled.load()), static_cast<unsigned long long>(nc->hangs_detected.load()),
             static_cast<unsigned long long>(nc->arm_count.load()), static_cast<long long>(nc->core_position.load()),
             static_cast<long long>(nc->venue_net_fill[0].load() + nc->venue_net_fill[1].load()),

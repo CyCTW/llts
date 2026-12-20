@@ -9,7 +9,7 @@
 - **開發與驗證環境**：macOS（Apple Silicon）全程開發與驗證（強化 ARM64 弱記憶體序驗證、零動態配置、確定性重播、相對加速比與 Verilator RTL 週期精確模擬；Linux 專屬 OS/Kernel Bypass 層預留抽象介面）
 - **軟硬體整合**：HAL 四通道契約 + 軟體模擬 + Verilator SystemVerilog RTL 聯合模擬
 
-完整架構設計與 Phase 0–6 學習路線圖請見 [docs/architecture-plan.md](docs/architecture-plan.md)，Phase 0 / 1 / 2 實作細節與本機實測數據請見 [docs/phase0-learning-notes.md](docs/phase0-learning-notes.md)、[docs/phase1-learning-notes.md](docs/phase1-learning-notes.md)、[docs/phase2-learning-notes.md](docs/phase2-learning-notes.md)。
+完整架構設計與 Phase 0–6 學習路線圖請見 [docs/architecture-plan.md](docs/architecture-plan.md)，Phase 0 / 1 / 2 / 3 實作細節與本機實測數據請見 [docs/phase0-learning-notes.md](docs/phase0-learning-notes.md)、[docs/phase1-learning-notes.md](docs/phase1-learning-notes.md)、[docs/phase2-learning-notes.md](docs/phase2-learning-notes.md)、[docs/phase3-learning-notes.md](docs/phase3-learning-notes.md)。
 
 ## 快速建置與驗證（macOS Apple Silicon / Linux）
 
@@ -25,7 +25,7 @@ ctest --test-dir build-debug --output-on-failure
 # 2. TSan 無鎖併發與慢消費者套圈壓力測試
 cmake -S . -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=TSan
 cmake --build build-tsan
-ctest --test-dir build-tsan --output-on-failure -R "test_concurrency_tsan|test_lockfree_rings|test_common_and_schema|test_python_interop|test_control_plane_rcu|test_persistence_and_gap_recovery|test_risk_and_kill_switch|test_crash_recovery_reconcile"
+ctest --test-dir build-tsan --output-on-failure
 
 # 3. Release（-O3）測試與 Microbenchmarks
 cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -34,4 +34,20 @@ ctest --test-dir build-release --output-on-failure
 ./build-release/bench_phase0
 ./build-release/bench_phase1
 ./build-release/bench_phase2
+./build-release/bench_phase3   # A/B 仲裁、跨程序 SHM Ring、FIX vs OUCH、HA failover、10 程序節點 T2T
 ```
+
+## Phase 3：多程序節點
+
+```bash
+# 啟動 supervisor + 10 個工作程序（Stage 0–5，預設 LOCKED，Stage 5 才 ARM）
+./build-release/llts_node supervisor --duration-ms 5000
+
+# 熱路徑忙等模式（量 tick-to-trade）
+./build-release/llts_node supervisor --duration-ms 5000 --spin
+
+# 混沌模式：依序 kill -9 strategy / core / md-gw / FIX ord-gw / journald，觀察隔離與恢復
+./build-release/llts_node supervisor --duration-ms 10000 --chaos
+```
+
+選項：`--run-dir DIR`（journal 與 boot_epoch 所在目錄，預設 `/tmp/llts-run-<tag>`）、`--tag HEX`（SHM 名稱前綴，6 個十六進位字元）。

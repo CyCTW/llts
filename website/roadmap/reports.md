@@ -71,8 +71,23 @@
 
 ## Phase 3：多源、多策略、多閘道與 HA {#phase-3}
 
-- **狀態**：待啟動
-- **預計收錄**：`llts-supervisor` Stage 0–5 啟動與 8 程序崩潰隔離實測、A/B 雙線 1% 丟包仲裁補包報告、單策略殺死批撤殘單隔離實測、100 次 HA Failover Fencing 零雙主驗證。
+::: tip 狀態：已完成 ✅（Apple M3 實測並合入 `main`）
+已完成 A/B MoldUDP64 仲裁、跨程序 SHM 匯流排（Magic Ring 鏡像、`producer_epoch` 防半寫、SCHEMA_HASH 掛載檢查）、`llts_node` supervisor 與 10 個工作程序的 Stage 0–5 啟動與逐角色崩潰隔離、多策略預算 / 跨策略 STP / 單策略批撤、FIX 4.4 編解碼與 Session（重送、GapFill、序號持久化）+ SOR，以及 Primary / Hot-Standby epoch fencing。
+
+👉 **[閱讀完整報告：Phase 3 實作規格與 Apple M3 實測學習筆記](/roadmap/phase-3)**
+:::
+
+| 核心驗收指標 | 門檻目標 | Apple M3 實測結果 | 狀態 |
+| :--- | :--- | :--- | :---: |
+| 單線 1% 丟包 A/B 仲裁 | 漏包 `< 0.01%` 或零缺口 | **零缺口**（121,726 訊息）；雙線獨立丟包時宣告遺失數 **恰等於** 雙線同時遺失數；每包 `20.8–21.9 ns` | ✅ |
+| 跨程序 SHM Ring | 半寫不可見 | 120 輪 `kill -9` 抓到 76–120 個未提交半寫 frame，**消費端可見 0**；單向 64B P50 `42 ns`、256B P50 `83 ns`；256B 吞吐 `30–31 M/s` | ✅ |
+| Supervisor Stage 0–5 + 逐程序崩潰 | 依序就緒、隔離、帳本一致 | 開機 `13–57 ms`，Stage 5 前 ARMED `0` 次；kill -9 每類程序 `2.5–10 ms` 重啟；core 崩潰 Session **不斷線**；quiesce 後 core 帳本 == 交易所淨成交、重複委託 `0` | ✅ |
+| 殺死 1 策略 | 只批撤該策略 | 只批撤該策略、他策略持續成交、確認後重新 ARM；SIGSTOP 卡死 `~254 ms` 偵測（看門狗 250 ms）；他策略 P99 劣化未量化 | ⚠️ |
+| FIX 4.4 | Fuzz 0 崩潰、序號可恢復 | **100 萬組** fuzz 0 崩潰；0.2% 遺失下 2 萬×2 訊息恰好一次；重啟續號；FIX 編碼 `43–47 ns` / 解碼 `84–87 ns`（OUCH `1.7 / 1.1 ns`） | ✅ |
+| 100 次 HA Failover | `0` 雙主 | **重複 0、遺失 0、epoch 倒退 0**（50 SIGKILL + 50 SIGSTOP），閘道擋下舊 epoch 委託 21,603 筆；failover ≈ 心跳 timeout（2 ms → P50 `2.00 ms`） | ✅ |
+| 節點 Tick-to-Trade（10 程序） | 量測 | 預設 P50 `~44 µs`（idle sleep 主導）；`--spin` P50 `2.1–2.5 µs`、P99 `0.6–1.5 ms`（macOS 無法綁核） | 📏 |
+| 50 萬筆/s 開迴路 10 分鐘、1,000 次急停 P99 ≤ 1 ms | — | **尚未量測** | ⏳ |
+| Debug (ASan+UBSan) / TSan / Release | 0 warnings / 0 data races | **19/19 × 3 全綠，TSan `halt_on_error=1`** | ✅ |
 
 ---
 
