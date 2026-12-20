@@ -185,6 +185,11 @@ add_test(
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_python_interop.py
             $<TARGET_FILE:test_schema_interop_dump>
 )
+# IPC-05: enforce that generated C++/Python/HAL/RTL schema bindings match schema/canonical_events.yaml.
+add_test(
+    NAME test_schema_codegen_check
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/codegen/gen_schema.py --check
+)
 
 # Apps
 add_executable(exchange_sim_demo apps/exchange_sim_demo.cpp)

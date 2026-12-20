@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  schema-and-docs:
+    name: Schema Check & Website Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify schema codegen is up-to-date (IPC-05)
+        run: python3 scripts/codegen/gen_schema.py --check
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+
+      - name: Install website dependencies
+        working-directory: website
+        run: npm ci
+
+      - name: Build VitePress docs
+        working-directory: website
+        run: npm run docs:build
+
+  macos-ctest:
+    name: macOS (${{ matrix.build_type }})
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        build_type: [Debug, TSan, Release]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: brew install ninja
+
+      - name: Verify schema codegen (IPC-05)
+        run: python3 scripts/codegen/gen_schema.py --check
+
+      - name: Configure (${{ matrix.build_type }})
+        run: |
+          cmake -S . -B build-${{ matrix.build_type }} -G Ninja \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -Wno-dev
+
+      - name: Build (${{ matrix.build_type }})
+        run: |
+          cmake --build build-${{ matrix.build_type }} -j "$(sysctl -n hw.ncpu)"
+
+      - name: Run CTest (${{ matrix.build_type }})
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+        run: |
+          ctest --test-dir build-${{ matrix.build_type }} --output-on-failure \
+            -j "$(sysctl -n hw.ncpu)"
