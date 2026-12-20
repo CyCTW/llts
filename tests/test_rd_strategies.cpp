@@ -30,6 +30,18 @@ using namespace llts::backtest;
 
 namespace {
 
+// RSK-07: risk defaults to disarmed (fail-safe); these rigs arm trading explicitly.
+core::PipelineConfig armed_pipeline() {
+    core::PipelineConfig pc{};
+    pc.risk.trading_armed = true;
+    return pc;
+}
+exec::PreTradeRiskConfig armed_risk() {
+    exec::PreTradeRiskConfig r{};
+    r.trading_armed = true;
+    return r;
+}
+
 std::string hex16(const common::Sha256::Digest& d) {
     char h[65];
     common::Sha256::to_hex(d, h);
@@ -251,7 +263,7 @@ struct PipeRig {
     std::vector<std::vector<uint8_t>> out;
     MarketRecording rec = tiny_market();
     std::unique_ptr<BtPipeline<ScriptedStrategy>> pipe;
-    explicit PipeRig(core::PipelineConfig pc = {}) {
+    explicit PipeRig(core::PipelineConfig pc = armed_pipeline()) {
         tr.bind([](void* c, const uint8_t* d, std::size_t n) {
             static_cast<std::vector<std::vector<uint8_t>>*>(c)->emplace_back(d, d + n);
         }, &out);
@@ -271,7 +283,7 @@ struct PipeRig {
 // StrategyDecision::tif overrides PipelineConfig::default_tif per order (enter and replace);
 // kDefaultTif keeps the configured default.
 LLTS_TEST(rd_r1_per_order_tif_override) {
-    core::PipelineConfig pc{};
+    core::PipelineConfig pc = armed_pipeline();
     pc.default_tif = exec::OuchTif::DAY;
     PipeRig r(pc);
     r.strat.next.push({.action = strategy::QuoteActionKind::NEW_ORDER, .side = protocol::Side::BUY, .orig_clord_id = 0,
@@ -293,7 +305,7 @@ LLTS_TEST(rd_r1_per_order_tif_override) {
 
 // Every decision that never reaches the wire is reported through on_decision_rejected.
 LLTS_TEST(rd_r1_local_rejects_reach_the_strategy) {
-    core::PipelineConfig pc{};
+    core::PipelineConfig pc = armed_pipeline();
     pc.risk.max_long_pos = 10;
     PipeRig r(pc);
     // 1) position limit: 11 > max_long 10
@@ -332,7 +344,7 @@ LLTS_TEST(rd_r1_local_rejects_reach_the_strategy) {
 // a few hundred ms every new quote failed RISK_LIMIT (strategy silently stopped quoting).
 LLTS_TEST(rd_r1_oms_new_reject_while_change_in_flight_releases_exposure) {
     for (int variant = 0; variant < 2; ++variant) {
-        exec::OrderStateMachine<> oms(exec::PreTradeRiskConfig{});
+        exec::OrderStateMachine<> oms(armed_risk());
         const uint64_t id = 0x0101'0000'0000'0001ULL;
         LLTS_REQUIRE(oms.submit_new(id, 1, protocol::Side::BUY, 100, 10) == protocol::RejectReason::NONE);
         if (variant == 0) {
@@ -593,7 +605,7 @@ LLTS_TEST(rd_r2_mass_cancel_chases_inflight_replace_successor) {
 // PipelineRiskGuard::local_stp: a NEW / REPLACE that would trade with our own opposite order is
 // refused locally (SELF_TRADE); an order with a replace in flight counts at both prices.
 LLTS_TEST(rd_r2_local_stp_guard) {
-    core::PipelineConfig pc{};
+    core::PipelineConfig pc = armed_pipeline();
     pc.guard.local_stp = true;
     PipeRig r(pc);
     r.strat.next.push({.action = strategy::QuoteActionKind::NEW_ORDER, .side = protocol::Side::SELL, .orig_clord_id = 0,

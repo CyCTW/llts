@@ -99,6 +99,8 @@ static_assert(llts::strategy::StrategyConcept<MyStrategy>);
 | `price_collar_bps` | 限價偏離參考價（BBO 中價）上限，0 = 關閉 |
 | `trading_armed`、`kill_flag` | 關閉時拒絕新單與改單；撤單永遠放行 |
 
+`trading_armed` 預設為 `false`（RSK-07 fail-safe：未明確解鎖前一律拒單）。`phase6_pipeline_config()` 已設為 `true`；自行建構 `PipelineConfig{}` 或 `PreTradeRiskConfig{}` 時須手動設定 `risk.trading_armed = true`，否則新單與改單都會以 `TRADING_LOCKED` 被拒（`on_decision_rejected` 會收到）。
+
 `TradingPipeline` 另有選用的 `PipelineRiskGuard`（`PipelineConfig::guard`），補上規格「7 項檢查」中的當日虧損、訊息頻率與本地 STP，詳見[第六節](#六、急停、全撤與營運事件)。
 
 ## 五、跑回測
