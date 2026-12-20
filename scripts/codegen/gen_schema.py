@@ -4,6 +4,8 @@
 Reads schema/canonical_events.yaml and generates:
   1. include/llts/protocol/canonical_events.hpp
   2. scripts/codegen/llts_events.py
+  3. include/llts/hal/hal_constants.hpp   (Phase 5 HAL contract constants)
+  4. rtl/llts_pkg.sv                      (Phase 5 SystemVerilog package)
 
 Usage:
   python3 scripts/codegen/gen_schema.py           # regenerate files
@@ -15,6 +17,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 from pathlib import Path
 import sys
 from typing import Any
@@ -534,6 +537,106 @@ def generate_python(schema: dict[str, Any], layouts: dict[str, Any], schema_hash
     return "\n".join(lines)
 
 
+def generate_hal_cpp(schema: dict[str, Any]) -> str:
+    lines: list[str] = []
+    lines.append("#pragma once")
+    lines.append("")
+    lines.append("// AUTO-GENERATED FILE — DO NOT EDIT DIRECTLY.")
+    lines.append("// Source: schema/canonical_events.yaml (hal_constants)")
+    lines.append("// Generator: scripts/codegen/gen_schema.py")
+    lines.append("// The same constants are emitted to rtl/llts_pkg.sv so C++ and RTL cannot drift.")
+    lines.append("")
+    lines.append("#include <cstdint>")
+    lines.append("")
+    lines.append("namespace llts::hal {")
+    lines.append("")
+    for c in schema.get("hal_constants", []):
+        ctype = c["type"]
+        val = int(c["value"])
+        suffix = "ULL" if ctype == "uint64_t" else ("U" if ctype.startswith("uint") else "")
+        lines.append(f"inline constexpr {ctype} k{to_camel(c['name'])} = 0x{val:X}{suffix};")
+    lines.append("")
+    lines.append("}  // namespace llts::hal")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def to_camel(name: str) -> str:
+    return "".join(part.capitalize() for part in name.lower().split("_"))
+
+
+SV_RESERVED = {"type", "logic", "bit", "byte", "int", "reg", "wire", "input", "output", "module",
+               "begin", "end", "case", "default", "struct", "packed", "enum", "string"}
+
+
+def sv_ident(name: str) -> str:
+    return name + "_" if name in SV_RESERVED else name
+
+
+SV_WIDTH = {"uint8_t": 8, "int8_t": 8, "uint16_t": 16, "int16_t": 16, "uint32_t": 32,
+            "int32_t": 32, "uint64_t": 64, "int64_t": 64}
+
+
+def generate_sv(schema: dict[str, Any], layouts: dict[str, Any], schema_hash: int) -> str:
+    """SystemVerilog package: enums, HAL constants and byte-exact packed structs.
+
+    Packed structs list fields in *reverse* declaration order so that byte k of the C++
+    little-endian struct lands at bits [8k+7:8k] of the packed vector (AXI byte-lane order).
+    """
+    lines: list[str] = []
+    lines.append("// AUTO-GENERATED FILE — DO NOT EDIT DIRECTLY.")
+    lines.append("// Source: schema/canonical_events.yaml")
+    lines.append("// Generator: scripts/codegen/gen_schema.py")
+    lines.append("/* verilator lint_off UNUSEDPARAM */")
+    lines.append("package llts_pkg;")
+    lines.append("")
+    lines.append(f"  localparam logic [7:0]  SCHEMA_VERSION = 8'd{int(schema['schema_version'])};")
+    lines.append(f"  localparam int unsigned BLOCK_SIZE = {int(schema['block_size'])};")
+    lines.append(f"  localparam logic [63:0] SCHEMA_HASH = 64'h{schema_hash:016X};")
+    lines.append("")
+    for enum in schema["enums"]:
+        ename = enum["name"]
+        width = SV_WIDTH[enum["underlying"]]
+        prefix = re.sub(r"(?<!^)(?=[A-Z])", "_", ename).upper()
+        lines.append(f"  typedef enum logic [{width - 1}:0] {{")
+        vals = enum["values"]
+        for i, v in enumerate(vals):
+            comma = "," if i + 1 < len(vals) else ""
+            lines.append(f"    {prefix}_{v['name']} = {width}'d{int(v['value'])}{comma}")
+        lines.append(f"  }} {prefix.lower()}_e;")
+        lines.append("")
+    for c in schema.get("hal_constants", []):
+        width = int(c["width"])
+        lines.append(f"  localparam logic [{width - 1}:0] {c['name']} = {width}'h{int(c['value']):X};")
+    lines.append("")
+
+    def emit_struct(name: str, layout: dict[str, Any]) -> None:
+        sv_name = re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower() + "_t"
+        lines.append(f"  // {name}: {layout['size']} bytes, byte k at bits [8k+7:8k]")
+        lines.append("  typedef struct packed {")
+        for f in reversed(layout["fields"]):
+            if f["is_substruct"]:
+                sub_t = re.sub(r"(?<!^)(?=[A-Z])", "_", f["type"]).lower() + "_t"
+                if f["count"] > 1:
+                    lines.append(f"    {sub_t} [{f['count'] - 1}:0] {sv_ident(f['name'])};  // off {f['offset']}")
+                else:
+                    lines.append(f"    {sub_t} {sv_ident(f['name'])};  // off {f['offset']}")
+            else:
+                w = SV_WIDTH[f["type"]] * f["count"]
+                lines.append(f"    logic [{w - 1}:0] {sv_ident(f['name'])};  // off {f['offset']}")
+        lines.append(f"  }} {sv_name};")
+        lines.append("")
+
+    for name, layout in layouts["substructs"].items():
+        emit_struct(name, layout)
+    for name, layout in layouts["messages"].items():
+        emit_struct(name, layout)
+    lines.append("endpackage")
+    lines.append("/* verilator lint_on UNUSEDPARAM */")
+    lines.append("")
+    return "\n".join(lines)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate LLTS canonical event bindings.")
     parser.add_argument(
@@ -547,16 +650,21 @@ def main() -> int:
     schema_path = repo_root / "schema" / "canonical_events.yaml"
     cpp_out = repo_root / "include" / "llts" / "protocol" / "canonical_events.hpp"
     py_out = repo_root / "scripts" / "codegen" / "llts_events.py"
+    hal_out = repo_root / "include" / "llts" / "hal" / "hal_constants.hpp"
+    sv_out = repo_root / "rtl" / "llts_pkg.sv"
 
     schema = parse_simple_yaml(schema_path.read_text(encoding="utf-8"))
     layouts, schema_hash = compute_layouts(schema)
 
     cpp_code = generate_cpp(schema, layouts, schema_hash)
     py_code = generate_python(schema, layouts, schema_hash)
+    hal_code = generate_hal_cpp(schema)
+    sv_code = generate_sv(schema, layouts, schema_hash)
 
     if args.check:
         ok = True
-        for path, expected in ((cpp_out, cpp_code), (py_out, py_code)):
+        for path, expected in ((cpp_out, cpp_code), (py_out, py_code), (hal_out, hal_code),
+                               (sv_out, sv_code)):
             if not path.exists() or path.read_text(encoding="utf-8") != expected:
                 print(f"[OUT OF DATE] {path.relative_to(repo_root)}", file=sys.stderr)
                 ok = False
@@ -568,9 +676,14 @@ def main() -> int:
 
     cpp_out.parent.mkdir(parents=True, exist_ok=True)
     py_out.parent.mkdir(parents=True, exist_ok=True)
+    hal_out.parent.mkdir(parents=True, exist_ok=True)
+    sv_out.parent.mkdir(parents=True, exist_ok=True)
     cpp_out.write_text(cpp_code, encoding="utf-8")
     py_out.write_text(py_code, encoding="utf-8")
-    print(f"Generated {cpp_out.relative_to(repo_root)} and {py_out.relative_to(repo_root)}")
+    hal_out.write_text(hal_code, encoding="utf-8")
+    sv_out.write_text(sv_code, encoding="utf-8")
+    for out in (cpp_out, py_out, hal_out, sv_out):
+        print(f"Generated {out.relative_to(repo_root)}")
     print(f"SCHEMA_HASH = 0x{schema_hash:016X}")
     return 0
 

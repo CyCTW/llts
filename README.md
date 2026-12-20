@@ -9,7 +9,7 @@
 - **開發與驗證環境**：macOS（Apple Silicon）全程開發與驗證（強化 ARM64 弱記憶體序驗證、零動態配置、確定性重播、相對加速比與 Verilator RTL 週期精確模擬；Linux 專屬 OS/Kernel Bypass 層預留抽象介面）
 - **軟硬體整合**：HAL 四通道契約 + 軟體模擬 + Verilator SystemVerilog RTL 聯合模擬
 
-完整架構設計與 Phase 0–6 學習路線圖請見 [docs/architecture-plan.md](docs/architecture-plan.md)，Phase 0 / 1 / 2 / 3 / 4 實作細節與本機實測數據請見 [docs/phase0-learning-notes.md](docs/phase0-learning-notes.md)、[docs/phase1-learning-notes.md](docs/phase1-learning-notes.md)、[docs/phase2-learning-notes.md](docs/phase2-learning-notes.md)、[docs/phase3-learning-notes.md](docs/phase3-learning-notes.md)、[docs/phase4-learning-notes.md](docs/phase4-learning-notes.md)。
+完整架構設計與 Phase 0–6 學習路線圖請見 [docs/architecture-plan.md](docs/architecture-plan.md)，Phase 0 / 1 / 2 / 3 / 4 / 5 實作細節與本機實測數據請見 [docs/phase0-learning-notes.md](docs/phase0-learning-notes.md)、[docs/phase1-learning-notes.md](docs/phase1-learning-notes.md)、[docs/phase2-learning-notes.md](docs/phase2-learning-notes.md)、[docs/phase3-learning-notes.md](docs/phase3-learning-notes.md)、[docs/phase4-learning-notes.md](docs/phase4-learning-notes.md)、[docs/phase5-learning-notes.md](docs/phase5-learning-notes.md)。
 
 ## 快速建置與驗證（macOS Apple Silicon / Linux）
 
@@ -70,3 +70,26 @@ ctest --test-dir build-release --output-on-failure
 ```
 
 新選項：`--md-rate STEPS_PER_SEC`（模擬交易所改為開迴路排程）、`--quote-interval-us N`（策略報價節流）、`--kill-drill N`、`--strategy-kill-drill K`。
+
+## Phase 5：HAL、Rule Compiler、額度防雙花、Verilator RTL
+
+RTL 聯合模擬需要 **Verilator 5.x**（實測 `Verilator 5.054`，macOS 以 `brew install verilator` 安裝）。CMake 會自動 `find_package(verilator)`；找不到時只跳過 `llts_rtl`、`test_phase5_rtl_cosim`、`test_phase5_rtl_lint`、`bench_phase5_rtl`，其他目標照常建置。
+
+```bash
+brew install verilator && verilator --version        # Verilator 5.054
+# 0 warning（亦由 ctest 的 test_phase5_rtl_lint 執行）
+verilator --lint-only -Wall --top-module llts_hw_top rtl/llts_pkg.sv rtl/axi_eth_rx_parser.sv \
+  rtl/hw_trigger_cam.sv rtl/hw_inline_risk_gate.sv rtl/tx_template_patcher.sv rtl/llts_hw_top.sv
+
+# 1M 封包：golden / SwMock / ShmDevice（含 llts_node hw-sim 子程序）/ Verilator RTL 逐位元比對；10 萬步防雙花交叉壓測
+ctest --test-dir build-release -R phase5 --output-on-failure
+
+# 單獨啟動 SHM 硬體模擬程序（ShmDevice PROCESS 模式會自動 spawn）
+./build-release/llts_node hw-sim /llts-hw-demo
+
+# 基準：軟體後端 ns/op 與 SHM 往返；RTL 週期數、250/322.26 MHz（假設）換算、模擬速度與 ASCII / VCD 波形
+./build-release/bench_phase5
+./build-release/bench_phase5_rtl --waveform /tmp/wave.txt --vcd /tmp/wave.vcd
+```
+
+實測（M3）：首 RX byte → 首 TX byte **18 cycles**（@322.26 MHz 假設 55.9 ns）；SwMock 13.9 ns/op；Verilator 8.1 M cycles/s。詳見 [docs/phase5-learning-notes.md](docs/phase5-learning-notes.md)。

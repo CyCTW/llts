@@ -76,6 +76,56 @@ target_compile_definitions(test_phase4_node_drills PRIVATE LLTS_NODE_PATH="$<TAR
 add_dependencies(test_phase4_node_drills llts_node)
 set_tests_properties(test_phase4_node_drills PROPERTIES TIMEOUT 600)
 
+# Phase 5 Tests (HAL, Rule Compiler, anti-double-spend protocol)
+llts_add_test(test_phase5_rule_compiler tests/test_phase5_rule_compiler.cpp)
+llts_add_test(test_phase5_hal_equivalence tests/test_phase5_hal_equivalence.cpp)
+target_compile_definitions(test_phase5_hal_equivalence PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
+add_dependencies(test_phase5_hal_equivalence llts_node)
+set_tests_properties(test_phase5_hal_equivalence PROPERTIES TIMEOUT 900)
+llts_add_test(test_phase5_quota_protocol tests/test_phase5_quota_protocol.cpp)
+set_tests_properties(test_phase5_quota_protocol PROPERTIES TIMEOUT 900)
+
+# Phase 5 RTL (SystemVerilog + Verilator). Optional: skipped cleanly when Verilator is absent.
+find_package(verilator HINTS $ENV{VERILATOR_ROOT} /opt/homebrew/share/verilator /usr/local/share/verilator QUIET)
+set(LLTS_RTL_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/rtl/llts_pkg.sv
+    ${CMAKE_CURRENT_SOURCE_DIR}/rtl/axi_eth_rx_parser.sv
+    ${CMAKE_CURRENT_SOURCE_DIR}/rtl/hw_trigger_cam.sv
+    ${CMAKE_CURRENT_SOURCE_DIR}/rtl/hw_inline_risk_gate.sv
+    ${CMAKE_CURRENT_SOURCE_DIR}/rtl/tx_template_patcher.sv
+    ${CMAKE_CURRENT_SOURCE_DIR}/rtl/llts_hw_top.sv)
+if(verilator_FOUND)
+    message(STATUS "LLTS RTL: Verilator ${verilator_VERSION} found -> building RTL co-simulation targets")
+    find_package(Threads REQUIRED)
+    add_library(llts_rtl STATIC rtl/sim/verilator_device.cpp)
+    target_include_directories(llts_rtl PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/rtl/sim ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(llts_rtl PUBLIC cxx_std_23)
+    # Generated model + runtime: same sanitizer instrumentation as the tests, no -W set.
+    target_compile_options(llts_rtl PRIVATE -O2 -w)
+    target_link_libraries(llts_rtl PUBLIC llts::sanitizers Threads::Threads)
+    verilate(llts_rtl
+        SOURCES ${LLTS_RTL_SOURCES}
+        TOP_MODULE llts_hw_top
+        PREFIX Vllts_hw_top
+        TRACE_VCD
+        VERILATOR_ARGS -Wall -O3 --x-assign fast --x-initial fast)
+
+    llts_add_test(test_phase5_rtl_cosim tests/test_phase5_rtl_cosim.cpp)
+    target_link_libraries(test_phase5_rtl_cosim PRIVATE llts_rtl)
+    target_compile_definitions(test_phase5_rtl_cosim PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
+    add_dependencies(test_phase5_rtl_cosim llts_node)
+    set_tests_properties(test_phase5_rtl_cosim PROPERTIES TIMEOUT 1800)
+
+    add_test(NAME test_phase5_rtl_lint
+             COMMAND ${VERILATOR_BIN} --lint-only -Wall --top-module llts_hw_top ${LLTS_RTL_SOURCES})
+
+    add_executable(bench_phase5_rtl benchmarks/bench_phase5_rtl.cpp)
+    target_link_libraries(bench_phase5_rtl PRIVATE llts::core llts_rtl)
+    target_include_directories(bench_phase5_rtl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+else()
+    message(STATUS "LLTS RTL: Verilator not found -> RTL targets skipped (brew install verilator)")
+endif()
+
 add_executable(test_schema_interop_dump tests/test_schema_interop_dump.cpp)
 target_link_libraries(test_schema_interop_dump PRIVATE llts::core)
 add_test(
@@ -107,6 +157,12 @@ target_link_libraries(bench_phase3 PRIVATE llts::core)
 target_include_directories(bench_phase3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(bench_phase3 PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
 add_dependencies(bench_phase3 llts_node)
+
+add_executable(bench_phase5 benchmarks/bench_phase5.cpp)
+target_link_libraries(bench_phase5 PRIVATE llts::core)
+target_include_directories(bench_phase5 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(bench_phase5 PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
+add_dependencies(bench_phase5 llts_node)
 
 add_executable(bench_phase4 benchmarks/bench_phase4.cpp)
 target_link_libraries(bench_phase4 PRIVATE llts::core)

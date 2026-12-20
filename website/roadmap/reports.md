@@ -115,8 +115,22 @@
 
 ## Phase 5：軟硬體協同（HAL & Verilator RTL） {#phase-5}
 
-- **狀態**：待啟動
-- **預計收錄**：`SwEmulatedHal` / `ShmDevice` 旁聽零差異報告、4 模組 SystemVerilog RTL Verilator 週期精確波形（RX→TX 週期數分析）、10 萬次 CPU/FPGA 額度硬分割交叉壓測與 5ms 看門狗斷心跳鎖門驗證。
+::: tip 狀態：已完成 ✅（Verilator 週期精確模擬範圍；未合成、無實體 FPGA）
+已完成 HAL 四通道契約（MMIO、Double-Bank 規則表、OUCH 訂單樣板、DMA 稽核環）、Rule Compiler（DSL → 位元格式、靜態校驗、反組譯，軟體解譯為黃金參考）、額度防雙花協定（硬分割、`one_shot` 自鎖、Freeze → Drain → Reconcile → Reclaim、Mold 序號歸屬）、三個後端（SwMock / ShmDevice 跨程序 `llts_node hw-sim` / Verilator RTL）與 4 模組 + top 的可合成 SystemVerilog Cut-Through RTL。
+
+👉 **[閱讀完整報告：Phase 5 實作規格與 Apple M3 實測學習筆記](/roadmap/phase-5)**
+:::
+
+| 核心驗收指標 | 門檻目標 | Apple M3 實測結果 | 狀態 |
+| :--- | :--- | :--- | :---: |
+| RTL 與軟體參考模型 0 差異 | ≥ 100 萬組向量 | 1M 封包：golden = SwMock = ShmDevice(thread / process) = **Verilator RTL**，TX 與稽核 **SHA-256 逐位元相同**（tx 9,524 單、audits 120,513） | ✅ |
+| 規則觸發核心延遲 | < 35–64 cycles | 首 RX byte → 首 TX byte **18 cycles**（min = max）；@250 MHz `72.0 ns`、@322.26 MHz `55.9 ns`（**頻率為假設**，未合成） | ✅ |
+| 10 萬次軟硬體交叉壓測 | 0 超額、0 腦裂 | SwMock / SwMock+延遲 / Shm / **RTL** 各跑一輪（10 萬 / 10 萬 / 2 萬 / 10 萬步）：`OVER=0 DUP=0 DOUBLE=0`，峰值曝險 = 上限 100；負向對照：共用額度曝險 200、關掉序號歸屬 `DOUBLE=605` | ✅ |
+| 斷心跳 5 ms 硬體看門狗鎖門 | 100% | SwMock 468/468、RTL 102/102 **恰在第 5000 tick 鎖門**，0 誤觸 | ✅ |
+| Rule Compiler | round trip + 拒絕非法規則 | 300 個隨機程式 round trip 逐位元一致；25 個非法程式全數拒絕 | ✅ |
+| 軟體後端延遲 | — | SwMock `13.9 ns/op`；ShmDevice posted `20.8 ns/op`、單筆往返 P50 `125 ns` / P99 `208 ns` | 📏 |
+| Verilator 模擬速度 | — | Release 單執行緒 `8.1 M cycles/s`（約 `0.5 M packets/s`） | 📏 |
+| RTL lint / Debug / TSan / Release | 0 warnings | `verilator --lint-only -Wall` **0 warning**；**29/29 × 3 全綠**，TSan `halt_on_error=1` | ✅ |
 
 ---
 

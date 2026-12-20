@@ -414,3 +414,194 @@ messages:
       - name: asks
         type: PriceQty
         count: 5
+
+# ---------------------------------------------------------------------------------------------
+# Phase 5 HAL contract constants (CPU <-> FPGA). Not part of SCHEMA_HASH (event layout only);
+# emitted to include/llts/hal/hal_constants.hpp (C++) and rtl/llts_pkg.sv (SystemVerilog).
+# Widths are in bits for the SV localparam; C++ uses the `type`.
+# ---------------------------------------------------------------------------------------------
+hal_constants:
+  - name: HAL_MAGIC
+    type: uint32_t
+    width: 32
+    value: 0x4C4C5453
+  - name: HAL_SCHEMA_VER
+    type: uint32_t
+    width: 32
+    value: 1
+  - name: HAL_RULES_PER_BANK
+    type: uint32_t
+    width: 32
+    value: 16
+  - name: HAL_NUM_BANKS
+    type: uint32_t
+    width: 32
+    value: 2
+  - name: HAL_NUM_TEMPLATES
+    type: uint32_t
+    width: 32
+    value: 8
+  - name: HAL_TEMPLATE_BYTES
+    type: uint32_t
+    width: 32
+    value: 256
+  - name: HAL_TEMPLATE_FRAME_BYTES
+    type: uint32_t
+    width: 32
+    value: 240
+  - name: HAL_TEMPLATE_MIN_FRAME
+    type: uint32_t
+    width: 32
+    value: 60
+  - name: HAL_ADDR_CTRL_BASE
+    type: uint32_t
+    width: 16
+    value: 0x0000
+  - name: HAL_ADDR_ARM_KILL
+    type: uint32_t
+    width: 16
+    value: 0x0008
+  - name: HAL_ADDR_BANK_SELECT
+    type: uint32_t
+    width: 16
+    value: 0x0010
+  - name: HAL_ADDR_HEARTBEAT
+    type: uint32_t
+    width: 16
+    value: 0x0018
+  - name: HAL_ADDR_QUOTA_EPOCH
+    type: uint32_t
+    width: 16
+    value: 0x0020
+  - name: HAL_ADDR_WD_TIMEOUT
+    type: uint32_t
+    width: 16
+    value: 0x0048
+  - name: HAL_ADDR_TCP_SEQ
+    type: uint32_t
+    width: 16
+    value: 0x0050
+  - name: HAL_ADDR_UDP_PORT
+    type: uint32_t
+    width: 16
+    value: 0x0058
+  - name: HAL_CTRL_BYTES
+    type: uint32_t
+    width: 16
+    value: 0x0080
+  - name: HAL_ADDR_RULE_BASE
+    type: uint32_t
+    width: 16
+    value: 0x1000
+  - name: HAL_RULE_BANK_STRIDE
+    type: uint32_t
+    width: 16
+    value: 0x0400
+  - name: HAL_RULE_STRIDE
+    type: uint32_t
+    width: 16
+    value: 0x0040
+  - name: HAL_ADDR_TMPL_BASE
+    type: uint32_t
+    width: 16
+    value: 0x2000
+  - name: HAL_TMPL_STRIDE
+    type: uint32_t
+    width: 16
+    value: 0x0100
+  - name: HAL_ADDR_SPACE_END
+    type: uint32_t
+    width: 16
+    value: 0x2800
+  - name: HAL_STATUS_ARMED
+    type: uint32_t
+    width: 32
+    value: 0x1
+  - name: HAL_STATUS_KILLED
+    type: uint32_t
+    width: 32
+    value: 0x2
+  - name: HAL_STATUS_WD_TRIPPED
+    type: uint32_t
+    width: 32
+    value: 0x4
+  - name: HAL_STATUS_MMIO_VIOLATION
+    type: uint32_t
+    width: 32
+    value: 0x8
+  - name: HAL_BLOCK_DISARMED
+    type: uint8_t
+    width: 8
+    value: 0x01
+  - name: HAL_BLOCK_KILLED
+    type: uint8_t
+    width: 8
+    value: 0x02
+  - name: HAL_BLOCK_WATCHDOG
+    type: uint8_t
+    width: 8
+    value: 0x04
+  - name: HAL_BLOCK_QUOTA
+    type: uint8_t
+    width: 8
+    value: 0x08
+  - name: HAL_BLOCK_BAD_TEMPLATE
+    type: uint8_t
+    width: 8
+    value: 0x10
+  - name: HAL_TMPL_FLAG_TCP_PATCH
+    type: uint16_t
+    width: 16
+    value: 0x0001
+  - name: HAL_AUDIT_SRC_ID
+    type: uint16_t
+    width: 16
+    value: 0x4857
+  - name: HAL_TICK_NS
+    type: uint64_t
+    width: 64
+    value: 1000
+  - name: HAL_WD_TIMEOUT_DEFAULT
+    type: uint32_t
+    width: 32
+    value: 5000
+  - name: HAL_BANK_COMMIT_RULE
+    type: uint32_t
+    width: 16
+    value: 0xFFFF
+  - name: ING_ETHERTYPE_OFF
+    type: uint32_t
+    width: 8
+    value: 12
+  - name: ING_IP_PROTO_OFF
+    type: uint32_t
+    width: 8
+    value: 23
+  - name: ING_UDP_DPORT_OFF
+    type: uint32_t
+    width: 8
+    value: 36
+  - name: ING_MOLD_SEQ_OFF
+    type: uint32_t
+    width: 8
+    value: 52
+  - name: ING_MOLD_COUNT_OFF
+    type: uint32_t
+    width: 8
+    value: 60
+  - name: ING_MSG_LEN_OFF
+    type: uint32_t
+    width: 8
+    value: 62
+  - name: ING_ITCH_OFF
+    type: uint32_t
+    width: 8
+    value: 64
+  - name: ING_MIN_TRIGGER_FRAME
+    type: uint32_t
+    width: 8
+    value: 100
+  - name: ING_UDP_PORT_DEFAULT
+    type: uint32_t
+    width: 16
+    value: 26400

@@ -4,6 +4,7 @@
 //                        [--md-rate STEPS_PER_SEC] [--quote-interval-us N]
 //                        [--kill-drill N] [--strategy-kill-drill K]
 //   llts_node worker <role-slot> <tag> <run-dir>          (spawned by the supervisor)
+//   llts_node hw-sim <shm-prefix>                          (Phase 5 ShmDevice: HAL device process)
 //
 // Phase 4 options:
 //   --md-rate N            exchange-sim runs a true open-loop schedule of N flow steps/s: no
@@ -49,6 +50,7 @@
 #include <mach-o/dyld.h>
 #endif
 
+#include "llts/hal/shm_device.hpp"
 #include "llts/core/multi_strategy_core.hpp"
 #include "llts/exec/order_id_codec.hpp"
 #include "llts/exec/smart_order_router.hpp"
@@ -2239,6 +2241,12 @@ int supervisor_main(int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc >= 3 && std::strcmp(argv[1], "hw-sim") == 0) {
+        // Phase 5 Stage B: the HAL device fast path in its own process, attached to the SHM
+        // segments created by the host-side ShmDevice.
+        static llts::hal::ShmDeviceServer server;
+        return server.run(argv[2]);
+    }
     if (argc >= 2 && std::strcmp(argv[1], "supervisor") == 0) {
         return supervisor_main(argc, argv);
     }
@@ -2252,7 +2260,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage:\n  %s supervisor [--run-dir DIR] [--tag HEX] [--duration-ms N] [--spin] [--chaos]\n"
                  "              [--md-rate STEPS_PER_SEC] [--quote-interval-us N] [--kill-drill N]\n"
-                 "              [--strategy-kill-drill K]\n",
-                 argv[0]);
+                 "              [--strategy-kill-drill K]\n"
+                 "  %s hw-sim <shm-prefix>\n",
+                 argv[0], argv[0]);
     return 1;
 }
