@@ -1,0 +1,24 @@
+# Build directories
+build/
+build-*/
+cmake-build-*/
+out/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+
+# macOS / Editor / Misc
+.DS_Store
+*.dSYM/
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+compile_commands.json
+*.log
+*.tmp

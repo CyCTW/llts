@@ -1,0 +1,398 @@
+# LLTS Canonical Event Schema — Single Source of Truth
+# All internal messages are fixed-size multiples of 64-byte blocks (Little-Endian POD, zero pointers).
+# Regenerate C++ and Python bindings with:
+#   python3 scripts/codegen/gen_schema.py
+
+schema_version: 1
+block_size: 64
+endian: little
+
+enums:
+  - name: EventType
+    underlying: uint16_t
+    values:
+      - name: NONE
+        value: 0
+      - name: PADDING
+        value: 1
+      - name: MARKET_DELTA
+        value: 10
+      - name: MARKET_BOOK5_SNAPSHOT
+        value: 11
+      - name: ORDER_INTENT
+        value: 20
+      - name: EXECUTION_REPORT
+        value: 21
+      - name: CONTROL_COMMAND
+        value: 30
+      - name: HW_AUDIT
+        value: 40
+
+  - name: EventFlags
+    underlying: uint16_t
+    bitmask: true
+    values:
+      - name: FLAG_NONE
+        value: 0x0000
+      - name: FLAG_END_OF_PACKET
+        value: 0x0001
+      - name: FLAG_BATCH_CONT
+        value: 0x0002
+      - name: FLAG_REPLAY
+        value: 0x0004
+      - name: FLAG_STALE
+        value: 0x0008
+      - name: FLAG_PADDING
+        value: 0x0010
+
+  - name: Side
+    underlying: uint8_t
+    values:
+      - name: NONE
+        value: 0
+      - name: BUY
+        value: 1
+      - name: SELL
+        value: 2
+
+  - name: MarketDeltaAction
+    underlying: uint8_t
+    values:
+      - name: NONE
+        value: 0
+      - name: ADD
+        value: 1
+      - name: MODIFY
+        value: 2
+      - name: DELETE
+        value: 3
+      - name: TRADE
+        value: 4
+      - name: CLEAR
+        value: 5
+      - name: LEVEL_SET
+        value: 6
+
+  - name: OrderAction
+    underlying: uint8_t
+    values:
+      - name: NONE
+        value: 0
+      - name: NEW
+        value: 1
+      - name: CANCEL
+        value: 2
+      - name: REPLACE
+        value: 3
+
+  - name: TimeInForce
+    underlying: uint8_t
+    values:
+      - name: DAY
+        value: 0
+      - name: IOC
+        value: 1
+      - name: FOK
+        value: 2
+      - name: GTC
+        value: 3
+
+  - name: ExecType
+    underlying: uint8_t
+    values:
+      - name: NONE
+        value: 0
+      - name: NEW_ACK
+        value: 1
+      - name: PARTIAL_FILL
+        value: 2
+      - name: FILL
+        value: 3
+      - name: CANCELED
+        value: 4
+      - name: REJECTED
+        value: 5
+      - name: CANCEL_REJECTED
+        value: 6
+      - name: EXPIRED
+        value: 7
+
+  - name: OrderStatus
+    underlying: uint8_t
+    values:
+      - name: NONE
+        value: 0
+      - name: PENDING_NEW
+        value: 1
+      - name: WORKING
+        value: 2
+      - name: PARTIALLY_FILLED
+        value: 3
+      - name: PENDING_CANCEL
+        value: 4
+      - name: FILLED
+        value: 5
+      - name: CANCELED
+        value: 6
+      - name: REJECTED
+        value: 7
+      - name: UNKNOWN
+        value: 8
+
+  - name: RejectReason
+    underlying: uint8_t
+    values:
+      - name: NONE
+        value: 0
+      - name: RISK_LIMIT
+        value: 1
+      - name: KILL_SWITCH
+        value: 2
+      - name: INVALID_PRICE
+        value: 3
+      - name: INVALID_QTY
+        value: 4
+      - name: UNKNOWN_ORDER
+        value: 5
+      - name: TRADING_LOCKED
+        value: 6
+      - name: DUPLICATE_ORDER
+        value: 7
+
+  - name: ControlCmdType
+    underlying: uint16_t
+    values:
+      - name: NONE
+        value: 0
+      - name: ARM_TRADING
+        value: 1
+      - name: DISARM_TRADING
+        value: 2
+      - name: KILL_SWITCH
+        value: 3
+      - name: UPDATE_PARAM
+        value: 4
+      - name: LOCK_NEW_ORDERS
+        value: 5
+      - name: CANCEL_ALL
+        value: 6
+      - name: RELOAD_CONFIG
+        value: 7
+
+  - name: ControlScope
+    underlying: uint8_t
+    values:
+      - name: GLOBAL
+        value: 0
+      - name: STRATEGY
+        value: 1
+      - name: INSTRUMENT
+        value: 2
+      - name: GATEWAY
+        value: 3
+
+  - name: HwAuditCode
+    underlying: uint8_t
+    values:
+      - name: NONE
+        value: 0
+      - name: RULE_FIRED
+        value: 1
+      - name: RISK_BLOCKED
+        value: 2
+      - name: WATCHDOG_TRIP
+        value: 3
+      - name: BANK_COMMIT
+        value: 4
+      - name: KILL_ASSERTED
+        value: 5
+
+substructs:
+  - name: EventHeader
+    size: 24
+    fields:
+      - name: seq
+        type: uint64_t
+      - name: ts_ns
+        type: uint64_t
+      - name: type
+        type: uint16_t
+      - name: flags
+        type: uint16_t
+      - name: src_id
+        type: uint16_t
+      - name: schema_ver
+        type: uint8_t
+      - name: slot_count
+        type: uint8_t
+
+  - name: PriceQty
+    size: 16
+    fields:
+      - name: price_ticks
+        type: int64_t
+      - name: qty
+        type: int64_t
+
+messages:
+  - name: MarketDeltaEvent
+    event_type: MARKET_DELTA
+    slot_count: 1
+    fields:
+      - name: header
+        type: EventHeader
+      - name: order_ref
+        type: uint64_t
+      - name: price_ticks
+        type: int64_t
+      - name: qty
+        type: int64_t
+      - name: exchange_ts_ns
+        type: uint64_t
+      - name: instrument_id
+        type: uint32_t
+      - name: side
+        type: uint8_t
+      - name: action
+        type: uint8_t
+      - name: level_idx
+        type: uint8_t
+      - name: reserved
+        type: uint8_t
+
+  - name: OrderIntent
+    event_type: ORDER_INTENT
+    slot_count: 1
+    fields:
+      - name: header
+        type: EventHeader
+      - name: client_order_id
+        type: uint64_t
+      - name: orig_client_order_id
+        type: uint64_t
+      - name: price_ticks
+        type: int64_t
+      - name: qty
+        type: int64_t
+      - name: instrument_id
+        type: uint32_t
+      - name: side
+        type: uint8_t
+      - name: action
+        type: uint8_t
+      - name: tif
+        type: uint8_t
+      - name: strategy_id
+        type: uint8_t
+
+  - name: ExecutionReport
+    event_type: EXECUTION_REPORT
+    slot_count: 1
+    fields:
+      - name: header
+        type: EventHeader
+      - name: client_order_id
+        type: uint64_t
+      - name: exec_id
+        type: uint64_t
+      - name: last_price_ticks
+        type: int64_t
+      - name: last_qty
+        type: int32_t
+      - name: leaves_qty
+        type: int32_t
+      - name: instrument_id
+        type: uint32_t
+      - name: exec_type
+        type: uint8_t
+      - name: order_status
+        type: uint8_t
+      - name: side
+        type: uint8_t
+      - name: reject_reason
+        type: uint8_t
+
+  - name: ControlCommand
+    event_type: CONTROL_COMMAND
+    slot_count: 1
+    fields:
+      - name: header
+        type: EventHeader
+      - name: command_id
+        type: uint64_t
+      - name: param0
+        type: uint64_t
+      - name: param1
+        type: uint64_t
+      - name: value_ticks
+        type: int64_t
+      - name: target_id
+        type: uint32_t
+      - name: cmd_type
+        type: uint16_t
+      - name: scope
+        type: uint8_t
+      - name: reserved
+        type: uint8_t
+
+  - name: HwAuditEvent
+    event_type: HW_AUDIT
+    slot_count: 1
+    fields:
+      - name: header
+        type: EventHeader
+      - name: hw_ts_ns
+        type: uint64_t
+      - name: trigger_rule_id
+        type: uint64_t
+      - name: client_order_id
+        type: uint64_t
+      - name: price_ticks
+        type: int64_t
+      - name: qty
+        type: int32_t
+      - name: instrument_id
+        type: uint16_t
+      - name: audit_code
+        type: uint8_t
+      - name: hw_flags
+        type: uint8_t
+
+  - name: MarketBook5Snapshot
+    event_type: MARKET_BOOK5_SNAPSHOT
+    slot_count: 4
+    fields:
+      - name: header
+        type: EventHeader
+      - name: instrument_id
+        type: uint32_t
+      - name: bid_levels
+        type: uint8_t
+      - name: ask_levels
+        type: uint8_t
+      - name: bid_valid_mask
+        type: uint8_t
+      - name: ask_valid_mask
+        type: uint8_t
+      - name: exchange_seq
+        type: uint64_t
+      - name: exchange_ts_ns
+        type: uint64_t
+      - name: last_trade_price_ticks
+        type: int64_t
+      - name: last_trade_qty
+        type: int64_t
+      - name: total_volume
+        type: int64_t
+      - name: turnover_ticks
+        type: int64_t
+      - name: open_interest
+        type: int64_t
+      - name: reserved
+        type: uint64_t
+      - name: bids
+        type: PriceQty
+        count: 5
+      - name: asks
+        type: PriceQty
+        count: 5
