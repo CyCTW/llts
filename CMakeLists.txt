@@ -96,6 +96,12 @@ if(LLTS_ENABLE_TSAN)
                          PROPERTIES ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1")
 endif()
 
+# Spec-alignment regressions for the multi-process node (RSK-06, ARC-06, ...)
+llts_add_test(test_node_safety tests/test_node_safety.cpp)
+target_compile_definitions(test_node_safety PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
+add_dependencies(test_node_safety llts_node)
+set_tests_properties(test_node_safety PROPERTIES TIMEOUT 600)
+
 # Phase 5 Tests (HAL, Rule Compiler, anti-double-spend protocol)
 llts_add_test(test_phase5_rule_compiler tests/test_phase5_rule_compiler.cpp)
 llts_add_test(test_phase5_hal_equivalence tests/test_phase5_hal_equivalence.cpp)

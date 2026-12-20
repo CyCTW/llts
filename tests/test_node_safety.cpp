@@ -1,0 +1,283 @@
+// Spec-alignment regression tests for the multi-process node (llts_node):
+//   RSK-06  ARM authorization (token, command_id versioning, unknown/recon/md/OOB gates) and an
+//           independent, sticky OOB kill word that core cannot override
+//   ARC-06  strategies map NodeControl read-only (own ProcSlot page writable only)
+// Later spec-alignment items add their node-level regressions here as well.
+
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <thread>
+
+#include "llts/ipc/shm_region.hpp"
+#include "llts/supervisor/arm_authority.hpp"
+#include "llts/supervisor/node_control.hpp"
+#include "tests/proc_util.hpp"
+#include "tests/test_framework.hpp"
+
+#ifndef LLTS_NODE_PATH
+#error "LLTS_NODE_PATH must point at the llts_node binary"
+#endif
+
+using namespace llts;
+using sup::NodeControl;
+
+namespace {
+
+template <typename Pred>
+bool wait_for(uint64_t timeout_ms, Pred&& p) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (p()) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return p();
+}
+
+protocol::ControlCommand arm_cmd(uint64_t id, uint64_t token, uint64_t op = 1,
+                                 protocol::ControlScope scope = protocol::ControlScope::GLOBAL) {
+    protocol::ControlCommand c{};
+    c.command_id = id;
+    c.cmd_type = static_cast<uint16_t>(protocol::ControlCmdType::ARM_TRADING);
+    c.scope = static_cast<uint8_t>(scope);
+    c.param0 = token;
+    c.param1 = op;
+    return c;
+}
+
+constexpr uint64_t kTok = 0x1234'5678'9ABC'DEF1ULL;
+const sup::ArmInputs kGood{.reconciled = true, .unknown_orders = 0, .md_synced = true, .oob_kill = false,
+                           .journal_clean = true};
+
+// Boots llts_node in its own SHM tag namespace (family 0x6 + pid) and attaches NodeControl RW
+// (the test plays the OOB operator / supervisor-side observer).
+struct Node {
+    pid_t sup{-1};
+    ipc::ShmRegion ctl;
+    NodeControl* nc{nullptr};
+    std::string run_dir;
+
+    bool boot(unsigned family, const std::vector<std::string>& extra = {}) {
+        const unsigned tag = (family << 20U) | (static_cast<unsigned>(::getpid()) & 0xFFFFFU);
+        char tag_hex[16];
+        std::snprintf(tag_hex, sizeof(tag_hex), "%06x", tag);
+        run_dir = std::string("/tmp/llts-safety-") + tag_hex;
+        (void)std::system(("rm -rf " + run_dir).c_str());
+        std::vector<std::string> args{"supervisor", "--tag", tag_hex, "--run-dir", run_dir};
+        args.insert(args.end(), extra.begin(), extra.end());
+        sup = test::spawn_exe(LLTS_NODE_PATH, args);
+        if (sup <= 0) {
+            return false;
+        }
+        char ctl_name[32];
+        std::snprintf(ctl_name, sizeof(ctl_name), "/l%s_ctl", tag_hex);
+        if (!wait_for(30'000, [&] {
+                if (!ctl.valid() && !ctl.attach(ctl_name, sizeof(NodeControl), false)) {
+                    return false;
+                }
+                return reinterpret_cast<NodeControl*>(ctl.header())->magic.load() == sup::kNodeMagic;
+            })) {
+            return false;
+        }
+        nc = reinterpret_cast<NodeControl*>(ctl.header());
+        return wait_for(90'000, [&] { return nc->stage.load() == 5 && armed(); });
+    }
+    [[nodiscard]] bool armed() const {
+        return nc->trading_state.load() == static_cast<uint32_t>(sup::TradingState::ARMED);
+    }
+    [[nodiscard]] uint64_t sent() const {
+        return nc->procs[sup::kSlotOrdGw0].stat[sup::stat::kGwOrdersSent].load() +
+               nc->procs[sup::kSlotOrdGw1].stat[sup::stat::kGwOrdersSent].load();
+    }
+    int stop() {
+        if (nc != nullptr) {
+            nc->shutdown.store(1);
+        } else if (sup > 0) {
+            ::kill(sup, SIGKILL);
+        }
+        const int rc = sup > 0 ? test::wait_exit(sup) : -1;
+        (void)std::system(("rm -rf " + run_dir).c_str());
+        return rc;
+    }
+};
+
+}  // namespace
+
+// ---------------------------------------------------------------------------------------------
+// RSK-06: ARM authorization
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(ArmRequiresTokenAndOperator) {
+    sup::CoreArmAuthority a(kTok);
+    LLTS_EXPECT_NE(a.on_arm(sup::CmdSource::CTRL, arm_cmd(1, 0), kGood, 1) & risk::kUnlockBadAuth, 0U);
+    LLTS_EXPECT_NE(a.on_arm(sup::CmdSource::CTRL, arm_cmd(2, kTok ^ 1U), kGood, 1) & risk::kUnlockBadAuth, 0U);
+    LLTS_EXPECT_NE(a.on_arm(sup::CmdSource::CTRL, arm_cmd(3, kTok, 0), kGood, 1) & risk::kUnlockBadAuth, 0U);
+    LLTS_EXPECT_FALSE(a.armed());
+    LLTS_EXPECT_EQ(a.on_arm(sup::CmdSource::CTRL, arm_cmd(4, kTok), kGood, 1), 0U);
+    LLTS_EXPECT_TRUE(a.armed());
+}
+
+LLTS_TEST(ArmRejectsReplayedOrOlderCommandId) {
+    sup::CoreArmAuthority a(kTok);
+    LLTS_EXPECT_EQ(a.on_arm(sup::CmdSource::SUPERVISOR, arm_cmd(10, kTok), kGood, 1), 0U);
+    LLTS_EXPECT_TRUE(a.on_disarm(sup::CmdSource::SUPERVISOR, 11));
+    LLTS_EXPECT_FALSE(a.armed());
+    // the same ARM delivered again (duplicate / replay) must not re-open trading
+    LLTS_EXPECT_NE(a.on_arm(sup::CmdSource::SUPERVISOR, arm_cmd(10, kTok), kGood, 1) & sup::kArmRejectReplayed, 0U);
+    LLTS_EXPECT_NE(a.on_arm(sup::CmdSource::SUPERVISOR, arm_cmd(9, kTok), kGood, 1) & sup::kArmRejectReplayed, 0U);
+    LLTS_EXPECT_FALSE(a.armed());
+    // ids are versioned per command ring: ctrl's id space is independent of the supervisor's
+    LLTS_EXPECT_EQ(a.on_arm(sup::CmdSource::CTRL, arm_cmd(5, kTok), kGood, 1), 0U);
+    LLTS_EXPECT_TRUE(a.armed());
+}
+
+LLTS_TEST(ArmRefusedUnlessEverySafetyGateHolds) {
+    struct Case {
+        sup::ArmInputs in;
+        uint32_t bit;
+    };
+    const Case cases[] = {
+        {{.reconciled = false, .unknown_orders = 0, .md_synced = true, .oob_kill = false, .journal_clean = true},
+         risk::kUnlockReconcileNotClean},
+        {{.reconciled = true, .unknown_orders = 3, .md_synced = true, .oob_kill = false, .journal_clean = true},
+         risk::kUnlockUnknownOrders},
+        {{.reconciled = true, .unknown_orders = 0, .md_synced = false, .oob_kill = false, .journal_clean = true},
+         risk::kUnlockMdInvalid},
+        {{.reconciled = true, .unknown_orders = 0, .md_synced = true, .oob_kill = true, .journal_clean = true},
+         sup::kArmRejectOobKill},
+        {{.reconciled = true, .unknown_orders = 0, .md_synced = true, .oob_kill = false, .journal_clean = false},
+         risk::kUnlockMidlogCorrupted},
+    };
+    uint64_t id = 1;
+    for (const Case& c : cases) {
+        sup::CoreArmAuthority a(kTok);
+        const uint32_t m = a.on_arm(sup::CmdSource::CTRL, arm_cmd(id++, kTok), c.in, 1);
+        LLTS_EXPECT_NE(m & c.bit, 0U);
+        LLTS_EXPECT_FALSE(a.armed());
+    }
+}
+
+LLTS_TEST(StrategyScopeArmNeedsTokenAndFreshId) {
+    sup::CoreArmAuthority a(kTok);
+    const auto st = protocol::ControlScope::STRATEGY;
+    LLTS_EXPECT_NE(a.on_strategy_arm(sup::CmdSource::SUPERVISOR, arm_cmd(1, 7, 1, st)), 0U);
+    LLTS_EXPECT_EQ(a.on_strategy_arm(sup::CmdSource::SUPERVISOR, arm_cmd(2, kTok, 1, st)), 0U);
+    LLTS_EXPECT_NE(a.on_strategy_arm(sup::CmdSource::SUPERVISOR, arm_cmd(2, kTok, 1, st)), 0U);
+}
+
+// ---------------------------------------------------------------------------------------------
+// ARC-06: a strategy's NodeControl mapping is read-only except its own ProcSlot page
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(StrategyMappingCannotWriteGateWords) {
+    char name[32];
+    std::snprintf(name, sizeof(name), "/l7%05x_ctl", static_cast<unsigned>(::getpid()) & 0xFFFFFU);
+    ipc::ShmRegion owner;
+    LLTS_REQUIRE(owner.create(name, sizeof(NodeControl), 0, false));
+    auto* nc = new (owner.header()) NodeControl{};
+    nc->trading_state.store(static_cast<uint32_t>(sup::TradingState::LOCKED));
+
+    const std::size_t slot = sup::kSlotStrategy0 + 1;
+    {
+        sup::NodeControlMapping m;
+        LLTS_REQUIRE(m.attach(name, slot));
+        LLTS_EXPECT_TRUE(m.read_only());
+        // reads see the live segment
+        nc->stage.store(4);
+        LLTS_EXPECT_EQ(m.get()->stage.load(), 4U);
+        // the strategy's own slot page is writable and shared
+        m.get()->procs[slot].heartbeat_ns.store(0xBEEF);
+        LLTS_EXPECT_EQ(nc->procs[slot].heartbeat_ns.load(), 0xBEEFULL);
+    }
+    // Writing a gate word through the strategy mapping must fault (child process).
+    auto expect_fault = [&](int which) {
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            // the expected fault would make a sanitizer runtime print a full report: silence it
+            if (const int devnull = ::open("/dev/null", O_WRONLY); devnull >= 0) {
+                (void)::dup2(devnull, 2);
+            }
+            sup::NodeControlMapping m;
+            if (!m.attach(name, slot)) {
+                ::_exit(3);
+            }
+            switch (which) {
+                case 0:
+                    m.get()->trading_state.store(static_cast<uint32_t>(sup::TradingState::ARMED));
+                    break;
+                case 1:
+                    m.get()->arm_request.store(1);
+                    break;
+                case 2:
+                    m.get()->oob_kill.store(0);
+                    break;
+                default:
+                    m.get()->procs[sup::kSlotCore].heartbeat_ns.store(1);  // another process's slot
+                    break;
+            }
+            ::_exit(42);  // reached only if the write was allowed
+        }
+        int st = 0;
+        LLTS_REQUIRE(::waitpid(pid, &st, 0) == pid);
+        const bool wrote = WIFEXITED(st) && WEXITSTATUS(st) == 42;
+        LLTS_EXPECT_FALSE(wrote);
+        LLTS_EXPECT_FALSE(WIFEXITED(st) && WEXITSTATUS(st) == 3);
+    };
+    for (int k = 0; k < 4; ++k) {
+        expect_fault(k);
+    }
+    LLTS_EXPECT_EQ(nc->trading_state.load(), static_cast<uint32_t>(sup::TradingState::LOCKED));
+    LLTS_EXPECT_EQ(nc->arm_request.load(), 0U);
+    LLTS_EXPECT_EQ(nc->procs[sup::kSlotCore].heartbeat_ns.load(), 0ULL);
+
+    // trusted roles keep a read-write mapping
+    sup::NodeControlMapping rw;
+    LLTS_REQUIRE(rw.attach(name, sup::kMaxProcs));
+    LLTS_EXPECT_FALSE(rw.read_only());
+    rw.get()->quiesce.store(1);
+    LLTS_EXPECT_EQ(nc->quiesce.load(), 1U);
+    ipc::ShmRegion::unlink(name);
+}
+
+// ---------------------------------------------------------------------------------------------
+// RSK-06 end to end: OOB kill closes both exit gates, and an authorized ARM through ctrl -> core
+// cannot re-open them while oob_kill is set.
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(NodeOobKillIsStickyAndCoreCannotOverrideIt) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0x6U));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 50; }));
+
+    const uint64_t t0 = sup::xproc_now_ns();
+    n.nc->oob_kill.store(1);
+    LLTS_REQUIRE(wait_for(5'000, [&] {
+        return n.nc->gate_lock_seen_ns[0].load() >= t0 && n.nc->gate_lock_seen_ns[1].load() >= t0;
+    }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const uint64_t sent_locked = n.sent();
+
+    // ARM through ctrl (carries the real token): core must refuse it because of oob_kill.
+    const uint64_t rejects = n.nc->arm_rejects.load();
+    const uint64_t arms = n.nc->arm_count.load();
+    n.nc->arm_request.store(1);
+    LLTS_REQUIRE(wait_for(5'000, [&] { return n.nc->arm_rejects.load() > rejects; }));
+    LLTS_EXPECT_NE(n.nc->last_arm_reject_mask.load() & sup::kArmRejectOobKill, 0U);
+    LLTS_EXPECT_EQ(n.nc->arm_count.load(), arms);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    LLTS_EXPECT_EQ(n.sent(), sent_locked);  // gate stayed closed: not one NEW reached the wire
+    LLTS_EXPECT_EQ(n.nc->oob_kill.load(), 1U);  // nobody but the operator cleared it
+
+    // operator reset of the OOB word: trading resumes
+    n.nc->oob_kill.store(0);
+    LLTS_EXPECT_TRUE(wait_for(20'000, [&] { return n.sent() > sent_locked + 10; }));
+    LLTS_EXPECT_EQ(n.stop(), 0);
+}
+
+LLTS_TEST_MAIN()
