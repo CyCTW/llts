@@ -190,6 +190,18 @@ public:
 
     // Run to completion (market exhausted or end_ts reached, all in-flight messages delivered).
     void run() noexcept {
+        (void)run_until(std::numeric_limits<uint64_t>::max());
+        stats_.md_queue_high_water = md_q_.high_water();
+        stats_.order_latency_mean_ns = order_path_.mean_ns();
+        stats_.md_latency_mean_ns = md_path_.mean_ns();
+        stats_.last_ts_ns = clock_.now_ns();
+    }
+
+    // Process every event with time <= ts_ns, then return (the virtual clock is left at ts_ns if
+    // that is later than the last event). Use it to act on the pipeline mid-run - e.g.
+    // pipeline().trip_kill_switch() or submit_decisions() at a chosen time - then call run() (or
+    // run_until() again) to continue. Returns true while events remain.
+    bool run_until(uint64_t ts_ns) noexcept {
         constexpr uint64_t kInf = std::numeric_limits<uint64_t>::max();
         for (;;) {
             const uint64_t t_mkt =
@@ -204,6 +216,12 @@ public:
                 break;
             }
             const uint64_t t_now = std::min(t_venue, t_strat);
+            if (t_now > ts_ns) {
+                if (ts_ns > clock_.now_ns()) {
+                    clock_.set_ns(ts_ns);
+                }
+                return true;
+            }
             if (t_now == last_event_ts_) {
                 if (++same_ts_events_ > kMaxEventsPerInstant) {
                     std::fprintf(stderr,
@@ -249,10 +267,7 @@ public:
                 md_q_.pop();
             }
         }
-        stats_.md_queue_high_water = md_q_.high_water();
-        stats_.order_latency_mean_ns = order_path_.mean_ns();
-        stats_.md_latency_mean_ns = md_path_.mean_ns();
-        stats_.last_ts_ns = clock_.now_ns();
+        return false;
     }
 
     [[nodiscard]] RunDigest digest() {
@@ -280,6 +295,10 @@ public:
     [[nodiscard]] const std::vector<MidPoint>& mids() const noexcept { return mids_; }
     [[nodiscard]] const BacktestStats& stats() const noexcept { return stats_; }
     [[nodiscard]] const Pipe& pipeline() const noexcept { return *pipe_; }
+    // Mutable access for operator actions between run_until() calls (kill switch, mass cancel,
+    // submit_decisions, OMS config). Orders sent here leave at the current virtual time.
+    [[nodiscard]] Pipe& pipeline() noexcept { return *pipe_; }
+    [[nodiscard]] common::SimulatedClock& clock() noexcept { return clock_; }
     [[nodiscard]] const VenueT& venue() const noexcept { return *venue_; }
     [[nodiscard]] const StrategyT& strategy() const noexcept { return *strategy_; }
     [[nodiscard]] int64_t final_mid_x2() const noexcept { return venue_->mid_x2(); }

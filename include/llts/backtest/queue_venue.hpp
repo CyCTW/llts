@@ -75,6 +75,7 @@ struct QueueVenueStats {
     uint64_t stp_cancels{0};
     uint64_t post_only_rejects{0};  // POST_ONLY enter / replace that would have taken liquidity
     uint64_t fok_kills{0};          // FOK that could not be filled completely
+    uint64_t wrong_instrument_rejects{0};  // order for an instrument this recording does not carry
     uint64_t unknown_refs{0};
 };
 
@@ -168,6 +169,17 @@ public:
         exec::OuchInboundDecoded in{};
         if (exec::OuchCodec::decode_inbound(frame + exec::kSoupHeaderSize, len - exec::kSoupHeaderSize, in) !=
             exec::OuchDecodeStatus::OK) {
+            return;
+        }
+        const uint32_t inst = in.type == exec::OuchInboundType::ENTER_ORDER    ? in.enter.instrument_id
+                              : in.type == exec::OuchInboundType::CANCEL_ORDER ? in.cancel.instrument_id
+                                                                               : in.replace.instrument_id;
+        if (inst != 0 && inst != rec_->instrument_id) {  // same rule as ExchangeSimulator: NO_ROUTE
+            ++stats_.wrong_instrument_rejects;
+            emit_rejected(in.type == exec::OuchInboundType::ENTER_ORDER    ? in.enter.client_order_id
+                          : in.type == exec::OuchInboundType::CANCEL_ORDER ? in.cancel.orig_client_order_id
+                                                                           : in.replace.orig_client_order_id,
+                          protocol::RejectReason::NO_ROUTE, in.type, sink);
             return;
         }
         switch (in.type) {

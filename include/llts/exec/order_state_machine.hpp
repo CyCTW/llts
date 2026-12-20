@@ -717,6 +717,17 @@ public:
     [[nodiscard]] uint64_t out_of_order_events() const noexcept { return out_of_order_events_; }
     [[nodiscard]] const PreTradeRiskConfig& config() const noexcept { return cfg_; }
 
+    // Visit every non-terminal order (operational paths such as mass cancel; linear scan of the
+    // MaxOrders slots, never on the per-event hot path).
+    template <typename Fn>
+    void for_each_open(Fn&& fn) const noexcept {
+        for (std::size_t i = 0; i < MaxOrders; ++i) {
+            if (slot_occupied(i) && !active_orders_[i].is_terminal()) {
+                fn(active_orders_[i]);
+            }
+        }
+    }
+
 private:
     // A report names `new_id`, unknown to the table: if it is the replacement requested by an
     // order still in PENDING_REPLACE, the venue has already executed that replace and its

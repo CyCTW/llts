@@ -24,6 +24,7 @@
 #include "llts/md/itch_codec.hpp"
 #include "llts/md/l3_order_book.hpp"
 #include "llts/md/moldudp64_codec.hpp"
+#include "llts/risk/inline_pretrade_risk.hpp"
 #include "llts/strategy/market_maker_mvp.hpp"
 
 namespace llts::core {
@@ -470,6 +471,22 @@ using DefaultTuning = BaselineTuning;
 //   -> Pre-built OUCH/SoupBinTCP Template Patch -> TransportConcept TX!
 //
 // Strictly ZERO heap allocations after construction (AllocationGuard verified).
+// Optional pipeline-level guards that complete the spec's 7 pre-trade checks for a single-strategy
+// TradingPipeline (the OMS covers kill / armed, collar, size / notional and worst-case position).
+// Everything defaults to OFF so existing runs (and their golden digests) are unchanged.
+struct PipelineRiskGuard {
+    // Check 5: realised + mark-to-market loss at the BBO mid. When cash + pos * mid <= -max_loss_ticks
+    // the pipeline trips its kill switch and mass-cancels every open order (0 = off).
+    int64_t max_loss_ticks{0};
+    // Check 6: integer token bucket over NEW + REPLACE messages (cancels are never throttled).
+    // Over the limit the decision is refused with THROTTLED and nothing is sent (0 = off).
+    uint64_t max_msgs_per_sec{0};
+    uint64_t burst{0};
+    // Check 7: local self-trade prevention. A NEW / REPLACE whose price would trade against one of
+    // our own open orders on the other side is refused with SELF_TRADE before it leaves.
+    bool local_stp{false};
+};
+
 struct PipelineConfig {
     uint32_t instrument_id{1};
     int64_t tick_size{1};
@@ -481,6 +498,7 @@ struct PipelineConfig {
     exec::OuchTif default_tif{exec::OuchTif::DAY};
     exec::StpMode stp_mode{exec::StpMode::CANCEL_NEWEST};
     exec::PreTradeRiskConfig risk{};
+    PipelineRiskGuard guard{};
 };
 
 template <common::ClockConcept ClockT,
@@ -524,7 +542,64 @@ public:
         risk_rejects_ = 0;
         dry_runs_ = 0;
         dry_run_sink_ = 0;
+        rate_.configure(cfg_.guard.max_msgs_per_sec, cfg_.guard.burst);
+        loss_tripped_ = false;
+        own_overflow_ = false;
+        n_deferred_ = 0;
+        n_own_ = 0;
+        guard_kill_trips_ = 0;
+        rate_throttled_ = 0;
+        stp_rejects_ = 0;
+        mass_cancels_ = 0;
+        mass_cancel_frames_ = 0;
+        deferred_overflow_ = 0;
     }
+
+    // ---------------------------------------------------------------------------------------
+    // Operational entry points (control plane / backtest harness / multi-leg coordinators).
+    // ---------------------------------------------------------------------------------------
+
+    // Run one batch of decisions now, without waiting for market data (timers, cross-leg hedges,
+    // operator actions). Same risk / OMS gate and wire path as on_book_update decisions; the
+    // strategy gets the same on_order_submitted / on_decision_rejected callbacks.
+    [[nodiscard]] std::size_t submit_decisions(const strategy::DecisionBatch& batch) noexcept {
+        return dispatch_decisions(batch, book_.top_of_book().mid_price_ticks());
+    }
+
+    // Cancel every open order. Orders whose cancel / replace is still in flight are remembered and
+    // canceled as soon as their report arrives (including the successor of an in-flight replace).
+    // Returns the number of cancel frames sent now.
+    std::size_t cancel_all_open() noexcept {
+        ++mass_cancels_;
+        std::size_t n = 0;
+        oms_.for_each_open([&](const exec::ManagedOrder& o) noexcept {
+            if (n < open_ids_.size()) {
+                open_ids_[n++] = o.client_order_id;
+            }
+        });
+        std::size_t sent = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            sent += cancel_or_defer(open_ids_[i]);
+        }
+        mass_cancel_frames_ += sent;
+        return sent;
+    }
+
+    // Kill switch: every later NEW / REPLACE is refused with KILL_SWITCH (cancels still pass);
+    // by default also mass-cancels. Clear with oms().clear_kill_flag().
+    std::size_t trip_kill_switch(bool mass_cancel = true) noexcept {
+        oms_.trip_kill_flag();
+        return mass_cancel ? cancel_all_open() : 0;
+    }
+
+    [[nodiscard]] bool kill_switch_tripped() const noexcept { return oms_.config().kill_flag; }
+    [[nodiscard]] uint64_t guard_kill_trips() const noexcept { return guard_kill_trips_; }
+    [[nodiscard]] uint64_t rate_throttled() const noexcept { return rate_throttled_; }
+    [[nodiscard]] uint64_t stp_rejects() const noexcept { return stp_rejects_; }
+    [[nodiscard]] uint64_t mass_cancels() const noexcept { return mass_cancels_; }
+    [[nodiscard]] uint64_t mass_cancel_frames() const noexcept { return mass_cancel_frames_; }
+    [[nodiscard]] std::size_t deferred_cancels() const noexcept { return n_deferred_; }
+    [[nodiscard]] uint64_t deferred_overflow() const noexcept { return deferred_overflow_; }
 
     // Hot path: process one raw MoldUDP64/ITCH datagram buffer end-to-end (Tick-to-Trade).
     // Returns number of outbound order frames transmitted during this tick.
@@ -638,6 +713,7 @@ public:
                         }
                     }
                     strategy_.on_exec_report(rpt);
+                    after_exec_report(rpt);
                 }
             });
         return reports;
@@ -797,6 +873,9 @@ private:
 
     [[nodiscard]] std::size_t run_strategy_and_dispatch(uint64_t now_ns) noexcept {
         const md::TopOfBook tob = book_.top_of_book();
+        if (cfg_.guard.max_loss_ticks > 0) {
+            check_loss_guard(tob);
+        }
         strategy::DecisionBatch batch{};
         strategy_.on_book_update(tob, oms_.net_position(), now_ns, batch);
         return dispatch_decisions(batch, tob.mid_price_ticks());
@@ -816,6 +895,20 @@ private:
             const auto& dec = batch.items[i];
             const bool tif_override = dec.tif != strategy::kDefaultTif;
             const exec::OuchTif tif = tif_override ? dec.tif : cfg_.default_tif;
+            if (dec.action != strategy::QuoteActionKind::CANCEL_ORDER &&
+                dec.action != strategy::QuoteActionKind::NONE) {
+                if (cfg_.guard.local_stp && crosses_own_order(dec)) {
+                    ++risk_rejects_;
+                    ++stp_rejects_;
+                    notify_decision_rejected(dec, protocol::RejectReason::SELF_TRADE);
+                    continue;
+                }
+                if (cfg_.guard.max_msgs_per_sec != 0 && !rate_.can_consume(clock_.now_ns())) {
+                    ++rate_throttled_;
+                    notify_decision_rejected(dec, protocol::RejectReason::THROTTLED);
+                    continue;
+                }
+            }
             if (dec.action == strategy::QuoteActionKind::NEW_ORDER) {
                 const uint64_t clord_id = id_gen_.next();
                 const auto rej = oms_.submit_new(clord_id, cfg_.instrument_id, dec.side,
@@ -837,6 +930,7 @@ private:
                     enter_template_.set_tif(cfg_.default_tif);
                 }
                 if (ok) {
+                    after_order_sent(clord_id);
                     strategy_.on_order_submitted(dec.side, clord_id, dec.price_ticks, dec.qty);
                     ++orders_sent_;
                     ++sent;
@@ -869,6 +963,7 @@ private:
                 const std::size_t flen =
                     exec::OuchCodec::frame_inbound(payload, plen, frame, sizeof(frame));
                 if (transport_.send_order_wire(frame, flen)) {
+                    after_order_sent(new_clord);
                     ++orders_sent_;
                     ++sent;
                 }
@@ -883,24 +978,195 @@ private:
                     notify_decision_rejected(dec, rej);
                     continue;
                 }
-                exec::OuchCancelOrder cxl{
-                    .orig_client_order_id = dec.orig_clord_id,
-                    .qty = 0,
-                    .instrument_id = cfg_.instrument_id,
-                };
-                uint8_t payload[exec::kOuchCancelOrderSize];
-                const std::size_t plen =
-                    exec::OuchCodec::encode_cancel(cxl, payload, sizeof(payload));
-                uint8_t frame[exec::kSoupHeaderSize + exec::kOuchCancelOrderSize];
-                const std::size_t flen =
-                    exec::OuchCodec::frame_inbound(payload, plen, frame, sizeof(frame));
-                if (transport_.send_order_wire(frame, flen)) {
-                    ++orders_sent_;
+                if (send_cancel_frame(dec.orig_clord_id)) {
                     ++sent;
                 }
             }
         }
         return sent;
+    }
+
+    [[nodiscard]] bool send_cancel_frame(uint64_t orig_clord_id) noexcept {
+        exec::OuchCancelOrder cxl{
+            .orig_client_order_id = orig_clord_id,
+            .qty = 0,
+            .instrument_id = cfg_.instrument_id,
+        };
+        uint8_t payload[exec::kOuchCancelOrderSize];
+        const std::size_t plen = exec::OuchCodec::encode_cancel(cxl, payload, sizeof(payload));
+        uint8_t frame[exec::kSoupHeaderSize + exec::kOuchCancelOrderSize];
+        const std::size_t flen = exec::OuchCodec::frame_inbound(payload, plen, frame, sizeof(frame));
+        if (transport_.send_order_wire(frame, flen)) {
+            ++orders_sent_;
+            return true;
+        }
+        return false;
+    }
+
+    // ---- guards / mass cancel bookkeeping (all no-ops unless enabled or a mass cancel ran) ----
+
+    void check_loss_guard(const md::TopOfBook& tob) noexcept {
+        if (loss_tripped_ || !tob.has_both()) {
+            return;
+        }
+        if (oms_.mark_to_market_pnl_ticks(tob.mid_price_ticks()) <= -cfg_.guard.max_loss_ticks) {
+            loss_tripped_ = true;
+            ++guard_kill_trips_;
+            (void)trip_kill_switch(true);
+        }
+    }
+
+    void after_order_sent(uint64_t clord_id) noexcept {
+        if (cfg_.guard.max_msgs_per_sec != 0) {
+            rate_.consume(clock_.now_ns());
+        }
+        if (cfg_.guard.local_stp) {
+            if (n_own_ < own_ids_.size()) {
+                own_ids_[n_own_++] = clord_id;
+            } else {
+                own_overflow_ = true;
+            }
+        }
+    }
+
+    void after_exec_report(const exec::OuchOutboundDecoded& rpt) noexcept {
+        if (cfg_.guard.max_loss_ticks > 0 && rpt.type == exec::OuchOutboundType::EXECUTED) {
+            check_loss_guard(book_.top_of_book());
+        }
+        if (n_deferred_ != 0) {
+            service_deferred_cancels();
+        }
+        if (cfg_.guard.local_stp && n_own_ != 0) {
+            compact_own_index();
+        }
+    }
+
+    // 1 if a cancel frame went out now; 0 if deferred (change in flight) or nothing to cancel.
+    std::size_t cancel_or_defer(uint64_t id) noexcept {
+        const exec::ManagedOrder* o = oms_.find_order(id);
+        if (o == nullptr || o->is_terminal()) {
+            return 0;
+        }
+        if (o->state == exec::OrderState::PENDING_REPLACE) {
+            defer_cancel(id, o->pending_replace_clord_id);
+            return 0;
+        }
+        if (o->state == exec::OrderState::PENDING_CANCEL) {
+            defer_cancel(id, 0);  // re-sent if the venue refuses the cancel
+            return 0;
+        }
+        if (oms_.request_cancel(id) != protocol::RejectReason::NONE) {
+            defer_cancel(id, 0);
+            return 0;
+        }
+        return send_cancel_frame(id) ? 1U : 0U;
+    }
+
+    void defer_cancel(uint64_t id, uint64_t successor) noexcept {
+        for (std::size_t i = 0; i < n_deferred_; ++i) {
+            if (deferred_[i].id == id) {
+                deferred_[i].successor = successor;
+                return;
+            }
+        }
+        if (n_deferred_ == deferred_.size()) {
+            ++deferred_overflow_;
+            return;
+        }
+        deferred_[n_deferred_++] = DeferredCancel{id, successor};
+    }
+
+    void service_deferred_cancels() noexcept {
+        std::size_t w = 0;
+        for (std::size_t i = 0; i < n_deferred_; ++i) {
+            DeferredCancel d = deferred_[i];
+            bool keep = false;
+            const exec::ManagedOrder* o = oms_.find_order(d.id);
+            if (o != nullptr && !o->is_terminal()) {
+                if (o->state == exec::OrderState::PENDING_CANCEL || o->state == exec::OrderState::PENDING_REPLACE) {
+                    keep = true;  // still waiting for the venue
+                    d.successor = o->state == exec::OrderState::PENDING_REPLACE ? o->pending_replace_clord_id : 0;
+                } else if (oms_.request_cancel(d.id) == protocol::RejectReason::NONE) {
+                    mass_cancel_frames_ += send_cancel_frame(d.id) ? 1U : 0U;
+                }
+            } else if (o != nullptr && o->state == exec::OrderState::REPLACED && d.successor != 0) {
+                // the in-flight replace landed: cancel (or keep chasing) the successor
+                const exec::ManagedOrder* s = oms_.find_order(d.successor);
+                if (s != nullptr && !s->is_terminal()) {
+                    if (s->state == exec::OrderState::PENDING_CANCEL || s->state == exec::OrderState::PENDING_REPLACE) {
+                        d = DeferredCancel{d.successor,
+                                           s->state == exec::OrderState::PENDING_REPLACE ? s->pending_replace_clord_id
+                                                                                         : 0};
+                        keep = true;
+                    } else if (oms_.request_cancel(d.successor) == protocol::RejectReason::NONE) {
+                        mass_cancel_frames_ += send_cancel_frame(d.successor) ? 1U : 0U;
+                    }
+                }
+            }
+            if (keep) {
+                deferred_[w++] = d;
+            }
+        }
+        n_deferred_ = w;
+    }
+
+    // Local STP: does `dec` (NEW, or REPLACE of dec.orig_clord_id) trade against our own opposite
+    // open order? Orders with a replace in flight count at both their old and new price.
+    [[nodiscard]] bool crosses_own_order(const strategy::StrategyDecision& dec) const noexcept {
+        const bool buy = dec.side == protocol::Side::BUY;
+        auto crosses = [&](const exec::ManagedOrder& o) noexcept {
+            if (o.side == dec.side || o.client_order_id == dec.orig_clord_id || o.is_terminal()) {
+                return false;
+            }
+            auto hit = [&](int64_t px) { return buy ? px <= dec.price_ticks : px >= dec.price_ticks; };
+            return hit(o.price_ticks) ||
+                   (o.state == exec::OrderState::PENDING_REPLACE && hit(o.pending_replace_price_ticks));
+        };
+        if (own_overflow_) {
+            bool any = false;
+            oms_.for_each_open([&](const exec::ManagedOrder& o) noexcept { any = any || crosses(o); });
+            return any;
+        }
+        for (std::size_t i = 0; i < n_own_; ++i) {
+            const exec::ManagedOrder* o = oms_.find_order(own_ids_[i]);
+            if (o != nullptr && crosses(*o)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Drop finished ids; keep the successor id of an in-flight replace until it resolves.
+    void compact_own_index() noexcept {
+        std::size_t w = 0;
+        for (std::size_t i = 0; i < n_own_; ++i) {
+            const uint64_t id = own_ids_[i];
+            const exec::ManagedOrder* o = oms_.find_order(id);
+            bool keep = o != nullptr && !o->is_terminal();
+            if (!keep && (o == nullptr || o->state == exec::OrderState::REPLACED)) {
+                for (std::size_t j = 0; j < n_own_ && !keep; ++j) {
+                    const exec::ManagedOrder* p = oms_.find_order(own_ids_[j]);
+                    keep = p != nullptr && p->state == exec::OrderState::PENDING_REPLACE &&
+                           p->pending_replace_clord_id == id;
+                }
+            }
+            if (keep) {
+                own_ids_[w++] = id;
+            }
+        }
+        n_own_ = w;
+        if (own_overflow_ && n_own_ < own_ids_.size() / 2) {
+            own_overflow_ = false;  // rebuild from the OMS once there is room again
+            oms_.for_each_open([&](const exec::ManagedOrder& o) noexcept {
+                bool present = false;
+                for (std::size_t i = 0; i < n_own_ && !present; ++i) {
+                    present = own_ids_[i] == o.client_order_id;
+                }
+                if (!present && n_own_ < own_ids_.size()) {
+                    own_ids_[n_own_++] = o.client_order_id;
+                }
+            });
+        }
     }
 
     ClockT& clock_;
@@ -923,6 +1189,25 @@ private:
     uint64_t risk_rejects_{0};
     uint64_t dry_runs_{0};
     uint64_t dry_run_sink_{0};
+
+    struct DeferredCancel {
+        uint64_t id;
+        uint64_t successor;  // pending replacement id (0 = none)
+    };
+    risk::IntegerTokenBucket rate_{};
+    bool loss_tripped_{false};
+    bool own_overflow_{false};
+    std::array<DeferredCancel, 64> deferred_{};
+    std::size_t n_deferred_{0};
+    std::array<uint64_t, 256> own_ids_{};
+    std::size_t n_own_{0};
+    std::array<uint64_t, 4096> open_ids_{};
+    uint64_t guard_kill_trips_{0};
+    uint64_t rate_throttled_{0};
+    uint64_t stp_rejects_{0};
+    uint64_t mass_cancels_{0};
+    uint64_t mass_cancel_frames_{0};
+    uint64_t deferred_overflow_{0};
 };
 
 }  // namespace llts::core

@@ -230,6 +230,7 @@ public:
         total_trades_ = 0;
         total_volume_ = 0;
         stp_triggers_ = 0;
+        wrong_instrument_rejects_ = 0;
         last_trade_price_ = 0;
         last_trade_qty_ = 0;
         pending_itch_.clear();
@@ -505,6 +506,7 @@ public:
     [[nodiscard]] uint64_t total_trades() const noexcept { return total_trades_; }
     [[nodiscard]] int64_t total_volume() const noexcept { return total_volume_; }
     [[nodiscard]] uint64_t stp_triggers() const noexcept { return stp_triggers_; }
+    [[nodiscard]] uint64_t wrong_instrument_rejects() const noexcept { return wrong_instrument_rejects_; }
     [[nodiscard]] uint64_t next_itch_seq() const noexcept { return next_itch_seq_; }
 
     // Inspect FIFO queue order at a price level (for testing Replace time-priority semantics).
@@ -531,6 +533,22 @@ public:
 
 private:
     void process_inbound_ouch(const exec::OuchInboundDecoded& msg, uint64_t now_ns, bool is_client) {
+        // A client message for an instrument this venue does not list is refused (NO_ROUTE),
+        // never applied to this book (0 = unspecified, accepted for backwards compatibility).
+        if (is_client) {
+            const uint32_t inst = msg.type == exec::OuchInboundType::ENTER_ORDER    ? msg.enter.instrument_id
+                                  : msg.type == exec::OuchInboundType::CANCEL_ORDER ? msg.cancel.instrument_id
+                                                                                    : msg.replace.instrument_id;
+            if (inst != 0 && inst != instrument_id_) {
+                const uint64_t id = msg.type == exec::OuchInboundType::ENTER_ORDER    ? msg.enter.client_order_id
+                                    : msg.type == exec::OuchInboundType::CANCEL_ORDER ? msg.cancel.orig_client_order_id
+                                                                                      : msg.replace.orig_client_order_id;
+                ++wrong_instrument_rejects_;
+                emit_ouch_rejected(now_ns, id, protocol::RejectReason::NO_ROUTE, static_cast<uint8_t>(msg.type));
+                flush_itch_packet();
+                return;
+            }
+        }
         switch (msg.type) {
             case exec::OuchInboundType::ENTER_ORDER:
                 handle_enter(msg.enter, now_ns, is_client);
@@ -1363,6 +1381,7 @@ private:
     uint64_t total_trades_{0};
     int64_t total_volume_{0};
     uint64_t stp_triggers_{0};
+    uint64_t wrong_instrument_rejects_{0};
     int64_t last_trade_price_{0};
     int64_t last_trade_qty_{0};
 
