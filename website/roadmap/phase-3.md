@@ -250,3 +250,39 @@ ctest --test-dir build-release --output-on-failure          # 19/19
 ./build-release/llts_node supervisor --duration-ms 5000      # 跑一個完整節點（加 --spin / --chaos）
 LLTS_HA_FAILOVERS=300 ./build-release/test_ha_failover       # 加大 failover 次數
 ```
+
+---
+
+## 十、後續變更：Core WAL 反壓與混合 Journaling {#journal-backpressure}
+
+本節記錄 Phase 6 之後對多程序節點持久化路徑的修改；設計與契約見[核心 WAL 反壓、混合 Journaling 與離線重播](/specs/journal-backpressure)。上文第二節的拓撲圖與 Stage 2 描述是當時（Phase 3）的實作。
+
+**改了什麼**
+
+- 舊版 core 在 `jtp` 滿時以 `push_blocking` **無界自旋**：journald 一停，core 連撤單與回報都停。現在 core 只嘗試一次；lag ≥ 50 % 告警、≥ 75 % 或 journald 停止時自行鎖為 `CANCEL_ONLY`（撤單、回報照常）；真的滿了寫入 `GAP` 標記並鎖存 fault。
+- journald 只在 group commit（`msync` + `fsync`）後才前移 ring 讀指標；被殺後逐位元組比對「已附加未釋放」的紀錄再續寫。
+- 行情改由 md-gw 自行記錄原始 A/B 輸入；core WAL 只記實際套用的發布序號與 CRC，外加時間、來源 ring、venue 健康、准入決策、控制與對帳輸入。`llts_node replay` 以相同程式碼（`capture::Market`、`capture::Decisions`）逐筆重建與比對。
+- 每次冷啟動一個新的 `capture-<boot_epoch>/`；舊版「冷啟動時重播上一次 journal」移除（exchange-sim 同時重啟，沒有跨 boot 的在途單）。
+
+**驗證（2026-12-20，Apple M3，與其他工作區共用機器）**
+
+| 組態 | 結果 |
+| :--- | :--- |
+| Release `ctest`（33 項，含新 `test_journal_backpressure_unit/node`） | 33/33 通過；最終版本 `-j2` 重跑 32/33：`test_shm_ipc`（未修改的 ring 測試）在 load average 40–70 下失敗一次，單獨連跑 3 次皆通過 |
+| TSan（`halt_on_error=1`）：journal_backpressure unit/node、supervisor_multiprocess、node_drills、chaos suite、persistence、crash_recovery、shm_ipc、concurrency | 9/9 通過 |
+| Debug（ASan + UBSan）`ctest -j4`（中間版本） | 30/33；`test_shm_ipc` 的 SPMC 慢消費者案例與 chaos S15（SPMC overrun 時序）在 `-j4` + 機器高負載下失敗，單獨重跑通過；兩者皆為未修改的程序內 ring 測試。修正測試斷言後最終版本 `test_journal_backpressure` 單獨重跑 15/15 |
+| 新測試 Release | 15/15：clean run replay OK（含兩次重播結果一致）、8 種損壞各自拒絕、journald 停 800 ms 降級並恢復、慢 journald 反覆降級無 GAP、停 3 s 被看門狗重啟無洞、預留耗盡 → GAP 且在途歸零、`kill -9` chaos replay OK（2 次 core 啟動、2 個 md generation） |
+
+**熱路徑成本（`./build-release/bench_journal_wal`，中位數）**
+
+| 項目 | 成本 |
+| :--- | :--- |
+| `ShmSpscRing::try_push` 128 B frame（舊 `push_blocking` 有空位時的成本） | 12.3 ns |
+| `Producer::put`（同上 + gap 鎖存分支 + frame 組裝；含量測迴圈的空位檢查） | 19.6 ns |
+| `Producer::check`（每輪 core 迴圈一次） | 4.1 ns |
+| journald 落盤（append + group commit `msync`+`fsync`，獨立程序） | 約 249 萬筆/s、3,011 次 commit/s |
+| ord-gw 出口閘門 | 每筆 NEW 多兩個原子讀（`journal_cancel_only`、`journal_fault`） |
+
+core 每輪迴圈的行情只記錄**最新一筆**被套用的雙邊報價（等價，見規格），1.5 秒 Debug 實跑中 84,834 筆讀取合併為 38,143 筆 WAL 紀錄。
+
+端到端（`--md-rate 100000 --quote-interval-us 2000 --duration-ms 3000`，與 `origin/main` 交替各 3 次）的 OUCH T2T 與開迴路行情延遲**這次無法得出結論**：量測時機器 load average 60–90（8 核，另有多個工作區在跑測試），兩個版本的 generator lag 都達 100–150 ms、P99 在 2 ms–117 ms 之間亂跳。第一輪在較低負載下 md-gw 每次換段同步 `msync`+`fsync` 造成行情延遲明顯變差，已改為 md-gw 換段只 `MS_ASYNC`、正常關機才 `fsync`（見規格「限制」）。需在安靜的機器上重測。

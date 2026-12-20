@@ -5,6 +5,7 @@
 //                        [--md-min-messages N] [--md-min-samples N]
 //                        [--kill-drill N] [--strategy-kill-drill K] [--strategy-leash-ms MS]
 //   llts_node worker <role-slot> <tag> <run-dir>          (spawned by the supervisor)
+//   llts_node replay <run-dir>/capture-<boot-epoch>        (offline deterministic replay)
 //   llts_node hw-sim <shm-prefix>                          (Phase 5 ShmDevice: HAL device process)
 //
 // Phase 4 options:
@@ -19,6 +20,13 @@
 //   --md-min-messages N / --md-min-samples N  wait for event counts before draining a timed soak.
 //   --strategy-leash-ms MS heartbeat watchdog timeout for strategies (default 250 ms).
 //
+// Core WAL / capture options (see persistence/node_wal.hpp and website specs/journal-backpressure):
+//   --jtp-slots N          WAL ring size in 64 B slots (frames = N / 2, default 65536).
+//   --journal-delay-us N   fault injection: journald sleeps N us after every batch (slow disk).
+//   --journal-stall-ms N   fault injection: SIGSTOP journald for N ms, --journal-stall-at-ms T after ARM.
+//   --journal-flood N      fault injection: N DISARM commands while journald is stopped (forces a GAP).
+//   --replay               replay this boot's capture offline after shutdown and print the verdict.
+//
 // The supervisor creates every SHM segment (Stage 0), starts the workers in Stage 1..5 order,
 // runs the zero-syscall heartbeat watchdog, and applies the per-role crash policy:
 //   strategy  -> core mass-cancels that strategy, ring epoch bump, restart, re-arm
@@ -26,7 +34,9 @@
 //                reconcile, re-arm
 //   md-gw     -> book STALE, ring epoch bump, restart, snapshot resync
 //   ord-gw    -> restart, re-logon (FIX sequence numbers persisted in SHM), reconcile venue
-//   journald / telemetryd / ctrl -> restart only
+//   journald  -> restart; resumes the core WAL without holes. While it is slow or stopped the
+//                core itself goes CANCEL_ONLY (bounded ring, no spinning), see node_wal.hpp
+//   telemetryd / ctrl -> restart only
 
 #include <spawn.h>
 #include <sys/stat.h>
@@ -66,7 +76,9 @@
 #include "llts/md/ab_feed_arbiter.hpp"
 #include "llts/md/gap_recovery_manager.hpp"
 #include "llts/md/l3_order_book.hpp"
-#include "llts/persistence/mmap_segmented_journal.hpp"
+#include "llts/persistence/node_market.hpp"
+#include "llts/persistence/node_decisions.hpp"
+#include "llts/persistence/node_replay.hpp"
 #include "llts/risk/inline_pretrade_risk.hpp"
 #include "llts/sim/exchange_simulator.hpp"
 #include "llts/sim/fix_venue_simulator.hpp"
@@ -201,22 +213,9 @@ protocol::ControlCommand make_cmd(protocol::ControlCmdType t, uint32_t target, u
 // exchange-sim: OUCH venue 0 + FIX venue 1, MoldUDP64 A/B lines with independent 1% loss,
 // L3 snapshot service for md-gw recovery.
 // ---------------------------------------------------------------------------------------------
-struct SnapHdrWire {
-    uint64_t as_of_seq;
-    int64_t last_px;
-    int64_t last_qty;
-    int64_t total_volume;
-    uint32_t instrument;
-    uint32_t n_orders;
-};
-
-struct SnapOrderWire {
-    uint64_t ref;
-    int64_t price;
-    int64_t qty;
-    uint8_t side;
-    uint8_t pad[7];
-};
+using capture::SnapHdrWire;
+using capture::SnapOrderWire;
+using capture::Kind;
 
 int run_exchange_sim(WorkerCtx& w) {
     ipc::ShmBytePipe md_a, md_b, snq, sns, vi[2], vo[2];
@@ -449,39 +448,53 @@ int run_md_gw(WorkerCtx& w) {
     if (!mkt.producer_bind(static_cast<int32_t>(::getpid()))) {
         return 3;
     }
-    auto arb = std::make_unique<md::AbFeedArbiter<>>();
-    auto book = std::make_unique<md::L3OrderBook<65536, 131072>>();
-    auto risk = std::make_unique<risk::InlinePreTradeRisk<>>();
-    auto gap = std::make_unique<md::GapRecoveryManager<4096>>(sup::kInstrument);
-    book->clear(sup::kInstrument, 1);
-    // Start by draining whatever is already queued on the lines (stale backlog).
-    arb->reset(1);
-
-    uint64_t publish_seq = 0, published = 0, snaps_applied = 0;
-    uint64_t snap_req_ns = 0;
-    bool snap_inflight = false;
-    sim::ExchangeSimulator::VenueL3Snapshot pending{};
-    uint64_t recv_ns = 0;
-
+    const uint64_t generation = w.slot->generation.load();
+    auto market = std::make_unique<capture::Market>(generation);
+    auto& arb = market->arb;
+    auto& gap = market->gap;
     auto md_lat = std::make_unique<telemetry::LatencyHistogram>();
-    auto downstream = [&](const uint8_t* d, std::size_t n) noexcept {
-        if (gap->on_mold_datagram(d, n, recv_ns, *book, *risk)) {
-            auto snap = book->to_book5_snapshot(++publish_seq, recv_ns, 0, protocol::FLAG_END_OF_PACKET);
-            (void)mkt.publish(snap);
-            ++published;
+    // Hybrid journaling: md-gw records its own raw inputs (A/B datagrams with receive time,
+    // arbiter polls, snapshot recovery) into <capture>/market. Append precedes apply, so every
+    // publication is reproducible from the records before it. The core records only which
+    // publication it consumed (MARKET_READ), see persistence/node_replay.hpp.
+    capture::Journal raw;
+    const std::string mdir = capture::capture_dir(w.run_dir, w.nc->boot_epoch) + "/market";
+    const auto scan = capture::reopen(raw, capture::market_config(mdir), xproc_now_ns());
+    bool recording = scan.status == persistence::JournalScanStatus::OK &&
+                     scan.last_valid_seq >= w.nc->raw_durable.load() &&
+                     raw.append_pod(xproc_now_ns(), Kind::MD_START,
+                                    capture::Start{capture::kVersion, w.nc->capture_id, generation}) != 0;
+    auto failed = [&] {
+        if (recording) {
+            std::fprintf(stderr, "[md-gw] market capture failed in %s -> CANCEL_ONLY (journal fault)\n", mdir.c_str());
         }
-        // Open-loop latency: ITCH timestamp of the first message (= scheduled time under
-        // --md-rate) -> applied to the book. 48-bit ns timestamps: subtract modulo 2^48.
-        if (n >= 28 && common::load_be16(d + 18) != 0 && common::load_be16(d + 18) != 0xFFFFU) {
+        recording = false;
+        capture::fault(*w.nc);
+    };
+    if (!recording) {
+        failed();
+    }
+    // A fenced (zombie) producer publishes nothing; the capture still holds the inputs.
+    auto publish = [&](const protocol::MarketBook5Snapshot& snap) { (void)mkt.publish(snap); };
+    auto input = [&](Kind kind, uint64_t ts, const uint8_t* d = nullptr, std::size_t n = 0) {
+        if (recording && (n > UINT16_MAX || raw.append(ts, kind, d, static_cast<uint16_t>(n)) == 0)) {
+            failed();
+        }
+        (void)market->apply(kind, ts, d, n, publish);
+    };
+    auto packet = [&](Kind kind, const uint8_t* d, std::size_t n) {
+        const auto before = market->published;
+        input(kind, xproc_now_ns(), d, n);
+        if (market->published > before && n >= 33 && common::load_be16(d + 18) != 0 &&
+            common::load_be16(d + 18) != 0xFFFFU) {
             constexpr uint64_t kMask48 = (1ULL << 48) - 1U;
             const uint64_t ts = common::load_be48(d + 22 + 5);
             const uint64_t lat = (xproc_now_ns() - ts) & kMask48;
-            if (lat < (1ULL << 40)) {
-                md_lat->record(lat);
-            }
+            if (lat < (1ULL << 40)) md_lat->record(lat);
         }
     };
-
+    uint64_t snap_req_ns = 0;
+    bool snap_inflight = false;
     uint64_t next_pub = 0, md_pub_ticks = 0;
     bool ready = false;
     while (!w.stop()) {
@@ -494,14 +507,12 @@ int run_md_gw(WorkerCtx& w) {
         for (int k = 0; k < 32; ++k) {
             bool any = false;
             if (const uint8_t* p = md_a.peek(len, tag); p != nullptr) {
-                recv_ns = xproc_now_ns();
-                arb->on_packet(md::FeedLine::A, p, len, recv_ns, downstream);
+                packet(Kind::MD_A, p, len);
                 md_a.consume(len);
                 any = true;
             }
             if (const uint8_t* p = md_b.peek(len, tag); p != nullptr) {
-                recv_ns = xproc_now_ns();
-                arb->on_packet(md::FeedLine::B, p, len, recv_ns, downstream);
+                packet(Kind::MD_B, p, len);
                 md_b.consume(len);
                 any = true;
             }
@@ -512,67 +523,43 @@ int run_md_gw(WorkerCtx& w) {
         }
         // on_packet() above may have opened a gap *after* the start of this batch.
         // Polling with the earlier time would underflow the unsigned elapsed time.
-        recv_ns = xproc_now_ns();
-        arb->poll(recv_ns, downstream);
+        if (arb.gap_open()) input(Kind::MD_POLL, xproc_now_ns());
 
         // Snapshot recovery (both lines missed the same range, or fresh start mid-stream).
-        if (gap->needs_snapshot() && (!snap_inflight || now - snap_req_ns > 200'000'000ULL)) {
+        if (gap.needs_snapshot() && (!snap_inflight || now - snap_req_ns > 200'000'000ULL)) {
             const uint8_t req = 1;
             if (snq.write(&req, 1, 0)) {
                 snap_inflight = true;
                 snap_req_ns = now;
-                pending = {};
+                input(Kind::MD_REQUEST, now);
             }
         }
         while (const uint8_t* p = sns.peek(len, tag)) {
-            if (tag == 1 && len == sizeof(SnapHdrWire)) {
-                SnapHdrWire h{};
-                std::memcpy(&h, p, sizeof(h));
-                pending = {};
-                pending.as_of_seq = h.as_of_seq;
-                pending.instrument_id = h.instrument;
-                pending.last_trade_price_ticks = h.last_px;
-                pending.last_trade_qty = h.last_qty;
-                pending.total_volume = h.total_volume;
-                pending.orders.reserve(h.n_orders);
-            } else if (tag == 2) {
-                const std::size_t n = len / sizeof(SnapOrderWire);
-                for (std::size_t i = 0; i < n; ++i) {
-                    SnapOrderWire o{};
-                    std::memcpy(&o, p + i * sizeof(SnapOrderWire), sizeof(o));
-                    pending.orders.push_back({o.ref, static_cast<protocol::Side>(o.side), o.price, o.qty});
-                }
-            } else if (tag == 3) {
-                snap_inflight = false;
-                if (gap->needs_snapshot() && gap->apply_venue_snapshot(pending, now, *book, *risk)) {
-                    ++snaps_applied;
-                    arb->resync(gap->expected_seq());
-                    auto snap = book->to_book5_snapshot(++publish_seq, now, 0, protocol::FLAG_END_OF_PACKET);
-                    (void)mkt.publish(snap);
-                    ++published;
-                }
-            }
+            if (tag == 3) snap_inflight = false;
+            input(tag == 1 ? Kind::MD_SNAPSHOT_HEADER : tag == 2 ? Kind::MD_SNAPSHOT_ORDERS : Kind::MD_SNAPSHOT_END,
+                  now, p, len);
             sns.consume(len);
             work = true;
         }
-        const bool valid = gap->is_book_valid();
+        const bool valid = gap.is_book_valid();
         w.nc->md_synced.store(valid ? 1U : 0U, std::memory_order_relaxed);
         if (valid && !ready) {
             ready = true;
             w.set_ready();
         }
         if (now >= next_pub) {
-            const auto& st = arb->stats();
+            w.nc->raw_durable.store(raw.durable_seq(), std::memory_order_relaxed);
+            const auto& st = arb.stats();
             w.stat(sup::stat::kMdForwarded, st.msgs_forwarded);
             w.stat(sup::stat::kMdGapsFilled, st.single_line_gaps_filled);
             w.stat(sup::stat::kMdGapsDeclared, st.gaps_declared);
-            w.stat(sup::stat::kMdSnapshotsApplied, snaps_applied);
-            w.stat(sup::stat::kMdPublished, published);
+            w.stat(sup::stat::kMdSnapshotsApplied, market->snapshots);
+            w.stat(sup::stat::kMdPublished, market->published);
             w.stat(sup::stat::kMdLineAWins, st.line[0].msgs_won);
             w.stat(sup::stat::kMdLineBWins, st.line[1].msgs_won);
             w.nc->md_fwd_msgs.store(st.msgs_forwarded, std::memory_order_relaxed);
             w.nc->md_gap_msgs.store(st.gap_msgs_declared, std::memory_order_relaxed);
-            w.nc->md_snapshots.store(snaps_applied, std::memory_order_relaxed);
+            w.nc->md_snapshots.store(market->snapshots, std::memory_order_relaxed);
             w.nc->md_snap_skipped_msgs.store(st.snapshot_skipped_msgs, std::memory_order_relaxed);
             w.nc->md_dup_msgs.store(st.line[0].msgs_duplicate + st.line[1].msgs_duplicate, std::memory_order_relaxed);
             if ((++md_pub_ticks & 15U) == 0) {
@@ -587,11 +574,19 @@ int run_md_gw(WorkerCtx& w) {
         }
         w.idle(work);
     }
+    if (recording && raw.append_pod(xproc_now_ns(), Kind::MD_END, market->published) != 0 && raw.flush_sync() &&
+        capture::sync_segments(mdir)) {
+        w.nc->raw_durable.store(raw.durable_seq());
+        w.nc->raw_segments.store(raw.current_segment_id() + 1);
+        w.nc->raw_done.store(1);
+    } else {
+        failed();
+    }
     // Final ledger for the summary: what was accounted for up to shutdown, not up to 1 ms before.
-    const auto& st = arb->stats();
+    const auto& st = arb.stats();
     w.nc->md_fwd_msgs.store(st.msgs_forwarded, std::memory_order_relaxed);
     w.nc->md_gap_msgs.store(st.gap_msgs_declared, std::memory_order_relaxed);
-    w.nc->md_snapshots.store(snaps_applied, std::memory_order_relaxed);
+    w.nc->md_snapshots.store(market->snapshots, std::memory_order_relaxed);
     w.nc->md_snap_skipped_msgs.store(st.snapshot_skipped_msgs, std::memory_order_relaxed);
     return 0;
 }
@@ -773,6 +768,34 @@ int run_strategy(WorkerCtx& w, unsigned sid) {
     return 0;
 }
 
+// Live side of capture::Decisions: record into the WAL (enqueue only, never waits), then
+// hand to the rings. A NEW that could not be enqueued is never routed; cancels and reports
+// still flow after a marked gap so the node can always flatten.
+struct CoreSink {
+    capture::Producer& wal;
+    ipc::ShmSpscRing* orq;
+    ipc::ShmSpscRing* fl;
+    WorkerCtx& w;
+    bool order(const protocol::OrderIntent& o, bool is_new) {
+        if (!wal.put(Kind::ORDER_INTENT_WAL, o, xproc_now_ns()) && is_new) {
+            return false;
+        }
+        if (is_new && w.nc->journal_cancel_only.load(std::memory_order_relaxed) != 0) {
+            w.nc->journal_new_while_locked.fetch_add(1, std::memory_order_relaxed);
+        }
+        push_blocking(orq[o.header.src_id < sup::kNumVenues ? o.header.src_id : 0U], o, w);
+        return true;
+    }
+    void notify(const protocol::ExecutionReport& r, int32_t owner) {
+        (void)wal.put(Kind::STRATEGY_OUTPUT, capture::Output{r, owner}, xproc_now_ns());
+        push_blocking(fl[static_cast<std::size_t>(owner)], r, w);
+    }
+    template <class T>
+    void record(Kind k, const T& v) {
+        (void)wal.put(k, v, xproc_now_ns());
+    }
+};
+
 // ---------------------------------------------------------------------------------------------
 // core: journal replay -> reconcile -> multi-strategy risk/STP/SOR -> order rings
 // ---------------------------------------------------------------------------------------------
@@ -818,153 +841,42 @@ int run_core(WorkerCtx& w) {
     cc.consumer_bind(pid);
     auto mcur = mkt.cursor_at_latest();
 
-    auto eng = std::make_unique<core::MultiStrategyCore<4, 16384, 4>>();
-    for (uint16_t s = 0; s < sup::kNumStrategies; ++s) {
-        eng->configure_strategy(s, core::StrategyBudget{200, 200, 10, 1'000'000'000'000LL, 16, 0, 0});
+    const std::string cdir = capture::capture_dir(w.run_dir, w.nc->boot_epoch);
+    auto decisions = std::make_unique<capture::Decisions>();
+    capture::Producer wal(jtp, *w.nc);
+    const uint64_t generation = w.slot->generation.load();
+    const auto replayed = capture::tail(jtp);
+    if (!capture::restore(jtp, cdir + "/journal", [&](Kind k, const uint8_t* p, uint16_t n) {
+            return decisions->restore(k, p, n, w.nc->capture_id);
+        })) {
+        // Damaged or gapped history: never guess. Start empty with the fault latched. Venue
+        // reconciliation adopts and cancels everything still live; NEW stays blocked until an
+        // operator restart (fresh capture).
+        capture::fault(*w.nc);
+        std::fprintf(stderr, "[core] WAL prefix not restorable -> empty state, journal fault latched\n");
+        decisions = std::make_unique<capture::Decisions>();
     }
-    eng->set_account_limits(core::AccountLimits{300, 300});
-    eng->set_stp_policy(core::StpPolicy::REJECT_INCOMING);
-
-    // ---------------- Stage 2: journal replay ----------------
-    const uint64_t wait_start = xproc_now_ns();
-    while (jtp.used_slots() > 0 && xproc_now_ns() - wait_start < 3'000'000'000ULL) {
-        w.heartbeat();
-        sleep_us(500);
-    }
-    uint64_t replayed = 0;
-    const std::string jdir = w.run_dir + "/journal";
-    (void)persistence::MmapSegmentedJournal::scan_directory(
-        jdir, [&](uint64_t, uint64_t, persistence::SegmentedRecordKind kind, const uint8_t* p, uint16_t n) {
-            ++replayed;
-            if (kind == persistence::SegmentedRecordKind::ORDER_INTENT_WAL && n == sizeof(protocol::OrderIntent)) {
-                protocol::OrderIntent oi{};
-                std::memcpy(&oi, p, n);
-                if (oi.action == static_cast<uint8_t>(protocol::OrderAction::NEW)) {
-                    (void)eng->restore_order(oi);
-                } else {
-                    eng->restore_cancel(oi.client_order_id);
-                }
-            } else if ((kind == persistence::SegmentedRecordKind::ORDER_EXEC_APPLIED ||
-                        kind == persistence::SegmentedRecordKind::RECONCILE_CORRECTION) &&
-                       n == sizeof(protocol::ExecutionReport)) {
-                protocol::ExecutionReport er{};
-                std::memcpy(&er, p, n);
-                if (kind == persistence::SegmentedRecordKind::RECONCILE_CORRECTION) {
-                    (void)eng->force_close_unsent(er.client_order_id);
-                } else {
-                    (void)eng->on_exec(er);
-                }
-            } else if (kind == persistence::SegmentedRecordKind::CONTROL_APPLIED && n == sizeof(protocol::ControlCommand)) {
-                protocol::ControlCommand c{};
-                std::memcpy(&c, p, n);
-                const auto t = static_cast<protocol::ControlCmdType>(c.cmd_type);
-                if (t == protocol::ControlCmdType::STRATEGY_FAULTED && c.target_id < sup::kNumStrategies) {
-                    eng->set_strategy_state(static_cast<uint16_t>(c.target_id), core::StrategyState::FAULTED);
-                } else if (t == protocol::ControlCmdType::ARM_TRADING &&
-                           c.scope == static_cast<uint8_t>(protocol::ControlScope::STRATEGY) &&
-                           c.target_id < sup::kNumStrategies) {
-                    eng->set_strategy_state(static_cast<uint16_t>(c.target_id), core::StrategyState::ACTIVE);
-                }
-            }
-        });
+    auto* eng = &decisions->eng;
     w.stat(sup::stat::kCoreReplayed, replayed);
+    (void)wal.put(Kind::CORE_START, capture::Start{capture::kVersion, w.nc->capture_id, generation}, xproc_now_ns());
     w.nc->core_replayed.store(1, std::memory_order_release);
-
-    uint64_t local_seq = 0;
-    auto journal = [&](const auto& ev) { push_blocking(jtp, ev, w); };
-
-    exec::SmartOrderRouter<2> sor;
-    sor.set_venue_count(2);
-    sor.venue(0).taker_fee_x = 3000;
-    sor.venue(1).taker_fee_x = 2000;
-    sor.venue(0).latency_ns = 5'000;
-    sor.venue(1).latency_ns = 20'000;
-
-    auto dispatch = [&](const core::CoreAction& a) {
-        protocol::OrderIntent o = a.order;
-        o.header.seq = ha::make_fenced_seq(1, ++local_seq);
-        const unsigned v = o.header.src_id < sup::kNumVenues ? o.header.src_id : 0U;
-        journal(o);  // WAL first: an order on the wire is always in the journal
-        push_blocking(orq[v], o, w);
-        if (a.kind == core::CoreAction::Kind::SEND_NEW) {
-            ++sor.venue(v).outstanding;
-        }
-    };
-    auto notify_strategy = [&](const protocol::ExecutionReport& r, int32_t owner) {
-        if (owner >= 0 && static_cast<std::size_t>(owner) < sup::kNumStrategies) {
-            push_blocking(fl[static_cast<std::size_t>(owner)], r, w);
-        }
-    };
+    CoreSink sink{wal, orq, fl, w};
 
     // ---------------- Stage 4: reconcile with every ord-gw ----------------
-    struct Recon {
-        bool active{false};
-        std::unordered_map<uint64_t, protocol::ExecutionReport> gw;
-        // Orders live at the moment RECONCILE_REQUEST was queued. Only these can be ghosts:
-        // anything dispatched later sits behind the request in the order ring, so the
-        // gateway's snapshot cannot contain it yet (reconcile may run while ARMED).
-        std::vector<uint64_t> candidates;
-    };
-    Recon recon[sup::kNumVenues];
-    uint64_t ghosts = 0, orphans = 0, cmd_id = 1;
-    auto start_recon = [&](unsigned v) {
-        recon[v].active = true;
-        recon[v].gw.clear();
-        recon[v].candidates.clear();
-        eng->for_each_live([&](const core::CoreOrder& o) {
-            if (o.venue == v) {
-                recon[v].candidates.push_back(o.clord);
-            }
-        });
-        auto c = make_cmd(protocol::ControlCmdType::RECONCILE_REQUEST, v, static_cast<uint8_t>(protocol::ControlScope::GATEWAY),
-                          cmd_id++);
+    uint64_t cmd_id = (generation << 32) | 1;
+    auto start_recon = [&](unsigned v, uint64_t now) {
+        const auto c = make_cmd(protocol::ControlCmdType::RECONCILE_REQUEST, v,
+                                static_cast<uint8_t>(protocol::ControlScope::GATEWAY), cmd_id++);
+        (void)wal.put(Kind::RECON_REQUEST, c, now);
+        decisions->start_recon(c);
         push_blocking(orq[v], c, w);
     };
-    auto finish_recon = [&](unsigned v) {
-        Recon& rc = recon[v];
-        for (uint64_t clord : rc.candidates) {
-            const core::CoreOrder* lo = eng->order(clord);
-            if (lo == nullptr || core::is_terminal(lo->state)) {
-                continue;  // resolved by a report that preceded the snapshot
-            }
-            if (rc.gw.find(clord) == rc.gw.end()) {
-                // Ghost: core journaled it but the gateway never received it.
-                protocol::ExecutionReport corr = exec::make_exec_report(
-                    clord, 0, protocol::ExecType::REJECTED, protocol::OrderStatus::REJECTED, 0, 0, 0, sup::kInstrument, 0,
-                    xproc_now_ns(), static_cast<uint16_t>(v));
-                const int32_t owner = eng->owner_of(clord);
-                if (eng->force_close_unsent(clord)) {
-                    ++ghosts;
-                    protocol::ExecutionReport j = corr;
-                    j.header.flags = protocol::FLAG_REPLAY;
-                    push_blocking(jtp, j, w);  // journaled as correction via FLAG_REPLAY
-                    notify_strategy(corr, owner);
-                }
-            }
-        }
-        for (const auto& [clord, r] : rc.gw) {
-            if (eng->order(clord) == nullptr) {
-                // Orphan: live at the venue, unknown locally -> adopt and cancel.
-                protocol::OrderIntent oi{};
-                oi.header = protocol::make_header<protocol::OrderIntent>(0, xproc_now_ns(), static_cast<uint16_t>(v));
-                oi.client_order_id = clord;
-                oi.price_ticks = r.last_price_ticks;
-                oi.qty = r.leaves_qty;
-                oi.instrument_id = r.instrument_id;
-                oi.side = r.side;
-                oi.action = static_cast<uint8_t>(protocol::OrderAction::NEW);
-                oi.strategy_id = exec::OrderIdCodec::strategy_id(clord);
-                if (oi.qty > 0 && eng->restore_order(oi)) {
-                    ++orphans;
-                    journal(oi);
-                    (void)eng->request_cancel(clord, 0xFFFF, dispatch);
-                }
-            }
-        }
-        rc.active = false;
-        rc.gw.clear();
-        rc.candidates.clear();
-        w.nc->core_recon_runs.fetch_add(1, std::memory_order_relaxed);
+    // Core-originated commands go through the same record -> apply path as external ones.
+    auto internal_cmd = [&](protocol::ControlCmdType t, uint64_t now) {
+        auto c = make_cmd(t, 0, static_cast<uint8_t>(protocol::ControlScope::GLOBAL), cmd_id++);
+        c.header.src_id = 2;  // internal, distinct from supervisor (0) and ctrl (1)
+        (void)wal.put(Kind::CONTROL_APPLIED, c, now);
+        decisions->control(c, sink);
     };
 
     // Wait for both gateways' sessions (Stage 3), then reconcile (Stage 4).
@@ -980,7 +892,7 @@ int run_core(WorkerCtx& w) {
         sleep_us(500);
     }
     for (unsigned v = 0; v < sup::kNumVenues; ++v) {
-        start_recon(v);
+        start_recon(v, xproc_now_ns());
     }
     bool reconciled = false;
 
@@ -990,6 +902,24 @@ int run_core(WorkerCtx& w) {
     }
     bool faulted_pending[sup::kNumStrategies]{};
     bool quiesced = false;
+    // Back-pressure state machine (journal_cancel_only latched by Producer::check / faults):
+    //   pressure      : CANCEL_ALL recorded + applied, market reads frozen, NEW rejected
+    //   drained       : lag 0 -> fresh reconciliation with both venues
+    //   ready         : no live orders here or at the venues, position == venue fills
+    //                   -> journal_recovery_ready + barrier; only an ARM issued after the
+    //                   barrier re-arms. A latched journal_fault never recovers in-process.
+    bool pressure = false, recovery_started = false;
+    uint64_t recovery_barrier = 0, recovery_started_ns = 0, pressure_ns = 0;
+    bool flat_seen = false;
+    auto venues_flat = [&] {
+        return eng->live_orders() == 0 && w.nc->venue_live_client_orders[0].load() == 0 &&
+               w.nc->venue_live_client_orders[1].load() == 0 &&
+               eng->account_position(sup::kInstrument) ==
+                   w.nc->venue_net_fill[0].load() + w.nc->venue_net_fill[1].load();
+    };
+    auto sessions_up = [&] {
+        return w.nc->session_active[0].load() != 0 && w.nc->session_active[1].load() != 0;
+    };
     w.set_ready();
     uint64_t next_pub = 0;
 
@@ -1003,39 +933,78 @@ int run_core(WorkerCtx& w) {
             r.heartbeat(now);
         }
 
-        // 1. supervisor / ctrl commands
-        protocol::ControlCommand c{};
-        while (sc.try_pop(c) || cc.try_pop(c)) {
+        wal.check(now);
+        if (!pressure && w.nc->journal_cancel_only.load()) {
+            pressure = true;
+            pressure_ns = now;
+            flat_seen = false;
+            w.nc->journal_lock_live.store(eng->live_orders(), std::memory_order_relaxed);
+            recovery_started = false;
+            w.nc->core_reconciled.store(0);
+            w.nc->journal_recovery_ready.store(0);
+            internal_cmd(protocol::ControlCmdType::CANCEL_ALL, now);
             work = true;
-            const auto t = static_cast<protocol::ControlCmdType>(c.cmd_type);
-            if (t == protocol::ControlCmdType::STRATEGY_FAULTED && c.target_id < sup::kNumStrategies) {
-                journal(c);
-                (void)eng->mass_cancel_strategy(static_cast<uint16_t>(c.target_id), dispatch);
-                faulted_pending[c.target_id] = true;
-                w.nc->last_mass_cancel_ns.store(xproc_now_ns(), std::memory_order_relaxed);
-            } else if (t == protocol::ControlCmdType::ARM_TRADING &&
-                       c.scope == static_cast<uint8_t>(protocol::ControlScope::STRATEGY)) {
-                if (c.target_id < sup::kNumStrategies) {
-                    journal(c);
-                    eng->set_strategy_state(static_cast<uint16_t>(c.target_id), core::StrategyState::ACTIVE);
+        }
+
+        // 1. supervisor / ctrl commands. Every command is recorded, including the ones that
+        //    are ignored (e.g. a stale ARM during back-pressure), in actual consumption order.
+        for (auto* src : {&sc, &cc}) {
+            protocol::ControlCommand c{};
+            while (src->try_pop(c)) {
+                c.header.src_id = src == &sc ? 0 : 1;
+                work = true;
+                const auto t = static_cast<protocol::ControlCmdType>(c.cmd_type);
+                const bool strategy = c.scope == static_cast<uint8_t>(protocol::ControlScope::STRATEGY);
+                bool apply = false;
+                if ((t == protocol::ControlCmdType::STRATEGY_FAULTED || (t == protocol::ControlCmdType::ARM_TRADING && strategy)) &&
+                    c.target_id < sup::kNumStrategies) {
+                    apply = true;
+                } else if (t == protocol::ControlCmdType::ARM_TRADING && !strategy) {
+                    apply = reconciled && !w.nc->journal_fault.load() && !w.nc->quiesce.load() &&
+                            (!pressure ? wal.can_admit()
+                                       : w.nc->journal_recovery_ready.load() != 0 && c.header.ts_ns > recovery_barrier &&
+                                             wal.healthy(now) && venues_flat() && sessions_up() &&
+                                             w.nc->md_synced.load() != 0);
+                } else if (t == protocol::ControlCmdType::DISARM_TRADING) {
+                    apply = true;
+                } else if (t == protocol::ControlCmdType::RECONCILE_REQUEST && c.target_id < sup::kNumVenues) {
+                    apply = true;
                 }
-            } else if (t == protocol::ControlCmdType::ARM_TRADING) {
-                if (reconciled) {
-                    journal(c);
-                    eng->set_trading_armed(true);
+                if (!apply) {
+                    (void)wal.put(Kind::CONTROL_IGNORED, c, now);
+                    continue;
+                }
+                if (!wal.put(Kind::CONTROL_APPLIED, c, now) && t == protocol::ControlCmdType::ARM_TRADING) {
+                    continue;  // never arm without a record of it
+                }
+                decisions->control(c, sink);
+                if (t == protocol::ControlCmdType::STRATEGY_FAULTED) {
+                    faulted_pending[c.target_id] = true;
+                    w.nc->last_mass_cancel_ns.store(xproc_now_ns(), std::memory_order_relaxed);
+                } else if (t == protocol::ControlCmdType::ARM_TRADING && !strategy) {
+                    if (pressure) {
+                        w.nc->journal_recoveries.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    pressure = recovery_started = false;
+                    w.nc->journal_recovery_ready.store(0);
+                    w.nc->journal_cancel_only.store(0);
                     w.nc->trading_state.store(static_cast<uint32_t>(sup::TradingState::ARMED), std::memory_order_release);
                     w.nc->arm_count.fetch_add(1, std::memory_order_relaxed);
+                    if (w.nc->journal_fault.load()) {
+                        capture::lock(*w.nc);  // md-gw / journald faulted concurrently: fail closed
+                    }
+                } else if (t == protocol::ControlCmdType::DISARM_TRADING) {
+                    w.nc->trading_state.store(static_cast<uint32_t>(pressure ? sup::TradingState::CANCEL_ONLY
+                                                                              : sup::TradingState::LOCKED),
+                                              std::memory_order_release);
+                } else if (t == protocol::ControlCmdType::RECONCILE_REQUEST) {
+                    start_recon(c.target_id, now);
                 }
-            } else if (t == protocol::ControlCmdType::DISARM_TRADING) {
-                journal(c);
-                eng->set_trading_armed(false);
-                w.nc->trading_state.store(static_cast<uint32_t>(sup::TradingState::LOCKED), std::memory_order_release);
-            } else if (t == protocol::ControlCmdType::RECONCILE_REQUEST && c.target_id < sup::kNumVenues) {
-                start_recon(c.target_id);
             }
         }
 
-        // 2. execution reports (journal first, then apply, then consume)
+        // 2. execution reports and reconciliation snapshots (record, apply, then consume).
+        //    Reports are never gated by back-pressure: cancels must complete.
         for (unsigned v = 0; v < sup::kNumVenues; ++v) {
             for (int k = 0; k < 64; ++k) {
                 const protocol::EventHeader* h = ex[v].peek();
@@ -1044,94 +1013,108 @@ int run_core(WorkerCtx& w) {
                 }
                 work = true;
                 if (h->type == static_cast<uint16_t>(protocol::EventType::CONTROL_COMMAND)) {
-                    if (recon[v].active) {
-                        finish_recon(v);
+                    protocol::ControlCommand end{};
+                    std::memcpy(&end, h, sizeof(end));
+                    (void)wal.put(Kind::RECON_END, capture::OnVenue<protocol::ControlCommand>{end, v, 0}, now);
+                    if (decisions->recon_end(v, end, now, sink)) {
+                        w.nc->core_recon_runs.fetch_add(1, std::memory_order_relaxed);
                     }
                 } else if (h->type == static_cast<uint16_t>(protocol::EventType::EXECUTION_REPORT)) {
                     protocol::ExecutionReport r{};
                     std::memcpy(&r, h, sizeof(r));
                     if ((r.header.flags & protocol::FLAG_REPLAY) != 0) {
-                        if (recon[v].active) {
-                            recon[v].gw[r.client_order_id] = r;
-                        }
+                        (void)wal.put(Kind::RECON_ROW, capture::OnVenue<protocol::ExecutionReport>{r, v, 0}, now);
+                        decisions->recon_row(v, r);
                     } else {
-                        journal(r);
-                        const int32_t owner = eng->owner_of(r.client_order_id);
-                        const bool terminal_before = eng->order(r.client_order_id) != nullptr &&
-                                                     core::is_terminal(eng->order(r.client_order_id)->state);
-                        if (eng->on_exec(r) || !terminal_before) {
-                            notify_strategy(r, owner);
-                        }
-                        const auto et = static_cast<protocol::ExecType>(r.exec_type);
-                        if ((et == protocol::ExecType::FILL || et == protocol::ExecType::CANCELED ||
-                             et == protocol::ExecType::REJECTED) &&
-                            sor.venue(v).outstanding > 0) {
-                            --sor.venue(v).outstanding;
-                        }
+                        (void)wal.put(Kind::ORDER_EXEC_APPLIED, r, now);
+                        decisions->report(r, sink);
                     }
                 }
                 ex[v].consume(h->slot_count);
             }
         }
-        if (!reconciled && !recon[0].active && !recon[1].active) {
+        if (!reconciled && !decisions->reconciling()) {
             reconciled = true;
-            w.nc->core_unknown_orders.store(0, std::memory_order_relaxed);
-            w.nc->core_reconciled.store(1, std::memory_order_release);
+            w.nc->core_unknown_orders.store(eng->unknown_reports(), std::memory_order_relaxed);
+            if (!pressure) {
+                w.nc->core_reconciled.store(1, std::memory_order_release);
+            }
         }
 
-        // 3. market data -> SOR quotes
-        alignas(64) protocol::MarketBook5Snapshot ms{};
-        std::size_t bytes = 0;
-        for (int k = 0; k < 64; ++k) {
-            const Status st = mkt.try_read(mcur, &ms, sizeof(ms), bytes);
-            if (st == Status::OK) {
-                if (ms.bid_levels > 0 && ms.ask_levels > 0) {
-                    sor.update_quote(0, ms.bids[0].price_ticks, ms.bids[0].qty, ms.asks[0].price_ticks, ms.asks[0].qty, now);
+        if (pressure && !flat_seen && eng->live_orders() == 0) {
+            flat_seen = true;  // cancel progress under CANCEL_ONLY (also with a latched fault)
+            w.nc->journal_flat_ns.store(xproc_now_ns() - pressure_ns, std::memory_order_relaxed);
+        }
+        // Recovery from back-pressure (never from a latched fault).
+        if (pressure && reconciled && !decisions->reconciling() && wal.idle() && !w.nc->journal_fault.load() &&
+            sessions_up() && w.nc->journal_recovery_ready.load() == 0) {
+            if (!recovery_started || now - recovery_started_ns > 1'000'000'000ULL) {
+                recovery_started = true;
+                recovery_started_ns = now;
+                for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+                    start_recon(v, now);
                 }
-                continue;
+            } else if (venues_flat() && wal.healthy(now)) {
+                recovery_barrier = xproc_now_ns();
+                w.nc->core_reconciled.store(1, std::memory_order_release);
+                w.nc->journal_recovery_ready.store(1, std::memory_order_release);
+                mkt.resync(mcur);  // market reads resume at the latest publication after re-ARM
             }
-            if (st == Status::OVERRUN || st == Status::EPOCH_CHANGED) {
-                mkt.resync(mcur);
-            }
-            break;
-        }
-        for (unsigned v = 0; v < sup::kNumVenues; ++v) {
-            sor.venue(v).healthy = w.nc->session_active[v].load(std::memory_order_relaxed) != 0;
         }
 
-        // 4. strategy intents, deficit round robin
+        // 3. market data -> SOR quotes. All available snapshots are consumed; only the newest
+        //    two-sided one can influence a decision (update_quote overwrites, and no intent is
+        //    handled in between), so exactly that one is recorded (publication id + CRC +
+        //    number consumed) and applied. Frozen under back-pressure to keep the reserve for
+        //    cancels, reports and controls.
+        if (!pressure && !quiesced && wal.can_admit()) {
+            alignas(64) protocol::MarketBook5Snapshot ms{};
+            alignas(64) protocol::MarketBook5Snapshot use{};
+            std::size_t bytes = 0;
+            uint32_t consumed = 0;
+            bool have = false;
+            for (int k = 0; k < 64; ++k) {
+                const Status st = mkt.try_read(mcur, &ms, sizeof(ms), bytes);
+                if (st == Status::OK) {
+                    ++consumed;
+                    if (ms.bid_levels > 0 && ms.ask_levels > 0) {
+                        use = ms;
+                        have = true;
+                    }
+                    continue;
+                }
+                if (st == Status::OVERRUN || st == Status::EPOCH_CHANGED) {
+                    mkt.resync(mcur);
+                }
+                break;
+            }
+            if (have) {
+                auto ref = capture::reference(use);
+                ref.consumed = consumed;
+                (void)wal.put(Kind::MARKET_READ, ref, now);
+                decisions->quote(use, now);
+                work = true;
+            }
+        }
+
+        // 4. strategy intents, deficit round robin. The intent, its source ring, the clock
+        //    sample, the venue health and the admission decision are recorded as one input.
         if (reconciled) {
+            const uint32_t health = (w.nc->session_active[0].load(std::memory_order_relaxed) != 0 ? 1U : 0U) |
+                                    (w.nc->session_active[1].load(std::memory_order_relaxed) != 0 ? 2U : 0U);
+            uint16_t source = 0;
             const uint32_t served = fair.run_round(
-                [&](uint16_t sid, protocol::OrderIntent& out) noexcept { return in[sid].try_pop(out); },
+                [&](uint16_t sid, protocol::OrderIntent& out) noexcept {
+                    source = sid;
+                    return in[sid].try_pop(out);
+                },
                 [&](const protocol::OrderIntent& oi) noexcept {
-                    protocol::OrderIntent x = oi;
-                    if (x.action == static_cast<uint8_t>(protocol::OrderAction::NEW)) {
-                        int venue = -1;
-                        if (x.tif == static_cast<uint8_t>(protocol::TimeInForce::IOC)) {
-                            std::array<exec::RouteSlice, 2> sl{};
-                            if (sor.route_marketable(static_cast<protocol::Side>(x.side), x.price_ticks, x.qty, now, sl) > 0) {
-                                venue = sl[0].venue;
-                            }
-                        } else {
-                            venue = sor.route_passive(now);
-                        }
-                        if (venue < 0) {
-                            notify_strategy(exec::make_exec_report(x.client_order_id, 0, protocol::ExecType::REJECTED,
-                                                                   protocol::OrderStatus::REJECTED, 0, 0, 0, x.instrument_id,
-                                                                   x.side, now, 0),
-                                            x.strategy_id);
-                            return;
-                        }
-                        x.header.src_id = static_cast<uint16_t>(venue);
-                    }
-                    const auto rej = eng->on_intent(x, now, dispatch);
-                    if (rej != protocol::RejectReason::NONE) {
-                        auto r = exec::make_exec_report(x.client_order_id, 0, protocol::ExecType::REJECTED,
-                                                        protocol::OrderStatus::REJECTED, 0, 0, 0, x.instrument_id, x.side,
-                                                        now, x.header.src_id);
-                        r.reject_reason = static_cast<uint8_t>(rej);
-                        notify_strategy(r, x.strategy_id);
-                    }
+                    const bool enabled = wal.can_admit() && w.nc->quiesce.load(std::memory_order_relaxed) == 0 &&
+                                         w.nc->trading_state.load(std::memory_order_acquire) ==
+                                             static_cast<uint32_t>(sup::TradingState::ARMED);
+                    const capture::Input input{oi, health, source, static_cast<uint16_t>(enabled ? 1U : 0U)};
+                    (void)wal.put(Kind::STRATEGY_INPUT, input, now);
+                    decisions->intent(input, now, sink);
                 });
             work = work || served > 0;
         }
@@ -1146,7 +1129,7 @@ int run_core(WorkerCtx& w) {
         }
         if (!quiesced && w.nc->quiesce.load(std::memory_order_relaxed) != 0) {
             quiesced = true;
-            (void)eng->mass_cancel_all(dispatch);
+            internal_cmd(protocol::ControlCmdType::CANCEL_ALL, now);
         }
 
         if (now >= next_pub || last_pass) {
@@ -1166,8 +1149,8 @@ int run_core(WorkerCtx& w) {
             w.stat(sup::stat::kCoreStpRejects, stp);
             w.stat(sup::stat::kCoreMassCanceled, mc);
             w.stat(sup::stat::kCoreLiveOrders, eng->live_orders());
-            w.stat(sup::stat::kCoreReconGhosts, ghosts);
-            w.stat(sup::stat::kCoreReconOrphans, orphans);
+            w.stat(sup::stat::kCoreReconGhosts, decisions->ghosts);
+            w.stat(sup::stat::kCoreReconOrphans, decisions->orphans);
             w.nc->core_stp_rejects.store(stp, std::memory_order_relaxed);
             w.nc->core_position.store(eng->account_position(sup::kInstrument), std::memory_order_relaxed);
             w.nc->core_pending_buy.store(eng->account_pending_buy(sup::kInstrument), std::memory_order_relaxed);
@@ -1176,6 +1159,10 @@ int run_core(WorkerCtx& w) {
         }
         w.idle(work);
     }
+    // Final state for the offline replay's end-to-end comparison.
+    (void)wal.put(Kind::CORE_STATE, decisions->state(), xproc_now_ns());
+    wal.check(xproc_now_ns());
+    w.nc->core_done.store(1, std::memory_order_release);
     return 0;
 }
 
@@ -1418,7 +1405,8 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                 protocol::OrderIntent o{};
                 std::memcpy(&o, h, sizeof(o));
                 if (o.action == static_cast<uint8_t>(protocol::OrderAction::NEW)) {
-                    const bool armed = w.nc->trading_state.load(std::memory_order_acquire) ==
+                    const bool armed = !w.nc->journal_cancel_only.load() && !w.nc->journal_fault.load() &&
+                                       w.nc->trading_state.load(std::memory_order_acquire) ==
                                        static_cast<uint32_t>(sup::TradingState::ARMED);
                     if (view.find(o.client_order_id) != nullptr) {
                         ++dups;
@@ -1531,60 +1519,57 @@ int run_journald(WorkerCtx& w) {
         return 2;
     }
     jtp.consumer_bind(static_cast<int32_t>(::getpid()));
-    persistence::MmapSegmentedJournal::Config cfg{};
-    cfg.directory = w.run_dir + "/journal";
-    cfg.segment_size_bytes = 8U * 1024U * 1024U;
-    uint64_t last_seq = 0;
-    const auto res = persistence::MmapSegmentedJournal::scan_directory(
-        cfg.directory, [&](uint64_t seq, uint64_t, persistence::SegmentedRecordKind, const uint8_t*, uint16_t) { last_seq = seq; });
-    auto j = std::make_unique<persistence::MmapSegmentedJournal>();
-    const bool ok = res.segments_scanned == 0 ? j->open(cfg, 1, xproc_now_ns())
-                                              : j->open_next_segment_after_recovery(cfg, res.segments_scanned, last_seq + 1,
-                                                                                     xproc_now_ns());
-    if (!ok) {
-        std::fprintf(stderr, "[journald] cannot open journal in %s\n", cfg.directory.c_str());
+    const std::string dir = capture::capture_dir(w.run_dir, w.nc->boot_epoch) + "/journal";
+    auto c = std::make_unique<capture::Consumer>(jtp, *w.nc);
+    if (!c->open(dir, xproc_now_ns())) {
+        // Acknowledged history damaged, or unrelated files: never release ring slots past
+        // it. Fail closed: the core sees the fault and the lag and stays cancel-only.
+        capture::fault(*w.nc);
+        std::fprintf(stderr, "[journald] cannot resume journal in %s -> journal fault (cancel-only)\n", dir.c_str());
+        w.set_ready();
+        while (!w.stop()) {
+            w.heartbeat();
+            sleep_us(1000);
+        }
         return 4;
     }
     w.set_ready();
-    uint64_t records = 0, next_pub = 0;
-    while (!w.stop()) {
-        bool work = false;
+    uint64_t next_pub = 0, stop_seen = 0;
+    for (;;) {
         const uint64_t now = xproc_now_ns();
         w.heartbeat();
-        for (int k = 0; k < 256; ++k) {
-            const protocol::EventHeader* h = jtp.peek();
-            if (h == nullptr) {
+        if (w.stop()) {
+            // Drain the core's final records (CORE_STATE) before exiting, bounded so the
+            // supervisor's 3 s shutdown deadline is never hit.
+            stop_seen = stop_seen == 0 ? now : stop_seen;
+            const bool core_gone = w.nc->core_done.load(std::memory_order_acquire) != 0 ||
+                                   w.nc->procs[sup::kSlotCore].pid.load() <= 0;
+            if ((core_gone && c->appended() == capture::tail(jtp)) || now - stop_seen > 2'000'000'000ULL) {
                 break;
             }
-            auto kind = persistence::SegmentedRecordKind::NONE;
-            switch (static_cast<protocol::EventType>(h->type)) {
-                case protocol::EventType::ORDER_INTENT:
-                    kind = persistence::SegmentedRecordKind::ORDER_INTENT_WAL;
-                    break;
-                case protocol::EventType::EXECUTION_REPORT:
-                    kind = (h->flags & protocol::FLAG_REPLAY) != 0 ? persistence::SegmentedRecordKind::RECONCILE_CORRECTION
-                                                                   : persistence::SegmentedRecordKind::ORDER_EXEC_APPLIED;
-                    break;
-                case protocol::EventType::CONTROL_COMMAND:
-                    kind = persistence::SegmentedRecordKind::CONTROL_APPLIED;
-                    break;
-                default:
-                    break;
+        }
+        const uint32_t delay = w.nc->journal_delay_us.load(std::memory_order_relaxed);
+        const int n = c->step(now, delay != 0 ? 64 : 512);
+        if (n < 0) {
+            std::fprintf(stderr, "[journald] append / commit failed -> journal fault (cancel-only)\n");
+            while (!w.stop()) {
+                w.heartbeat();
+                sleep_us(1000);
             }
-            const auto bytes = static_cast<uint16_t>(h->slot_count * protocol::kBlockSize);
-            if (kind != persistence::SegmentedRecordKind::NONE) {
-                (void)j->append(h->ts_ns, kind, reinterpret_cast<const uint8_t*>(h), bytes);
-                ++records;
-            }
-            jtp.consume(h->slot_count);
-            work = true;
+            return 4;
+        }
+        if (delay != 0 && n > 0) {
+            sleep_us(delay);  // fault injection: slow disk
         }
         if (now >= next_pub) {
-            w.stat(sup::stat::kJrnRecords, records);
+            w.stat(sup::stat::kJrnRecords, c->durable());
             next_pub = now + 1'000'000;
         }
-        w.idle(work);
+        w.idle(n > 0);
     }
+    const bool ok = c->commit(xproc_now_ns());
+    w.stat(sup::stat::kJrnRecords, c->durable());
+    w.nc->journal_done.store(ok && c->durable() == capture::tail(jtp) ? 1U : 0U, std::memory_order_release);
     return 0;
 }
 
@@ -1725,6 +1710,14 @@ struct Supervisor {
     uint64_t strategy_leash_ms{250};
     uint64_t md_min_messages{0};
     uint64_t md_min_samples{0};
+    uint64_t jtp_slots{kJournalTapSlots};
+    uint32_t journal_delay_us{0};
+    uint64_t journal_stall_ms{0};
+    uint64_t journal_stall_at_ms{200};
+    uint64_t journal_flood{0};
+    bool replay_after{false};
+    std::string capture;
+    uint64_t seen_alerts{0}, seen_locks{0}, last_recovery_arm_ns{0};
     ipc::ShmRegion ctl;
     NodeControl* nc{nullptr};
     ipc::ShmBytePipe md_a, md_b, snq, sns, vi[2], vo[2];
@@ -1776,12 +1769,29 @@ struct Supervisor {
         nc->split_gateway_rx = split_gateway_rx ? 1U : 0U;
         nc->md_rate_steps_per_sec = md_rate;
         nc->strat_quote_interval_ns = quote_interval_us * 1'000ULL;
+        nc->capture_id = (xproc_now_ns() ^ (epoch << 48) ^ (static_cast<uint64_t>(::getpid()) << 20)) | 1U;
+        capture = capture::capture_dir(run_dir, epoch);
+        if (!capture::write_manifest(capture, capture::Manifest{capture::kVersion, nc->capture_id, epoch, jtp_slots / 2})) {
+            log("Stage 0 FAILED: cannot create a fresh capture directory %s (errno %d)", capture.c_str(), errno);
+            return false;
+        }
+        // Compatibility: <run-dir>/journal and <run-dir>/market name the current capture.
+        for (const char* sub : {"journal", "market"}) {
+            const std::string link = run_dir + "/" + sub;
+            struct stat st {};
+            if (::lstat(link.c_str(), &st) == 0 && !S_ISLNK(st.st_mode)) {
+                log("Stage 0: %s is a pre-capture directory, left untouched (not replayable)", link.c_str());
+                continue;
+            }
+            (void)::unlink(link.c_str());
+            (void)::symlink(("capture-" + std::to_string(epoch) + "/" + sub).c_str(), link.c_str());
+        }
         bool ok = md_a.create(names.get(sup::kShmMdLineA), kMdPipeBytes, epoch) &&
                   md_b.create(names.get(sup::kShmMdLineB), kMdPipeBytes, epoch) &&
                   snq.create(names.get(sup::kShmSnapReq), kSnapReqBytes, epoch) &&
                   sns.create(names.get(sup::kShmSnapResp), kSnapRespBytes, epoch) &&
                   mkt.create(names.get(sup::kShmMarket), kMarketSlots, epoch) &&
-                  jtp.create(names.get(sup::kShmJournalTap), kJournalTapSlots, epoch) &&
+                  jtp.create(names.get(sup::kShmJournalTap), jtp_slots, epoch) &&
                   sc.create(names.get(sup::kShmSupCmd), kCmdSlots, epoch) && cc.create(names.get(sup::kShmCtrlCmd), kCmdSlots, epoch);
         for (unsigned v = 0; v < sup::kNumVenues && ok; ++v) {
             ok = vi[v].create(names.get(sup::kShmVenueIn, v), kVenuePipeBytes, epoch) &&
@@ -1984,12 +1994,38 @@ struct Supervisor {
             nc->arm_request.store(1, std::memory_order_release);
             log("core replayed + reconciled -> ARM_TRADING requested via ctrl");
         }
+        watch_journal();
         for (unsigned v = 0; v < sup::kNumVenues; ++v) {
             if (pending_gw_recon[v] && nc->session_active[v].load() != 0 && nc->core_reconciled.load() != 0) {
                 pending_gw_recon[v] = false;
                 send_core_cmd(protocol::ControlCmdType::RECONCILE_REQUEST, v, protocol::ControlScope::GATEWAY);
                 log("ord-gw %u session re-established -> core reconciles venue %u", v, v);
             }
+        }
+    }
+
+    // Journal back-pressure: surface alerts, and once the core reports a clean recovery
+    // (lag drained, fresh reconciliation, flat) request a new ARM. The core only accepts an
+    // ARM issued after its recovery barrier; a latched journal fault never re-arms.
+    void watch_journal() {
+        const uint64_t alerts = nc->journal_alerts.load(std::memory_order_relaxed);
+        const uint64_t locks = nc->journal_lock_events.load(std::memory_order_relaxed);
+        if (alerts != seen_alerts || locks != seen_locks) {
+            log("JOURNAL ALERT: lag=%llu peak=%llu frames=%llu cancel_only=%u fault=%u gap_first=%llu gap_count=%llu",
+                static_cast<unsigned long long>(nc->journal_lag.load()),
+                static_cast<unsigned long long>(nc->journal_peak.load()), static_cast<unsigned long long>(jtp_slots / 2),
+                nc->journal_cancel_only.load(), nc->journal_fault.load(),
+                static_cast<unsigned long long>(nc->journal_gap_first.load()),
+                static_cast<unsigned long long>(nc->journal_gap_count.load()));
+            seen_alerts = alerts;
+            seen_locks = locks;
+        }
+        const uint64_t now = xproc_now_ns();
+        if (nc->journal_recovery_ready.load(std::memory_order_acquire) != 0 && nc->journal_fault.load() == 0 &&
+            nc->shutdown.load() == 0 && !pending_core_rearm && now - last_recovery_arm_ns > 100'000'000ULL) {
+            last_recovery_arm_ns = now;
+            nc->arm_request.store(1, std::memory_order_release);
+            log("journal back-pressure cleared (lag drained, venues reconciled, flat) -> ARM_TRADING requested");
         }
     }
 
@@ -2062,6 +2098,9 @@ struct Supervisor {
         }
         log("Stage 5: strategies warm, ARM_TRADING applied -> TRADING=ARMED (boot %.1f ms)",
             static_cast<double>(xproc_now_ns() - nc->stage_ts_ns[0].load()) / 1e6);
+        if (journal_delay_us != 0) {
+            nc->journal_delay_us.store(journal_delay_us, std::memory_order_release);
+        }
 
         if (kill_drill > 0) {
             run_kill_drill(kill_drill);
@@ -2073,6 +2112,8 @@ struct Supervisor {
         const uint64_t start = xproc_now_ns();
         uint64_t chaos_next = start + 1'000'000'000ULL;
         std::size_t chaos_idx = 0;
+        int stall_state = 0;
+        int32_t stall_pid = 0;
         const std::size_t chaos_plan[] = {sup::kSlotStrategy0, sup::kSlotCore, sup::kSlotMdGw, sup::kSlotOrdGw1,
                                           sup::kSlotJournald};
         while (nc->shutdown.load() == 0) {
@@ -2080,6 +2121,29 @@ struct Supervisor {
             const uint64_t now = xproc_now_ns();
             if (duration_ms != 0 && now - start > duration_ms * 1'000'000ULL) {
                 break;
+            }
+            if (journal_stall_ms != 0 && stall_state < 2) {
+                const uint64_t at = start + journal_stall_at_ms * 1'000'000ULL;
+                const int32_t jpid = nc->procs[sup::kSlotJournald].pid.load();
+                if (stall_state == 0 && now >= at && jpid > 0) {
+                    log("FAULT: SIGSTOP journald (pid %d) for %llu ms", jpid, static_cast<unsigned long long>(journal_stall_ms));
+                    ::kill(jpid, SIGSTOP);
+                    stall_pid = jpid;
+                    stall_state = 1;
+                    // Control storm while journald is stopped: every command is a WAL record,
+                    // so this exhausts the cancel-only reserve and forces an explicit GAP.
+                    for (uint64_t k = 0; k < journal_flood; ++k) {
+                        send_core_cmd(protocol::ControlCmdType::DISARM_TRADING, 0, protocol::ControlScope::GLOBAL);
+                    }
+                    if (journal_flood != 0) {
+                        log("FAULT: %llu DISARM commands flooded while journald is stopped",
+                            static_cast<unsigned long long>(journal_flood));
+                    }
+                } else if (stall_state == 1 && now >= at + journal_stall_ms * 1'000'000ULL) {
+                    ::kill(stall_pid, SIGCONT);
+                    log("FAULT: SIGCONT journald (pid %d)", stall_pid);
+                    stall_state = 2;
+                }
             }
             if (chaos && chaos_idx < std::size(chaos_plan) && now >= chaos_next) {
                 const std::size_t s = chaos_plan[chaos_idx++];
@@ -2092,6 +2156,10 @@ struct Supervisor {
                 chaos_next = now + 1'500'000'000ULL;
             }
             sleep_us(200);
+        }
+        if (stall_state == 1) {
+            ::kill(stall_pid, SIGCONT);
+            log("FAULT: SIGCONT journald (pid %d) at end of run", stall_pid);
         }
         if (md_rate > 0) {
             if (!wait_until(30'000, [&] {
@@ -2288,10 +2356,38 @@ struct Supervisor {
         }
         summary();
         unlink_all();
+        if (replay_after) {
+            const auto r = capture::replay_capture(capture);
+            capture::print(r);
+            std::fflush(stdout);
+        }
         return rc;
     }
 
     void summary() {
+        log("summary: journal capture=%s frames=%llu enqueued=%llu appended=%llu durable=%llu commits=%llu segments=%u "
+            "done=%u lag_peak=%llu alerts=%llu cancel_only_events=%llu recoveries=%llu fault=%u gap_first=%llu "
+            "gap_count=%llu gap_kinds=0x%llx live_at_lock=%llu flat_ns=%llu new_while_locked=%llu core_live=%llu "
+            "venue_live=%llu gate_blocked_new=%llu trading=%u | market durable=%llu segments=%u done=%u",
+            capture.c_str(), static_cast<unsigned long long>(jtp_slots / 2),
+            static_cast<unsigned long long>(capture::tail(jtp)), static_cast<unsigned long long>(nc->journal_appended.load()),
+            static_cast<unsigned long long>(nc->journal_durable.load()),
+            static_cast<unsigned long long>(nc->journal_commits.load()), nc->journal_segments.load(),
+            nc->journal_done.load(), static_cast<unsigned long long>(nc->journal_peak.load()),
+            static_cast<unsigned long long>(nc->journal_alerts.load()),
+            static_cast<unsigned long long>(nc->journal_lock_events.load()),
+            static_cast<unsigned long long>(nc->journal_recoveries.load()), nc->journal_fault.load(),
+            static_cast<unsigned long long>(nc->journal_gap_first.load()),
+            static_cast<unsigned long long>(nc->journal_gap_count.load()),
+            static_cast<unsigned long long>(nc->journal_gap_kinds.load()),
+            static_cast<unsigned long long>(nc->journal_lock_live.load()),
+            static_cast<unsigned long long>(nc->journal_flat_ns.load()),
+            static_cast<unsigned long long>(nc->journal_new_while_locked.load()),
+            static_cast<unsigned long long>(nc->procs[sup::kSlotCore].stat[sup::stat::kCoreLiveOrders].load()),
+            static_cast<unsigned long long>(nc->venue_live_client_orders[0].load() + nc->venue_live_client_orders[1].load()),
+            static_cast<unsigned long long>(nc->procs[sup::kSlotOrdGw0].stat[sup::stat::kGwRejectedLocked].load() +
+                                            nc->procs[sup::kSlotOrdGw1].stat[sup::stat::kGwRejectedLocked].load()),
+            nc->trading_state.load(), static_cast<unsigned long long>(nc->raw_durable.load()), nc->raw_segments.load(), nc->raw_done.load());
         const ProcSlot& gw0 = nc->procs[sup::kSlotOrdGw0];
         const ProcSlot& gw1 = nc->procs[sup::kSlotOrdGw1];
         const ProcSlot& md = nc->procs[sup::kSlotMdGw];
@@ -2380,6 +2476,18 @@ int supervisor_main(int argc, char** argv) {
             s.md_min_samples = std::strtoull(argv[++i], nullptr, 10);
         } else if (a == "--strategy-leash-ms" && i + 1 < argc) {
             s.strategy_leash_ms = std::strtoull(argv[++i], nullptr, 10);
+        } else if (a == "--jtp-slots" && i + 1 < argc) {
+            s.jtp_slots = std::strtoull(argv[++i], nullptr, 10);
+        } else if (a == "--journal-delay-us" && i + 1 < argc) {
+            s.journal_delay_us = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (a == "--journal-stall-ms" && i + 1 < argc) {
+            s.journal_stall_ms = std::strtoull(argv[++i], nullptr, 10);
+        } else if (a == "--journal-stall-at-ms" && i + 1 < argc) {
+            s.journal_stall_at_ms = std::strtoull(argv[++i], nullptr, 10);
+        } else if (a == "--journal-flood" && i + 1 < argc) {
+            s.journal_flood = std::strtoull(argv[++i], nullptr, 10);
+        } else if (a == "--replay") {
+            s.replay_after = true;
         }
     }
     s.names.n.set(tag);
@@ -2402,6 +2510,17 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "supervisor") == 0) {
         return supervisor_main(argc, argv);
     }
+    if (argc >= 3 && std::strcmp(argv[1], "replay") == 0) {
+        // Offline deterministic replay of one capture directory (<run-dir>/capture-<epoch>).
+        const auto r = llts::capture::replay_capture(argv[2]);
+        llts::capture::print(r);
+        switch (r.status) {
+            case llts::capture::ReplayStatus::OK: return 0;
+            case llts::capture::ReplayStatus::GAP: return 3;
+            case llts::capture::ReplayStatus::INCOMPLETE: return 4;
+            default: return 2;
+        }
+    }
     if (argc >= 5 && std::strcmp(argv[1], "worker") == 0) {
         const auto slot = static_cast<std::size_t>(std::strtoul(argv[2], nullptr, 10));
         if (slot >= sup::kNumSlots) {
@@ -2414,7 +2533,10 @@ int main(int argc, char** argv) {
                  "              [--md-rate STEPS_PER_SEC] [--quote-interval-us N] [--kill-drill N]\n"
                  "              [--md-min-messages N] [--md-min-samples N]\n"
                  "              [--strategy-kill-drill K] [--strategy-leash-ms MS]\n"
+                 "              [--jtp-slots N] [--journal-delay-us N] [--journal-stall-ms N]\n"
+                 "              [--journal-stall-at-ms T] [--journal-flood N] [--replay]\n"
+                 "  %s replay <run-dir>/capture-<boot-epoch>\n"
                  "  %s hw-sim <shm-prefix>\n",
-                 argv[0], argv[0]);
+                 argv[0], argv[0], argv[0]);
     return 1;
 }

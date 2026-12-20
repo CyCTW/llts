@@ -80,6 +80,7 @@ enum class ProcState : uint32_t {
 enum class TradingState : uint32_t {
     LOCKED = 0,
     ARMED = 1,
+    CANCEL_ONLY = 2,
 };
 
 inline constexpr std::size_t kMaxProcs = 16;
@@ -263,6 +264,35 @@ struct NodeControl {
     std::atomic<uint32_t> arm_request{0};
     std::atomic<uint64_t> arm_count{0};
     std::atomic<uint64_t> stage_ts_ns[6]{};
+
+    // Core WAL back-pressure (see persistence/node_wal.hpp). journal_lag is in records (two
+    // 64-byte SHM slots each); journald releases slots only after its group commit. The
+    // fault and gap latches live here so they survive core / journald deaths.
+    uint64_t capture_id{0};
+    std::atomic<uint32_t> journal_delay_us{0};  // fault injection: journald sleeps this long per batch (armed after Stage 5)
+    alignas(kCacheLineSize) std::atomic<uint64_t> journal_lag{0};
+    std::atomic<uint64_t> journal_peak{0};
+    std::atomic<uint64_t> journal_alerts{0};
+    std::atomic<uint64_t> journal_lock_events{0};
+    std::atomic<uint64_t> journal_recoveries{0};
+    std::atomic<uint64_t> journal_lock_live{0};      // core live orders when CANCEL_ONLY began
+    std::atomic<uint64_t> journal_flat_ns{0};        // CANCEL_ONLY -> core has 0 live orders
+    std::atomic<uint64_t> journal_new_while_locked{0};  // NEW routed while latched (must stay 0)
+    std::atomic<uint64_t> journal_gap_first{0};
+    std::atomic<uint64_t> journal_gap_count{0};
+    std::atomic<uint64_t> journal_gap_kinds{0};
+    std::atomic<uint32_t> journal_cancel_only{0};
+    std::atomic<uint32_t> journal_fault{0};
+    std::atomic<uint32_t> journal_recovery_ready{0};
+    std::atomic<uint32_t> core_done{0};
+    alignas(kCacheLineSize) std::atomic<uint64_t> journal_appended{0};
+    std::atomic<uint64_t> journal_durable{0};
+    std::atomic<uint64_t> journal_commits{0};
+    std::atomic<uint32_t> journal_segments{0};
+    std::atomic<uint32_t> journal_done{0};
+    alignas(kCacheLineSize) std::atomic<uint64_t> raw_durable{0};
+    std::atomic<uint32_t> raw_segments{0};
+    std::atomic<uint32_t> raw_done{0};
 
     // Readiness gates
     std::atomic<uint32_t> md_synced{0};

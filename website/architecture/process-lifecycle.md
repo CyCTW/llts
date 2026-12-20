@@ -11,7 +11,7 @@ flowchart TB
     OS["OS 層保底管理<br/>(macOS launchd / Linux systemd)"] -->|"守護與開機自啟"| SUP["llts-supervisor<br/>(boot_epoch / SHM 生命週期 / Readiness Gate / 心跳看門狗)"]
 
     subgraph INFRA["基礎設施與控制平面程序"]
-        JRN["llts-journald<br/>(單一落盤寫入者)"]
+        JRN["llts-journald<br/>(core WAL 落盤者)"]
         TEL["llts-telemetryd<br/>(T0–T5 HDR / PnL / 告警)"]
         CTRL["llts-ctrl<br/>(gRPC/CLI / 鑑權 / RCU / Kill Switch)"]
     end
@@ -34,12 +34,12 @@ flowchart TB
     EXSIM <-->|"Multicast / TCP"| MD
     EXSIM <-->|"Order Entry TCP"| ORD
     MD -->|"SHM SPMC Market Ring"| STRAT
-    MD -.->|"Ring Tap"| JRN
+    MD -.->|"自行記錄原始行情<br/>capture/market/"| MDCAP[("market capture")]
     STRAT -->|"SHM SPSC Intent Ring"| CORE
     CORE -->|"SHM SPSC Order Ring"| ORD
     ORD -->|"SHM SPSC ExecReport Ring"| CORE
     CORE -->|"SHM SPSC Strategy Fill Ring"| STRAT
-    CORE -.->|"Ring Tap"| JRN
+    CORE -.->|"單一寫入者 WAL<br/>jtp ring (commit 後才釋放)"| JRN
     CORE -.->|"Probe Ring"| TEL
     CTRL -->|"SHM Command Ring / RCU"| CORE
     CTRL -->|"OOB Kill Gate"| ORD
@@ -53,7 +53,7 @@ flowchart TB
 | 程序名稱 | 數量模型 | 執行平面 | 核心職責 | 權限與網路邊界（最小權限原則） |
 | :--- | :--- | :--- | :--- | :--- |
 | **`llts-supervisor`** | 1 / 節點 | Control / Infra | 建立並初始化 SHM Segment 與 `boot_epoch`、依 Stage 0–5 編排啟動順序、執行無 syscall SHM 心跳看門狗、接管崩潰清理與自動撤單協調 | 僅具本地程序啟動/訊號權限與 SHM 管理權；**不觸碰任何交易邏輯與外部網路** |
-| **`llts-journald`** | 1 / 節點 | Warm Path | 唯讀訂閱所有 Hot Path Ring Tap，將定序事件流順序寫入預分配 `mmap` 分段 Journal、定時產生 Snapshot、推送至 Standby | 唯一擁有磁碟 Journal 目錄寫入權的程序；**不影響 Hot Path 寫入指標** |
+| **`llts-journald`** | 1 / 節點 | Warm Path | **現況**：只消費 core 的私有 WAL ring（`jtp`），依序寫入 `capture-<epoch>/journal/` 的 `mmap` 分段，group commit（`msync` + `fsync`）成功後才前移 ring 讀指標；行情由 md-gw 自行記錄到 `capture-<epoch>/market/`。**規劃**：Snapshot、推送 Standby | 唯一擁有 core WAL 目錄寫入權的程序；變慢或停止時 core 依[反壓狀態機](/specs/journal-backpressure)降級為 `CANCEL_ONLY`，不會讓 core 自旋卡死 |
 | **`llts-telemetryd`** | 1 / 節點 | Warm Path | 消費各程序 Probe Ring，計算 T0–T5 HDR Histogram 分位數、盤中未實現 PnL、OTR（Order-to-Trade Ratio）並輸出 Prometheus / Alert | 唯讀存取 SHM Probe Ring；僅開放內部監控匯出埠 |
 | **`llts-ctrl`** | 1 / 節點 | Control Path | 提供操作員 gRPC/CLI 入口、身分鑑權與稽核日誌、參數驗證與 RCU 雙緩衝快照發布、HAL 規則編譯、手動與自動 Kill Switch 觸發 | 僅監聽內網管理介面；**無法繞過 Command Ring 規則直接偽造已通過風控的委託** |
 | **`llts-md-gw`** | × M（依市場/頻道分片） | SW Hot Path | 接收交易所 Multicast A/B 行情封包、無分支序號去重仲裁、觸發 TCP 補包、將外部 ITCH/SBE 解碼為內部 64B/256B Canonical Event | 僅具行情網卡/Multicast 接收權限；**無下單憑證、無任何下單連線能力** |
@@ -111,7 +111,7 @@ stateDiagram-v2
 | :--- | :--- | :--- | :--- | :--- |
 | **Stage 0**<br>共享記憶體初始化 | `llts-supervisor` | `LOCKED` | 原子遞增 `boot_epoch`；建立並 `mmap` 所有 SHM Ring 與控制區；預觸碰所有頁面（Pre-fault）以消除開盤後 Page Fault；寫入各 Ring 初始 `producer_epoch = 1` 與 `SCHEMA_HASH`。 | SHM 區段權限、`SCHEMA_HASH` 與容量驗證 100% 通過。 |
 | **Stage 1**<br>基礎設施就緒 | `llts-journald`<br>`llts-telemetryd`<br>`llts-ctrl` | `LOCKED` | 落盤服務開啟最新分段檔並檢查尾端 CRC；遙測啟動探針消費與告警通道；控制面載入簽署過的風控參數與商品主檔。 | 三個基礎設施程序皆回報 `STATE_READY` 且開始更新 `heartbeat_tsc`。 |
-| **Stage 2**<br>核心重播恢復 | `llts-core` | `LOCKED` | 載入最近一次持久化 Snapshot，向 `journald` 重播其後所有事件，恢復本地 OMS 委託狀態、部位與當日已實現 PnL。凡未達終態之在途單一律標為待驗證（`ReconcilePending`）。 | 重播至 Journal EOF 且狀態雜湊通過內部不變量檢核（部位與子帳本總和一致）。 |
+| **Stage 2**<br>核心重播恢復 | `llts-core` | `LOCKED` | **現況**：每次冷啟動建立新的 capture，冷啟動時 core 無歷史可還原；core 崩潰後的替換 core 以「已持久化的 WAL 前綴 + ring 中尚未持久化的 frame」還原委託、回報、對帳修正與策略狀態（不重送任何意圖），前綴不完整或含 GAP 則以空狀態啟動並鎖存 fault。**規劃**：Snapshot、跨 boot 承接、PnL。 | 前綴序號連續且每筆可解碼；之後由 Stage 4 對帳收斂。 |
 | **Stage 3**<br>閘道上線與建簿 | `llts-md-gw ×M`<br>`llts-ord-gw ×K` | `LOCKED` | `md-gw` 訂閱 Multicast A/B 並完成 Snapshot + Incremental 無縫補包，確保標的委託簿完整；`ord-gw` 建立交易所 TCP Session、完成 Logon 與序號同步（`ResendRequest`）。 | 所有必要標的之 `md-gw` 標記 `BOOK_SYNCED`；所有必要 `ord-gw` 標記 `SESSION_ACTIVE` 且出口 Kill Gate 處於 `CANCEL_ONLY`。 |
 | **Stage 4**<br>三方對帳清零 | `llts-core` + `ord-gw` | `LOCKED` *(僅允許對帳撤單)* | 向交易所查詢當前掛單列表（Open Orders / Drop Copy），執行**本地 vs 交易所 vs Drop Copy 三方對帳**。自動回補漏收的成交回報；對「交易所有但本地無記錄的孤兒單（Orphan Order）」依政策自動撤單或鎖倉報警。 | **`unknown_order_count == 0`**、所有帳戶部位與保證金誤差為 0、且無未解決之對帳差異。 |
 | **Stage 5**<br>策略就緒與解鎖 | `llts-strategy ×N`<br>`llts-ctrl` | `LOCKED` → **`ARMED`** | 啟動各策略程序、訂閱熱委託簿與自身歷史持倉視圖、完成策略內部預熱（Cache Warming / 指標預熱）。最後由 `llts-ctrl`（或自動開盤條件）送出帶冪等鍵與版本號的 `ARM_TRADING` 指令，解除 `core` 與 `ord-gw` 的新單鎖定。 | 所有啟用策略 `STATE_READY`、硬體看門狗（若啟用）同步完成，且 `ARM_TRADING` 寫入 `ControlAppliedEvent` 落盤。 |
@@ -128,7 +128,7 @@ stateDiagram-v2
 | **2. `llts-core` 崩潰** | `llts-supervisor` 偵測後 **立刻透過 OOB 路徑鎖定所有 `llts-ord-gw` 禁止新單（切換為 `CANCEL_ONLY`）**；**保留所有 `ord-gw` 與交易所的現有 TCP Session 不斷線**，同時通知所有 `llts-strategy` 進入 `CORE_UNAVAILABLE` 靜默態 | 新單全面凍結（安全優先）；行情 `md-gw` 與交易所連線保持存活，免去重新建連與觸發誤報 | 自動拉起新 `llts-core`，執行 Stage 2（重播 Journal）→ Stage 4（直接利用活著的 `ord-gw` 進行秒級三方對帳）→ 清零 Unknown 後再由操作員或策略重新 `ARM` |
 | **3. 單一 `llts-ord-gw` 崩潰** | `llts-core` 偵測該閘道斷連或超時，**立即將所有經由該閘道尚未確認終態的委託標記為 `Unknown`**，**嚴禁釋放其風控額度、嚴禁自動路由至其他閘道重送**；若交易所啟用 Cancel-on-Disconnect（COD），靜待交易所撤單與重連對帳 | 僅影響歸屬於該交易所/Session 的標的；其他獨立交易所的 `ord-gw` 與策略可繼續運行（或依跨市策略規則自動降級） | `supervisor` 重啟該 `ord-gw` 並重連 Logon；強制觸發對該閘道的單點三方對帳，待所有 `Unknown` 單確認終態後才解鎖該閘道新單 |
 | **4. 單一 `llts-md-gw` 崩潰** | 該頻道 Ring 停止前進；`llts-core` 與策略偵測行情心跳超時，將受影響標的標記為 **`FLAG_STALE`**，自動阻擋依賴該過期行情的新開倉委託（仍允許平倉／撤單保護） | 未依賴該行情頻道的標的與策略不受影響 | `supervisor` 重啟 `md-gw` 並走 Snapshot + Incremental 完整重建委託簿，待 `BOOK_SYNCED` 後解除 `FLAG_STALE` |
-| **5. `llts-journald` 崩潰** | Hot Path Ring Tap 不會立即死鎖；系統記錄 `journal_lag` 飆升並發出 P0 最高等級告警。若超過設定的安全緩衝窗（如 Ring 使用率 > 75% 或離線 > 2 秒），`supervisor` 主動降級 `llts-core` 為 `CANCEL_ONLY`（避免無法追溯的盲跑交易） | 短暫重啟窗內 Hot Path 零停頓；超窗則安全鎖新單 | `supervisor` 立即重啟 `journald`，驗證最後一個完整 block 的 CRC 並從斷點繼續追趕 Ring 尾端 |
+| **5. `llts-journald` 崩潰 / 停止 / 變慢** | **現況**：core 對 WAL ring 只嘗試一次、絕不自旋；`journal_lag` ≥ 50 % 告警，≥ 75 % 或 journald 心跳停止 ≥ 500 ms（且有待寫紀錄）時由 **core 自己**鎖存 `CANCEL_ONLY`：記錄並執行 `CANCEL_ALL`、停止讀行情、拒絕 NEW，撤單與回報照常；ord-gw 出口閘門同時檢查此鎖存。ring 真的滿了則寫入 `GAP` 並鎖存 fault | 降級期間只有撤單與回報；耗盡時有明確缺口標記，不覆寫、不靜默丟棄 | 心跳停止 2 s 由看門狗 SIGKILL 並重啟；新 journald 修補尾端、逐位元組比對「已附加未釋放」的重疊紀錄後續寫。lag 歸零後 core 重新對帳，確認雙方無在途單且部位一致才接受**屏障之後**的 `ARM_TRADING`；GAP 不在程序內恢復。詳見[核心 WAL 反壓與混合 Journaling](/specs/journal-backpressure) |
 | **6. `llts-telemetryd` 崩潰** | 探針寫入端採 Non-blocking drop-on-full 策略，完全不影響任何交易路徑；`supervisor` 發出營運告警並重啟 | **對交易快路徑 100% 零影響** | 直接無狀態重啟 `telemetryd`，重置本地視窗指標並重新掛載 Probe Ring |
 | **7. `llts-ctrl` 崩潰** | 既有的 RCU 參數快照與正在運行的策略維持最後一個有效版本繼續運作；硬體與 `ord-gw` 的獨立 OOB Kill Switch（例如 CLI 直寫 SHM Kill Flag）依然可用 | **對交易快路徑 100% 零影響**；僅暫時無法下發新的調參指令 | 無狀態重啟 `llts-ctrl`，重新讀取已持久化之最新參數版本號與稽核序號 |
 | **8. `llts-supervisor` 崩潰** | OS 層（`launchd` / `systemd`）偵測 `supervisor` 異常退出並立即拉起；新啟動的 `supervisor` 透過讀取現存 SHM 標頭的 `boot_epoch` 與 PID 檔案，採 **Attach（接管）模式**而非重建 SHM，避免誤殺仍在正常撮合的工作程序 | 工作程序在短暫數百毫秒內維持正常運作（若 `supervisor` 失去回應超過安全門檻，各程序可依策略設定自行進入保護態） | OS 自動重啟 `supervisor` 並以 Attach 模式重新恢復心跳監看與就緒狀態表 |
