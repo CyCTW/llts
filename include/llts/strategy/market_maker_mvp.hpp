@@ -31,6 +31,9 @@ struct StrategyDecision {
     // Per-order time-in-force for NEW_ORDER / REPLACE_ORDER (ignored for CANCEL_ORDER).
     // kDefaultTif = PipelineConfig::default_tif, so existing strategies are unchanged.
     exec::OuchTif tif{kDefaultTif};
+    // Per-order order type for NEW_ORDER (LIMIT or MARKET; ignored for CANCEL / REPLACE).
+    // Default LIMIT keeps all existing strategies and golden hashes unchanged.
+    exec::OuchOrderType order_type{exec::OuchOrderType::LIMIT};
 };
 
 // Fixed-capacity batch of at most 2 decisions per book tick (1 bid + 1 ask), zero allocation.
@@ -69,6 +72,21 @@ concept StrategyConcept = requires(S& strat,
 template <typename S>
 concept HasDecisionRejectHook = requires(S& strat, const StrategyDecision& d, protocol::RejectReason why) {
     { strat.on_decision_rejected(d, why) } noexcept -> std::same_as<void>;
+};
+
+// Optional hook. A strategy that defines
+//     void on_book_depth(const md::BookDepth<5>& depth, int64_t net_pos, uint64_t now_ns,
+//                        DecisionBatch& out) noexcept;
+// receives Top-5 bid/ask levels (plus TopOfBook) on every end-of-packet update instead of
+// on_book_update(tob, ...). Strategies that do not define it pay zero cost (extract_top_levels is
+// never called).
+template <typename S>
+concept HasBookDepthHook = requires(S& strat,
+                                    const md::BookDepth<5>& depth,
+                                    int64_t net_pos,
+                                    uint64_t now_ns,
+                                    DecisionBatch& out) {
+    { strat.on_book_depth(depth, net_pos, now_ns, out) } noexcept -> std::same_as<void>;
 };
 
 struct MarketMakerConfig {

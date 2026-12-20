@@ -904,8 +904,25 @@ private:
             return;
         }
 
-        // Case A: Same price & quantity decrease -> PRESERVE exact FIFO time priority!
-        if (req.price_ticks == ord_it->price_ticks && new_leaves <= ord_it->leaves_qty) {
+        // FOK replace that cannot be filled completely right now: refuse, order stays untouched.
+        if (req.tif == exec::OuchTif::FOK) {
+            const uint64_t fillable = available_match_qty(ord_it->side, req.price_ticks,
+                                                          exec::OuchOrderType::LIMIT,
+                                                          ord_it->firm_id, ord_it->stp_mode);
+            if (fillable < new_leaves) {
+                if (is_client) {
+                    emit_ouch_rejected(now_ns, req.orig_client_order_id,
+                                       protocol::RejectReason::INVALID_PRICE,
+                                       static_cast<uint8_t>(exec::OuchInboundType::REPLACE_ORDER));
+                }
+                return;
+            }
+        }
+
+        const bool immediate_only = (req.tif == exec::OuchTif::IOC || req.tif == exec::OuchTif::FOK);
+
+        // Case A: Same price & quantity decrease (non-IOC/FOK) -> PRESERVE exact FIFO time priority!
+        if (!immediate_only && req.price_ticks == ord_it->price_ticks && new_leaves <= ord_it->leaves_qty) {
             const uint32_t diff = ord_it->leaves_qty - new_leaves;
             const protocol::Side side = ord_it->side;
             ord_it->client_order_id = req.new_client_order_id;
@@ -961,8 +978,16 @@ private:
                                req.qty, req.price_ticks, new_leaves);
         }
 
-        // If new price does NOT cross, emit ITCH OrderReplace directly & rest at tail!
+        // If new price does NOT cross, emit ITCH OrderReplace directly & rest at tail
+        // (unless IOC/FOK, which never rests and cancels immediately).
         if (!would_cross(old_copy.side, req.price_ticks, exec::OuchOrderType::LIMIT)) {
+            if (immediate_only) {
+                emit_itch_delete(now_ns, old_ref);
+                if (is_client) {
+                    emit_ouch_canceled(now_ns, req.new_client_order_id, new_leaves, 0, /*reason=*/2);
+                }
+                return;
+            }
             SimOrder updated = old_copy;
             updated.exchange_order_ref = new_ref;
             updated.client_order_id = req.new_client_order_id;
@@ -1064,6 +1089,12 @@ private:
             return;
         }
         if (remaining > 0) {
+            if (immediate_only) {
+                if (is_client) {
+                    emit_ouch_canceled(now_ns, req.new_client_order_id, remaining, 0, /*reason=*/2);
+                }
+                return;
+            }
             SimOrder updated = old_copy;
             updated.exchange_order_ref = new_ref;
             updated.client_order_id = req.new_client_order_id;

@@ -11,8 +11,10 @@
 #include <cstdlib>
 #include <memory>
 
+#include "examples/strategies/depth_imbalance_taker.hpp"
 #include "examples/strategies/ema_momentum_taker.hpp"
 #include "examples/strategies/join_touch_mm.hpp"
+#include "examples/strategies/twap_slicer.hpp"
 #include "llts/backtest/study.hpp"
 
 using namespace llts;
@@ -58,6 +60,14 @@ int main(int argc, char** argv) {
                                                         QueueVenueConfig{}, lat);
         run_one<examples::EmaMomentumTaker, ExchangeVenue>("mom/full", rec, examples::EmaMomentumTaker{}, pc,
                                                            ExchangeVenueConfig{1}, lat);
+        run_one<examples::TwapSlicer, QueueVenue>("twap/L3", rec, examples::TwapSlicer{}, pc,
+                                                  QueueVenueConfig{}, lat);
+        run_one<examples::TwapSlicer, ExchangeVenue>("twap/full", rec, examples::TwapSlicer{}, pc,
+                                                     ExchangeVenueConfig{1}, lat);
+        run_one<examples::DepthImbalanceTaker, QueueVenue>("dep/L3", rec, examples::DepthImbalanceTaker{}, pc,
+                                                           QueueVenueConfig{}, lat);
+        run_one<examples::DepthImbalanceTaker, ExchangeVenue>("dep/full", rec, examples::DepthImbalanceTaker{}, pc,
+                                                              ExchangeVenueConfig{1}, lat);
     }
     return 0;
 }

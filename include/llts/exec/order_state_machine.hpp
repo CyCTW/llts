@@ -197,6 +197,13 @@ public:
     void trip_kill_flag() noexcept { cfg_.kill_flag = true; }
     void clear_kill_flag() noexcept { cfg_.kill_flag = false; }
     void set_trading_armed(bool armed) noexcept { cfg_.trading_armed = armed; }
+    // Live control-plane risk parameter update (e.g. RCU hot-reload) without clearing orders or
+    // positions. Preserves the active kill_flag unless the caller explicitly clears it.
+    void update_risk_config(const PreTradeRiskConfig& next) noexcept {
+        const bool keep_kill = cfg_.kill_flag;
+        cfg_ = next;
+        cfg_.kill_flag = keep_kill || next.kill_flag;
+    }
 
     // Pure (const) pre-trade evaluation: same checks, same priority as submit_new, no mutation.
     // Used by submit_new itself and by the dry_run cache-warming path.

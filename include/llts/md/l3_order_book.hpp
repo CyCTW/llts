@@ -60,6 +60,69 @@ struct TopOfBook {
     }
 };
 
+// Fixed-size multi-level order-book depth snapshot (zero allocation, flat POD).
+// Populated on demand by L3OrderBook::top_depth<N>() for strategies that implement the optional
+// HasBookDepthHook (on_book_depth).
+template <std::size_t N = 5>
+struct BookDepth {
+    TopOfBook tob{};
+    std::array<protocol::PriceQty, N> bids{};
+    std::array<protocol::PriceQty, N> asks{};
+    uint8_t bid_levels{0};
+    uint8_t ask_levels{0};
+
+    [[nodiscard]] int64_t bid_depth_qty(std::size_t max_levels = N) const noexcept {
+        const std::size_t lim = max_levels < bid_levels ? max_levels : bid_levels;
+        int64_t sum = 0;
+        for (std::size_t i = 0; i < lim; ++i) {
+            sum += bids[i].qty;
+        }
+        return sum;
+    }
+
+    [[nodiscard]] int64_t ask_depth_qty(std::size_t max_levels = N) const noexcept {
+        const std::size_t lim = max_levels < ask_levels ? max_levels : ask_levels;
+        int64_t sum = 0;
+        for (std::size_t i = 0; i < lim; ++i) {
+            sum += asks[i].qty;
+        }
+        return sum;
+    }
+
+    // Multi-level order-book imbalance across up to `max_levels` levels in bps [-10000, +10000].
+    [[nodiscard]] int64_t depth_imbalance_bps(std::size_t max_levels = N) const noexcept {
+        const int64_t bq = bid_depth_qty(max_levels);
+        const int64_t aq = ask_depth_qty(max_levels);
+        const int64_t total = bq + aq;
+        if (total <= 0) {
+            return 0;
+        }
+        const __int128 num = static_cast<__int128>(bq - aq) * 10'000;
+        return static_cast<int64_t>(num / static_cast<__int128>(total));
+    }
+
+    // Integer VWAP (in ticks) to sweep `qty` shares on the contra side across the visible levels.
+    // Returns 0 if visible depth is insufficient to fill `qty` completely (or qty <= 0).
+    [[nodiscard]] int64_t sweep_vwap_ticks(protocol::Side taker_side, int64_t qty) const noexcept {
+        if (qty <= 0) {
+            return 0;
+        }
+        const bool buy = taker_side == protocol::Side::BUY;
+        const auto& levels = buy ? asks : bids;
+        const std::size_t n = buy ? ask_levels : bid_levels;
+        int64_t rem = qty;
+        __int128 notional = 0;
+        for (std::size_t i = 0; i < n && rem > 0; ++i) {
+            const int64_t take = rem < levels[i].qty ? rem : levels[i].qty;
+            if (take > 0) {
+                notional += static_cast<__int128>(levels[i].price_ticks) * static_cast<__int128>(take);
+                rem -= take;
+            }
+        }
+        return rem == 0 ? static_cast<int64_t>(notional / static_cast<__int128>(qty)) : 0;
+    }
+};
+
 // O(1) 100% Pre-allocated L3 Order Book:
 //   1. Open-addressed hash table with backward-shift deletion (0 tombstones, O(1) lookup/erase)
 //      mapping uint64_t order_id -> SlabObjectPool::Handle.
@@ -522,6 +585,15 @@ public:
             }
         }
         ask_cnt_out = a_out;
+    }
+
+    // Extract Top-N Bid levels (descending) and Top-N Ask levels (ascending) into a BookDepth<N>.
+    template <std::size_t N = 5>
+    [[nodiscard]] BookDepth<N> top_depth() const noexcept {
+        BookDepth<N> d{};
+        d.tob = top_of_book();
+        extract_top_levels<N>(d.bids, d.bid_levels, d.asks, d.ask_levels);
+        return d;
     }
 
     // Convert current L3 state into a canonical 256B MarketBook5Snapshot.

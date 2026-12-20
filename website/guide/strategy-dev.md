@@ -10,8 +10,10 @@
 | 風控觸發 | `examples/strategies/risk_guarded.hpp` | 回撤急停 + 全撤、部位上限、本地自成交防範 |
 | 配對交易 | `examples/strategies/pairs_spread.hpp` | 兩個商品、價差均值回歸、跨腿對沖 |
 | 雙 venue 套利 | `examples/strategies/cross_venue_arb.hpp` | 同商品兩個 venue、領先／落後套利 |
+| 執行演算法（TWAP 拆單） | `examples/strategies/twap_slicer.hpp` | 分片被動掛單、逾時 IOC 改單、到期市價掃單、`run_until` 定時驅動 |
+| 五檔深度失衡 | `examples/strategies/depth_imbalance_taker.hpp` | 選用 `on_book_depth` 讀 Top-5 深度與掃檔 VWAP、扣除自身掛單防回音 |
 
-`./build-release/rd_strategy_lab` 會把前兩個策略在三種延遲 × 兩種 venue 下各跑一次並印出結果。
+`./build-release/rd_strategy_lab` 會把四個單腿策略在三種延遲 × 兩種 venue 下各跑一次並印出結果。
 :::
 
 ---
@@ -61,7 +63,8 @@ static_assert(llts::strategy::StrategyConcept<MyStrategy>);
 
 | 項目 | 實際行為 | 策略要注意的事 |
 | :--- | :--- | :--- |
-| `on_book_update` 的時機 | 每個 MoldUDP64 封包套用完畢、且最後一則訊息帶 `FLAG_END_OF_PACKET` 時呼叫一次 | 不是每則 ITCH 訊息都呼叫；沒有計時器回呼，沒有行情就不會被叫醒 |
+| `on_book_update` 的時機 | 每個 MoldUDP64 封包套用完畢、且最後一則訊息帶 `FLAG_END_OF_PACKET` 時呼叫一次 | 不是每則 ITCH 訊息都呼叫；沒有計時器回呼，沒有行情就不會被叫醒（可用 `Backtester::run_until` + `submit_decisions` 驅動定時分片） |
+| `on_book_depth`（選用） | 策略實作 `on_book_depth(const md::BookDepth<5>&, net_pos, now_ns, out)`（滿足 `HasBookDepthHook`）時，管線改傳 Top-5 深度（含 `tob`、`depth_imbalance_bps()`、`sweep_vwap_ticks()`） | 不實作的策略零成本（不呼叫 `extract_top_levels`）；五檔量同樣**包含自己的掛單**，計算失衡時請用 `OwnOrderTracker` 扣除 |
 | `TopOfBook` 的內容 | 最佳一檔的價、量、筆數；**包含自己的掛單**（我方委託也會出現在 ITCH） | 「改善一檔」的策略會看到自己就是最佳價，要用 `OwnOrderTracker` 判斷最佳價是否只有自己，否則會一路追自己的報價 |
 | `net_pos` | OMS 已成交的淨部位，**不含**在途委託 | 硬上限要自己加上 `working_qty(side)`，否則掛單成交後會超過 |
 | `DecisionBatch` | 固定容量 2（`items[2]`），多推會被丟掉 | 一次最多兩個動作；需要更多動作時分多個 tick 或用 `submit_decisions` |
@@ -71,18 +74,19 @@ static_assert(llts::strategy::StrategyConcept<MyStrategy>);
 | `EXECUTED` 回報 | 只有 ClOrdID、量、價、剩餘量，**沒有買賣方向** | 方向要用自己的委託表查（`OwnOrderTracker::on_exec_report` 回傳 `OwnFill.side`） |
 | `REJECTED` 回報 | `orig_msg_type` 是 `'O'`（新單）、`'X'`（撤單）、`'U'`（改單） | 新單被拒才代表委託結束；改撤單被拒時原委託仍在 |
 
-## 三、每筆委託的 TIF 與交易所語意
+## 三、每筆委託的 TIF、OrderType 與交易所語意
 
-`PipelineConfig::default_tif` 是預設值；`StrategyDecision::tif` 可以逐筆覆寫（`strategy::kDefaultTif` 代表用預設值）。改單也會帶上這個 TIF。
+`PipelineConfig::default_tif` 是預設值；`StrategyDecision::tif` 可以逐筆覆寫（`strategy::kDefaultTif` 代表用預設值），新單與改單都適用。`StrategyDecision::order_type` 預設 `LIMIT`，也可指定 `exec::OuchOrderType::MARKET`（僅 `NEW_ORDER`）：送市價單時 `price_ticks` 可填 `0`，OMS 會以 BBO 中價評估名目金額風控；若當下無雙邊參考價則拒絕（`INVALID_PRICE`）。
 
-| TIF | `ExchangeVenue`（`ExchangeSimulator`） | `QueueVenue`（佇列回測） |
+| TIF / 委託類型 | `ExchangeVenue`（`ExchangeSimulator`） | `QueueVenue`（佇列回測） |
 | :--- | :--- | :--- |
 | `DAY` / `GTC` | 吃得到就成交，剩餘掛簿 | 同左；剩餘量排在該價位既有量之後 |
-| `IOC` | 吃得到的成交，剩餘撤銷（reason 2） | 同左 |
-| `FOK` | 可成交量不足整筆即撤銷（reason 3），0 成交 | 同左（以顯示量扣除已虛擬吃掉的量計算） |
-| `POST_ONLY` | 新單會吃到流動性就拒絕（`INVALID_PRICE`）；改單會穿價也拒絕，原單不動 | 同左 |
+| `IOC` | 吃得到的成交，剩餘撤銷（reason 2）；改單帶 `IOC` 亦同、不留掛簿 | 同左 |
+| `FOK` | 新單可成交量不足即「接受後撤銷」（reason 3），0 成交；改單帶 `FOK` 量不足則拒絕（`INVALID_PRICE`）、原單不動 | 同左（以顯示量扣除已虛擬吃掉的量計算） |
+| `POST_ONLY` | 新單會吃到流動性（或 `MARKET`）就拒絕（`INVALID_PRICE`）；改單會穿價也拒絕，原單不動 | 同左 |
+| `MARKET` | 掃穿對側所有可見檔位，剩餘未成交量一律撤銷（reason 2），絕不掛簿 | 同左 |
 
-自成交防範（STP）：`ExchangeSimulator` 依委託的 `StpMode`（`PipelineConfig::stp_mode`）處理，新單與會穿價的改單都適用；`QueueVenue` 一律「撤新單」，不讀 `StpMode`。
+自成交防範（STP）：`ExchangeSimulator` 依委託的 `StpMode`（`PipelineConfig::stp_mode`）處理，新單、市價單與會穿價的改單都適用；`QueueVenue` 一律「撤新單」，不讀 `StpMode`。
 
 ## 四、風控設定
 
@@ -124,18 +128,21 @@ bt->run();
 
 | API | 行為 |
 | :--- | :--- |
-| `trip_kill_switch(mass_cancel = true)` | 設 kill flag（新單、改單一律 `KILL_SWITCH`），並對所有未終結委託送出撤單 |
+| `trip_kill_switch(mass_cancel = true)` | 設 kill flag（新單、改單一律 `KILL_SWITCH`），並對所有未終結委託送出撤單；若連線層（如 `CallbackTransport`）已封鎖（`!can_send()`），不更動 OMS 為 `PENDING_CANCEL` |
+| `clear_kill_switch()` | 解除 OMS kill flag 並重新武裝虧損保護（建議優先於直接呼叫 `oms().clear_kill_flag()`） |
 | `cancel_all_open()` | 只全撤，不鎖新單 |
 | `submit_decisions(batch)` | 不等行情、直接送一批決策（計時器、跨腿對沖） |
-| `oms().clear_kill_flag()` | 解除急停 |
+| `update_guard(guard)` / `update_risk_config(risk)` | 不重置簿與持倉，線上熱更新 `PipelineRiskGuard` 與 OMS 風控上限（動態開啟 `local_stp` 時會自動重建在場單索引） |
 
 `PipelineRiskGuard`（預設全部關閉，不影響既有黃金 hash）：
 
 | 欄位 | 行為 |
 | :--- | :--- |
-| `max_loss_ticks` | 以 BBO 中價計算已實現 + 未實現損益；虧損達上限即自動 `trip_kill_switch()`（含全撤） |
-| `max_msgs_per_sec`、`burst` | 新單、改單、撤單的整數 token bucket；超過回傳 `THROTTLED`，**撤單不受限** |
-| `local_stp` | 新單或改單價格會碰到自己反方向的在場委託時拒絕（`SELF_TRADE`），不送出 |
+| `max_loss_ticks` | 以 BBO 中價計算已實現 + 未實現損益；虧損達上限即自動 `trip_kill_switch()`（含全撤）；解除急停後重新生效 |
+| `max_msgs_per_sec`、`burst` | 新單、改單的整數 token bucket；超過回傳 `THROTTLED`，**撤單不受限** |
+| `local_stp` | 新單、市價單或改單會碰到自己反方向在場委託時拒絕（`SELF_TRADE`），不送出；改單會自動依 OMS 查詢原單方向，不必重複填 `dec.side` |
+
+接外部回呼型 SDK 時請用 `CallbackTransport`（詳見[訂單閘道的送單與回報執行緒](/architecture/gateway-callbacks)）：連線封鎖後剩餘批次決策會收到 `on_decision_rejected(..., TRADING_LOCKED)`；送單回傳失敗但 OMS 保留在途曝險時仍會呼叫 `on_order_submitted`，確保 `OwnOrderTracker` 不會漏掉已入列的早到成交。注意 `drained()` 僅在連線已封鎖（`close()` / `on_disconnect()`）且收件佇列清空後才為 `true`，連線開啟期間請以 `poll_once() != 0` 排空。
 
 ## 七、回測與模擬撮合的一致性
 
@@ -160,4 +167,4 @@ bt->reset(legs, examples::PairsSpread{});
 bt->run();   // bt->fills(i)、bt->pipeline(i)、bt->coordinator()、bt->digest()
 ```
 
-每一腿的 `PipelineConfig::instrument_id` 必須與該腿錄製行情的商品相同；不同時 venue 會以 `NO_ROUTE` 拒絕。`delayed_copy(rec, ns)` 產生「同一個市場晚 ns 才看到」的第二個 venue，可用來研究領先／落後套利。範例見 `pairs_spread.hpp` 與 `cross_venue_arb.hpp`。
+每一腿的 `PipelineConfig::instrument_id` 必須與該腿錄製行情的商品相同；不同時 venue 會以 `NO_ROUTE` 拒絕。`LegConfig::queue` 可為每一腿指定 `QueueVenueConfig`（例如 `L2_LEVEL` + `PRORATA`）；`trip_kill_switch_all()` / `cancel_all_open_all()` / `clear_kill_switch_all()` 可同步控制所有腿，避免單腿急停後另一腿裸露報價；協調者若定義選用的 `on_leg_depth(leg, depth, ...)`（`HasLegDepthHook`），即可收到各腿 Top-5 深度。`delayed_copy(rec, ns)` 產生「同一個市場晚 ns 才看到」的第二個 venue，可用來研究領先／落後套利。範例見 `pairs_spread.hpp` 與 `cross_venue_arb.hpp`。

@@ -44,48 +44,21 @@ public:
 
     void on_book_update(const md::TopOfBook& tob, int64_t net_pos, uint64_t now_ns,
                         strategy::DecisionBatch& out) noexcept {
-        out.count = 0;
-        if (tob.has_both() && !halted_) {
-            const int64_t pnl = cash_ + pos_ * tob.mid_price_ticks();
-            peak_ = pnl > peak_ ? pnl : peak_;
-            if (peak_ - pnl >= cfg_.max_drawdown_ticks) {
-                halted_ = true;
-                ++stats_.halts;
-            }
-        }
-        if (halted_) {
-            orders_.for_each_live([&](const strategy::OwnOrder& o) noexcept {
-                if (!o.change_in_flight && out.count < out.items.size()) {
-                    out.push({.action = strategy::QuoteActionKind::CANCEL_ORDER, .side = o.side,
-                              .orig_clord_id = o.clord_id, .price_ticks = 0, .qty = 0});
-                }
-            });
-            for (std::size_t i = 0; i < out.count; ++i) {
-                orders_.mark_change_sent(out.items[i].orig_clord_id);
-            }
-            return;
-        }
-        strategy::DecisionBatch inner_out{};
-        inner_.on_book_update(tob, net_pos, now_ns, inner_out);
-        for (std::size_t i = 0; i < inner_out.count; ++i) {
-            const auto& d = inner_out.items[i];
-            if (d.action == strategy::QuoteActionKind::NEW_ORDER || d.action == strategy::QuoteActionKind::REPLACE_ORDER) {
-                if (exceeds_cap(d)) {
-                    ++stats_.cap_blocks;
-                    reject_to_inner(d, protocol::RejectReason::RISK_LIMIT);
-                    continue;
-                }
-                if (crosses_own(d)) {
-                    ++stats_.stp_blocks;
-                    reject_to_inner(d, protocol::RejectReason::SELF_TRADE);
-                    continue;
-                }
-            }
-            if (d.action != strategy::QuoteActionKind::NEW_ORDER) {
-                orders_.mark_change_sent(d.orig_clord_id);
-            }
-            out.push(d);
-        }
+        run_guarded(tob, net_pos, now_ns, out,
+                    [&](strategy::DecisionBatch& inner_out) noexcept {
+                        inner_.on_book_update(tob, net_pos, now_ns, inner_out);
+                    });
+    }
+
+    // Preserve HasBookDepthHook when wrapping a Top-5 depth strategy (e.g. DepthImbalanceTaker).
+    void on_book_depth(const md::BookDepth<5>& depth, int64_t net_pos, uint64_t now_ns,
+                       strategy::DecisionBatch& out) noexcept
+        requires strategy::HasBookDepthHook<Inner>
+    {
+        run_guarded(depth.tob, net_pos, now_ns, out,
+                    [&](strategy::DecisionBatch& inner_out) noexcept {
+                        inner_.on_book_depth(depth, net_pos, now_ns, inner_out);
+                    });
     }
 
     void on_order_submitted(protocol::Side side, uint64_t id, int64_t px, uint32_t qty) noexcept {
@@ -122,6 +95,62 @@ public:
     [[nodiscard]] const Inner& inner() const noexcept { return inner_; }
 
 private:
+    template <typename CallInnerFn>
+    void run_guarded(const md::TopOfBook& tob, int64_t /*net_pos*/, uint64_t /*now_ns*/,
+                     strategy::DecisionBatch& out, CallInnerFn&& call_inner) noexcept {
+        out.count = 0;
+        if (tob.has_both() && !halted_) {
+            const int64_t pnl = cash_ + pos_ * tob.mid_price_ticks();
+            peak_ = pnl > peak_ ? pnl : peak_;
+            if (peak_ - pnl >= cfg_.max_drawdown_ticks) {
+                halted_ = true;
+                ++stats_.halts;
+            }
+        }
+        if (halted_) {
+            orders_.for_each_live([&](const strategy::OwnOrder& o) noexcept {
+                if (!o.change_in_flight && out.count < out.items.size()) {
+                    out.push({.action = strategy::QuoteActionKind::CANCEL_ORDER, .side = o.side,
+                              .orig_clord_id = o.clord_id, .price_ticks = 0, .qty = 0});
+                }
+            });
+            for (std::size_t i = 0; i < out.count; ++i) {
+                orders_.mark_change_sent(out.items[i].orig_clord_id);
+            }
+            return;
+        }
+        strategy::DecisionBatch inner_out{};
+        call_inner(inner_out);
+        for (std::size_t i = 0; i < inner_out.count; ++i) {
+            const auto& d = inner_out.items[i];
+            if (d.action == strategy::QuoteActionKind::NEW_ORDER || d.action == strategy::QuoteActionKind::REPLACE_ORDER) {
+                if (exceeds_cap(d)) {
+                    ++stats_.cap_blocks;
+                    reject_to_inner(d, protocol::RejectReason::RISK_LIMIT);
+                    continue;
+                }
+                if (crosses_own(d)) {
+                    ++stats_.stp_blocks;
+                    reject_to_inner(d, protocol::RejectReason::SELF_TRADE);
+                    continue;
+                }
+            }
+            if (d.action != strategy::QuoteActionKind::NEW_ORDER) {
+                orders_.mark_change_sent(d.orig_clord_id);
+            }
+            out.push(d);
+        }
+    }
+
+    [[nodiscard]] protocol::Side resolve_side(const strategy::StrategyDecision& d) const noexcept {
+        if (d.action == strategy::QuoteActionKind::REPLACE_ORDER) {
+            if (const strategy::OwnOrder* o = orders_.find(d.orig_clord_id)) {
+                return o->side;
+            }
+        }
+        return d.side;
+    }
+
     void reject_to_inner(const strategy::StrategyDecision& d, protocol::RejectReason why) noexcept {
         if constexpr (strategy::HasDecisionRejectHook<Inner>) {
             inner_.on_decision_rejected(d, why);
@@ -129,22 +158,32 @@ private:
     }
 
     [[nodiscard]] bool exceeds_cap(const strategy::StrategyDecision& d) const noexcept {
-        const int64_t working = orders_.working_qty(d.side);
+        const protocol::Side side = resolve_side(d);
+        if (side != protocol::Side::BUY && side != protocol::Side::SELL) {
+            return false;
+        }
+        const int64_t working = orders_.working_qty(side);
         int64_t add = d.qty;
         if (d.action == strategy::QuoteActionKind::REPLACE_ORDER) {
             const strategy::OwnOrder* o = orders_.find(d.orig_clord_id);
             add -= o != nullptr ? o->leaves_qty : 0;  // only the up-sizing counts
         }
-        return d.side == protocol::Side::BUY ? pos_ + working + add > cfg_.max_position
-                                             : pos_ - working - add < -cfg_.max_position;
+        return side == protocol::Side::BUY ? pos_ + working + add > cfg_.max_position
+                                           : pos_ - working - add < -cfg_.max_position;
     }
 
     [[nodiscard]] bool crosses_own(const strategy::StrategyDecision& d) const noexcept {
+        const protocol::Side side = resolve_side(d);
+        if (side != protocol::Side::BUY && side != protocol::Side::SELL) {
+            return false;
+        }
+        const bool is_market = d.action == strategy::QuoteActionKind::NEW_ORDER &&
+                               d.order_type == exec::OuchOrderType::MARKET;
         bool hit = false;
         orders_.for_each_live([&](const strategy::OwnOrder& o) noexcept {
-            if (o.side != d.side && o.clord_id != d.orig_clord_id) {
-                hit = hit || (d.side == protocol::Side::BUY ? o.price_ticks <= d.price_ticks
-                                                            : o.price_ticks >= d.price_ticks);
+            if (o.side != side && o.clord_id != d.orig_clord_id) {
+                hit = hit || is_market || (side == protocol::Side::BUY ? o.price_ticks <= d.price_ticks
+                                                                       : o.price_ticks >= d.price_ticks);
             }
         });
         return hit;

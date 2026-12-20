@@ -66,6 +66,21 @@ private:
     uint64_t dropped_{0};
 };
 
+// Optional multi-leg depth hook: a Coordinator that defines
+//     void on_leg_depth(std::size_t leg, const md::BookDepth<5>& depth, int64_t net_pos,
+//                       uint64_t now_ns, strategy::DecisionBatch& out, LegRouter& router) noexcept;
+// receives Top-5 bid/ask levels instead of TopOfBook only.
+template <typename Coordinator>
+concept HasLegDepthHook = requires(Coordinator& c,
+                                   std::size_t leg,
+                                   const md::BookDepth<5>& depth,
+                                   int64_t net_pos,
+                                   uint64_t now_ns,
+                                   strategy::DecisionBatch& out,
+                                   LegRouter& router) {
+    { c.on_leg_depth(leg, depth, net_pos, now_ns, out, router) } noexcept -> std::same_as<void>;
+};
+
 // Per-leg StrategyConcept adapter: forwards every callback to the coordinator with the leg index.
 template <typename Coordinator>
 class LegStrategy {
@@ -78,6 +93,13 @@ public:
                         strategy::DecisionBatch& out) noexcept {
         out.count = 0;
         coord_->on_leg_book(leg_, tob, net_pos, now_ns, out, *router_);
+    }
+    void on_book_depth(const md::BookDepth<5>& depth, int64_t net_pos, uint64_t now_ns,
+                       strategy::DecisionBatch& out) noexcept
+        requires HasLegDepthHook<Coordinator>
+    {
+        out.count = 0;
+        coord_->on_leg_depth(leg_, depth, net_pos, now_ns, out, *router_);
     }
     void on_exec_report(const exec::OuchOutboundDecoded& rpt) noexcept { coord_->on_leg_exec(leg_, rpt, *router_); }
     void on_order_submitted(protocol::Side s, uint64_t id, int64_t px, uint32_t qty) noexcept {
@@ -123,6 +145,7 @@ struct LegConfig {
     const MarketRecording* rec{nullptr};
     core::PipelineConfig pipeline{};
     LatencyConfig latency{};
+    QueueVenueConfig queue{};  // used when VenueT is QueueVenue (ignored for ExchangeVenue)
 };
 
 template <typename Coordinator, std::size_t N, typename VenueT = QueueVenue>
@@ -163,7 +186,7 @@ public:
             L->transport.bind(&Leg::on_order_tx, L.get());
             L->pipe = std::make_unique<Pipe>(clock_, L->strat, L->transport, legs[i].pipeline);
             L->venue = std::make_unique<VenueT>();
-            reset_venue(*L->venue, *legs[i].rec, legs[i].pipeline.strategy_id);
+            reset_venue(*L->venue, *legs[i].rec, legs[i]);
             L->md_path.reset(legs[i].latency.md, legs[i].latency.seed ^ (0x11ULL + 0x100ULL * i));
             L->order_path.reset(legs[i].latency.order, legs[i].latency.seed ^ (0x22ULL + 0x100ULL * i));
             L->exec_path.reset(legs[i].latency.exec, legs[i].latency.seed ^ (0x33ULL + 0x100ULL * i));
@@ -264,6 +287,30 @@ public:
         return all.finalize();
     }
 
+    // Operational helpers across all legs simultaneously (e.g. kill all legs together so one
+    // leg's halt never leaves another leg quoting unhedged).
+    std::size_t trip_kill_switch_all(bool mass_cancel = true) noexcept {
+        std::size_t sent = 0;
+        for (std::size_t i = 0; i < N; ++i) {
+            sent += legs_[i]->pipe->trip_kill_switch(mass_cancel);
+        }
+        return sent;
+    }
+
+    std::size_t cancel_all_open_all() noexcept {
+        std::size_t sent = 0;
+        for (std::size_t i = 0; i < N; ++i) {
+            sent += legs_[i]->pipe->cancel_all_open();
+        }
+        return sent;
+    }
+
+    void clear_kill_switch_all() noexcept {
+        for (std::size_t i = 0; i < N; ++i) {
+            legs_[i]->pipe->clear_kill_switch();
+        }
+    }
+
     [[nodiscard]] Pipe& pipeline(std::size_t leg) noexcept { return *legs_[leg]->pipe; }
     [[nodiscard]] const Pipe& pipeline(std::size_t leg) const noexcept { return *legs_[leg]->pipe; }
     [[nodiscard]] const VenueT& venue(std::size_t leg) const noexcept { return *legs_[leg]->venue; }
@@ -309,13 +356,13 @@ private:
         }
     };
 
-    static void reset_venue(QueueVenue& v, const MarketRecording& rec, uint8_t sid) {
-        QueueVenueConfig q{};
-        q.strategy_id = sid;
+    static void reset_venue(QueueVenue& v, const MarketRecording& rec, const LegConfig& cfg) {
+        QueueVenueConfig q = cfg.queue;
+        q.strategy_id = cfg.pipeline.strategy_id;
         v.reset(rec, q);
     }
-    static void reset_venue(ExchangeVenue& v, const MarketRecording& rec, uint8_t sid) {
-        v.reset(rec, ExchangeVenueConfig{.strategy_id = sid});
+    static void reset_venue(ExchangeVenue& v, const MarketRecording& rec, const LegConfig& cfg) {
+        v.reset(rec, ExchangeVenueConfig{.strategy_id = cfg.pipeline.strategy_id});
     }
 
     void flush_router() noexcept {

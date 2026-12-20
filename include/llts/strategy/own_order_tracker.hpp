@@ -13,7 +13,7 @@
 //
 //   on_order_submitted(side, id, px, qty)        -> add()
 //   on_exec_report(rpt)                          -> on_exec_report()  (returns the fill, if any)
-//   on_decision_result(decision, reason, new_id) -> on_decision_result()  (optional hook)
+//   on_decision_rejected(decision, reason)       -> on_local_reject(decision.orig_clord_id) (optional)
 //
 // It is a helper, not a policy: strategies decide what to do with the state.
 

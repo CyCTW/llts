@@ -586,10 +586,45 @@ public:
     }
 
     // Kill switch: every later NEW / REPLACE is refused with KILL_SWITCH (cancels still pass);
-    // by default also mass-cancels. Clear with oms().clear_kill_flag().
+    // by default also mass-cancels. Clear with clear_kill_switch().
     std::size_t trip_kill_switch(bool mass_cancel = true) noexcept {
         oms_.trip_kill_flag();
         return mass_cancel ? cancel_all_open() : 0;
+    }
+
+    // Re-arm after an operator review: clears the OMS kill flag so trading and loss guard resume.
+    void clear_kill_switch() noexcept {
+        oms_.clear_kill_flag();
+        loss_tripped_ = false;
+    }
+
+    // Live control-plane update of PipelineRiskGuard without resetting the book or OMS.
+    void update_guard(PipelineRiskGuard next) noexcept {
+        const bool enable_stp = next.local_stp && !cfg_.guard.local_stp;
+        const bool rate_changed = next.max_msgs_per_sec != cfg_.guard.max_msgs_per_sec ||
+                                  next.burst != cfg_.guard.burst;
+        cfg_.guard = next;
+        if (rate_changed) {
+            rate_.configure(cfg_.guard.max_msgs_per_sec, cfg_.guard.burst);
+        }
+        if (enable_stp) {
+            n_own_ = 0;
+            own_overflow_ = false;
+            oms_.for_each_open([&](const exec::ManagedOrder& o) noexcept {
+                if (n_own_ < own_ids_.size()) {
+                    own_ids_[n_own_++] = o.client_order_id;
+                } else {
+                    own_overflow_ = true;
+                }
+            });
+        }
+    }
+
+    // Live control-plane update of OMS pre-trade risk limits (e.g. RCU hot-reload) without
+    // clearing orders or positions. Preserves an active kill flag until clear_kill_switch().
+    void update_risk_config(const exec::PreTradeRiskConfig& next) noexcept {
+        cfg_.risk = next;
+        oms_.update_risk_config(next);
     }
 
     [[nodiscard]] bool kill_switch_tripped() const noexcept { return oms_.config().kill_flag; }
@@ -657,13 +692,22 @@ public:
         const int64_t ref_px = tob.mid_price_ticks();
         StrategyT shadow = strategy_;  // decisions computed on a copy: real strategy untouched
         strategy::DecisionBatch batch{};
-        shadow.on_book_update(tob, oms_.net_position(), now_ns, batch);
+        if constexpr (strategy::HasBookDepthHook<StrategyT>) {
+            const auto depth = book_.template top_depth<5>();
+            shadow.on_book_depth(depth, oms_.net_position(), now_ns, batch);
+        } else {
+            shadow.on_book_update(tob, oms_.net_position(), now_ns, batch);
+        }
         std::size_t evaluated = 0;
         for (std::size_t i = 0; i < batch.count; ++i) {
             const auto& dec = batch.items[i];
             if (dec.action == strategy::QuoteActionKind::NEW_ORDER) {
+                const int64_t eval_px =
+                    (dec.order_type == exec::OuchOrderType::MARKET && dec.price_ticks <= 0)
+                        ? ref_px
+                        : dec.price_ticks;
                 sink += static_cast<uint64_t>(oms_.evaluate_new(cfg_.instrument_id, kDryRunClordId, dec.side,
-                                                                dec.price_ticks,
+                                                                eval_px,
                                                                 static_cast<int64_t>(dec.qty), ref_px));
             } else {
                 sink += oms_.find_order(dec.orig_clord_id) != nullptr ? 1U : 0U;
@@ -872,13 +916,23 @@ private:
     }
 
     [[nodiscard]] std::size_t run_strategy_and_dispatch(uint64_t now_ns) noexcept {
-        const md::TopOfBook tob = book_.top_of_book();
-        if (cfg_.guard.max_loss_ticks > 0) {
-            check_loss_guard(tob);
+        if constexpr (strategy::HasBookDepthHook<StrategyT>) {
+            const auto depth = book_.template top_depth<5>();
+            if (cfg_.guard.max_loss_ticks > 0) {
+                check_loss_guard(depth.tob);
+            }
+            strategy::DecisionBatch batch{};
+            strategy_.on_book_depth(depth, oms_.net_position(), now_ns, batch);
+            return dispatch_decisions(batch, depth.tob.mid_price_ticks());
+        } else {
+            const md::TopOfBook tob = book_.top_of_book();
+            if (cfg_.guard.max_loss_ticks > 0) {
+                check_loss_guard(tob);
+            }
+            strategy::DecisionBatch batch{};
+            strategy_.on_book_update(tob, oms_.net_position(), now_ns, batch);
+            return dispatch_decisions(batch, tob.mid_price_ticks());
         }
-        strategy::DecisionBatch batch{};
-        strategy_.on_book_update(tob, oms_.net_position(), now_ns, batch);
-        return dispatch_decisions(batch, tob.mid_price_ticks());
     }
 
     void notify_decision_rejected(const strategy::StrategyDecision& dec, protocol::RejectReason why) noexcept {
@@ -896,6 +950,9 @@ private:
             // Do not reserve another decision in this batch after that point.
             if constexpr (requires { transport_.can_send(); }) {
                 if (!transport_.can_send()) {
+                    for (std::size_t j = i; j < batch.count; ++j) {
+                        notify_decision_rejected(batch.items[j], protocol::RejectReason::TRADING_LOCKED);
+                    }
                     break;
                 }
             }
@@ -917,9 +974,11 @@ private:
                 }
             }
             if (dec.action == strategy::QuoteActionKind::NEW_ORDER) {
+                const bool is_market = dec.order_type == exec::OuchOrderType::MARKET;
+                const int64_t eval_px = (is_market && dec.price_ticks <= 0) ? ref_px : dec.price_ticks;
                 const uint64_t clord_id = id_gen_.next();
                 const auto rej = oms_.submit_new(clord_id, cfg_.instrument_id, dec.side,
-                                                 dec.price_ticks, static_cast<int64_t>(dec.qty),
+                                                 eval_px, static_cast<int64_t>(dec.qty),
                                                  ref_px);
                 if (rej != protocol::RejectReason::NONE) {
                     ++risk_rejects_;
@@ -930,15 +989,24 @@ private:
                 if (tif_override) {
                     enter_template_.set_tif(tif);
                 }
+                if (is_market) {
+                    enter_template_.set_order_type(exec::OuchOrderType::MARKET);
+                }
                 const uint8_t* frame =
                     enter_template_.patch(clord_id, dec.side, dec.qty, dec.price_ticks);
                 const bool ok = transport_.send_order_wire(frame, exec::OuchEnterOrderTemplate::size());
                 if (tif_override) {
                     enter_template_.set_tif(cfg_.default_tif);
                 }
+                if (is_market) {
+                    enter_template_.set_order_type(exec::OuchOrderType::LIMIT);
+                }
+                // Even if send_order_wire returns false (ambiguous delivery / disconnect), the OMS
+                // retains the reservation until reports or reconciliation resolve it; notify the
+                // strategy and local STP index so OwnOrderTracker never misses an early fill/ack.
+                after_order_sent(clord_id);
+                strategy_.on_order_submitted(dec.side, clord_id, eval_px, dec.qty);
                 if (ok) {
-                    after_order_sent(clord_id);
-                    strategy_.on_order_submitted(dec.side, clord_id, dec.price_ticks, dec.qty);
                     ++orders_sent_;
                     ++sent;
                 }
@@ -969,8 +1037,9 @@ private:
                 uint8_t frame[exec::kSoupHeaderSize + exec::kOuchReplaceOrderSize];
                 const std::size_t flen =
                     exec::OuchCodec::frame_inbound(payload, plen, frame, sizeof(frame));
-                if (transport_.send_order_wire(frame, flen)) {
-                    after_order_sent(new_clord);
+                const bool ok = transport_.send_order_wire(frame, flen);
+                after_order_sent(new_clord);
+                if (ok) {
                     ++orders_sent_;
                     ++sent;
                 }
@@ -1013,7 +1082,7 @@ private:
     // ---- guards / mass cancel bookkeeping (all no-ops unless enabled or a mass cancel ran) ----
 
     void check_loss_guard(const md::TopOfBook& tob) noexcept {
-        if (loss_tripped_ || !tob.has_both()) {
+        if (oms_.config().kill_flag || !tob.has_both()) {
             return;
         }
         if (oms_.mark_to_market_pnl_ticks(tob.mid_price_ticks()) <= -cfg_.guard.max_loss_ticks) {
@@ -1050,6 +1119,11 @@ private:
 
     // 1 if a cancel frame went out now; 0 if deferred (change in flight) or nothing to cancel.
     std::size_t cancel_or_defer(uint64_t id) noexcept {
+        if constexpr (requires { transport_.can_send(); }) {
+            if (!transport_.can_send()) {
+                return 0;
+            }
+        }
         const exec::ManagedOrder* o = oms_.find_order(id);
         if (o == nullptr || o->is_terminal()) {
             return 0;
@@ -1084,6 +1158,11 @@ private:
     }
 
     void service_deferred_cancels() noexcept {
+        if constexpr (requires { transport_.can_send(); }) {
+            if (!transport_.can_send()) {
+                return;
+            }
+        }
         std::size_t w = 0;
         for (std::size_t i = 0; i < n_deferred_; ++i) {
             DeferredCancel d = deferred_[i];
@@ -1119,11 +1198,29 @@ private:
 
     // Local STP: does `dec` (NEW, or REPLACE of dec.orig_clord_id) trade against our own opposite
     // open order? Orders with a replace in flight count at both their old and new price.
+    // For REPLACE_ORDER, resolves the side from the OMS record so callers do not need to duplicate
+    // dec.side. A MARKET order crosses any opposite resting order regardless of dec.price_ticks.
     [[nodiscard]] bool crosses_own_order(const strategy::StrategyDecision& dec) const noexcept {
-        const bool buy = dec.side == protocol::Side::BUY;
+        protocol::Side side = dec.side;
+        if (dec.action == strategy::QuoteActionKind::REPLACE_ORDER) {
+            const exec::ManagedOrder* orig = oms_.find_order(dec.orig_clord_id);
+            if (orig != nullptr) {
+                side = orig->side;
+            }
+        }
+        if (side != protocol::Side::BUY && side != protocol::Side::SELL) {
+            return false;
+        }
+        const bool buy = side == protocol::Side::BUY;
+        const bool is_market =
+            dec.action == strategy::QuoteActionKind::NEW_ORDER &&
+            dec.order_type == exec::OuchOrderType::MARKET;
         auto crosses = [&](const exec::ManagedOrder& o) noexcept {
-            if (o.side == dec.side || o.client_order_id == dec.orig_clord_id || o.is_terminal()) {
+            if (o.side == side || o.client_order_id == dec.orig_clord_id || o.is_terminal()) {
                 return false;
+            }
+            if (is_market) {
+                return true;
             }
             auto hit = [&](int64_t px) { return buy ? px <= dec.price_ticks : px >= dec.price_ticks; };
             return hit(o.price_ticks) ||
