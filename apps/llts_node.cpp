@@ -85,6 +85,7 @@
 #include "llts/sim/fix_venue_simulator.hpp"
 #include "llts/supervisor/arm_authority.hpp"
 #include "llts/supervisor/node_control.hpp"
+#include "llts/supervisor/node_order_ids.hpp"
 #include "llts/telemetry/latency_histogram.hpp"
 
 extern char** environ;
@@ -635,8 +636,10 @@ int run_strategy(WorkerCtx& w, unsigned sid) {
         return 3;
     }
     fills.consumer_bind(static_cast<int32_t>(::getpid()));
-    const auto gen = static_cast<uint8_t>(w.slot->generation.load() & 63U);
-    exec::OrderIdGenerator ids(gen, static_cast<uint8_t>(sid), 0, 1);
+    const auto gen = static_cast<uint8_t>(w.slot->generation.load() & 63U);  // PRNG seed only
+    // IPC-04: (boot_epoch, incarnation) are both encoded, see node_order_ids.hpp
+    exec::OrderIdGenerator ids =
+        sup::strategy_order_ids(w.nc->boot_epoch, w.slot->generation.load(), static_cast<uint8_t>(sid));
     auto cur = mkt.cursor_at_latest();
 
     struct Local {
