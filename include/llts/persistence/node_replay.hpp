@@ -94,7 +94,10 @@ struct ReplaySink {
             return false;
         }
         if (pos >= log.size()) {
-            fail("log ends where output %u was expected", static_cast<unsigned>(k));
+            // The WAL ends after an input but before its output (core killed with no restart,
+            // or the newest segment lost its tail). Nothing after this point is verifiable and
+            // there is no CORE_STATE, so the verdict is INCOMPLETE, not MISMATCH.
+            crashed = true;
             return false;
         }
         const Rec& r = log[pos];
