@@ -7,6 +7,7 @@
 //   SUP-03  Stage 2 fails while the journal tap is not drained
 //   GW-02   ord-gw rejects (never sends) an order its full SHM view cannot track
 //   ARC-04  hot roles (md-gw, strategy, core, ord-gw) arm AllocationGuard after ARM (0 new)
+//   SUP-01  workers detect supervisor death (PID/heartbeat), self-LOCK, and exit cleanly
 // Later spec-alignment items add their node-level regressions here as well.
 
 #include <fcntl.h>
@@ -467,6 +468,69 @@ LLTS_TEST(NodeHotRolesZeroAllocAfterArm) {
     // Only the 2 injected SIGKILL crashes (ord-gw0 + md-gw); no SIGABRT from AllocationGuard.
     LLTS_EXPECT_EQ(n.nc->crashes_handled.load(std::memory_order_relaxed), 2ULL);
     LLTS_EXPECT_EQ(n.stop(), 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// SUP-01(1): if the supervisor dies abruptly (SIGKILL), workers detect supervisor loss,
+// self-LOCK the exit gate (oob_kill=1, trading_state=LOCKED), and exit instead of running
+// orphaned on unlinked SHM.
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(NodeWorkersSelfLockAndExitWhenSupervisorDies) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0xCU));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 10; }));
+
+    std::array<pid_t, sup::kNumSlots> wpids{};
+    for (std::size_t s = 0; s < sup::kNumSlots; ++s) {
+        wpids[s] = n.nc->procs[s].pid.load(std::memory_order_acquire);
+        LLTS_REQUIRE(wpids[s] > 0);
+    }
+    const pid_t sup_pid = n.sup;
+    LLTS_REQUIRE(sup_pid > 0);
+    // Kill ONLY the supervisor process by its exact PID.
+    ::kill(sup_pid, SIGKILL);
+    int st = 0;
+    LLTS_REQUIRE(::waitpid(sup_pid, &st, 0) == sup_pid);
+    n.sup = -1;
+
+    // Workers must detect supervisor death, self-LOCK (oob_kill=1, TRADING=LOCKED), and all exit.
+    LLTS_EXPECT_TRUE(wait_for(10'000, [&] {
+        if (n.nc->oob_kill.load(std::memory_order_acquire) == 0 ||
+            n.nc->trading_state.load(std::memory_order_acquire) != static_cast<uint32_t>(sup::TradingState::LOCKED) ||
+            n.nc->supervisor_dead_detected.load(std::memory_order_relaxed) == 0) {
+            return false;
+        }
+        for (pid_t p : wpids) {
+            if (::kill(p, 0) == 0 || errno != ESRCH) {
+                return false;
+            }
+        }
+        return true;
+    }));
+    LLTS_EXPECT_EQ(n.nc->oob_kill.load(std::memory_order_acquire), 1U);
+    LLTS_EXPECT_EQ(n.nc->trading_state.load(std::memory_order_acquire),
+                   static_cast<uint32_t>(sup::TradingState::LOCKED));
+    LLTS_EXPECT_GT(n.nc->supervisor_dead_detected.load(std::memory_order_relaxed), 0ULL);
+
+    // Clean up any leftover SHM segments for this test tag (supervisor was SIGKILL'd).
+    sup::ShmNames sn{};
+    const unsigned tag = (0xCU << 20U) | (static_cast<unsigned>(::getpid()) & 0xFFFFFU);
+    std::snprintf(sn.tag, sizeof(sn.tag), "%06x", tag);
+    char buf[48]{};
+    const char* fixed[] = {sup::kShmControl, sup::kShmMdLineA, sup::kShmMdLineB, sup::kShmSnapReq, sup::kShmSnapResp,
+                           sup::kShmMarket, sup::kShmJournalTap, sup::kShmSupCmd, sup::kShmCtrlCmd};
+    for (const char* s : fixed) {
+        sn.make(buf, sizeof(buf), s);
+        ipc::ShmRegion::unlink(buf);
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        for (const char* s : {sup::kShmVenueIn, sup::kShmVenueOut, sup::kShmOrder, sup::kShmExec, sup::kShmIntent,
+                              sup::kShmFill}) {
+            sn.make_idx(buf, sizeof(buf), s, i);
+            ipc::ShmRegion::unlink(buf);
+        }
+    }
+    (void)std::system(("rm -rf " + n.run_dir).c_str());
 }
 
 LLTS_TEST_MAIN()

@@ -301,6 +301,10 @@ struct NodeControl {
     int32_t supervisor_pid{0};
     uint32_t spin_mode{0};
     uint32_t split_gateway_rx{0};  // immutable after Stage 0
+    // SUP-01(1): supervisor liveness heartbeat & leash; workers self-LOCK and exit if supervisor dies/hangs.
+    std::atomic<uint64_t> supervisor_heartbeat_ns{0};
+    uint64_t supervisor_leash_ns{2'000'000'000ULL};
+    std::atomic<uint64_t> supervisor_dead_detected{0};
 
     std::atomic<uint32_t> stage{0};
     // Written by core only (ARM / DISARM after authorization), plus by the supervisor while core

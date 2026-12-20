@@ -142,6 +142,10 @@ struct WorkerCtx {
     Names names{};
     std::string run_dir;
     bool spin{false};
+    bool writable_nc{true};  // ARC-06: strategies map NodeControl PROT_READ (only own ProcSlot is RW)
+    int32_t sup_pid{0};      // SUP-01(1): supervisor PID captured at worker attach
+    mutable bool sup_lost{false};
+    mutable uint64_t next_sup_probe_ns{0};
     uint32_t idle_loops{0};
     uint64_t arm_token{0};  // RSK-06: per-boot ARM auth token (core + ctrl only, via environment)
 
@@ -150,7 +154,40 @@ struct WorkerCtx {
         slot->ready_ns.store(xproc_now_ns(), std::memory_order_relaxed);
         slot->state.store(static_cast<uint32_t>(ProcState::READY), std::memory_order_release);
     }
-    [[nodiscard]] bool stop() const noexcept { return nc->shutdown.load(std::memory_order_acquire) != 0; }
+    // SUP-01(1): zero-syscall hot path while supervisor heartbeat is fresh (< 50 ms);
+    // if supervisor stops heartbeating (SIGKILL or SIGSTOP > leash), workers self-LOCK and exit.
+    [[nodiscard]] bool stop() const noexcept {
+        if (sup_lost || nc->shutdown.load(std::memory_order_acquire) != 0) {
+            return true;
+        }
+        const uint64_t hb = nc->supervisor_heartbeat_ns.load(std::memory_order_relaxed);
+        if (hb == 0) {
+            return false;
+        }
+        const uint64_t now = xproc_now_ns();
+        if (now <= hb) {
+            return false;
+        }
+        const uint64_t age = now - hb;
+        bool dead = age > nc->supervisor_leash_ns;
+        if (!dead && age > 50'000'000ULL && now >= next_sup_probe_ns) {
+            next_sup_probe_ns = now + 50'000'000ULL;
+            if (sup_pid > 0 && (::getppid() != sup_pid || (::kill(sup_pid, 0) != 0 && errno == ESRCH))) {
+                dead = true;
+            }
+        }
+        if (dead) {
+            sup_lost = true;
+            if (writable_nc) {
+                nc->oob_kill.store(1U, std::memory_order_release);
+                nc->trading_state.store(static_cast<uint32_t>(sup::TradingState::LOCKED), std::memory_order_release);
+                nc->supervisor_dead_detected.fetch_add(1, std::memory_order_relaxed);
+            }
+            slot->state.store(static_cast<uint32_t>(ProcState::DOWN), std::memory_order_release);
+            return true;
+        }
+        return false;
+    }
     void idle(bool did_work) noexcept {
         if (did_work) {
             idle_loops = 0;
@@ -1804,6 +1841,8 @@ int worker_main(std::size_t slot_idx, const char* tag, const char* run_dir) {
         return 2;
     }
     w.nc = ctl.get();
+    w.writable_nc = !ctl.read_only();
+    w.sup_pid = w.nc->supervisor_pid;
     if (const char* tok = std::getenv(kArmTokenEnv); tok != nullptr) {
         w.arm_token = std::strtoull(tok, nullptr, 16);
         (void)::unsetenv(kArmTokenEnv);
@@ -1945,6 +1984,7 @@ struct Supervisor {
         nc->schema_hash = protocol::kSchemaHash;
         nc->boot_epoch = epoch;
         nc->supervisor_pid = static_cast<int32_t>(::getpid());
+        nc->supervisor_heartbeat_ns.store(xproc_now_ns(), std::memory_order_release);
         nc->spin_mode = spin ? 1U : 0U;
         nc->split_gateway_rx = split_gateway_rx ? 1U : 0U;
         nc->md_rate_steps_per_sec = md_rate;
@@ -2143,6 +2183,7 @@ struct Supervisor {
     }
 
     void reap_and_watch() {
+        nc->supervisor_heartbeat_ns.store(xproc_now_ns(), std::memory_order_relaxed);
         int status = 0;
         for (;;) {
             const pid_t p = ::waitpid(-1, &status, WNOHANG);
