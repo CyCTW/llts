@@ -883,6 +883,10 @@ int run_core(WorkerCtx& w) {
     }
     auto* eng = &decisions->eng;
     w.stat(sup::stat::kCoreReplayed, replayed);
+    // RSK-03 / SUP-03: nothing replayed is known to be live until the gateways' views have been
+    // reconciled (Stage 4): every non-terminal order starts UNKNOWN, with its exposure reserved.
+    w.nc->core_replay_unknown.store(eng->mark_all_unknown(), std::memory_order_relaxed);
+    w.nc->core_unknown_orders.store(eng->unknown_orders(), std::memory_order_relaxed);
     (void)wal.put(Kind::CORE_START, capture::Start{capture::kVersion, w.nc->capture_id, generation}, xproc_now_ns());
     w.nc->core_replayed.store(1, std::memory_order_release);
     sup::CoreArmAuthority arm(w.arm_token);
@@ -1098,9 +1102,20 @@ int run_core(WorkerCtx& w) {
                 ex[v].consume(h->slot_count);
             }
         }
+        // RSK-03: link-down and ack-timeout UNKNOWN transitions happen deterministically inside
+        // Decisions::intent() from recorded STRATEGY_INPUT; trigger reconciliation if any timed out.
+        if (const uint32_t timed_out = decisions->last_ack_timeout_venues; timed_out != 0) {
+            decisions->last_ack_timeout_venues = 0;
+            for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+                const bool up = w.nc->session_active[v].load(std::memory_order_acquire) != 0;
+                if ((timed_out & (1U << v)) != 0 && reconciled && !decisions->recon[v].active && up) {
+                    start_recon(v, now);
+                }
+            }
+        }
+        w.nc->core_unknown_orders.store(eng->unknown_orders(), std::memory_order_relaxed);
         if (!reconciled && !decisions->reconciling()) {
             reconciled = true;
-            w.nc->core_unknown_orders.store(eng->unknown_reports(), std::memory_order_relaxed);
             if (!pressure) {
                 w.nc->core_reconciled.store(1, std::memory_order_release);
             }

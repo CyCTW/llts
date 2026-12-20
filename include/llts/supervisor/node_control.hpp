@@ -319,7 +319,8 @@ struct NodeControl {
     std::atomic<uint32_t> session_active[kNumVenues]{};
     std::atomic<uint32_t> core_replayed{0};
     std::atomic<uint32_t> core_reconciled{0};
-    std::atomic<uint64_t> core_unknown_orders{0};
+    std::atomic<uint64_t> core_unknown_orders{0};       // RSK-03: live count (replay / link down / ack timeout)
+    std::atomic<uint64_t> core_replay_unknown{0};       // orders marked UNKNOWN by the last journal replay
     std::atomic<uint64_t> core_generation{0};
 
     // Account ledger published by core (for end-to-end invariants)

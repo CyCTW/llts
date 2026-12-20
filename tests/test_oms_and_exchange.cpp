@@ -459,4 +459,31 @@ LLTS_TEST(ExchangeSimulatorFifoOrderTypesReplacePriorityAndStp) {
     LLTS_EXPECT_EQ(delivered + pipe.dropped_count(), 1000ULL);
 }
 
+// RSK-03: LinkDown / Timeout -> UNKNOWN (exposure kept); the UNKNOWN row resolves late reports.
+LLTS_TEST(oms_link_down_and_ack_timeout_mark_unknown) {
+    PreTradeRiskConfig rcfg{};
+    rcfg.trading_armed = true;
+    OrderStateMachine<1024, 4096> oms(rcfg);
+    LLTS_REQUIRE(oms.submit_new(11, 1, Side::BUY, 100'000, 10) == RejectReason::NONE);
+    LLTS_REQUIRE(oms.submit_new(12, 1, Side::SELL, 100'010, 4) == RejectReason::NONE);
+    LLTS_REQUIRE(oms.submit_new(13, 1, Side::BUY, 99'990, 6) == RejectReason::NONE);
+    LLTS_EXPECT_TRUE(oms.on_accepted(OuchAccepted{1, 11, 7001, Side::BUY, 10, 1, 100'000, OuchTif::DAY, 1}));
+    // ack timeout on one order
+    LLTS_EXPECT_TRUE(oms.on_ack_timeout(12));
+    LLTS_EXPECT_FALSE(oms.on_ack_timeout(11));  // already WORKING: not an ack timeout
+    LLTS_EXPECT_EQ(oms.unknown_order_count(), 1ULL);
+    // link down: every remaining non-terminal order
+    LLTS_EXPECT_EQ(oms.on_link_down(), 2U);
+    LLTS_EXPECT_EQ(oms.unknown_order_count(), 3ULL);
+    LLTS_EXPECT_EQ(oms.pending_buy_qty(), 16);  // exposure kept
+    LLTS_EXPECT_EQ(oms.pending_sell_qty(), 4);
+    // late reports resolve
+    LLTS_EXPECT_TRUE(oms.on_executed(OuchExecuted{2, 11, 9001, 10, 100'000, 0, 1}));
+    LLTS_EXPECT_TRUE(oms.on_canceled(OuchCanceled{3, 12, 4, 0, 0, 1}));
+    LLTS_EXPECT_EQ(oms.unknown_order_count(), 1ULL);
+    LLTS_EXPECT_EQ(oms.net_position(), 10);
+    LLTS_EXPECT_EQ(oms.pending_sell_qty(), 0);
+    LLTS_EXPECT_EQ(oms.pending_buy_qty(), 6);
+}
+
 LLTS_TEST_MAIN()

@@ -3,6 +3,8 @@
 //           independent, sticky OOB kill word that core cannot override
 //   ARC-06  strategies map NodeControl read-only (own ProcSlot page writable only)
 //   RSK-02  md-gw produces FLAG_STALE while its book is not valid
+//   RSK-03  real UNKNOWN count (replay / link down / ack timeout) gates Stage 4 and ARM
+//   SUP-03  Stage 2 fails while the journal tap is not drained
 // Later spec-alignment items add their node-level regressions here as well.
 
 #include <fcntl.h>
@@ -303,6 +305,73 @@ LLTS_TEST(NodeMdGwPublishesFlagStaleWhileBookInvalid) {
     std::printf("  md-gw restart: FLAG_STALE snapshots=%llu core stale-md rejects=%llu\n",
                 static_cast<unsigned long long>(n.nc->md_stale_published.load()),
                 static_cast<unsigned long long>(n.nc->core_stale_md_rejects.load()));
+    LLTS_EXPECT_EQ(n.stop(), 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// RSK-03 / SUP-03 end to end: a restarted core starts with every replayed live order UNKNOWN
+// (core_unknown_orders is a real count, no longer hard-wired to 0) and ARM only lands after
+// reconciliation brought it back to 0.
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(NodeCoreRestartReplayedOrdersUnknownUntilReconciled) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0x9U));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 100; }));
+    const uint32_t restarts = n.nc->procs[sup::kSlotCore].restarts.load();
+    const uint64_t arms = n.nc->arm_count.load();
+    // kill core while it holds live orders
+    LLTS_REQUIRE(wait_for(10'000, [&] { return n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreLiveOrders].load() > 0; }));
+    ::kill(n.nc->procs[sup::kSlotCore].pid.load(), SIGKILL);
+    uint64_t max_unknown = 0;
+    bool unknown_when_armed = false;
+    const bool rearmed = wait_for(30'000, [&] {
+        const uint64_t u = n.nc->core_unknown_orders.load();
+        max_unknown = u > max_unknown ? u : max_unknown;
+        if (n.nc->arm_count.load() > arms) {
+            unknown_when_armed = unknown_when_armed || u != 0;
+            return n.nc->procs[sup::kSlotCore].restarts.load() > restarts;
+        }
+        return false;
+    });
+    LLTS_REQUIRE(rearmed);
+    std::printf("  core restart: UNKNOWN after replay=%llu (max observed %llu), now=%llu\n",
+                static_cast<unsigned long long>(n.nc->core_replay_unknown.load()),
+                static_cast<unsigned long long>(max_unknown),
+                static_cast<unsigned long long>(n.nc->core_unknown_orders.load()));
+    LLTS_EXPECT_GT(n.nc->core_replay_unknown.load(), 0ULL);  // live orders were replayed as UNKNOWN
+    LLTS_EXPECT_FALSE(unknown_when_armed);
+    LLTS_EXPECT_EQ(n.nc->core_unknown_orders.load(), 0ULL);
+    LLTS_EXPECT_EQ(n.stop(), 0);
+}
+
+// SUP-03: while journald is stopped and the WAL ring tap left by the previous core is undrained,
+// the restarted core restores the full prefix (disk + retained ring tail) and stays safely locked
+// (CANCEL_ONLY / never ARMED) until journald is replaced, drains the tap, and venues reconcile.
+LLTS_TEST(NodeStage2FailsWhileJournalTapNotDrained) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0xAU));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 50; }));
+    const int32_t jpid = n.nc->procs[sup::kSlotJournald].pid.load();
+    LLTS_REQUIRE(jpid > 0);
+    const uint32_t core_restarts = n.nc->procs[sup::kSlotCore].restarts.load();
+    ::kill(jpid, SIGSTOP);  // journald stops consuming the tap; >500ms triggers WAL stale CANCEL_ONLY, 2s watchdog kills it
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    ::kill(n.nc->procs[sup::kSlotCore].pid.load(), SIGKILL);
+    bool armed_while_undrained = false;
+    // Wait until journald is detected as hung and replaced; meanwhile core must NOT re-arm while
+    // journald is stopped / tap is undrained.
+    const bool hung_handled = wait_for(30'000, [&] {
+        armed_while_undrained = armed_while_undrained ||
+                                (n.nc->procs[sup::kSlotCore].restarts.load() > core_restarts &&
+                                 n.nc->hangs_detected.load() == 0 && n.armed());
+        return n.nc->hangs_detected.load() > 0 && n.nc->procs[sup::kSlotCore].restarts.load() > core_restarts;
+    });
+    LLTS_EXPECT_TRUE(hung_handled);
+    LLTS_EXPECT_FALSE(armed_while_undrained);
+    // Once journald is restarted and drains the tap, core reconciles and re-arms cleanly.
+    LLTS_EXPECT_TRUE(wait_for(30'000, [&] { return n.nc->journal_lag.load() == 0 && n.armed(); }));
+    const uint64_t sent = n.sent();
+    LLTS_EXPECT_TRUE(wait_for(20'000, [&] { return n.sent() > sent + 10; }));
     LLTS_EXPECT_EQ(n.stop(), 0);
 }
 

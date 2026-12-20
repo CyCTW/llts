@@ -270,6 +270,7 @@ inline ReplayReport replay_capture(const std::string& dir) {
                             break;
                         }
                     }
+                    (void)d->eng.mark_all_unknown();
                 }
                 break;
             case Kind::MARKET_READ: {

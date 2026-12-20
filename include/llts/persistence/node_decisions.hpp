@@ -88,6 +88,12 @@ struct Decisions {
     uint64_t ghosts{0}, orphans{0};
     int64_t last_quote_mid{0};
     uint64_t last_quote_ns{0};
+    // RSK-03: tracked deterministically from recorded STRATEGY_INPUT (health + ts) so live core
+    // and offline replay execute identical UNKNOWN transitions.
+    uint32_t prev_venue_healthy{3U};
+    uint64_t next_ack_scan_ns{0};
+    uint32_t last_ack_timeout_venues{0};
+    static constexpr uint64_t kAckTimeoutNs = 5'000'000'000ULL;
 
     struct Recon {
         bool active{false};
@@ -167,7 +173,16 @@ struct Decisions {
     template <class Sink>
     void intent(const Input& in, uint64_t now, Sink& s) {
         for (unsigned v = 0; v < kVenues; ++v) {
-            sor.venue(v).healthy = (in.healthy & (1U << v)) != 0;
+            const bool up = (in.healthy & (1U << v)) != 0;
+            sor.venue(v).healthy = up;
+            if (((prev_venue_healthy & (1U << v)) != 0) && !up) {
+                (void)eng.mark_venue_unknown(static_cast<uint8_t>(v));
+            }
+        }
+        prev_venue_healthy = in.healthy & 3U;
+        if (now >= next_ack_scan_ns) {
+            next_ack_scan_ns = now + 100'000'000ULL;
+            last_ack_timeout_venues |= eng.mark_ack_timeouts(now, kAckTimeoutNs);
         }
         auto x = in.order;
         auto reject = [&](protocol::RejectReason why) {
@@ -314,7 +329,11 @@ struct Decisions {
             }
         }
         for (const auto& [clord, r] : rc.gw) {
-            if (eng.order(clord) != nullptr || r.leaves_qty <= 0) {
+            if (eng.order(clord) != nullptr) {
+                (void)eng.resolve_unknown_live(clord);  // the gateway holds it live: no longer UNKNOWN
+                continue;
+            }
+            if (r.leaves_qty <= 0) {
                 continue;
             }
             // Orphan: live at the venue, unknown locally -> adopt and cancel.
