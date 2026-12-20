@@ -111,6 +111,27 @@ enum class SegmentedRecordKind : uint16_t {
     CONTROL_APPLIED = 5,
     RECONCILE_CORRECTION = 6,
     SNAPSHOT_MARKER = 7,
+    // Node capture v1. Canonical orders/reports above retain their 64-byte payloads.
+    CORE_START = 8,
+    MARKET_READ,
+    STRATEGY_INPUT,
+    STRATEGY_OUTPUT,
+    ADOPT_ORDER,
+    RECON_REQUEST,
+    RECON_ROW,
+    RECON_END,
+    CONTROL_IGNORED,
+    CORE_STATE,
+    GAP,
+    MD_START,
+    MD_A,
+    MD_B,
+    MD_POLL,
+    MD_REQUEST,
+    MD_SNAPSHOT_HEADER,
+    MD_SNAPSHOT_ORDERS,
+    MD_SNAPSHOT_END,
+    MD_END,
 };
 
 struct alignas(64) SegmentFileHeader {
@@ -176,6 +197,7 @@ enum class JournalScanStatus : uint8_t {
     MID_LOG_CORRUPTION = 2,  // Corruption detected in middle of log; REFUSE blind unlock!
     SCHEMA_MISMATCH = 3,
     IO_ERROR = 4,
+    FORMAT_MISMATCH = 5,  // Valid segment header written by another on-disk format version
 };
 
 struct JournalScanResult {
@@ -199,6 +221,8 @@ public:
         std::size_t segment_size_bytes{4U * 1024U * 1024U};  // 4 MB default
         DurabilityMode mode{DurabilityMode::AsyncMmap};
         bool strict_fsync{false};  // Extra fsync after msync(MS_SYNC) in StrictWal mode
+        bool exclusive{false};  // never truncate an existing node capture
+        bool sync_on_roll{true};  // false: roll with MS_ASYNC only (writer thread never blocks on disk)
     };
 
     MmapSegmentedJournal() noexcept = default;
@@ -262,7 +286,9 @@ public:
 
         if (LLTS_UNLIKELY(write_offset_ + rec_total > seg_capacity_)) {
             // Flush current segment and roll to next segment!
-            (void)flush_sync();
+            if (cfg_.sync_on_roll ? !flush_sync() : !flush_async()) {
+                return 0;
+            }
             if (!open_new_segment(current_seg_id_ + 1U, next_seq_, ts_ns)) {
                 return 0;
             }
@@ -436,8 +462,12 @@ public:
     template <typename OnRecordFn>
     [[nodiscard]] static JournalScanResult scan_directory(const std::string& dir,
                                                           OnRecordFn&& on_record,
-                                                          uint64_t min_seq_exclusive = 0) {
+                                                          uint64_t min_seq_exclusive = 0,
+                                                          uint64_t through = UINT64_MAX) {
         JournalScanResult res{};
+        if (through == 0) {
+            return res;
+        }
         std::vector<std::pair<uint32_t, std::string>> segs = list_segments(dir);
         if (segs.empty()) {
             return res;
@@ -445,10 +475,11 @@ public:
 
         // Pre-check which segments contain at least one valid committed record (for tail vs mid-log).
         std::vector<bool> seg_has_committed(segs.size(), false);
-        for (std::size_t idx = 0; idx < segs.size(); ++idx) {
+        for (std::size_t idx = 0; through == UINT64_MAX && idx < segs.size(); ++idx) {
             seg_has_committed[idx] = segment_has_any_committed_record(segs[idx].second);
         }
 
+        uint64_t expected = 0;
         for (std::size_t s_idx = 0; s_idx < segs.size(); ++s_idx) {
             const uint32_t seg_id = segs[s_idx].first;
             const std::string& path = segs[s_idx].second;
@@ -488,8 +519,19 @@ public:
 
             SegmentFileHeader hdr{};
             std::memcpy(&hdr, base, sizeof(hdr));
+            if (std::memcmp(hdr.magic, kSegMagic.data(), kSegMagic.size()) == 0 &&
+                compute_seg_header_crc(hdr) == hdr.header_crc32c && hdr.format_version != kSegFormatVersion) {
+                (void)::munmap(raw, file_len);
+                res.status = JournalScanStatus::FORMAT_MISMATCH;
+                res.affected_segment_id = seg_id;
+                return res;
+            }
+            // Segment ids must be dense from 0 and each segment must start exactly where the
+            // previous one ended: a missing or reordered segment is corruption, not a short log.
             if (std::memcmp(hdr.magic, kSegMagic.data(), kSegMagic.size()) != 0 ||
-                hdr.format_version != kSegFormatVersion ||
+                hdr.format_version != kSegFormatVersion || hdr.segment_id != seg_id || seg_id != s_idx ||
+                hdr.segment_capacity != file_len || hdr.start_seq == 0 ||
+                (s_idx > 0 && hdr.start_seq != expected) ||
                 compute_seg_header_crc(hdr) != hdr.header_crc32c) {
                 (void)::munmap(raw, file_len);
                 res.status = JournalScanStatus::MID_LOG_CORRUPTION;
@@ -505,6 +547,7 @@ public:
                 return res;
             }
 
+            expected = hdr.start_seq;
             std::size_t pos = sizeof(SegmentFileHeader);
             while (pos + sizeof(SegmentRecordHeader) <= file_len) {
                 SegmentRecordHeader rh{};
@@ -556,6 +599,13 @@ public:
                 }
 
                 const uint8_t* payload = base + pos + sizeof(SegmentRecordHeader);
+                if (rh.seq != expected++) {
+                    (void)::munmap(raw, file_len);
+                    res.status = JournalScanStatus::MID_LOG_CORRUPTION;
+                    res.affected_segment_id = seg_id;
+                    res.affected_offset = pos;
+                    return res;
+                }
                 if (rh.seq > min_seq_exclusive) {
                     on_record(rh.seq, rh.ts_ns, static_cast<SegmentedRecordKind>(rh.kind), payload,
                               rh.payload_len);
@@ -563,6 +613,12 @@ public:
                 }
                 if (rh.seq > res.last_valid_seq) {
                     res.last_valid_seq = rh.seq;
+                }
+                // Hot restart reads only the acknowledged immutable prefix. Do not
+                // inspect the next record while journald may be filling it.
+                if (rh.seq == through) {
+                    (void)::munmap(raw, file_len);
+                    return res;
                 }
                 pos += align_up_8(sizeof(SegmentRecordHeader) + rh.payload_len);
             }
@@ -600,7 +656,7 @@ private:
         }
 
         const std::string path = make_segment_path(cfg_.directory, seg_id);
-        fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | (cfg_.exclusive ? O_EXCL : O_TRUNC), 0644);
         if (fd_ < 0) {
             return false;
         }
@@ -640,7 +696,7 @@ private:
         bg_offset_.store(write_offset_, std::memory_order_release);
 
         if (cfg_.mode == DurabilityMode::StrictWal) {
-            (void)sync_range(0, sizeof(hdr));
+            return sync_range(0, sizeof(hdr));
         }
         return true;
     }
@@ -682,6 +738,7 @@ private:
         return false;
     }
 
+public:
     [[nodiscard]] static bool segment_has_any_committed_record(const std::string& path) {
         const int fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) {
@@ -724,6 +781,7 @@ private:
         return out;
     }
 
+private:
     Config cfg_{};
     int fd_{-1};
     uint8_t* mapped_{nullptr};

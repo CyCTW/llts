@@ -190,6 +190,11 @@ stateDiagram-v2
 ## 模組 10：`mmap` Journal、三方對帳與 Hot Standby Fencing
 
 ### Event Journal 持久化策略對照
+
+::: tip 多程序節點的現況
+`llts_node` 的 WAL 由 core 單一寫入者經有界 ring 交給 journald，group commit 後才釋放 ring；行情由 md-gw 獨立記錄。反壓、GAP、崩潰恢復與離線重播的完整契約見[核心 WAL 反壓與混合 Journaling](/specs/journal-backpressure)。以下兩種模式描述的是 `MmapSegmentedJournal` 本身的能力與 Phase 2/4 的單程序實驗。
+:::
+
 - **預分配 `mmap` 滾動分段（預設模式）**：`llts-journald` 預先建立固定大小（如 256 MB）的零填充分段檔並 `mmap` 順序寫入，由背景執行緒定期呼叫 `msync` / `fdatasync`；Hot Path 零磁碟延遲。若機器瞬間斷電可能遺失最後數毫秒尚未落盤的尾端事件，啟動時交由三方對帳補齊。
 - **嚴格 WAL 模式（對照實驗模式）**：Phase 2/4 同步提供可選嚴格模式——強制 `OrderIntent` 完成 `fdatasync` 後才放行上線送單，用於量化持久化保證與尾延遲之間的真實權衡。
 

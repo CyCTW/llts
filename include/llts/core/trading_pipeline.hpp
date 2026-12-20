@@ -892,6 +892,13 @@ private:
     [[nodiscard]] std::size_t dispatch_decisions(const strategy::DecisionBatch& batch, int64_t ref_px) noexcept {
         std::size_t sent = 0;
         for (std::size_t i = 0; i < batch.count; ++i) {
+            // A callback may seal the connection during the preceding send.
+            // Do not reserve another decision in this batch after that point.
+            if constexpr (requires { transport_.can_send(); }) {
+                if (!transport_.can_send()) {
+                    break;
+                }
+            }
             const auto& dec = batch.items[i];
             const bool tif_override = dec.tif != strategy::kDefaultTif;
             const exec::OuchTif tif = tif_override ? dec.tif : cfg_.default_tif;

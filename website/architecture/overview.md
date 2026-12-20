@@ -2,7 +2,7 @@
 
 低延遲交易系統（Low-Latency Trading System, LLTS）的本質並非「把所有程式碼都寫成晦澀的組語」，而是透過**嚴格的執行平面邊界（Execution Plane Isolation）**、**單一寫入者資料流（Single-Writer Dataflow）** 與 **確定性事件溯源（Deterministic Event Sourcing）**，將極少數對奈秒/微秒敏感的關鍵路徑與高複雜度的帳務、落盤、監控與維運邏輯徹底解耦。
 
-本章定義 LLTS 的總體拓撲、四執行平面延遲預算、五大不可妥協的架構鐵律、`ChannelConcept` 雙部署模式，以及本藍圖融合三方獨立規劃的核心精華。
+本章定義 LLTS 的總體拓撲、四執行平面延遲預算、五大不可妥協的架構鐵律、`ChannelConcept` 與兩種部署模式的現況與規劃，以及本藍圖融合三方獨立規劃的核心精華。
 
 ---
 
@@ -51,8 +51,8 @@ flowchart TB
     EXEC -->|"Order Entry (OUCH / FIX)"| EX
     EX -->|"Execution Reports"| EXEC
 
-    FEED -.->|"Ring Tap (Zero Backpressure)"| JRN
-    EXEC -.->|"Ring Tap (Zero Backpressure)"| JRN
+    FEED -.->|"md-gw 原始行情記錄 (獨立)"| JRN
+    EXEC -.->|"core 單一寫入者 WAL<br/>(有界 ring, 滿載降級 CANCEL_ONLY)"| JRN
     EXEC -.->|"Probe Ring"| TEL
     JRN --> REC
     JRN --> BT
@@ -84,7 +84,8 @@ flowchart TB
 
 ### 鐵律 1：快慢嚴格分離與零反壓（Zero Backpressure on Hot Path）
 - SW Hot Path 啟動後即執行記憶體預分配與頁表鎖定（`mlockall` / 預觸碰所有頁面），進入 `armed` 狀態後**全域 `operator new` 計數必須嚴格為 0**（測試與預發環境中直接以自訂 allocator hook 在 `armed` 後觸發 `abort()`）。
-- 遙測探針與非同步日誌若因下游消費不及造成 Ring 滿溢，策略是**明確計數丟棄（drop counter 遞增並上報異常）或觸發告警**，唯有 **Journal** 在嚴格持久化模式或高危狀態下才會依政策決定是否進入降級保護（由風控閘門鎖單，而非讓 Hot Path 無限自旋卡死）。
+- 遙測探針與非同步日誌若因下游消費不及造成 Ring 滿溢，策略是**明確計數丟棄（drop counter 遞增並上報異常）或觸發告警**。
+- **Journal 是例外：它不能丟，因此不是「零反壓」，而是「有界反壓 + 明確降級」**（現況，見[核心 WAL 反壓與混合 Journaling](/specs/journal-backpressure)）：core 對 WAL ring 只嘗試一次、絕不自旋；lag 達 50 % 告警、75 % 或 journald 停止時鎖為 `CANCEL_ONLY`（新單停止、撤單與回報照常）；ring 真的滿了就寫入可驗證的 `GAP` 標記並鎖存 fault，而不是覆寫或靜默丟棄。
 
 ### 鐵律 2：單一寫入者原則（Single-Writer Principle）
 - 每一個核心可變狀態——包含特定標的的 `OrderBook`、特定帳戶風控域的 `Position & RiskLedger`、特定交易所連線的 `SessionSeqNum`——在系統中**永遠只有唯一一個寫入執行緒／程序**。
@@ -92,6 +93,7 @@ flowchart TB
 
 ### 鐵律 3：事件溯源與 Bit-identical 確定性
 - 任何會導致非確定性的外部輸入——牆上時鐘（`ClockConcept`）、網路封包收發（`TransportConcept`）、控制面參數變更（`ControlAppliedEvent`）、硬體自主觸發結果（`HwAuditEvent`）——皆被抽象為顯式事件並錄入定序日誌（Sequenced Event Journal）。
+- 多程序節點的現況：core 的 WAL 記錄它實際消費的輸入（含時間、來源 ring、venue 健康、准入決策、讀到的行情發布序號與 CRC），md-gw 另外記錄原始 A/B 行情；`llts_node replay` 以相同程式碼重建並逐筆比對。重播範圍與限制（策略、ord-gw、交易所不重播）見[核心 WAL 反壓與混合 Journaling](/specs/journal-backpressure#replay)。
 - **Live、Replay 與 Backtest 共用同一份核心邏輯二進位碼**。給予完全相同的輸入事件流，任意重跑 N 次產生的 `OrderIntent` 與帳本狀態雜湊（SHA-256）必須 **100% Bit-identical**。
 - 所有價格採 `int64_t` 定點 ticks（例如 1 tick = 10⁻⁴ 或商品主檔定義之最小跳動單位），禁用浮點數以杜絕跨平台/優化層級造成的捨入飄移。
 
@@ -108,27 +110,23 @@ flowchart TB
 
 ---
 
-## 三、`ChannelConcept` 雙部署拓撲設計
+## 三、`ChannelConcept` 與兩種部署拓撲：現況與規劃 {#channel-concept}
 
-LLTS 在架構上不將「單程序低延遲」與「多程序崩潰隔離」視為互斥選項，而是透過 C++20 `Concept` 抽象出統一的通訊介面 `ChannelConcept`，讓相同的策略與核心邏輯能在**編譯期零額外開銷**下切換兩種拓撲：
+LLTS 不把「單程序低延遲」與「多程序崩潰隔離」視為互斥選項。原規劃是以 C++20 `Concept` 抽象統一的通訊介面，讓相同的核心邏輯在**編譯期零額外開銷**下切換兩種拓撲。實作至 Phase 6 後，實際狀態如下——**兩種拓撲共用的是領域模組與訊息格式，不是同一份組裝程式碼**：
 
 ```cpp
-namespace llts::ipc {
-
+// include/llts/common/platform.hpp（現況）
+namespace llts {
 template <typename Ch, typename T>
-concept ProducerChannelConcept = requires(Ch& ch, const T& ev) {
-    { ch.try_publish(ev) } noexcept -> std::same_as<bool>;
+concept ChannelConcept = requires(Ch& ch, const T& item, T& out) {
+    { ch.try_push(item) } noexcept -> std::same_as<bool>;
+    { ch.try_pop(out) } noexcept -> std::same_as<bool>;
     { ch.capacity() } noexcept -> std::convertible_to<std::size_t>;
 };
-
-template <typename Ch, typename Fn>
-concept ConsumerChannelConcept = requires(Ch& ch, Fn&& fn) {
-    // 批次消費事件，回傳本次處理筆數；在直通模式下為零拷貝 inline 呼叫
-    { ch.poll(std::forward<Fn>(fn), std::size_t{}) } noexcept -> std::convertible_to<std::size_t>;
-};
-
-} // namespace llts::ipc
+}  // namespace llts
 ```
+
+目前只有程序內 `memory::SpscRingBuffer` 以 `static_assert` 驗證符合此 concept（`tests/test_lockfree_rings.cpp`）。`llts_node` 直接使用 `ipc::ShmSpscRing` / `ShmSpmcRing` 的 `peek` / `consume`、SPMC cursor、`producer_epoch` fence 等 API，這些語意（零拷貝 peek、overrun / epoch 變更、崩潰後 fence）不在 concept 內。
 
 ### 兩種部署拓撲對比
 
@@ -136,30 +134,31 @@ concept ConsumerChannelConcept = requires(Ch& ch, Fn&& fn) {
 flowchart LR
     subgraph RTC["模式 A：單線程直通拓撲 (Run-to-Completion / In-Process Direct)"]
         direction LR
-        A1["Feed Decoder"] -->|"inline call / 0 ns"| A2["L3 OrderBook"]
-        A2 -->|"inline call / 0 ns"| A3["Strategy"]
-        A3 -->|"inline call / 0 ns"| A4["Inline Risk + OMS"]
-        A4 -->|"inline call / 0 ns"| A5["Order Gateway"]
+        A1["Feed Decoder"] -->|"inline call"| A2["L3 OrderBook"]
+        A2 -->|"inline call"| A3["Strategy"]
+        A3 -->|"inline call"| A4["Inline Risk + OMS"]
+        A4 -->|"inline call"| A5["Order Gateway"]
     end
 
     subgraph SHM["模式 B：多程序 SHM 匯流排拓撲 (Process-Isolated Production)"]
         direction LR
-        B1["llts-md-gw"] -->|"SHM SPMC Ring<br/>(~40–80 ns)"| B2["llts-strategy ×N"]
-        B2 -->|"SHM SPSC Ring<br/>(~40–80 ns)"| B3["llts-core<br/>(Risk + OMS + SOR)"]
-        B3 -->|"SHM SPSC Ring<br/>(~40–80 ns)"| B4["llts-ord-gw ×K"]
+        B1["llts-md-gw"] -->|"SHM SPMC Ring"| B2["llts-strategy ×N"]
+        B2 -->|"SHM SPSC Ring"| B3["llts-core<br/>(Risk + OMS + SOR)"]
+        B3 -->|"SHM SPSC Ring"| B4["llts-ord-gw ×K"]
     end
 ```
 
-| 比較維度 | 模式 A：單線程直通（Direct / RTC） | 模式 B：SHM 多程序匯流排（Multi-Process SHM） |
+| 比較維度 | 模式 A：單線程直通（`core::TradingPipeline`） | 模式 B：SHM 多程序（`apps/llts_node.cpp`） |
 | :--- | :--- | :--- |
-| **適用階段與場景** | Phase 0–2 開發驗證、確定性回測、超極致單策略共置（Ultra-Low Latency Co-location） | Phase 3+ 生產拓撲、多策略混跑、多交易所閘道隔離、高可用與故障自癒 |
-| **跨模組呼叫開銷** | **0 ns**（編譯期 inline 展開，同核 L1i/L1d 熱快取） | **~40–80 ns / hop**（跨核 L2/LLC 快取行轉移 + Acquire/Release 屏障） |
-| **故障隔離能力** | 單一策略 SEGFAULT 會連帶拖垮整個核心與下單閘道 | 單策略崩潰完全不影響 `llts-core`、`llts-ord-gw` 與其他策略，且 `core` 立即自動批撤殘單 |
-| **權限最小化** | 所有模組共用同一個 OS Process 權限 | 策略程序無網路 socket 權限、無直接對外送單權限；只有 `ord-gw` 持有交易所憑證與 TCP 連線 |
-| **核心程式碼差異** | **0 行差異**（透過 CMake / Template policy 替換 `DirectChannel` 與 `ShmRingChannel`） | **0 行差異**（訊息格式完全一致，皆為 64B Block POD） |
+| **適用階段與場景** | Phase 0–2 開發驗證、確定性回測、單策略極致延遲 | Phase 3+ 多策略、多閘道隔離、崩潰自癒 |
+| **跨模組呼叫開銷** | 同執行緒函式呼叫（可 inline） | 每跳一次跨核快取行轉移 + acquire/release（實測見 [Phase 3](/roadmap/phase-3)、[Phase 4](/roadmap/phase-4) 報告） |
+| **故障隔離能力** | 單一模組崩潰拖垮整個程序 | 單策略崩潰不影響 core / ord-gw，core 自動批撤殘單 |
+| **共用的部分（現況）** | 領域模組：L3 book、A/B 仲裁、gap 補包、Inline risk、`MultiStrategyCore`、SOR、OUCH/FIX codec；64 B / 256 B POD 訊息格式 | 同左 |
+| **不同的部分（現況）** | 組裝碼（事件迴圈、ring 讀寫、對帳流程）各自一份 | 組裝碼各自一份；多程序版另有 supervisor、SHM fence、WAL 反壓 |
+| **確定性重播（現況）** | `core::DeterministicRuntime` / 回測器在程序內重跑 | live core 與 `llts_node replay` 共用 `capture::Decisions` 與 `capture::Market`，以注入的 Sink 區分「寫 WAL + ring」與「比對 WAL」，**不經 `ChannelConcept`** |
 
-::: tip 為什麼從 Phase 0 就要抽象 `ChannelConcept`？
-如果前期直接把函式呼叫寫死，Phase 3 拆多程序時往往會演變成大規模重寫且破壞 Replay 確定性；反之若一開始就強行跑 8 個程序，會讓 Phase 0–1 的 gdb/lldb 除錯與單元驗證成本倍增。`ChannelConcept` 讓我們兼具兩者優勢：**邏輯零耦合、部署彈性切換**。
+::: warning 規劃，尚未實作
+以 `DirectChannel` / `ShmRingChannel` policy 讓**同一份**組裝碼在兩種拓撲間「零行差異」切換，目前**沒有**實作；早期版本本節所稱的「Phase 3 零改動切換」與「0 行差異」不成立。要達成需要把 peek/consume、overrun/epoch 與崩潰 fence 語意納入 concept，並把 `llts_node` 的事件迴圈改寫為 policy-based。
 :::
 
 ---
