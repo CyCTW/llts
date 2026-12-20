@@ -5,6 +5,7 @@
 //   RSK-02  md-gw produces FLAG_STALE while its book is not valid
 //   RSK-03  real UNKNOWN count (replay / link down / ack timeout) gates Stage 4 and ARM
 //   SUP-03  Stage 2 fails while the journal tap is not drained
+//   GW-02   ord-gw rejects (never sends) an order its full SHM view cannot track
 // Later spec-alignment items add their node-level regressions here as well.
 
 #include <fcntl.h>
@@ -16,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <thread>
 
@@ -373,6 +375,45 @@ LLTS_TEST(NodeStage2FailsWhileJournalTapNotDrained) {
     const uint64_t sent = n.sent();
     LLTS_EXPECT_TRUE(wait_for(20'000, [&] { return n.sent() > sent + 10; }));
     LLTS_EXPECT_EQ(n.stop(), 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// GW-02: ord-gw never sends an order it cannot record in its SHM view
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(GwViewFullRejectsInsteadOfSendingUntracked) {
+    auto view = std::make_unique<sup::GwOrderView>();
+    auto order = [](uint64_t id) {
+        protocol::OrderIntent o{};
+        o.client_order_id = id;
+        o.price_ticks = 100;
+        o.qty = 2;
+        o.instrument_id = 1;
+        o.side = static_cast<uint8_t>(protocol::Side::BUY);
+        o.action = static_cast<uint8_t>(protocol::OrderAction::NEW);
+        return o;
+    };
+    LLTS_EXPECT_TRUE(sup::gw_admit_new(*view, order(1), true) == sup::GwAdmit::SEND);
+    LLTS_EXPECT_TRUE(sup::gw_admit_new(*view, order(1), true) == sup::GwAdmit::REJECT_DUPLICATE);
+    LLTS_EXPECT_TRUE(sup::gw_admit_new(*view, order(2), false) == sup::GwAdmit::REJECT_LOCKED);
+    LLTS_REQUIRE(view->find(2) != nullptr);
+    LLTS_EXPECT_EQ(view->find(2)->status, static_cast<uint8_t>(protocol::OrderStatus::REJECTED));
+    // fill the table to capacity
+    for (uint64_t id = 3; id <= sup::kGwOrderCap; ++id) {
+        LLTS_REQUIRE(sup::gw_admit_new(*view, order(id), true) == sup::GwAdmit::SEND);
+    }
+    // full: the next NEW is rejected, never sent untracked (previously: sent, not in the view)
+    LLTS_EXPECT_TRUE(sup::gw_admit_new(*view, order(sup::kGwOrderCap + 1), true) == sup::GwAdmit::REJECT_CAPACITY);
+    LLTS_EXPECT_TRUE(view->find(sup::kGwOrderCap + 1) == nullptr);
+    // duplicates of tracked orders are still detected when full
+    LLTS_EXPECT_TRUE(sup::gw_admit_new(*view, order(7), true) == sup::GwAdmit::REJECT_DUPLICATE);
+    // retiring one terminal entry from a 100% full table must terminate, keep every other
+    // entry reachable, and free room again
+    LLTS_EXPECT_TRUE(view->erase(2));
+    LLTS_EXPECT_TRUE(view->find(2) == nullptr);
+    LLTS_EXPECT_TRUE(view->find(1) != nullptr);
+    LLTS_EXPECT_TRUE(view->find(sup::kGwOrderCap) != nullptr);
+    LLTS_EXPECT_TRUE(sup::gw_admit_new(*view, order(sup::kGwOrderCap + 1), true) == sup::GwAdmit::SEND);
+    LLTS_EXPECT_TRUE(view->find(sup::kGwOrderCap + 1) != nullptr);
 }
 
 LLTS_TEST_MAIN()

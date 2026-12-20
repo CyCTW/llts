@@ -223,16 +223,17 @@ struct GwOrderView {
             }
             if (e[i].clord == clord) {
                 std::size_t hole = i;
+                e[hole] = GwOrderEntry{};  // clear immediately so erase terminates even when 100% full
                 std::size_t cur = (hole + 1U) & kMask;
                 while (e[cur].used != 0) {
                     const std::size_t home = h(e[cur].clord);
                     if (((cur - home) & kMask) >= ((cur - hole) & kMask)) {
                         e[hole] = e[cur];
                         hole = cur;
+                        e[hole] = GwOrderEntry{};
                     }
                     cur = (cur + 1U) & kMask;
                 }
-                e[hole] = GwOrderEntry{};
                 return true;
             }
             i = (i + 1U) & kMask;
@@ -257,6 +258,36 @@ struct GwOrderView {
         return nullptr;
     }
 };
+
+// ord-gw admission of one NEW order against its SHM order view (GW-02). The view is what
+// duplicate detection, reconciliation and retirement see, so an order that cannot be recorded
+// there is never sent: it is rejected back to core instead.
+enum class GwAdmit : uint8_t {
+    SEND = 0,
+    REJECT_DUPLICATE = 1,  // ClOrdID already in the view
+    REJECT_LOCKED = 2,     // exit gate closed (cancel-only)
+    REJECT_CAPACITY = 3,   // view full: cannot be tracked -> not sent
+};
+
+[[nodiscard]] inline GwAdmit gw_admit_new(GwOrderView& view, const protocol::OrderIntent& o, bool gate_open) noexcept {
+    if (view.find(o.client_order_id) != nullptr) {
+        return GwAdmit::REJECT_DUPLICATE;
+    }
+    GwOrderEntry* e = view.insert(o.client_order_id);
+    if (!gate_open) {
+        if (e != nullptr) {
+            *e = GwOrderEntry{o.client_order_id, o.price_ticks, o.qty, 0, o.instrument_id, o.side,
+                              static_cast<uint8_t>(protocol::OrderStatus::REJECTED), o.strategy_id, 1};
+        }
+        return GwAdmit::REJECT_LOCKED;
+    }
+    if (e == nullptr) {
+        return GwAdmit::REJECT_CAPACITY;
+    }
+    *e = GwOrderEntry{o.client_order_id, o.price_ticks, o.qty, o.qty, o.instrument_id, o.side,
+                      static_cast<uint8_t>(protocol::OrderStatus::PENDING_NEW), o.strategy_id, 1};
+    return GwAdmit::SEND;
+}
 
 inline constexpr uint64_t kNodeMagic = 0x4C4C54534E4F4445ULL;  // "LLTSNODE"
 
@@ -391,6 +422,7 @@ struct NodeControl {
     std::atomic<uint32_t> fault_window{0};
     std::atomic<uint64_t> s1_lat[kNumVenues][2][4]{};  // [venue][window][count,p50,p99,p999]
     std::atomic<uint64_t> gw_view_erased[kNumVenues]{};
+    std::atomic<uint64_t> gw_view_full_rejects[kNumVenues]{};  // GW-02: NEW refused, view full
 
     ProcSlot procs[kMaxProcs]{};
     GwOrderView gw_orders[kNumVenues];

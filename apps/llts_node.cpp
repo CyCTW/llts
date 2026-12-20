@@ -1503,34 +1503,8 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                 protocol::OrderIntent o{};
                 std::memcpy(&o, h, sizeof(o));
                 if (o.action == static_cast<uint8_t>(protocol::OrderAction::NEW)) {
-                    const bool armed = sup::exit_gate_open(*w.nc);
-                    if (view.find(o.client_order_id) != nullptr) {
-                        ++dups;
-                        auto r = exec::make_exec_report(o.client_order_id, 0, protocol::ExecType::REJECTED,
-                                                        protocol::OrderStatus::REJECTED, 0, 0, 0, o.instrument_id, o.side,
-                                                        now, static_cast<uint16_t>(v));
-                        r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::DUPLICATE_ORDER);
-                        push_exec(r);
-                    } else if (!armed) {
-                        // Exit gate: LOCKED -> cancel-only.
-                        ++locked;
-                        sup::GwOrderEntry* e = view.insert(o.client_order_id);
-                        if (e != nullptr) {
-                            *e = sup::GwOrderEntry{o.client_order_id, o.price_ticks, o.qty, 0, o.instrument_id, o.side,
-                                                   static_cast<uint8_t>(protocol::OrderStatus::REJECTED), o.strategy_id, 1};
-                            schedule_retire(o.client_order_id, now);
-                        }
-                        auto r = exec::make_exec_report(o.client_order_id, 0, protocol::ExecType::REJECTED,
-                                                        protocol::OrderStatus::REJECTED, 0, 0, 0, o.instrument_id, o.side,
-                                                        now, static_cast<uint16_t>(v));
-                        r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::TRADING_LOCKED);
-                        push_exec(r);
-                    } else {
-                        sup::GwOrderEntry* e = view.insert(o.client_order_id);
-                        if (e != nullptr) {
-                            *e = sup::GwOrderEntry{o.client_order_id, o.price_ticks, o.qty, o.qty, o.instrument_id, o.side,
-                                                   static_cast<uint8_t>(protocol::OrderStatus::PENDING_NEW), o.strategy_id, 1};
-                        }
+                    const sup::GwAdmit adm = sup::gw_admit_new(view, o, sup::exit_gate_open(*w.nc));
+                    if (adm == sup::GwAdmit::SEND) {
                         (void)ad.send_new(o, now);
                         const uint64_t t = xproc_now_ns();
                         if (o.header.ts_ns != 0 && t > o.header.ts_ns) {
@@ -1541,6 +1515,30 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                             }
                         }
                         ++sent;
+                    } else {
+                        auto r = exec::make_exec_report(o.client_order_id, 0, protocol::ExecType::REJECTED,
+                                                        protocol::OrderStatus::REJECTED, 0, 0, 0, o.instrument_id, o.side,
+                                                        now, static_cast<uint16_t>(v));
+                        if (adm == sup::GwAdmit::REJECT_DUPLICATE) {
+                            ++dups;
+                            r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::DUPLICATE_ORDER);
+                        } else if (adm == sup::GwAdmit::REJECT_LOCKED) {
+                            // Exit gate: LOCKED -> cancel-only.
+                            ++locked;
+                            if (view.find(o.client_order_id) != nullptr) {
+                                schedule_retire(o.client_order_id, now);
+                            }
+                            r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::TRADING_LOCKED);
+                        } else {
+                            // GW-02: the view is full -> the order could not be tracked by duplicate
+                            // detection / reconciliation / retirement: never send it.
+                            if (w.nc->gw_view_full_rejects[v].fetch_add(1, std::memory_order_relaxed) % 1024U == 0) {
+                                std::fprintf(stderr, "[ord-gw %u] order view full (%zu entries): NEW rejected\n", v,
+                                             sup::kGwOrderCap);
+                            }
+                            r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::NO_ROUTE);
+                        }
+                        push_exec(r);
                     }
                 } else {
                     sup::GwOrderEntry* e = view.find(o.client_order_id);
