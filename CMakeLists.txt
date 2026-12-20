@@ -55,6 +55,17 @@ llts_add_test(test_control_plane_rcu tests/test_control_plane_rcu.cpp)
 llts_add_test(test_persistence_and_gap_recovery tests/test_persistence_and_gap_recovery.cpp)
 llts_add_test(test_crash_recovery_reconcile tests/test_crash_recovery_reconcile.cpp)
 
+# Phase 3 Tests
+llts_add_test(test_ab_arbiter tests/test_ab_arbiter.cpp)
+llts_add_test(test_shm_ipc tests/test_shm_ipc.cpp)
+llts_add_test(test_fix_protocol tests/test_fix_protocol.cpp)
+llts_add_test(test_multi_strategy_sor tests/test_multi_strategy_sor.cpp)
+llts_add_test(test_ha_failover tests/test_ha_failover.cpp)
+llts_add_test(test_supervisor_multiprocess tests/test_supervisor_multiprocess.cpp)
+target_compile_definitions(test_supervisor_multiprocess PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
+add_dependencies(test_supervisor_multiprocess llts_node)
+set_tests_properties(test_supervisor_multiprocess PROPERTIES TIMEOUT 600)
+
 add_executable(test_schema_interop_dump tests/test_schema_interop_dump.cpp)
 target_link_libraries(test_schema_interop_dump PRIVATE llts::core)
 add_test(
@@ -67,6 +78,10 @@ add_test(
 add_executable(exchange_sim_demo apps/exchange_sim_demo.cpp)
 target_link_libraries(exchange_sim_demo PRIVATE llts::core llts::alloc_guard)
 
+# Phase 3 multi-process node: llts-supervisor + journald/telemetryd/ctrl/md-gw/ord-gw/core/strategy/exchange-sim
+add_executable(llts_node apps/llts_node.cpp)
+target_link_libraries(llts_node PRIVATE llts::core)
+
 # Benchmarks
 add_executable(bench_phase0 benchmarks/bench_phase0.cpp)
 target_link_libraries(bench_phase0 PRIVATE llts::core llts::alloc_guard)
@@ -76,3 +91,9 @@ target_link_libraries(bench_phase1 PRIVATE llts::core llts::alloc_guard)
 
 add_executable(bench_phase2 benchmarks/bench_phase2.cpp)
 target_link_libraries(bench_phase2 PRIVATE llts::core llts::alloc_guard)
+
+add_executable(bench_phase3 benchmarks/bench_phase3.cpp)
+target_link_libraries(bench_phase3 PRIVATE llts::core)
+target_include_directories(bench_phase3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(bench_phase3 PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
+add_dependencies(bench_phase3 llts_node)

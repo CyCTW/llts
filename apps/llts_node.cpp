@@ -1,0 +1,1940 @@
+// llts_node — Phase 3 multi-process trading node.
+//
+//   llts_node supervisor [--run-dir DIR] [--tag HEX] [--duration-ms N] [--spin] [--chaos]
+//   llts_node worker <role-slot> <tag> <run-dir>          (spawned by the supervisor)
+//
+// The supervisor creates every SHM segment (Stage 0), starts the workers in Stage 1..5 order,
+// runs the zero-syscall heartbeat watchdog, and applies the per-role crash policy:
+//   strategy  -> core mass-cancels that strategy, ring epoch bump, restart, re-arm
+//   core      -> trading LOCKED (ord-gw cancel-only, sessions stay up), restart, replay,
+//                reconcile, re-arm
+//   md-gw     -> book STALE, ring epoch bump, restart, snapshot resync
+//   ord-gw    -> restart, re-logon (FIX sequence numbers persisted in SHM), reconcile venue
+//   journald / telemetryd / ctrl -> restart only
+
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cstdarg>
+#include <new>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+
+#include "llts/core/multi_strategy_core.hpp"
+#include "llts/exec/order_id_codec.hpp"
+#include "llts/exec/smart_order_router.hpp"
+#include "llts/exec/venue_adapters.hpp"
+#include "llts/ha/ha_fencing.hpp"
+#include "llts/ipc/shm_ring.hpp"
+#include "llts/md/ab_feed_arbiter.hpp"
+#include "llts/md/gap_recovery_manager.hpp"
+#include "llts/md/l3_order_book.hpp"
+#include "llts/persistence/mmap_segmented_journal.hpp"
+#include "llts/risk/inline_pretrade_risk.hpp"
+#include "llts/sim/exchange_simulator.hpp"
+#include "llts/sim/fix_venue_simulator.hpp"
+#include "llts/supervisor/node_control.hpp"
+#include "llts/telemetry/latency_histogram.hpp"
+
+extern char** environ;
+
+namespace {
+
+using namespace llts;
+using sup::NodeControl;
+using sup::ProcSlot;
+using sup::ProcState;
+using sup::Role;
+using sup::xproc_now_ns;
+
+constexpr std::size_t kMdPipeBytes = 1U << 20;
+constexpr std::size_t kSnapReqBytes = 1U << 16;
+constexpr std::size_t kSnapRespBytes = 1U << 22;
+constexpr std::size_t kVenuePipeBytes = 1U << 21;
+constexpr std::size_t kMarketSlots = 1U << 14;
+constexpr std::size_t kIntentSlots = 1U << 12;
+constexpr std::size_t kFillSlots = 1U << 13;
+constexpr std::size_t kOrderSlots = 1U << 13;
+constexpr std::size_t kExecSlots = 1U << 14;
+constexpr std::size_t kJournalTapSlots = 1U << 16;
+constexpr std::size_t kCmdSlots = 1U << 8;
+
+constexpr uint32_t kMdDropPpm = 10'000;  // 1% independent loss per line
+constexpr uint64_t kFlowIntervalNs = 20'000;
+
+// ---------------------------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------------------------
+struct Names {
+    sup::ShmNames n{};
+    char buf[48]{};
+    const char* get(const char* suffix) {
+        n.make(buf, sizeof(buf), suffix);
+        return buf;
+    }
+    const char* get(const char* suffix, unsigned idx) {
+        n.make_idx(buf, sizeof(buf), suffix, idx);
+        return buf;
+    }
+};
+
+void sleep_us(unsigned us) { ::usleep(us); }
+
+struct WorkerCtx {
+    NodeControl* nc{nullptr};
+    ProcSlot* slot{nullptr};
+    std::size_t slot_idx{0};
+    Names names{};
+    std::string run_dir;
+    bool spin{false};
+    uint32_t idle_loops{0};
+
+    void heartbeat() noexcept { slot->heartbeat_ns.store(xproc_now_ns(), std::memory_order_relaxed); }
+    void set_ready() noexcept {
+        slot->ready_ns.store(xproc_now_ns(), std::memory_order_relaxed);
+        slot->state.store(static_cast<uint32_t>(ProcState::READY), std::memory_order_release);
+    }
+    [[nodiscard]] bool stop() const noexcept { return nc->shutdown.load(std::memory_order_acquire) != 0; }
+    void idle(bool did_work) noexcept {
+        if (did_work) {
+            idle_loops = 0;
+            return;
+        }
+        if (spin) {
+            cpu_relax();
+            return;
+        }
+        if (++idle_loops > 256) {
+            sleep_us(20);
+            idle_loops = 0;
+        } else {
+            cpu_relax();
+        }
+    }
+    void stat(std::size_t i, uint64_t v) noexcept { slot->stat[i].store(v, std::memory_order_relaxed); }
+};
+
+template <typename Ring>
+bool attach_ring(Ring& r, const char* name) {
+    for (int i = 0; i < 200; ++i) {
+        if (r.attach(name) == ipc::AttachStatus::OK) {
+            return true;
+        }
+        sleep_us(5000);
+    }
+    std::fprintf(stderr, "[llts] attach failed: %s\n", name);
+    return false;
+}
+
+template <typename Ev>
+void push_blocking(ipc::ShmSpscRing& r, const Ev& ev, WorkerCtx& w) {
+    while (!r.try_push(ev)) {
+        if (w.stop()) {
+            return;
+        }
+        w.heartbeat();
+        cpu_relax();
+    }
+}
+
+void pipe_write_blocking(ipc::ShmBytePipe& p, const void* d, std::size_t n, uint32_t tag = 0) {
+    for (int spins = 0; !p.write(d, n, tag); ++spins) {
+        if (spins > 2'000'000) {
+            return;  // peer gone for good: drop (counts as wire loss)
+        }
+        cpu_relax();
+    }
+}
+
+void pipe_send_cb(void* ctx, const char* data, std::size_t len) {
+    pipe_write_blocking(*static_cast<ipc::ShmBytePipe*>(ctx), data, len);
+}
+
+protocol::ControlCommand make_cmd(protocol::ControlCmdType t, uint32_t target, uint8_t scope, uint64_t id) {
+    protocol::ControlCommand c{};
+    c.header = protocol::make_header<protocol::ControlCommand>(id, xproc_now_ns());
+    c.command_id = id;
+    c.cmd_type = static_cast<uint16_t>(t);
+    c.target_id = target;
+    c.scope = scope;
+    return c;
+}
+
+// ---------------------------------------------------------------------------------------------
+// exchange-sim: OUCH venue 0 + FIX venue 1, MoldUDP64 A/B lines with independent 1% loss,
+// L3 snapshot service for md-gw recovery.
+// ---------------------------------------------------------------------------------------------
+struct SnapHdrWire {
+    uint64_t as_of_seq;
+    int64_t last_px;
+    int64_t last_qty;
+    int64_t total_volume;
+    uint32_t instrument;
+    uint32_t n_orders;
+};
+
+struct SnapOrderWire {
+    uint64_t ref;
+    int64_t price;
+    int64_t qty;
+    uint8_t side;
+    uint8_t pad[7];
+};
+
+int run_exchange_sim(WorkerCtx& w) {
+    ipc::ShmBytePipe md_a, md_b, snq, sns, vi[2], vo[2];
+    if (!attach_ring(md_a, w.names.get(sup::kShmMdLineA)) || !attach_ring(md_b, w.names.get(sup::kShmMdLineB)) ||
+        !attach_ring(snq, w.names.get(sup::kShmSnapReq)) || !attach_ring(sns, w.names.get(sup::kShmSnapResp))) {
+        return 2;
+    }
+    for (unsigned v = 0; v < 2; ++v) {
+        if (!attach_ring(vi[v], w.names.get(sup::kShmVenueIn, v)) || !attach_ring(vo[v], w.names.get(sup::kShmVenueOut, v))) {
+            return 2;
+        }
+    }
+    auto v0 = std::make_unique<sim::ExchangeSimulator>(sup::kInstrument);
+    auto v1 = std::make_unique<sim::FixVenueSimulator>(sup::kInstrument);
+    sim::FastPrng rng_a(0xA11CE ^ w.nc->boot_epoch);
+    sim::FastPrng rng_b(0xB0B ^ (w.nc->boot_epoch << 8));
+    uint64_t md_packets = 0, drop_a = 0, drop_b = 0, drop_both = 0, snaps = 0;
+
+    v0->set_sinks(
+        [&](const uint8_t* d, std::size_t n) {
+            ++md_packets;
+            const bool da = rng_a.uniform(1'000'000) < kMdDropPpm;
+            const bool db = rng_b.uniform(1'000'000) < kMdDropPpm;
+            drop_a += da ? 1U : 0U;
+            drop_b += db ? 1U : 0U;
+            drop_both += (da && db) ? 1U : 0U;
+            if (!da) {
+                (void)md_a.write(d, n);  // UDP semantics: full buffer == loss
+            }
+            if (!db) {
+                (void)md_b.write(d, n);
+            }
+        },
+        [&](const uint8_t* d, std::size_t n) { pipe_write_blocking(vo[0], d, n); });
+    v1->set_transport(&vo[1], &pipe_send_cb);
+
+    // Exchange-side truth for client orders (drop copy): net fills, acks, duplicates, live.
+    struct Truth {
+        int64_t net{0};
+        uint64_t acks{0};
+        uint64_t dups{0};
+        std::unordered_set<uint64_t> acked;
+        std::unordered_map<uint64_t, int64_t> live;
+    };
+    Truth truth[2];
+    auto on_dc = [&](unsigned v, const sim::ExchangeSimulator::DropCopyRecord& r) {
+        Truth& t = truth[v];
+        switch (r.exec_type) {
+            case protocol::ExecType::NEW_ACK:
+                if (!t.acked.insert(r.client_order_id).second) {
+                    ++t.dups;
+                }
+                ++t.acks;
+                if (r.leaves_qty > 0) {
+                    t.live[r.client_order_id] = r.leaves_qty;
+                }
+                break;
+            case protocol::ExecType::PARTIAL_FILL:
+            case protocol::ExecType::FILL:
+                t.net += r.side == protocol::Side::BUY ? r.exec_qty : -r.exec_qty;
+                if (r.leaves_qty == 0) {
+                    t.live.erase(r.client_order_id);
+                } else {
+                    t.live[r.client_order_id] = r.leaves_qty;
+                }
+                break;
+            case protocol::ExecType::CANCELED:
+            case protocol::ExecType::REJECTED:
+            case protocol::ExecType::EXPIRED:
+                t.live.erase(r.client_order_id);
+                break;
+            default:
+                break;
+        }
+    };
+    v0->set_record_drop_copy(false);
+    v0->set_drop_copy_sink([&](const sim::ExchangeSimulator::DropCopyRecord& r) { on_dc(0, r); });
+    v1->engine().set_drop_copy_sink([&](const sim::ExchangeSimulator::DropCopyRecord& r) { on_dc(1, r); });
+
+    sim::SyntheticFlowGenerator flow0(sim::SyntheticFlowConfig{sup::kInstrument, 100'000, 1, 0x5EED0001ULL});
+    sim::SyntheticFlowGenerator flow1(sim::SyntheticFlowConfig{sup::kInstrument, 100'000, 1, 0x5EED0002ULL});
+    uint64_t now = xproc_now_ns();
+    flow0.seed_initial_book(*v0, now);
+    flow1.seed_initial_book(v1->engine(), now);
+
+    w.set_ready();
+    uint64_t next_flow = xproc_now_ns();
+    uint64_t next_pub = 0, next_fix_timer = 0, flow_steps = 0;
+    std::vector<uint8_t> snapbuf;
+    while (!w.stop()) {
+        bool work = false;
+        now = xproc_now_ns();
+        w.heartbeat();
+        if (now >= next_flow) {
+            flow0.step(*v0, now);
+            if ((++flow_steps & 3U) == 0) {
+                flow1.step(v1->engine(), now);
+            }
+            next_flow += kFlowIntervalNs;
+            if (now > next_flow + 1'000'000) {
+                next_flow = now;  // fell >1 ms behind: open-loop schedule resets instead of bursting
+            }
+            work = true;
+        }
+        std::size_t len = 0;
+        uint32_t tag = 0;
+        for (unsigned v = 0; v < 2; ++v) {
+            for (int k = 0; k < 64; ++k) {
+                const uint8_t* p = vi[v].peek(len, tag);
+                if (p == nullptr) {
+                    break;
+                }
+                if (v == 0) {
+                    (void)v0->on_client_wire_bytes(p, len, now);
+                } else {
+                    v1->on_client_bytes(p, len, now);
+                }
+                vi[v].consume(len);
+                work = true;
+            }
+        }
+        if (const uint8_t* p = snq.peek(len, tag); p != nullptr) {
+            snq.consume(len);
+            const auto snap = v0->capture_l3_snapshot();
+            SnapHdrWire h{snap.as_of_seq, snap.last_trade_price_ticks, snap.last_trade_qty, snap.total_volume,
+                          snap.instrument_id, static_cast<uint32_t>(snap.orders.size())};
+            pipe_write_blocking(sns, &h, sizeof(h), 1);
+            std::array<SnapOrderWire, 128> chunk{};
+            std::size_t c = 0;
+            for (const auto& o : snap.orders) {
+                chunk[c++] = SnapOrderWire{o.exchange_order_ref, o.price_ticks, o.qty, static_cast<uint8_t>(o.side), {}};
+                if (c == chunk.size()) {
+                    pipe_write_blocking(sns, chunk.data(), c * sizeof(SnapOrderWire), 2);
+                    c = 0;
+                }
+            }
+            if (c > 0) {
+                pipe_write_blocking(sns, chunk.data(), c * sizeof(SnapOrderWire), 2);
+            }
+            const uint8_t end = 1;
+            pipe_write_blocking(sns, &end, 1, 3);
+            ++snaps;
+            work = true;
+        }
+        if (now >= next_fix_timer) {
+            v1->on_timer(now);
+            next_fix_timer = now + 100'000'000;
+        }
+        if (now >= next_pub) {
+            w.stat(sup::stat::kSimMdPackets, md_packets);
+            w.stat(sup::stat::kSimDropA, drop_a);
+            w.stat(sup::stat::kSimDropB, drop_b);
+            w.stat(sup::stat::kSimDropBoth, drop_both);
+            w.stat(sup::stat::kSimSnapshotsServed, snaps);
+            for (unsigned v = 0; v < 2; ++v) {
+                w.nc->venue_net_fill[v].store(truth[v].net, std::memory_order_relaxed);
+                w.nc->venue_acks[v].store(truth[v].acks, std::memory_order_relaxed);
+                w.nc->venue_duplicate_orders[v].store(truth[v].dups, std::memory_order_relaxed);
+                w.nc->venue_live_client_orders[v].store(truth[v].live.size(), std::memory_order_relaxed);
+            }
+            next_pub = now + 1'000'000;
+        }
+        w.idle(work);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// md-gw: A/B arbitration -> gap recovery -> L3 book -> 256B MarketBook5Snapshot on SPMC ring
+// ---------------------------------------------------------------------------------------------
+int run_md_gw(WorkerCtx& w) {
+    ipc::ShmBytePipe md_a, md_b, snq, sns;
+    ipc::ShmSpmcRing mkt;
+    if (!attach_ring(md_a, w.names.get(sup::kShmMdLineA)) || !attach_ring(md_b, w.names.get(sup::kShmMdLineB)) ||
+        !attach_ring(snq, w.names.get(sup::kShmSnapReq)) || !attach_ring(sns, w.names.get(sup::kShmSnapResp)) ||
+        !attach_ring(mkt, w.names.get(sup::kShmMarket))) {
+        return 2;
+    }
+    if (!mkt.producer_bind(static_cast<int32_t>(::getpid()))) {
+        return 3;
+    }
+    auto arb = std::make_unique<md::AbFeedArbiter<>>();
+    auto book = std::make_unique<md::L3OrderBook<65536, 131072>>();
+    auto risk = std::make_unique<risk::InlinePreTradeRisk<>>();
+    auto gap = std::make_unique<md::GapRecoveryManager<4096>>(sup::kInstrument);
+    book->clear(sup::kInstrument, 1);
+    // Start by draining whatever is already queued on the lines (stale backlog).
+    arb->reset(1);
+
+    uint64_t publish_seq = 0, published = 0, snaps_applied = 0;
+    uint64_t snap_req_ns = 0;
+    bool snap_inflight = false;
+    sim::ExchangeSimulator::VenueL3Snapshot pending{};
+    uint64_t recv_ns = 0;
+
+    auto downstream = [&](const uint8_t* d, std::size_t n) noexcept {
+        if (gap->on_mold_datagram(d, n, recv_ns, *book, *risk)) {
+            auto snap = book->to_book5_snapshot(++publish_seq, recv_ns, 0, protocol::FLAG_END_OF_PACKET);
+            (void)mkt.publish(snap);
+            ++published;
+        }
+    };
+
+    uint64_t next_pub = 0;
+    bool ready = false;
+    while (!w.stop()) {
+        bool work = false;
+        const uint64_t now = xproc_now_ns();
+        w.heartbeat();
+        mkt.heartbeat(now);
+        std::size_t len = 0;
+        uint32_t tag = 0;
+        for (int k = 0; k < 32; ++k) {
+            bool any = false;
+            if (const uint8_t* p = md_a.peek(len, tag); p != nullptr) {
+                recv_ns = xproc_now_ns();
+                arb->on_packet(md::FeedLine::A, p, len, recv_ns, downstream);
+                md_a.consume(len);
+                any = true;
+            }
+            if (const uint8_t* p = md_b.peek(len, tag); p != nullptr) {
+                recv_ns = xproc_now_ns();
+                arb->on_packet(md::FeedLine::B, p, len, recv_ns, downstream);
+                md_b.consume(len);
+                any = true;
+            }
+            if (!any) {
+                break;
+            }
+            work = true;
+        }
+        recv_ns = now;
+        arb->poll(now, downstream);
+
+        // Snapshot recovery (both lines missed the same range, or fresh start mid-stream).
+        if (gap->needs_snapshot() && (!snap_inflight || now - snap_req_ns > 200'000'000ULL)) {
+            const uint8_t req = 1;
+            if (snq.write(&req, 1, 0)) {
+                snap_inflight = true;
+                snap_req_ns = now;
+                pending = {};
+            }
+        }
+        while (const uint8_t* p = sns.peek(len, tag)) {
+            if (tag == 1 && len == sizeof(SnapHdrWire)) {
+                SnapHdrWire h{};
+                std::memcpy(&h, p, sizeof(h));
+                pending = {};
+                pending.as_of_seq = h.as_of_seq;
+                pending.instrument_id = h.instrument;
+                pending.last_trade_price_ticks = h.last_px;
+                pending.last_trade_qty = h.last_qty;
+                pending.total_volume = h.total_volume;
+                pending.orders.reserve(h.n_orders);
+            } else if (tag == 2) {
+                const std::size_t n = len / sizeof(SnapOrderWire);
+                for (std::size_t i = 0; i < n; ++i) {
+                    SnapOrderWire o{};
+                    std::memcpy(&o, p + i * sizeof(SnapOrderWire), sizeof(o));
+                    pending.orders.push_back({o.ref, static_cast<protocol::Side>(o.side), o.price, o.qty});
+                }
+            } else if (tag == 3) {
+                snap_inflight = false;
+                if (gap->needs_snapshot() && gap->apply_venue_snapshot(pending, now, *book, *risk)) {
+                    ++snaps_applied;
+                    arb->resync(gap->expected_seq());
+                    auto snap = book->to_book5_snapshot(++publish_seq, now, 0, protocol::FLAG_END_OF_PACKET);
+                    (void)mkt.publish(snap);
+                    ++published;
+                }
+            }
+            sns.consume(len);
+            work = true;
+        }
+        const bool valid = gap->is_book_valid();
+        w.nc->md_synced.store(valid ? 1U : 0U, std::memory_order_relaxed);
+        if (valid && !ready) {
+            ready = true;
+            w.set_ready();
+        }
+        if (now >= next_pub) {
+            const auto& st = arb->stats();
+            w.stat(sup::stat::kMdForwarded, st.msgs_forwarded);
+            w.stat(sup::stat::kMdGapsFilled, st.single_line_gaps_filled);
+            w.stat(sup::stat::kMdGapsDeclared, st.gaps_declared);
+            w.stat(sup::stat::kMdSnapshotsApplied, snaps_applied);
+            w.stat(sup::stat::kMdPublished, published);
+            w.stat(sup::stat::kMdLineAWins, st.line[0].msgs_won);
+            w.stat(sup::stat::kMdLineBWins, st.line[1].msgs_won);
+            next_pub = now + 1'000'000;
+        }
+        w.idle(work);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// strategy: reads SPMC market ring, quotes, writes intents to its own SPSC ring.
+//   strategy 0: passive market maker one tick behind the touch
+//   strategy 1: joins the touch and periodically sends an aggressive IOC that would trade
+//               against strategy 0's quotes -> exercised by cross-strategy STP in core
+// ---------------------------------------------------------------------------------------------
+int run_strategy(WorkerCtx& w, unsigned sid) {
+    ipc::ShmSpmcRing mkt;
+    ipc::ShmSpscRing intents, fills;
+    if (!attach_ring(mkt, w.names.get(sup::kShmMarket)) || !attach_ring(intents, w.names.get(sup::kShmIntent, sid)) ||
+        !attach_ring(fills, w.names.get(sup::kShmFill, sid))) {
+        return 2;
+    }
+    if (!intents.producer_bind(static_cast<int32_t>(::getpid()))) {
+        return 3;
+    }
+    fills.consumer_bind(static_cast<int32_t>(::getpid()));
+    const auto gen = static_cast<uint8_t>(w.slot->generation.load() & 63U);
+    exec::OrderIdGenerator ids(gen, static_cast<uint8_t>(sid), 0, 1);
+    auto cur = mkt.cursor_at_latest();
+
+    struct Local {
+        uint64_t clord;
+        int64_t price;
+        uint8_t side;
+        bool live;
+        bool cancel_sent;
+    };
+    std::array<Local, 64> book{};
+    uint64_t intents_sent = 0, snaps = 0, reports = 0, tick = 0;
+    sim::FastPrng rng(0xC0FFEE + sid * 7919U + gen);
+
+    auto live_count = [&](uint8_t side) {
+        int n = 0;
+        for (const auto& o : book) {
+            n += (o.live && o.side == side && !o.cancel_sent) ? 1 : 0;
+        }
+        return n;
+    };
+    auto send = [&](uint8_t action, uint64_t clord, uint8_t side, int64_t px, int64_t qty, uint8_t tif,
+                    const protocol::EventHeader& trig) {
+        protocol::OrderIntent in{};
+        in.header = protocol::make_header<protocol::OrderIntent>(trig.seq, trig.ts_ns, 0);
+        in.client_order_id = clord;
+        in.orig_client_order_id = action == static_cast<uint8_t>(protocol::OrderAction::CANCEL) ? clord : 0;
+        in.price_ticks = px;
+        in.qty = qty;
+        in.instrument_id = sup::kInstrument;
+        in.side = side;
+        in.action = action;
+        in.tif = tif;
+        in.strategy_id = static_cast<uint8_t>(sid);
+        if (intents.try_push(in)) {
+            ++intents_sent;
+            return true;
+        }
+        return false;
+    };
+
+    bool ready = false;
+    uint64_t next_pub = 0;
+    alignas(64) protocol::MarketBook5Snapshot snap{};
+    while (!w.stop()) {
+        bool work = false;
+        const uint64_t now = xproc_now_ns();
+        w.heartbeat();
+        intents.heartbeat(now);
+        protocol::ExecutionReport r{};
+        while (fills.try_pop(r)) {
+            ++reports;
+            for (auto& o : book) {
+                if (o.live && o.clord == r.client_order_id) {
+                    const auto et = static_cast<protocol::ExecType>(r.exec_type);
+                    if (et == protocol::ExecType::FILL || et == protocol::ExecType::CANCELED ||
+                        et == protocol::ExecType::REJECTED || et == protocol::ExecType::EXPIRED) {
+                        o.live = false;
+                    } else if (et == protocol::ExecType::CANCEL_REJECTED) {
+                        o.cancel_sent = false;
+                    }
+                }
+            }
+            work = true;
+        }
+        std::size_t bytes = 0;
+        bool have = false;
+        for (int k = 0; k < 256; ++k) {
+            const Status st = mkt.try_read(cur, &snap, sizeof(snap), bytes);
+            if (st == Status::OK) {
+                have = bytes == sizeof(snap);
+                continue;
+            }
+            if (st == Status::OVERRUN || st == Status::EPOCH_CHANGED) {
+                mkt.resync(cur);  // slow consumer / md-gw restarted: jump to latest
+            }
+            break;
+        }
+        if (have) {
+            ++snaps;
+            work = true;
+        }
+        if (!ready && snaps >= 20) {
+            ready = true;
+            w.set_ready();
+        }
+        const bool may_trade = ready && w.nc->trading_state.load(std::memory_order_acquire) ==
+                                            static_cast<uint32_t>(sup::TradingState::ARMED) &&
+                               w.nc->quiesce.load(std::memory_order_relaxed) == 0;
+        if (have && may_trade && snap.bid_levels > 0 && snap.ask_levels > 0 &&
+            (snap.header.flags & protocol::FLAG_STALE) == 0) {
+            ++tick;
+            const int64_t bid = snap.bids[0].price_ticks;
+            const int64_t ask = snap.asks[0].price_ticks;
+            const auto BUY = static_cast<uint8_t>(protocol::Side::BUY);
+            const auto SELL = static_cast<uint8_t>(protocol::Side::SELL);
+            const auto DAY = static_cast<uint8_t>(protocol::TimeInForce::DAY);
+            const auto NEW = static_cast<uint8_t>(protocol::OrderAction::NEW);
+            const auto CXL = static_cast<uint8_t>(protocol::OrderAction::CANCEL);
+            // Cancel stale quotes (> 3 ticks from the touch)
+            for (auto& o : book) {
+                if (o.live && !o.cancel_sent) {
+                    const int64_t ref = o.side == BUY ? bid : ask;
+                    if (o.price > ref + 3 || o.price < ref - 3) {
+                        if (send(CXL, o.clord, o.side, o.price, 0, DAY, snap.header)) {
+                            o.cancel_sent = true;
+                        }
+                    }
+                }
+            }
+            const int64_t off = sid == 0 ? 1 : 0;
+            auto place = [&](uint8_t side, int64_t px, int64_t qty, uint8_t tif) {
+                for (auto& o : book) {
+                    if (!o.live) {
+                        const uint64_t id = ids.next();
+                        if (send(NEW, id, side, px, qty, tif, snap.header)) {
+                            if (tif == DAY) {
+                                o = Local{id, px, side, true, false};
+                            }
+                        }
+                        return;
+                    }
+                }
+            };
+            if (live_count(BUY) < 2 && (tick % 3U) == 0) {
+                place(BUY, bid - off, 1 + static_cast<int64_t>(rng.uniform(5)), DAY);
+            }
+            if (live_count(SELL) < 2 && (tick % 3U) == 1) {
+                place(SELL, ask + off, 1 + static_cast<int64_t>(rng.uniform(5)), DAY);
+            }
+            if (sid == 1 && (tick % 50U) == 7) {
+                // Aggressive sweep: sells through the bid by 2 ticks -> crosses strategy 0's bid.
+                place(SELL, bid - 2, 1 + static_cast<int64_t>(rng.uniform(3)),
+                      static_cast<uint8_t>(protocol::TimeInForce::IOC));
+            }
+        }
+        if (now >= next_pub) {
+            int live = 0;
+            for (const auto& o : book) {
+                live += o.live ? 1 : 0;
+            }
+            w.stat(sup::stat::kStratIntents, intents_sent);
+            w.stat(sup::stat::kStratSnapshots, snaps);
+            w.stat(sup::stat::kStratReports, reports);
+            w.stat(sup::stat::kStratLive, static_cast<uint64_t>(live));
+            next_pub = now + 1'000'000;
+        }
+        w.idle(work);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// core: journal replay -> reconcile -> multi-strategy risk/STP/SOR -> order rings
+// ---------------------------------------------------------------------------------------------
+int run_core(WorkerCtx& w) {
+    ipc::ShmSpscRing in[sup::kNumStrategies], fl[sup::kNumStrategies], orq[sup::kNumVenues], ex[sup::kNumVenues];
+    ipc::ShmSpscRing jtp, sc, cc;
+    ipc::ShmSpmcRing mkt;
+    for (unsigned s = 0; s < sup::kNumStrategies; ++s) {
+        if (!attach_ring(in[s], w.names.get(sup::kShmIntent, s)) || !attach_ring(fl[s], w.names.get(sup::kShmFill, s))) {
+            return 2;
+        }
+    }
+    for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+        if (!attach_ring(orq[v], w.names.get(sup::kShmOrder, v)) || !attach_ring(ex[v], w.names.get(sup::kShmExec, v))) {
+            return 2;
+        }
+    }
+    if (!attach_ring(jtp, w.names.get(sup::kShmJournalTap)) || !attach_ring(sc, w.names.get(sup::kShmSupCmd)) ||
+        !attach_ring(cc, w.names.get(sup::kShmCtrlCmd)) || !attach_ring(mkt, w.names.get(sup::kShmMarket))) {
+        return 2;
+    }
+    const auto pid = static_cast<int32_t>(::getpid());
+    for (auto& r : fl) {
+        if (!r.producer_bind(pid)) {
+            return 3;
+        }
+    }
+    for (auto& r : orq) {
+        if (!r.producer_bind(pid)) {
+            return 3;
+        }
+    }
+    if (!jtp.producer_bind(pid)) {
+        return 3;
+    }
+    for (auto& r : in) {
+        r.consumer_bind(pid);
+    }
+    for (auto& r : ex) {
+        r.consumer_bind(pid);
+    }
+    sc.consumer_bind(pid);
+    cc.consumer_bind(pid);
+    auto mcur = mkt.cursor_at_latest();
+
+    auto eng = std::make_unique<core::MultiStrategyCore<4, 16384, 4>>();
+    for (uint16_t s = 0; s < sup::kNumStrategies; ++s) {
+        eng->configure_strategy(s, core::StrategyBudget{200, 200, 10, 1'000'000'000'000LL, 16, 0, 0});
+    }
+    eng->set_account_limits(core::AccountLimits{300, 300});
+    eng->set_stp_policy(core::StpPolicy::REJECT_INCOMING);
+
+    // ---------------- Stage 2: journal replay ----------------
+    const uint64_t wait_start = xproc_now_ns();
+    while (jtp.used_slots() > 0 && xproc_now_ns() - wait_start < 3'000'000'000ULL) {
+        w.heartbeat();
+        sleep_us(500);
+    }
+    uint64_t replayed = 0;
+    const std::string jdir = w.run_dir + "/journal";
+    (void)persistence::MmapSegmentedJournal::scan_directory(
+        jdir, [&](uint64_t, uint64_t, persistence::SegmentedRecordKind kind, const uint8_t* p, uint16_t n) {
+            ++replayed;
+            if (kind == persistence::SegmentedRecordKind::ORDER_INTENT_WAL && n == sizeof(protocol::OrderIntent)) {
+                protocol::OrderIntent oi{};
+                std::memcpy(&oi, p, n);
+                if (oi.action == static_cast<uint8_t>(protocol::OrderAction::NEW)) {
+                    (void)eng->restore_order(oi);
+                } else {
+                    eng->restore_cancel(oi.client_order_id);
+                }
+            } else if ((kind == persistence::SegmentedRecordKind::ORDER_EXEC_APPLIED ||
+                        kind == persistence::SegmentedRecordKind::RECONCILE_CORRECTION) &&
+                       n == sizeof(protocol::ExecutionReport)) {
+                protocol::ExecutionReport er{};
+                std::memcpy(&er, p, n);
+                if (kind == persistence::SegmentedRecordKind::RECONCILE_CORRECTION) {
+                    (void)eng->force_close_unsent(er.client_order_id);
+                } else {
+                    (void)eng->on_exec(er);
+                }
+            } else if (kind == persistence::SegmentedRecordKind::CONTROL_APPLIED && n == sizeof(protocol::ControlCommand)) {
+                protocol::ControlCommand c{};
+                std::memcpy(&c, p, n);
+                const auto t = static_cast<protocol::ControlCmdType>(c.cmd_type);
+                if (t == protocol::ControlCmdType::STRATEGY_FAULTED && c.target_id < sup::kNumStrategies) {
+                    eng->set_strategy_state(static_cast<uint16_t>(c.target_id), core::StrategyState::FAULTED);
+                } else if (t == protocol::ControlCmdType::ARM_TRADING &&
+                           c.scope == static_cast<uint8_t>(protocol::ControlScope::STRATEGY) &&
+                           c.target_id < sup::kNumStrategies) {
+                    eng->set_strategy_state(static_cast<uint16_t>(c.target_id), core::StrategyState::ACTIVE);
+                }
+            }
+        });
+    w.stat(sup::stat::kCoreReplayed, replayed);
+    w.nc->core_replayed.store(1, std::memory_order_release);
+
+    uint64_t local_seq = 0;
+    auto journal = [&](const auto& ev) { push_blocking(jtp, ev, w); };
+
+    exec::SmartOrderRouter<2> sor;
+    sor.set_venue_count(2);
+    sor.venue(0).taker_fee_x = 3000;
+    sor.venue(1).taker_fee_x = 2000;
+    sor.venue(0).latency_ns = 5'000;
+    sor.venue(1).latency_ns = 20'000;
+
+    auto dispatch = [&](const core::CoreAction& a) {
+        protocol::OrderIntent o = a.order;
+        o.header.seq = ha::make_fenced_seq(1, ++local_seq);
+        const unsigned v = o.header.src_id < sup::kNumVenues ? o.header.src_id : 0U;
+        journal(o);  // WAL first: an order on the wire is always in the journal
+        push_blocking(orq[v], o, w);
+        if (a.kind == core::CoreAction::Kind::SEND_NEW) {
+            ++sor.venue(v).outstanding;
+        }
+    };
+    auto notify_strategy = [&](const protocol::ExecutionReport& r, int32_t owner) {
+        if (owner >= 0 && static_cast<std::size_t>(owner) < sup::kNumStrategies) {
+            push_blocking(fl[static_cast<std::size_t>(owner)], r, w);
+        }
+    };
+
+    // ---------------- Stage 4: reconcile with every ord-gw ----------------
+    struct Recon {
+        bool active{false};
+        std::unordered_map<uint64_t, protocol::ExecutionReport> gw;
+        // Orders live at the moment RECONCILE_REQUEST was queued. Only these can be ghosts:
+        // anything dispatched later sits behind the request in the order ring, so the
+        // gateway's snapshot cannot contain it yet (reconcile may run while ARMED).
+        std::vector<uint64_t> candidates;
+    };
+    Recon recon[sup::kNumVenues];
+    uint64_t ghosts = 0, orphans = 0, cmd_id = 1;
+    auto start_recon = [&](unsigned v) {
+        recon[v].active = true;
+        recon[v].gw.clear();
+        recon[v].candidates.clear();
+        eng->for_each_live([&](const core::CoreOrder& o) {
+            if (o.venue == v) {
+                recon[v].candidates.push_back(o.clord);
+            }
+        });
+        auto c = make_cmd(protocol::ControlCmdType::RECONCILE_REQUEST, v, static_cast<uint8_t>(protocol::ControlScope::GATEWAY),
+                          cmd_id++);
+        push_blocking(orq[v], c, w);
+    };
+    auto finish_recon = [&](unsigned v) {
+        Recon& rc = recon[v];
+        for (uint64_t clord : rc.candidates) {
+            const core::CoreOrder* lo = eng->order(clord);
+            if (lo == nullptr || core::is_terminal(lo->state)) {
+                continue;  // resolved by a report that preceded the snapshot
+            }
+            if (rc.gw.find(clord) == rc.gw.end()) {
+                // Ghost: core journaled it but the gateway never received it.
+                protocol::ExecutionReport corr = exec::make_exec_report(
+                    clord, 0, protocol::ExecType::REJECTED, protocol::OrderStatus::REJECTED, 0, 0, 0, sup::kInstrument, 0,
+                    xproc_now_ns(), static_cast<uint16_t>(v));
+                const int32_t owner = eng->owner_of(clord);
+                if (eng->force_close_unsent(clord)) {
+                    ++ghosts;
+                    protocol::ExecutionReport j = corr;
+                    j.header.flags = protocol::FLAG_REPLAY;
+                    push_blocking(jtp, j, w);  // journaled as correction via FLAG_REPLAY
+                    notify_strategy(corr, owner);
+                }
+            }
+        }
+        for (const auto& [clord, r] : rc.gw) {
+            if (eng->order(clord) == nullptr) {
+                // Orphan: live at the venue, unknown locally -> adopt and cancel.
+                protocol::OrderIntent oi{};
+                oi.header = protocol::make_header<protocol::OrderIntent>(0, xproc_now_ns(), static_cast<uint16_t>(v));
+                oi.client_order_id = clord;
+                oi.price_ticks = r.last_price_ticks;
+                oi.qty = r.leaves_qty;
+                oi.instrument_id = r.instrument_id;
+                oi.side = r.side;
+                oi.action = static_cast<uint8_t>(protocol::OrderAction::NEW);
+                oi.strategy_id = exec::OrderIdCodec::strategy_id(clord);
+                if (oi.qty > 0 && eng->restore_order(oi)) {
+                    ++orphans;
+                    journal(oi);
+                    (void)eng->request_cancel(clord, 0xFFFF, dispatch);
+                }
+            }
+        }
+        rc.active = false;
+        rc.gw.clear();
+        rc.candidates.clear();
+        w.nc->core_recon_runs.fetch_add(1, std::memory_order_relaxed);
+    };
+
+    // Wait for both gateways' sessions (Stage 3), then reconcile (Stage 4).
+    while (!w.stop()) {
+        w.heartbeat();
+        bool all = true;
+        for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+            all = all && w.nc->session_active[v].load(std::memory_order_acquire) != 0;
+        }
+        if (all) {
+            break;
+        }
+        sleep_us(500);
+    }
+    for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+        start_recon(v);
+    }
+    bool reconciled = false;
+
+    core::FairIntentScheduler<sup::kNumStrategies> fair(4);
+    for (uint16_t s = 0; s < sup::kNumStrategies; ++s) {
+        fair.set_active(s, true);
+    }
+    bool faulted_pending[sup::kNumStrategies]{};
+    bool quiesced = false;
+    w.set_ready();
+    uint64_t next_pub = 0;
+
+    while (!w.stop()) {
+        bool work = false;
+        const uint64_t now = xproc_now_ns();
+        w.heartbeat();
+        for (auto& r : orq) {
+            r.heartbeat(now);
+        }
+
+        // 1. supervisor / ctrl commands
+        protocol::ControlCommand c{};
+        while (sc.try_pop(c) || cc.try_pop(c)) {
+            work = true;
+            const auto t = static_cast<protocol::ControlCmdType>(c.cmd_type);
+            if (t == protocol::ControlCmdType::STRATEGY_FAULTED && c.target_id < sup::kNumStrategies) {
+                journal(c);
+                (void)eng->mass_cancel_strategy(static_cast<uint16_t>(c.target_id), dispatch);
+                faulted_pending[c.target_id] = true;
+                w.nc->last_mass_cancel_ns.store(xproc_now_ns(), std::memory_order_relaxed);
+            } else if (t == protocol::ControlCmdType::ARM_TRADING &&
+                       c.scope == static_cast<uint8_t>(protocol::ControlScope::STRATEGY)) {
+                if (c.target_id < sup::kNumStrategies) {
+                    journal(c);
+                    eng->set_strategy_state(static_cast<uint16_t>(c.target_id), core::StrategyState::ACTIVE);
+                }
+            } else if (t == protocol::ControlCmdType::ARM_TRADING) {
+                if (reconciled) {
+                    journal(c);
+                    eng->set_trading_armed(true);
+                    w.nc->trading_state.store(static_cast<uint32_t>(sup::TradingState::ARMED), std::memory_order_release);
+                    w.nc->arm_count.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else if (t == protocol::ControlCmdType::DISARM_TRADING) {
+                journal(c);
+                eng->set_trading_armed(false);
+                w.nc->trading_state.store(static_cast<uint32_t>(sup::TradingState::LOCKED), std::memory_order_release);
+            } else if (t == protocol::ControlCmdType::RECONCILE_REQUEST && c.target_id < sup::kNumVenues) {
+                start_recon(c.target_id);
+            }
+        }
+
+        // 2. execution reports (journal first, then apply, then consume)
+        for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+            for (int k = 0; k < 64; ++k) {
+                const protocol::EventHeader* h = ex[v].peek();
+                if (h == nullptr) {
+                    break;
+                }
+                work = true;
+                if (h->type == static_cast<uint16_t>(protocol::EventType::CONTROL_COMMAND)) {
+                    if (recon[v].active) {
+                        finish_recon(v);
+                    }
+                } else if (h->type == static_cast<uint16_t>(protocol::EventType::EXECUTION_REPORT)) {
+                    protocol::ExecutionReport r{};
+                    std::memcpy(&r, h, sizeof(r));
+                    if ((r.header.flags & protocol::FLAG_REPLAY) != 0) {
+                        if (recon[v].active) {
+                            recon[v].gw[r.client_order_id] = r;
+                        }
+                    } else {
+                        journal(r);
+                        const int32_t owner = eng->owner_of(r.client_order_id);
+                        const bool terminal_before = eng->order(r.client_order_id) != nullptr &&
+                                                     core::is_terminal(eng->order(r.client_order_id)->state);
+                        if (eng->on_exec(r) || !terminal_before) {
+                            notify_strategy(r, owner);
+                        }
+                        const auto et = static_cast<protocol::ExecType>(r.exec_type);
+                        if ((et == protocol::ExecType::FILL || et == protocol::ExecType::CANCELED ||
+                             et == protocol::ExecType::REJECTED) &&
+                            sor.venue(v).outstanding > 0) {
+                            --sor.venue(v).outstanding;
+                        }
+                    }
+                }
+                ex[v].consume(h->slot_count);
+            }
+        }
+        if (!reconciled && !recon[0].active && !recon[1].active) {
+            reconciled = true;
+            w.nc->core_unknown_orders.store(0, std::memory_order_relaxed);
+            w.nc->core_reconciled.store(1, std::memory_order_release);
+        }
+
+        // 3. market data -> SOR quotes
+        alignas(64) protocol::MarketBook5Snapshot ms{};
+        std::size_t bytes = 0;
+        for (int k = 0; k < 64; ++k) {
+            const Status st = mkt.try_read(mcur, &ms, sizeof(ms), bytes);
+            if (st == Status::OK) {
+                if (ms.bid_levels > 0 && ms.ask_levels > 0) {
+                    sor.update_quote(0, ms.bids[0].price_ticks, ms.bids[0].qty, ms.asks[0].price_ticks, ms.asks[0].qty, now);
+                }
+                continue;
+            }
+            if (st == Status::OVERRUN || st == Status::EPOCH_CHANGED) {
+                mkt.resync(mcur);
+            }
+            break;
+        }
+        for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+            sor.venue(v).healthy = w.nc->session_active[v].load(std::memory_order_relaxed) != 0;
+        }
+
+        // 4. strategy intents, deficit round robin
+        if (reconciled) {
+            const uint32_t served = fair.run_round(
+                [&](uint16_t sid, protocol::OrderIntent& out) noexcept { return in[sid].try_pop(out); },
+                [&](const protocol::OrderIntent& oi) noexcept {
+                    protocol::OrderIntent x = oi;
+                    if (x.action == static_cast<uint8_t>(protocol::OrderAction::NEW)) {
+                        int venue = -1;
+                        if (x.tif == static_cast<uint8_t>(protocol::TimeInForce::IOC)) {
+                            std::array<exec::RouteSlice, 2> sl{};
+                            if (sor.route_marketable(static_cast<protocol::Side>(x.side), x.price_ticks, x.qty, now, sl) > 0) {
+                                venue = sl[0].venue;
+                            }
+                        } else {
+                            venue = sor.route_passive(now);
+                        }
+                        if (venue < 0) {
+                            notify_strategy(exec::make_exec_report(x.client_order_id, 0, protocol::ExecType::REJECTED,
+                                                                   protocol::OrderStatus::REJECTED, 0, 0, 0, x.instrument_id,
+                                                                   x.side, now, 0),
+                                            x.strategy_id);
+                            return;
+                        }
+                        x.header.src_id = static_cast<uint16_t>(venue);
+                    }
+                    const auto rej = eng->on_intent(x, now, dispatch);
+                    if (rej != protocol::RejectReason::NONE) {
+                        auto r = exec::make_exec_report(x.client_order_id, 0, protocol::ExecType::REJECTED,
+                                                        protocol::OrderStatus::REJECTED, 0, 0, 0, x.instrument_id, x.side,
+                                                        now, x.header.src_id);
+                        r.reject_reason = static_cast<uint8_t>(rej);
+                        notify_strategy(r, x.strategy_id);
+                    }
+                });
+            work = work || served > 0;
+        }
+
+        // 5. faulted strategies: report when the mass cancel has fully completed
+        for (unsigned s = 0; s < sup::kNumStrategies; ++s) {
+            if (faulted_pending[s] && eng->open_orders(static_cast<uint16_t>(s)) == 0) {
+                faulted_pending[s] = false;
+                w.nc->strategy_cancel_done_ns[s].store(xproc_now_ns(), std::memory_order_relaxed);
+                w.nc->strategy_cancel_done[s].fetch_add(1, std::memory_order_release);
+            }
+        }
+        if (!quiesced && w.nc->quiesce.load(std::memory_order_relaxed) != 0) {
+            quiesced = true;
+            (void)eng->mass_cancel_all(dispatch);
+        }
+
+        if (now >= next_pub) {
+            uint64_t acc = 0, rej = 0, stp = 0, mc = 0;
+            for (uint16_t s = 0; s < sup::kNumStrategies; ++s) {
+                const auto& st = eng->stats(s);
+                acc += st.accepted;
+                rej += st.rejected;
+                stp += st.rejected_stp;
+                mc += st.mass_canceled;
+                w.nc->core_strategy_position[s].store(eng->strategy_position(s, sup::kInstrument), std::memory_order_relaxed);
+                w.nc->core_strategy_live[s].store(eng->open_orders(s), std::memory_order_relaxed);
+                w.nc->core_strategy_accepted[s].store(st.accepted, std::memory_order_relaxed);
+            }
+            w.stat(sup::stat::kCoreAccepted, acc);
+            w.stat(sup::stat::kCoreRejected, rej);
+            w.stat(sup::stat::kCoreStpRejects, stp);
+            w.stat(sup::stat::kCoreMassCanceled, mc);
+            w.stat(sup::stat::kCoreLiveOrders, eng->live_orders());
+            w.stat(sup::stat::kCoreReconGhosts, ghosts);
+            w.stat(sup::stat::kCoreReconOrphans, orphans);
+            w.nc->core_stp_rejects.store(stp, std::memory_order_relaxed);
+            w.nc->core_position.store(eng->account_position(sup::kInstrument), std::memory_order_relaxed);
+            w.nc->core_pending_buy.store(eng->account_pending_buy(sup::kInstrument), std::memory_order_relaxed);
+            w.nc->core_pending_sell.store(eng->account_pending_sell(sup::kInstrument), std::memory_order_relaxed);
+            next_pub = now + 1'000'000;
+        }
+        w.idle(work);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// ord-gw: canonical orders -> OUCH (venue 0) / FIX 4.4 (venue 1); exit gate; order view in SHM
+// ---------------------------------------------------------------------------------------------
+template <typename Adapter>
+int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
+    ipc::ShmSpscRing orq, ex;
+    ipc::ShmBytePipe vi, vo;
+    if (!attach_ring(orq, w.names.get(sup::kShmOrder, v)) || !attach_ring(ex, w.names.get(sup::kShmExec, v)) ||
+        !attach_ring(vi, w.names.get(sup::kShmVenueIn, v)) || !attach_ring(vo, w.names.get(sup::kShmVenueOut, v))) {
+        return 2;
+    }
+    const auto pid = static_cast<int32_t>(::getpid());
+    if (!ex.producer_bind(pid)) {
+        return 3;
+    }
+    orq.consumer_bind(pid);
+    vi.writer_resync();
+    ad.set_transport(&vi, &pipe_send_cb);
+    sup::GwOrderView& view = w.nc->gw_orders[v];
+    auto hist = std::make_unique<telemetry::LatencyHistogram>();
+    uint64_t sent = 0, cancels = 0, locked = 0, dups = 0;
+    w.slot->stat[sup::stat::kGwLogons].fetch_add(1, std::memory_order_relaxed);
+
+    auto push_exec = [&](const protocol::ExecutionReport& r) { push_blocking(ex, r, w); };
+    auto on_exec = [&](const protocol::ExecutionReport& r) noexcept {
+        if (sup::GwOrderEntry* e = view.find(r.client_order_id); e != nullptr) {
+            switch (static_cast<protocol::ExecType>(r.exec_type)) {
+                case protocol::ExecType::NEW_ACK:
+                    if (e->status == static_cast<uint8_t>(protocol::OrderStatus::PENDING_NEW)) {
+                        e->status = static_cast<uint8_t>(protocol::OrderStatus::WORKING);
+                    }
+                    break;
+                case protocol::ExecType::PARTIAL_FILL:
+                    e->leaves = r.leaves_qty;
+                    e->status = static_cast<uint8_t>(protocol::OrderStatus::PARTIALLY_FILLED);
+                    break;
+                case protocol::ExecType::FILL:
+                    e->leaves = 0;
+                    e->status = static_cast<uint8_t>(protocol::OrderStatus::FILLED);
+                    break;
+                case protocol::ExecType::CANCELED:
+                case protocol::ExecType::EXPIRED:
+                    e->leaves = 0;
+                    e->status = static_cast<uint8_t>(protocol::OrderStatus::CANCELED);
+                    break;
+                case protocol::ExecType::REJECTED:
+                    e->leaves = 0;
+                    e->status = static_cast<uint8_t>(protocol::OrderStatus::REJECTED);
+                    break;
+                default:
+                    break;
+            }
+        }
+        push_exec(r);
+    };
+    auto is_terminal_status = [](uint8_t s) {
+        const auto st = static_cast<protocol::OrderStatus>(s);
+        return st == protocol::OrderStatus::FILLED || st == protocol::OrderStatus::CANCELED ||
+               st == protocol::OrderStatus::REJECTED;
+    };
+
+    std::vector<uint8_t> fix_scratch(4096);
+    ad.on_connect();
+    ad.logon(xproc_now_ns());
+    bool ready = false;
+    uint64_t next_pub = 0, next_timer = 0;
+    while (!w.stop()) {
+        bool work = false;
+        const uint64_t now = xproc_now_ns();
+        w.heartbeat();
+        ex.heartbeat(now);
+        std::size_t len = 0;
+        uint32_t tag = 0;
+        for (int k = 0; k < 64; ++k) {
+            const uint8_t* p = vo.peek(len, tag);
+            if (p == nullptr) {
+                break;
+            }
+            if (v == 1) {
+                // FIX: the session's persisted next_in is the durable cursor. Consume first; a
+                // message lost to a crash mid-processing is recovered by ResendRequest (PossDup).
+                if (fix_scratch.size() < len) {
+                    fix_scratch.resize(len);
+                }
+                std::memcpy(fix_scratch.data(), p, len);
+                vo.consume(len);
+                ad.on_bytes(fix_scratch.data(), len, now, on_exec);
+            } else {
+                ad.on_bytes(p, len, now, on_exec);
+                vo.consume(len);  // OUCH: consume after processing, at-least-once, core de-duplicates
+            }
+            work = true;
+        }
+        const bool active = ad.logged_in();
+        w.nc->session_active[v].store(active ? 1U : 0U, std::memory_order_release);
+        if (active && !ready) {
+            ready = true;
+            w.set_ready();
+        }
+        for (int k = 0; k < 64 && active; ++k) {
+            const protocol::EventHeader* h = orq.peek();
+            if (h == nullptr) {
+                break;
+            }
+            work = true;
+            if (h->type == static_cast<uint16_t>(protocol::EventType::CONTROL_COMMAND)) {
+                protocol::ControlCommand c{};
+                std::memcpy(&c, h, sizeof(c));
+                if (static_cast<protocol::ControlCmdType>(c.cmd_type) == protocol::ControlCmdType::RECONCILE_REQUEST) {
+                    for (const auto& e : view.e) {
+                        if (e.used != 0 && !is_terminal_status(e.status)) {
+                            auto r = exec::make_exec_report(e.clord, 0, protocol::ExecType::NONE,
+                                                            static_cast<protocol::OrderStatus>(e.status), e.price, 0,
+                                                            static_cast<int32_t>(e.leaves), e.instrument, e.side, now,
+                                                            static_cast<uint16_t>(v));
+                            r.header.flags = protocol::FLAG_REPLAY;
+                            push_exec(r);
+                        }
+                    }
+                    push_blocking(ex, c, w);  // end-of-snapshot marker
+                }
+            } else if (h->type == static_cast<uint16_t>(protocol::EventType::ORDER_INTENT)) {
+                protocol::OrderIntent o{};
+                std::memcpy(&o, h, sizeof(o));
+                if (o.action == static_cast<uint8_t>(protocol::OrderAction::NEW)) {
+                    const bool armed = w.nc->trading_state.load(std::memory_order_acquire) ==
+                                       static_cast<uint32_t>(sup::TradingState::ARMED);
+                    if (view.find(o.client_order_id) != nullptr) {
+                        ++dups;
+                        auto r = exec::make_exec_report(o.client_order_id, 0, protocol::ExecType::REJECTED,
+                                                        protocol::OrderStatus::REJECTED, 0, 0, 0, o.instrument_id, o.side,
+                                                        now, static_cast<uint16_t>(v));
+                        r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::DUPLICATE_ORDER);
+                        push_exec(r);
+                    } else if (!armed) {
+                        // Exit gate: LOCKED -> cancel-only.
+                        ++locked;
+                        sup::GwOrderEntry* e = view.insert(o.client_order_id);
+                        if (e != nullptr) {
+                            *e = sup::GwOrderEntry{o.client_order_id, o.price_ticks, o.qty, 0, o.instrument_id, o.side,
+                                                   static_cast<uint8_t>(protocol::OrderStatus::REJECTED), o.strategy_id, 1};
+                        }
+                        auto r = exec::make_exec_report(o.client_order_id, 0, protocol::ExecType::REJECTED,
+                                                        protocol::OrderStatus::REJECTED, 0, 0, 0, o.instrument_id, o.side,
+                                                        now, static_cast<uint16_t>(v));
+                        r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::TRADING_LOCKED);
+                        push_exec(r);
+                    } else {
+                        sup::GwOrderEntry* e = view.insert(o.client_order_id);
+                        if (e != nullptr) {
+                            *e = sup::GwOrderEntry{o.client_order_id, o.price_ticks, o.qty, o.qty, o.instrument_id, o.side,
+                                                   static_cast<uint8_t>(protocol::OrderStatus::PENDING_NEW), o.strategy_id, 1};
+                        }
+                        (void)ad.send_new(o, now);
+                        const uint64_t t = xproc_now_ns();
+                        if (o.header.ts_ns != 0 && t > o.header.ts_ns) {
+                            hist->record(t - o.header.ts_ns);
+                        }
+                        ++sent;
+                    }
+                } else {
+                    sup::GwOrderEntry* e = view.find(o.client_order_id);
+                    if (e != nullptr && !is_terminal_status(e->status)) {
+                        (void)ad.send_cancel(o.client_order_id, o.instrument_id, now);
+                        ++cancels;
+                    } else {
+                        push_exec(exec::make_exec_report(o.client_order_id, 0, protocol::ExecType::CANCEL_REJECTED,
+                                                         protocol::OrderStatus::NONE, 0, 0, 0, o.instrument_id, o.side, now,
+                                                         static_cast<uint16_t>(v)));
+                    }
+                }
+            }
+            orq.consume(h->slot_count);
+        }
+        if (now >= next_timer) {
+            ad.heartbeat(now);
+            next_timer = now + 100'000'000;
+        }
+        if (now >= next_pub) {
+            w.stat(sup::stat::kGwOrdersSent, sent);
+            w.stat(sup::stat::kGwCancelsSent, cancels);
+            w.stat(sup::stat::kGwRejectedLocked, locked);
+            w.stat(sup::stat::kGwDupRejected, dups);
+            w.stat(sup::stat::kGwT2tP50, hist->percentile(50.0));
+            w.stat(sup::stat::kGwT2tP99, hist->percentile(99.0));
+            w.stat(sup::stat::kGwT2tP999, hist->percentile(99.9));
+            next_pub = now + 10'000'000;
+        }
+        w.idle(work);
+    }
+    return 0;
+}
+
+int run_ord_gw(WorkerCtx& w, unsigned v) {
+    if (v == 0) {
+        auto ad = std::make_unique<exec::OuchVenueAdapter>(0);
+        return ord_gw_loop(w, v, *ad);
+    }
+    auto ad = std::make_unique<exec::FixVenueAdapter>(1, exec::fix::FixSessionConfig{"LLTS", "VENUE", 1'000'000'000ULL, true});
+    // Resume sequence numbers from SHM: a restarted gateway continues the same FIX session.
+    ad->session().restore_seqs(w.nc->fix_seq.next_out_seq.load(), w.nc->fix_seq.next_in_seq.load());
+    ad->set_persist(&w.nc->fix_seq);
+    return ord_gw_loop(w, v, *ad);
+}
+
+// ---------------------------------------------------------------------------------------------
+// journald / telemetryd / ctrl
+// ---------------------------------------------------------------------------------------------
+int run_journald(WorkerCtx& w) {
+    ipc::ShmSpscRing jtp;
+    if (!attach_ring(jtp, w.names.get(sup::kShmJournalTap))) {
+        return 2;
+    }
+    jtp.consumer_bind(static_cast<int32_t>(::getpid()));
+    persistence::MmapSegmentedJournal::Config cfg{};
+    cfg.directory = w.run_dir + "/journal";
+    cfg.segment_size_bytes = 8U * 1024U * 1024U;
+    uint64_t last_seq = 0;
+    const auto res = persistence::MmapSegmentedJournal::scan_directory(
+        cfg.directory, [&](uint64_t seq, uint64_t, persistence::SegmentedRecordKind, const uint8_t*, uint16_t) { last_seq = seq; });
+    auto j = std::make_unique<persistence::MmapSegmentedJournal>();
+    const bool ok = res.segments_scanned == 0 ? j->open(cfg, 1, xproc_now_ns())
+                                              : j->open_next_segment_after_recovery(cfg, res.segments_scanned, last_seq + 1,
+                                                                                     xproc_now_ns());
+    if (!ok) {
+        std::fprintf(stderr, "[journald] cannot open journal in %s\n", cfg.directory.c_str());
+        return 4;
+    }
+    w.set_ready();
+    uint64_t records = 0, next_pub = 0;
+    while (!w.stop()) {
+        bool work = false;
+        const uint64_t now = xproc_now_ns();
+        w.heartbeat();
+        for (int k = 0; k < 256; ++k) {
+            const protocol::EventHeader* h = jtp.peek();
+            if (h == nullptr) {
+                break;
+            }
+            auto kind = persistence::SegmentedRecordKind::NONE;
+            switch (static_cast<protocol::EventType>(h->type)) {
+                case protocol::EventType::ORDER_INTENT:
+                    kind = persistence::SegmentedRecordKind::ORDER_INTENT_WAL;
+                    break;
+                case protocol::EventType::EXECUTION_REPORT:
+                    kind = (h->flags & protocol::FLAG_REPLAY) != 0 ? persistence::SegmentedRecordKind::RECONCILE_CORRECTION
+                                                                   : persistence::SegmentedRecordKind::ORDER_EXEC_APPLIED;
+                    break;
+                case protocol::EventType::CONTROL_COMMAND:
+                    kind = persistence::SegmentedRecordKind::CONTROL_APPLIED;
+                    break;
+                default:
+                    break;
+            }
+            const auto bytes = static_cast<uint16_t>(h->slot_count * protocol::kBlockSize);
+            if (kind != persistence::SegmentedRecordKind::NONE) {
+                (void)j->append(h->ts_ns, kind, reinterpret_cast<const uint8_t*>(h), bytes);
+                ++records;
+            }
+            jtp.consume(h->slot_count);
+            work = true;
+        }
+        if (now >= next_pub) {
+            w.stat(sup::stat::kJrnRecords, records);
+            next_pub = now + 1'000'000;
+        }
+        w.idle(work);
+    }
+    return 0;
+}
+
+int run_telemetryd(WorkerCtx& w) {
+    const std::string path = w.run_dir + "/telemetry.log";
+    FILE* f = std::fopen(path.c_str(), "a");
+    w.set_ready();
+    uint64_t next = 0;
+    while (!w.stop()) {
+        const uint64_t now = xproc_now_ns();
+        w.heartbeat();
+        if (now >= next && f != nullptr) {
+            const ProcSlot& gw0 = w.nc->procs[sup::kSlotOrdGw0];
+            const ProcSlot& core = w.nc->procs[sup::kSlotCore];
+            std::fprintf(f, "t=%llu stage=%u trading=%u core_acc=%llu gw0_sent=%llu t2t_p50=%llu p99=%llu pos=%lld\n",
+                         static_cast<unsigned long long>(now), w.nc->stage.load(), w.nc->trading_state.load(),
+                         static_cast<unsigned long long>(core.stat[sup::stat::kCoreAccepted].load()),
+                         static_cast<unsigned long long>(gw0.stat[sup::stat::kGwOrdersSent].load()),
+                         static_cast<unsigned long long>(gw0.stat[sup::stat::kGwT2tP50].load()),
+                         static_cast<unsigned long long>(gw0.stat[sup::stat::kGwT2tP99].load()),
+                         static_cast<long long>(w.nc->core_position.load()));
+            std::fflush(f);
+            next = now + 200'000'000;
+        }
+        sleep_us(1000);
+    }
+    if (f != nullptr) {
+        std::fclose(f);
+    }
+    return 0;
+}
+
+int run_ctrl(WorkerCtx& w) {
+    ipc::ShmSpscRing cc;
+    if (!attach_ring(cc, w.names.get(sup::kShmCtrlCmd))) {
+        return 2;
+    }
+    if (!cc.producer_bind(static_cast<int32_t>(::getpid()))) {
+        return 3;
+    }
+    w.set_ready();
+    uint64_t id = (static_cast<uint64_t>(w.slot->generation.load()) << 32) | 1U;
+    while (!w.stop()) {
+        w.heartbeat();
+        if (w.nc->arm_request.exchange(0, std::memory_order_acq_rel) != 0) {
+            const auto c = make_cmd(protocol::ControlCmdType::ARM_TRADING, 0, static_cast<uint8_t>(protocol::ControlScope::GLOBAL), id++);
+            push_blocking(cc, c, w);
+        }
+        sleep_us(200);
+    }
+    return 0;
+}
+
+int worker_main(std::size_t slot_idx, const char* tag, const char* run_dir) {
+    WorkerCtx w{};
+    w.slot_idx = slot_idx;
+    std::snprintf(w.names.n.tag, sizeof(w.names.n.tag), "%s", tag);
+    w.run_dir = run_dir;
+    ipc::ShmRegion ctl;
+    if (!ctl.attach(w.names.get(sup::kShmControl), sizeof(NodeControl), false)) {
+        std::fprintf(stderr, "[llts] worker %zu: control segment missing\n", slot_idx);
+        return 2;
+    }
+    w.nc = reinterpret_cast<NodeControl*>(ctl.header());
+    if (w.nc->magic.load(std::memory_order_acquire) != sup::kNodeMagic || w.nc->schema_hash != protocol::kSchemaHash) {
+        std::fprintf(stderr, "[llts] worker %zu: SCHEMA_HASH mismatch, refusing to attach\n", slot_idx);
+        return 5;
+    }
+    w.slot = &w.nc->procs[slot_idx];
+    const sup::SlotSpec spec = sup::kSlotSpecs[slot_idx];
+    // --spin busy-polls only the hot path (exchange-sim, md-gw, core, ord-gw, strategies).
+    // journald / telemetryd / ctrl keep sleeping so the spinners are not oversubscribed.
+    w.spin = w.nc->spin_mode != 0 && spec.role != Role::JOURNALD && spec.role != Role::TELEMETRYD && spec.role != Role::CTRL;
+    w.heartbeat();
+    switch (spec.role) {
+        case Role::JOURNALD:
+            return run_journald(w);
+        case Role::TELEMETRYD:
+            return run_telemetryd(w);
+        case Role::CTRL:
+            return run_ctrl(w);
+        case Role::EXCHANGE_SIM:
+            return run_exchange_sim(w);
+        case Role::MD_GW:
+            return run_md_gw(w);
+        case Role::ORD_GW:
+            return run_ord_gw(w, spec.instance);
+        case Role::CORE:
+            return run_core(w);
+        case Role::STRATEGY:
+            return run_strategy(w, spec.instance);
+    }
+    return 1;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Supervisor
+// ---------------------------------------------------------------------------------------------
+std::string self_exe_path(const char* argv0) {
+#if defined(__APPLE__)
+    char buf[4096];
+    uint32_t sz = sizeof(buf);
+    if (_NSGetExecutablePath(buf, &sz) == 0) {
+        char real[4096];
+        if (::realpath(buf, real) != nullptr) {
+            return real;
+        }
+        return buf;
+    }
+#elif defined(__linux__)
+    char buf[4096];
+    const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        return buf;
+    }
+#endif
+    return argv0;
+}
+
+struct Supervisor {
+    std::string exe;
+    std::string run_dir;
+    Names names{};
+    bool spin{false};
+    bool chaos{false};
+    uint64_t duration_ms{0};
+    ipc::ShmRegion ctl;
+    NodeControl* nc{nullptr};
+    ipc::ShmBytePipe md_a, md_b, snq, sns, vi[2], vo[2];
+    ipc::ShmSpmcRing mkt;
+    ipc::ShmSpscRing in[sup::kNumStrategies], fl[sup::kNumStrategies], orq[sup::kNumVenues], ex[sup::kNumVenues], jtp, sc, cc;
+    uint64_t cmd_id{1};
+    uint64_t t0{0};
+    bool pending_core_rearm{false};
+    bool pending_strategy_rearm[sup::kNumStrategies]{};
+    uint64_t strategy_cancel_baseline[sup::kNumStrategies]{};
+    bool pending_gw_recon[sup::kNumVenues]{};
+
+    void log(const char* fmt, ...) __attribute__((format(printf, 2, 3))) {
+        va_list ap;
+        va_start(ap, fmt);
+        std::printf("[supervisor +%8.3f ms] ", static_cast<double>(xproc_now_ns() - t0) / 1e6);
+        std::vprintf(fmt, ap);
+        std::printf("\n");
+        std::fflush(stdout);
+        va_end(ap);
+    }
+
+    bool stage0() {
+        ::mkdir(run_dir.c_str(), 0755);
+        // boot_epoch: persisted counter, incremented on every supervisor cold start.
+        uint64_t epoch = 0;
+        const std::string ep = run_dir + "/boot_epoch";
+        if (FILE* f = std::fopen(ep.c_str(), "r"); f != nullptr) {
+            unsigned long long e = 0;
+            if (std::fscanf(f, "%llu", &e) == 1) {
+                epoch = e;
+            }
+            std::fclose(f);
+        }
+        ++epoch;
+        if (FILE* f = std::fopen(ep.c_str(), "w"); f != nullptr) {
+            std::fprintf(f, "%llu\n", static_cast<unsigned long long>(epoch));
+            std::fclose(f);
+        }
+        if (!ctl.create(names.get(sup::kShmControl), sizeof(NodeControl), 0, false)) {
+            log("Stage 0 FAILED: cannot create control segment %s (errno %d)", names.get(sup::kShmControl), errno);
+            return false;
+        }
+        nc = new (ctl.header()) NodeControl{};
+        nc->schema_hash = protocol::kSchemaHash;
+        nc->boot_epoch = epoch;
+        nc->supervisor_pid = static_cast<int32_t>(::getpid());
+        nc->spin_mode = spin ? 1U : 0U;
+        bool ok = md_a.create(names.get(sup::kShmMdLineA), kMdPipeBytes, epoch) &&
+                  md_b.create(names.get(sup::kShmMdLineB), kMdPipeBytes, epoch) &&
+                  snq.create(names.get(sup::kShmSnapReq), kSnapReqBytes, epoch) &&
+                  sns.create(names.get(sup::kShmSnapResp), kSnapRespBytes, epoch) &&
+                  mkt.create(names.get(sup::kShmMarket), kMarketSlots, epoch) &&
+                  jtp.create(names.get(sup::kShmJournalTap), kJournalTapSlots, epoch) &&
+                  sc.create(names.get(sup::kShmSupCmd), kCmdSlots, epoch) && cc.create(names.get(sup::kShmCtrlCmd), kCmdSlots, epoch);
+        for (unsigned v = 0; v < sup::kNumVenues && ok; ++v) {
+            ok = vi[v].create(names.get(sup::kShmVenueIn, v), kVenuePipeBytes, epoch) &&
+                 vo[v].create(names.get(sup::kShmVenueOut, v), kVenuePipeBytes, epoch) &&
+                 orq[v].create(names.get(sup::kShmOrder, v), kOrderSlots, epoch) &&
+                 ex[v].create(names.get(sup::kShmExec, v), kExecSlots, epoch);
+        }
+        for (unsigned s = 0; s < sup::kNumStrategies && ok; ++s) {
+            ok = in[s].create(names.get(sup::kShmIntent, s), kIntentSlots, epoch) &&
+                 fl[s].create(names.get(sup::kShmFill, s), kFillSlots, epoch);
+        }
+        if (!ok) {
+            log("Stage 0 FAILED: ring creation");
+            return false;
+        }
+        (void)sc.producer_bind(static_cast<int32_t>(::getpid()));
+        nc->magic.store(sup::kNodeMagic, std::memory_order_release);
+        mark_stage(0);
+        log("Stage 0: SHM ready (boot_epoch=%llu, SCHEMA_HASH=0x%016llX, tag=%s, mirrored rings, TRADING=LOCKED)",
+            static_cast<unsigned long long>(epoch), static_cast<unsigned long long>(protocol::kSchemaHash), names.n.tag);
+        return true;
+    }
+
+    void unlink_all() {
+        const char* fixed[] = {sup::kShmControl, sup::kShmMdLineA, sup::kShmMdLineB, sup::kShmSnapReq, sup::kShmSnapResp,
+                               sup::kShmMarket, sup::kShmJournalTap, sup::kShmSupCmd, sup::kShmCtrlCmd};
+        for (const char* s : fixed) {
+            ipc::ShmRegion::unlink(names.get(s));
+        }
+        for (unsigned i = 0; i < 2; ++i) {
+            for (const char* s : {sup::kShmVenueIn, sup::kShmVenueOut, sup::kShmOrder, sup::kShmExec, sup::kShmIntent,
+                                  sup::kShmFill}) {
+                ipc::ShmRegion::unlink(names.get(s, i));
+            }
+        }
+    }
+
+    void mark_stage(uint32_t s) {
+        nc->stage.store(s, std::memory_order_release);
+        nc->stage_ts_ns[s].store(xproc_now_ns(), std::memory_order_relaxed);
+    }
+
+    bool spawn(std::size_t slot) {
+        ProcSlot& ps = nc->procs[slot];
+        char slot_s[8];
+        std::snprintf(slot_s, sizeof(slot_s), "%zu", slot);
+        std::string tag = names.n.tag;
+        char* argv[] = {const_cast<char*>(exe.c_str()), const_cast<char*>("worker"), slot_s, tag.data(),
+                        const_cast<char*>(run_dir.c_str()), nullptr};
+        ps.generation.fetch_add(1, std::memory_order_relaxed);
+        ps.state.store(static_cast<uint32_t>(ProcState::STARTING), std::memory_order_release);
+        ps.heartbeat_ns.store(xproc_now_ns(), std::memory_order_relaxed);
+        ps.started_ns.store(xproc_now_ns(), std::memory_order_relaxed);
+        pid_t pid = 0;
+        if (::posix_spawn(&pid, exe.c_str(), nullptr, nullptr, argv, environ) != 0) {
+            log("spawn failed for slot %zu", slot);
+            return false;
+        }
+        ps.pid.store(pid, std::memory_order_release);
+        return true;
+    }
+
+    bool wait_until(uint64_t timeout_ms, auto&& pred) {
+        const uint64_t deadline = xproc_now_ns() + timeout_ms * 1'000'000ULL;
+        while (xproc_now_ns() < deadline) {
+            if (pred()) {
+                return true;
+            }
+            reap_and_watch();
+            sleep_us(200);
+        }
+        return pred();
+    }
+
+    bool slot_ready(std::size_t s) const {
+        return nc->procs[s].state.load(std::memory_order_acquire) == static_cast<uint32_t>(ProcState::READY);
+    }
+
+    void send_core_cmd(protocol::ControlCmdType t, uint32_t target, protocol::ControlScope scope) {
+        const auto c = make_cmd(t, target, static_cast<uint8_t>(scope), cmd_id++);
+        for (int i = 0; i < 100000 && !sc.try_push(c); ++i) {
+            sleep_us(10);
+        }
+    }
+
+    uint64_t heartbeat_timeout_ns(std::size_t slot) const {
+        const Role r = sup::kSlotSpecs[slot].role;
+        if (r == Role::STRATEGY) {
+            return 250'000'000ULL;  // strategies: shortest leash
+        }
+        return 2'000'000'000ULL;
+    }
+
+    void on_crash(std::size_t slot, int status) {
+        ProcSlot& ps = nc->procs[slot];
+        const sup::SlotSpec spec = sup::kSlotSpecs[slot];
+        nc->last_crash_detect_ns.store(xproc_now_ns(), std::memory_order_relaxed);
+        nc->crashes_handled.fetch_add(1, std::memory_order_relaxed);
+        ps.state.store(static_cast<uint32_t>(ProcState::FAULTED), std::memory_order_release);
+        ps.pid.store(0, std::memory_order_release);
+        ps.restarts.fetch_add(1, std::memory_order_relaxed);
+        log("CRASH %s#%u (slot %zu, %s %d) -> applying isolation policy", sup::role_name(spec.role), spec.instance, slot,
+            WIFSIGNALED(status) ? "signal" : "exit", WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
+        if (nc->shutdown.load() != 0) {
+            return;
+        }
+        switch (spec.role) {
+            case Role::STRATEGY: {
+                strategy_cancel_baseline[spec.instance] = nc->strategy_cancel_done[spec.instance].load(std::memory_order_acquire);
+                send_core_cmd(protocol::ControlCmdType::STRATEGY_FAULTED, spec.instance, protocol::ControlScope::STRATEGY);
+                nc->strategy_faults_sent.fetch_add(1, std::memory_order_relaxed);
+                const uint64_t ep = in[spec.instance].recover_after_producer_crash();
+                log("  core told to mass-cancel strategy %u; intent ring producer_epoch -> %llu", spec.instance,
+                    static_cast<unsigned long long>(ep));
+                pending_strategy_rearm[spec.instance] = true;
+                break;
+            }
+            case Role::CORE: {
+                nc->trading_state.store(static_cast<uint32_t>(sup::TradingState::LOCKED), std::memory_order_release);
+                nc->core_replayed.store(0);
+                nc->core_reconciled.store(0);
+                for (auto& r : orq) {
+                    (void)r.recover_after_producer_crash();
+                }
+                for (auto& r : fl) {
+                    (void)r.recover_after_producer_crash();
+                }
+                (void)jtp.recover_after_producer_crash();
+                pending_core_rearm = true;
+                log("  TRADING=LOCKED (ord-gw cancel-only, sessions kept); core rings fenced");
+                break;
+            }
+            case Role::MD_GW:
+                nc->md_synced.store(0);
+                (void)mkt.recover_after_producer_crash();
+                log("  market ring producer_epoch bumped; strategies resync on restart");
+                break;
+            case Role::ORD_GW:
+                nc->session_active[spec.instance].store(0);
+                (void)ex[spec.instance].recover_after_producer_crash();
+                pending_gw_recon[spec.instance] = true;
+                break;
+            case Role::CTRL:
+                (void)cc.recover_after_producer_crash();
+                break;
+            default:
+                break;
+        }
+        (void)spawn(slot);
+    }
+
+    void reap_and_watch() {
+        int status = 0;
+        for (;;) {
+            const pid_t p = ::waitpid(-1, &status, WNOHANG);
+            if (p <= 0) {
+                break;
+            }
+            for (std::size_t s = 0; s < sup::kNumSlots; ++s) {
+                if (nc->procs[s].pid.load() == p) {
+                    on_crash(s, status);
+                    break;
+                }
+            }
+        }
+        // Zero-syscall heartbeat watchdog: READY processes must keep heartbeat_ns fresh.
+        const uint64_t now = xproc_now_ns();
+        for (std::size_t s = 0; s < sup::kNumSlots; ++s) {
+            ProcSlot& ps = nc->procs[s];
+            const int32_t pid = ps.pid.load();
+            if (pid <= 0 || ps.state.load() != static_cast<uint32_t>(ProcState::READY)) {
+                continue;
+            }
+            const uint64_t hb = ps.heartbeat_ns.load(std::memory_order_relaxed);
+            if (now > hb && now - hb > heartbeat_timeout_ns(s)) {
+                nc->hangs_detected.fetch_add(1, std::memory_order_relaxed);
+                log("HUNG %s#%u (no heartbeat for %.1f ms) -> SIGKILL", sup::role_name(sup::kSlotSpecs[s].role),
+                    sup::kSlotSpecs[s].instance, static_cast<double>(now - hb) / 1e6);
+                ps.state.store(static_cast<uint32_t>(ProcState::FAULTED));
+                ::kill(pid, SIGKILL);
+                ::kill(pid, SIGCONT);
+            }
+        }
+        // Follow-ups once restarted processes are back.
+        for (unsigned s = 0; s < sup::kNumStrategies; ++s) {
+            if (pending_strategy_rearm[s] && slot_ready(sup::kSlotStrategy0 + s) &&
+                nc->strategy_cancel_done[s].load(std::memory_order_acquire) > strategy_cancel_baseline[s] && nc->core_reconciled.load() != 0) {
+                pending_strategy_rearm[s] = false;
+                send_core_cmd(protocol::ControlCmdType::ARM_TRADING, s, protocol::ControlScope::STRATEGY);
+                log("strategy %u restarted and mass cancel confirmed -> re-armed", s);
+            }
+        }
+        if (pending_core_rearm && nc->core_reconciled.load() != 0 && slot_ready(sup::kSlotCore)) {
+            pending_core_rearm = false;
+            for (unsigned s = 0; s < sup::kNumStrategies; ++s) {
+                if (!pending_strategy_rearm[s]) {
+                    send_core_cmd(protocol::ControlCmdType::ARM_TRADING, s, protocol::ControlScope::STRATEGY);
+                }
+            }
+            nc->arm_request.store(1, std::memory_order_release);
+            log("core replayed + reconciled -> ARM_TRADING requested via ctrl");
+        }
+        for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+            if (pending_gw_recon[v] && nc->session_active[v].load() != 0 && nc->core_reconciled.load() != 0) {
+                pending_gw_recon[v] = false;
+                send_core_cmd(protocol::ControlCmdType::RECONCILE_REQUEST, v, protocol::ControlScope::GATEWAY);
+                log("ord-gw %u session re-established -> core reconciles venue %u", v, v);
+            }
+        }
+    }
+
+    int run() {
+        t0 = xproc_now_ns();
+        unlink_all();
+        if (!stage0()) {
+            unlink_all();
+            return 1;
+        }
+        // Stage 1: infrastructure (+ the simulated exchange, which is "outside" the node)
+        for (std::size_t s : {sup::kSlotJournald, sup::kSlotTelemetryd, sup::kSlotCtrl, sup::kSlotExchangeSim}) {
+            (void)spawn(s);
+        }
+        if (!wait_until(20'000, [&] {
+                return slot_ready(sup::kSlotJournald) && slot_ready(sup::kSlotTelemetryd) && slot_ready(sup::kSlotCtrl) &&
+                       slot_ready(sup::kSlotExchangeSim);
+            })) {
+            return fail("Stage 1 timeout");
+        }
+        mark_stage(1);
+        log("Stage 1: journald / telemetryd / ctrl READY (exchange-sim up)");
+        // Stage 2: core replays the journal (still LOCKED)
+        (void)spawn(sup::kSlotCore);
+        if (!wait_until(20'000, [&] { return nc->core_replayed.load() != 0; })) {
+            return fail("Stage 2 timeout");
+        }
+        mark_stage(2);
+        log("Stage 2: core journal replay done (%llu records)",
+            static_cast<unsigned long long>(nc->procs[sup::kSlotCore].stat[sup::stat::kCoreReplayed].load()));
+        // Stage 3: gateways
+        for (std::size_t s : {sup::kSlotMdGw, sup::kSlotOrdGw0, sup::kSlotOrdGw1}) {
+            (void)spawn(s);
+        }
+        if (!wait_until(30'000, [&] {
+                return nc->md_synced.load() != 0 && nc->session_active[0].load() != 0 && nc->session_active[1].load() != 0;
+            })) {
+            return fail("Stage 3 timeout");
+        }
+        mark_stage(3);
+        log("Stage 3: md-gw BOOK_SYNCED, ord-gw OUCH + FIX sessions active (exit gate CANCEL_ONLY)");
+        // Stage 4: three-way reconciliation
+        if (!wait_until(20'000, [&] { return nc->core_reconciled.load() != 0 && nc->core_unknown_orders.load() == 0; })) {
+            return fail("Stage 4 timeout");
+        }
+        mark_stage(4);
+        log("Stage 4: reconciliation clean (unknown=0, ghosts=%llu, orphans=%llu)",
+            static_cast<unsigned long long>(nc->procs[sup::kSlotCore].stat[sup::stat::kCoreReconGhosts].load()),
+            static_cast<unsigned long long>(nc->procs[sup::kSlotCore].stat[sup::stat::kCoreReconOrphans].load()));
+        // Stage 5: strategies warm up, then ARM_TRADING through ctrl
+        for (unsigned s = 0; s < sup::kNumStrategies; ++s) {
+            (void)spawn(sup::kSlotStrategy0 + s);
+        }
+        if (!wait_until(30'000, [&] {
+                bool all = true;
+                for (unsigned s = 0; s < sup::kNumStrategies; ++s) {
+                    all = all && slot_ready(sup::kSlotStrategy0 + s);
+                }
+                return all;
+            })) {
+            return fail("Stage 5 strategy warm-up timeout");
+        }
+        // Stage 5 is entered LOCKED; ARM_TRADING is its last step.
+        mark_stage(5);
+        nc->arm_request.store(1, std::memory_order_release);
+        if (!wait_until(10'000, [&] {
+                return nc->trading_state.load() == static_cast<uint32_t>(sup::TradingState::ARMED);
+            })) {
+            return fail("Stage 5 ARM timeout");
+        }
+        log("Stage 5: strategies warm, ARM_TRADING applied -> TRADING=ARMED (boot %.1f ms)",
+            static_cast<double>(xproc_now_ns() - nc->stage_ts_ns[0].load()) / 1e6);
+
+        const uint64_t start = xproc_now_ns();
+        uint64_t chaos_next = start + 1'000'000'000ULL;
+        std::size_t chaos_idx = 0;
+        const std::size_t chaos_plan[] = {sup::kSlotStrategy0, sup::kSlotCore, sup::kSlotMdGw, sup::kSlotOrdGw1,
+                                          sup::kSlotJournald};
+        while (nc->shutdown.load() == 0) {
+            reap_and_watch();
+            const uint64_t now = xproc_now_ns();
+            if (duration_ms != 0 && now - start > duration_ms * 1'000'000ULL) {
+                break;
+            }
+            if (chaos && chaos_idx < std::size(chaos_plan) && now >= chaos_next) {
+                const std::size_t s = chaos_plan[chaos_idx++];
+                const int32_t pid = nc->procs[s].pid.load();
+                if (pid > 0) {
+                    log("CHAOS: kill -9 %s#%u (pid %d)", sup::role_name(sup::kSlotSpecs[s].role), sup::kSlotSpecs[s].instance,
+                        pid);
+                    ::kill(pid, SIGKILL);
+                }
+                chaos_next = now + 1'500'000'000ULL;
+            }
+            sleep_us(200);
+        }
+        return shutdown_all(0);
+    }
+
+    int fail(const char* what) {
+        log("FATAL: %s", what);
+        return shutdown_all(1);
+    }
+
+    int shutdown_all(int rc) {
+        nc->shutdown.store(1, std::memory_order_release);
+        const uint64_t deadline = xproc_now_ns() + 3'000'000'000ULL;
+        for (;;) {
+            bool any = false;
+            for (std::size_t s = 0; s < sup::kNumSlots; ++s) {
+                const int32_t pid = nc->procs[s].pid.load();
+                if (pid > 0) {
+                    int st = 0;
+                    if (::waitpid(pid, &st, WNOHANG) == pid) {
+                        nc->procs[s].pid.store(0);
+                    } else {
+                        any = true;
+                    }
+                }
+            }
+            if (!any) {
+                break;
+            }
+            if (xproc_now_ns() > deadline) {
+                for (std::size_t s = 0; s < sup::kNumSlots; ++s) {
+                    const int32_t pid = nc->procs[s].pid.load();
+                    if (pid > 0) {
+                        ::kill(pid, SIGKILL);
+                        int st = 0;
+                        (void)::waitpid(pid, &st, 0);
+                        nc->procs[s].pid.store(0);
+                    }
+                }
+                break;
+            }
+            sleep_us(1000);
+        }
+        summary();
+        unlink_all();
+        return rc;
+    }
+
+    void summary() {
+        const ProcSlot& gw0 = nc->procs[sup::kSlotOrdGw0];
+        const ProcSlot& gw1 = nc->procs[sup::kSlotOrdGw1];
+        const ProcSlot& md = nc->procs[sup::kSlotMdGw];
+        const ProcSlot& sim = nc->procs[sup::kSlotExchangeSim];
+        log("summary: crashes=%llu hangs=%llu arms=%llu core_pos=%lld venue_net=%lld dup_orders=%llu stp_rejects=%llu",
+            static_cast<unsigned long long>(nc->crashes_handled.load()), static_cast<unsigned long long>(nc->hangs_detected.load()),
+            static_cast<unsigned long long>(nc->arm_count.load()), static_cast<long long>(nc->core_position.load()),
+            static_cast<long long>(nc->venue_net_fill[0].load() + nc->venue_net_fill[1].load()),
+            static_cast<unsigned long long>(nc->venue_duplicate_orders[0].load() + nc->venue_duplicate_orders[1].load()),
+            static_cast<unsigned long long>(nc->core_stp_rejects.load()));
+        log("summary: md packets=%llu dropA=%llu dropB=%llu dropBoth=%llu | arb gaps filled=%llu declared=%llu snapshots=%llu",
+            static_cast<unsigned long long>(sim.stat[sup::stat::kSimMdPackets].load()),
+            static_cast<unsigned long long>(sim.stat[sup::stat::kSimDropA].load()),
+            static_cast<unsigned long long>(sim.stat[sup::stat::kSimDropB].load()),
+            static_cast<unsigned long long>(sim.stat[sup::stat::kSimDropBoth].load()),
+            static_cast<unsigned long long>(md.stat[sup::stat::kMdGapsFilled].load()),
+            static_cast<unsigned long long>(md.stat[sup::stat::kMdGapsDeclared].load()),
+            static_cast<unsigned long long>(md.stat[sup::stat::kMdSnapshotsApplied].load()));
+        log("summary: OUCH sent=%llu FIX sent=%llu | multi-process T2T (md-gw rx -> ord-gw tx) OUCH P50=%llu P99=%llu "
+            "P99.9=%llu ns",
+            static_cast<unsigned long long>(gw0.stat[sup::stat::kGwOrdersSent].load()),
+            static_cast<unsigned long long>(gw1.stat[sup::stat::kGwOrdersSent].load()),
+            static_cast<unsigned long long>(gw0.stat[sup::stat::kGwT2tP50].load()),
+            static_cast<unsigned long long>(gw0.stat[sup::stat::kGwT2tP99].load()),
+            static_cast<unsigned long long>(gw0.stat[sup::stat::kGwT2tP999].load()));
+    }
+};
+
+int supervisor_main(int argc, char** argv) {
+    Supervisor s{};
+    s.exe = self_exe_path(argv[0]);
+    uint32_t tag = static_cast<uint32_t>(::getpid()) ^ static_cast<uint32_t>(xproc_now_ns());
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--run-dir" && i + 1 < argc) {
+            s.run_dir = argv[++i];
+        } else if (a == "--tag" && i + 1 < argc) {
+            tag = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 16));
+        } else if (a == "--duration-ms" && i + 1 < argc) {
+            s.duration_ms = std::strtoull(argv[++i], nullptr, 10);
+        } else if (a == "--spin") {
+            s.spin = true;
+        } else if (a == "--chaos") {
+            s.chaos = true;
+        }
+    }
+    s.names.n.set(tag);
+    if (s.run_dir.empty()) {
+        s.run_dir = "/tmp/llts-run-" + std::string(s.names.n.tag);
+    }
+    std::signal(SIGPIPE, SIG_IGN);
+    return s.run();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc >= 2 && std::strcmp(argv[1], "supervisor") == 0) {
+        return supervisor_main(argc, argv);
+    }
+    if (argc >= 5 && std::strcmp(argv[1], "worker") == 0) {
+        const auto slot = static_cast<std::size_t>(std::strtoul(argv[2], nullptr, 10));
+        if (slot >= sup::kNumSlots) {
+            return 1;
+        }
+        return worker_main(slot, argv[3], argv[4]);
+    }
+    std::fprintf(stderr,
+                 "usage:\n  %s supervisor [--run-dir DIR] [--tag HEX] [--duration-ms N] [--spin] [--chaos]\n", argv[0]);
+    return 1;
+}

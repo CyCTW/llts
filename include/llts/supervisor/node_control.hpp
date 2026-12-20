@@ -1,0 +1,311 @@
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#include "llts/common/clock.hpp"
+#include "llts/common/platform.hpp"
+#include "llts/exec/fix_session.hpp"
+#include "llts/ipc/shm_region.hpp"
+#include "llts/protocol/canonical_events.hpp"
+
+namespace llts::sup {
+
+// ---------------------------------------------------------------------------------------------
+// Cross-process clock: raw generic-timer ticks scaled by a constant derived only from the
+// counter frequency, so every process maps the same tick to the same nanosecond (no per-process
+// calibration offset). On Apple M3 cntfrq = 1 GHz, so this is the identity (41.67 ns update
+// granularity).
+// ---------------------------------------------------------------------------------------------
+[[nodiscard]] inline uint64_t xproc_now_ns() noexcept {
+#if defined(__aarch64__)
+    static const uint64_t mult = [] {
+        uint64_t f = 0;
+        asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
+        if (f == 0) {
+            f = 24'000'000ULL;
+        }
+        return static_cast<uint64_t>((static_cast<unsigned __int128>(1'000'000'000ULL) << 32) / f);
+    }();
+    const uint64_t t = common::HardwareClock::read_ticks();
+    return static_cast<uint64_t>((static_cast<unsigned __int128>(t) * mult) >> 32);
+#else
+    return common::HardwareClock::monotonic_ns();
+#endif
+}
+
+enum class Role : uint8_t {
+    JOURNALD = 0,
+    TELEMETRYD = 1,
+    CTRL = 2,
+    EXCHANGE_SIM = 3,
+    MD_GW = 4,
+    ORD_GW = 5,
+    CORE = 6,
+    STRATEGY = 7,
+};
+
+[[nodiscard]] inline const char* role_name(Role r) noexcept {
+    switch (r) {
+        case Role::JOURNALD:
+            return "journald";
+        case Role::TELEMETRYD:
+            return "telemetryd";
+        case Role::CTRL:
+            return "ctrl";
+        case Role::EXCHANGE_SIM:
+            return "exchange-sim";
+        case Role::MD_GW:
+            return "md-gw";
+        case Role::ORD_GW:
+            return "ord-gw";
+        case Role::CORE:
+            return "core";
+        case Role::STRATEGY:
+            return "strategy";
+    }
+    return "?";
+}
+
+enum class ProcState : uint32_t {
+    DOWN = 0,
+    STARTING = 1,
+    READY = 2,
+    FAULTED = 3,
+};
+
+enum class TradingState : uint32_t {
+    LOCKED = 0,
+    ARMED = 1,
+};
+
+inline constexpr std::size_t kMaxProcs = 16;
+inline constexpr std::size_t kNumStrategies = 2;
+inline constexpr std::size_t kNumVenues = 2;
+inline constexpr uint32_t kInstrument = 1;
+
+// Fixed process table layout.
+inline constexpr std::size_t kSlotJournald = 0;
+inline constexpr std::size_t kSlotTelemetryd = 1;
+inline constexpr std::size_t kSlotCtrl = 2;
+inline constexpr std::size_t kSlotExchangeSim = 3;
+inline constexpr std::size_t kSlotMdGw = 4;
+inline constexpr std::size_t kSlotOrdGw0 = 5;  // OUCH venue
+inline constexpr std::size_t kSlotOrdGw1 = 6;  // FIX venue
+inline constexpr std::size_t kSlotCore = 7;
+inline constexpr std::size_t kSlotStrategy0 = 8;
+inline constexpr std::size_t kNumSlots = kSlotStrategy0 + kNumStrategies;
+
+struct SlotSpec {
+    Role role;
+    uint8_t instance;
+};
+
+inline constexpr SlotSpec kSlotSpecs[kNumSlots] = {
+    {Role::JOURNALD, 0}, {Role::TELEMETRYD, 0}, {Role::CTRL, 0},  {Role::EXCHANGE_SIM, 0}, {Role::MD_GW, 0},
+    {Role::ORD_GW, 0},   {Role::ORD_GW, 1},     {Role::CORE, 0},  {Role::STRATEGY, 0},     {Role::STRATEGY, 1},
+};
+
+// Role-specific counters exported through ProcSlot::stat[]
+namespace stat {
+// md-gw
+inline constexpr std::size_t kMdForwarded = 0;
+inline constexpr std::size_t kMdGapsFilled = 1;
+inline constexpr std::size_t kMdGapsDeclared = 2;
+inline constexpr std::size_t kMdSnapshotsApplied = 3;
+inline constexpr std::size_t kMdPublished = 4;
+inline constexpr std::size_t kMdLineAWins = 5;
+inline constexpr std::size_t kMdLineBWins = 6;
+// ord-gw
+inline constexpr std::size_t kGwOrdersSent = 0;
+inline constexpr std::size_t kGwCancelsSent = 1;
+inline constexpr std::size_t kGwRejectedLocked = 2;
+inline constexpr std::size_t kGwDupRejected = 3;
+inline constexpr std::size_t kGwT2tP50 = 4;
+inline constexpr std::size_t kGwT2tP99 = 5;
+inline constexpr std::size_t kGwT2tP999 = 6;
+inline constexpr std::size_t kGwLogons = 7;
+// core
+inline constexpr std::size_t kCoreAccepted = 0;
+inline constexpr std::size_t kCoreRejected = 1;
+inline constexpr std::size_t kCoreStpRejects = 2;
+inline constexpr std::size_t kCoreMassCanceled = 3;
+inline constexpr std::size_t kCoreLiveOrders = 4;
+inline constexpr std::size_t kCoreReplayed = 5;
+inline constexpr std::size_t kCoreReconGhosts = 6;
+inline constexpr std::size_t kCoreReconOrphans = 7;
+// strategy
+inline constexpr std::size_t kStratIntents = 0;
+inline constexpr std::size_t kStratSnapshots = 1;
+inline constexpr std::size_t kStratReports = 2;
+inline constexpr std::size_t kStratLive = 3;
+// exchange-sim
+inline constexpr std::size_t kSimMdPackets = 0;
+inline constexpr std::size_t kSimDropA = 1;
+inline constexpr std::size_t kSimDropB = 2;
+inline constexpr std::size_t kSimDropBoth = 3;
+inline constexpr std::size_t kSimSnapshotsServed = 4;
+// journald
+inline constexpr std::size_t kJrnRecords = 0;
+}  // namespace stat
+
+struct alignas(kCacheLineSize) ProcSlot {
+    std::atomic<int32_t> pid{0};
+    std::atomic<uint32_t> state{0};
+    std::atomic<uint64_t> heartbeat_ns{0};
+    std::atomic<uint32_t> restarts{0};
+    std::atomic<uint32_t> generation{0};
+    std::atomic<uint64_t> ready_ns{0};
+    std::atomic<uint64_t> started_ns{0};
+    std::atomic<uint64_t> stat[8]{};
+};
+
+// Order view kept by each ord-gw in SHM so that it survives an ord-gw restart.
+struct GwOrderEntry {
+    uint64_t clord{0};
+    int64_t price{0};
+    int64_t qty{0};
+    int64_t leaves{0};
+    uint32_t instrument{0};
+    uint8_t side{0};
+    uint8_t status{0};  // protocol::OrderStatus
+    uint8_t strategy{0};
+    uint8_t used{0};
+};
+
+inline constexpr std::size_t kGwOrderCap = 1U << 15;
+
+struct GwOrderView {
+    GwOrderEntry e[kGwOrderCap];
+
+    [[nodiscard]] static std::size_t h(uint64_t k) noexcept {
+        k ^= k >> 31;
+        k *= 0x9E3779B97F4A7C15ULL;
+        return static_cast<std::size_t>(k >> 40) & (kGwOrderCap - 1U);
+    }
+    GwOrderEntry* find(uint64_t clord) noexcept {
+        std::size_t i = h(clord);
+        for (std::size_t n = 0; n < kGwOrderCap; ++n) {
+            GwOrderEntry& x = e[i];
+            if (x.used == 0) {
+                return nullptr;
+            }
+            if (x.clord == clord) {
+                return &x;
+            }
+            i = (i + 1U) & (kGwOrderCap - 1U);
+        }
+        return nullptr;
+    }
+    // Insert-only table (no deletion; capacity sized for a run).
+    GwOrderEntry* insert(uint64_t clord) noexcept {
+        std::size_t i = h(clord);
+        for (std::size_t n = 0; n < kGwOrderCap; ++n) {
+            GwOrderEntry& x = e[i];
+            if (x.used == 0) {
+                x.used = 1;
+                x.clord = clord;
+                return &x;
+            }
+            if (x.clord == clord) {
+                return &x;
+            }
+            i = (i + 1U) & (kGwOrderCap - 1U);
+        }
+        return nullptr;
+    }
+};
+
+inline constexpr uint64_t kNodeMagic = 0x4C4C54534E4F4445ULL;  // "LLTSNODE"
+
+struct NodeControl {
+    std::atomic<uint64_t> magic{0};
+    uint64_t schema_hash{0};
+    uint64_t boot_epoch{0};
+    int32_t supervisor_pid{0};
+    uint32_t spin_mode{0};
+
+    std::atomic<uint32_t> stage{0};
+    std::atomic<uint32_t> trading_state{0};
+    std::atomic<uint32_t> shutdown{0};
+    std::atomic<uint32_t> quiesce{0};
+    std::atomic<uint32_t> arm_request{0};
+    std::atomic<uint64_t> arm_count{0};
+    std::atomic<uint64_t> stage_ts_ns[6]{};
+
+    // Readiness gates
+    std::atomic<uint32_t> md_synced{0};
+    std::atomic<uint32_t> session_active[kNumVenues]{};
+    std::atomic<uint32_t> core_replayed{0};
+    std::atomic<uint32_t> core_reconciled{0};
+    std::atomic<uint64_t> core_unknown_orders{0};
+    std::atomic<uint64_t> core_generation{0};
+
+    // Account ledger published by core (for end-to-end invariants)
+    std::atomic<int64_t> core_position{0};
+    std::atomic<int64_t> core_pending_buy{0};
+    std::atomic<int64_t> core_pending_sell{0};
+    std::atomic<int64_t> core_strategy_position[kNumStrategies]{};
+    std::atomic<uint64_t> core_strategy_live[kNumStrategies]{};
+    std::atomic<uint64_t> core_strategy_accepted[kNumStrategies]{};
+    // Incremented by core when a FAULTED strategy has 0 live orders left (mass cancel done).
+    std::atomic<uint64_t> strategy_cancel_done[kNumStrategies]{};
+    std::atomic<uint64_t> strategy_cancel_done_ns[kNumStrategies]{};
+    std::atomic<uint64_t> core_stp_rejects{0};
+    std::atomic<uint64_t> core_recon_runs{0};
+
+    // Exchange-side truth published by exchange-sim
+    std::atomic<int64_t> venue_net_fill[kNumVenues]{};
+    std::atomic<uint64_t> venue_acks[kNumVenues]{};
+    std::atomic<uint64_t> venue_duplicate_orders[kNumVenues]{};
+    std::atomic<uint64_t> venue_live_client_orders[kNumVenues]{};
+
+    // Session state that must survive an ord-gw restart
+    exec::fix::FixSeqPersist fix_seq{};
+
+    // Supervisor event log counters
+    std::atomic<uint64_t> crashes_handled{0};
+    std::atomic<uint64_t> hangs_detected{0};
+    std::atomic<uint64_t> strategy_faults_sent{0};
+    std::atomic<uint64_t> last_crash_detect_ns{0};
+    std::atomic<uint64_t> last_mass_cancel_ns{0};
+
+    ProcSlot procs[kMaxProcs]{};
+    GwOrderView gw_orders[kNumVenues];
+};
+
+// SHM object names: "/l<tag>_<suffix>", tag is 6 hex chars (macOS limit is 31 chars).
+struct ShmNames {
+    char tag[8]{};
+
+    void set(uint32_t t) noexcept { std::snprintf(tag, sizeof(tag), "%06x", t & 0xFFFFFFU); }
+
+    void make(char* out, std::size_t cap, const char* suffix) const noexcept {
+        std::snprintf(out, cap, "/l%s_%s", tag, suffix);
+    }
+    void make_idx(char* out, std::size_t cap, const char* suffix, unsigned idx) const noexcept {
+        std::snprintf(out, cap, "/l%s_%s%u", tag, suffix, idx);
+    }
+};
+
+// Ring suffixes
+inline constexpr const char* kShmControl = "ctl";
+inline constexpr const char* kShmMdLineA = "mdA";
+inline constexpr const char* kShmMdLineB = "mdB";
+inline constexpr const char* kShmSnapReq = "snq";
+inline constexpr const char* kShmSnapResp = "sns";
+inline constexpr const char* kShmVenueIn = "vi";    // + venue: ord-gw -> exchange
+inline constexpr const char* kShmVenueOut = "vo";   // + venue: exchange -> ord-gw
+inline constexpr const char* kShmMarket = "mkt";    // md-gw -> strategies/core (SPMC)
+inline constexpr const char* kShmIntent = "in";     // + strategy: strategy -> core
+inline constexpr const char* kShmFill = "fl";       // + strategy: core -> strategy
+inline constexpr const char* kShmOrder = "or";      // + venue: core -> ord-gw
+inline constexpr const char* kShmExec = "ex";       // + venue: ord-gw -> core
+inline constexpr const char* kShmJournalTap = "jtp";
+inline constexpr const char* kShmSupCmd = "sc";     // supervisor -> core
+inline constexpr const char* kShmCtrlCmd = "cc";    // ctrl -> core
+
+}  // namespace llts::sup

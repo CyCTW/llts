@@ -13,7 +13,7 @@ from typing import Any
 
 SCHEMA_VERSION: int = 1
 BLOCK_SIZE: int = 64
-SCHEMA_HASH: int = 0x37A4B33CBD514DA8
+SCHEMA_HASH: int = 0x9EE341A8130E9FAB
 
 class EventType(IntEnum):
     NONE = 0
@@ -97,6 +97,11 @@ class RejectReason(IntEnum):
     UNKNOWN_ORDER = 5
     TRADING_LOCKED = 6
     DUPLICATE_ORDER = 7
+    SELF_TRADE = 8
+    THROTTLED = 9
+    STRATEGY_FAULTED = 10
+    FENCED = 11
+    NO_ROUTE = 12
 
 
 class ControlCmdType(IntEnum):
@@ -108,6 +113,10 @@ class ControlCmdType(IntEnum):
     LOCK_NEW_ORDERS = 5
     CANCEL_ALL = 6
     RELOAD_CONFIG = 7
+    STRATEGY_FAULTED = 8
+    MASS_CANCEL_STRATEGY = 9
+    RECONCILE_REQUEST = 10
+    CORE_FAILOVER = 11
 
 
 class ControlScope(IntEnum):
