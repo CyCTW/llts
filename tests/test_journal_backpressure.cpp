@@ -563,7 +563,9 @@ LLTS_TEST(NodeStoppedJournaldGoesCancelOnlyFlattensAndRecovers) {
 LLTS_TEST(NodeSlowJournaldNeverLosesRecords) {
     // A journald that keeps up with only a fraction of the load: alerts, CANCEL_ONLY and
     // recoveries as needed, but never a gap, and the capture replays completely.
-    const NodeRun r = run_node("--duration-ms 2000 --jtp-slots 4096 --journal-delay-us 3000 --replay");
+    // 2048 slots (1024 frames): CANCEL_ONLY at 768 records of lag. With 4096 a slow sanitizer
+    // runner produced too little load in 2 s to pass 75 % (it reached only the 50 % alert).
+    const NodeRun r = run_node("--duration-ms 2000 --jtp-slots 2048 --journal-delay-us 3000 --replay");
     const bool ok = r.status == 0 && jf(r, "gap_first") == 0 && r.out.find("replay: status=OK") != std::string::npos;
     dump_on_failure(r, ok);
     LLTS_EXPECT_TRUE(ok);
