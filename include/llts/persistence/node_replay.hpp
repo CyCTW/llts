@@ -87,19 +87,28 @@ struct ReplaySink {
     const std::vector<Rec>& log;
     std::size_t& pos;
     ReplayReport& rep;
-    bool failed{false}, gap{false};
+    bool failed{false}, gap{false}, crashed{false};
 
     bool expect(Kind k, const void* p, std::size_t n) {
-        if (failed || gap) {
+        if (failed || gap || crashed) {
             return false;
         }
         if (pos >= log.size()) {
-            fail("log ends where output %u was expected", static_cast<unsigned>(k));
+            // The WAL ends after an input but before its output (core killed with no restart,
+            // or the newest segment lost its tail). Nothing after this point is verifiable and
+            // there is no CORE_STATE, so the verdict is INCOMPLETE, not MISMATCH.
+            crashed = true;
             return false;
         }
         const Rec& r = log[pos];
         if (r.kind == Kind::GAP) {
             gap = true;  // the live core could not enqueue this output either
+            return false;
+        }
+        if (r.kind == Kind::CORE_START) {
+            // Live core was killed (e.g. SIGKILL) after recording the input and before emitting
+            // this output; the next record (CORE_START) restores from the committed prefix.
+            crashed = true;
             return false;
         }
         if (r.kind != k || r.data.size() != n || std::memcmp(r.data.data(), p, n) != 0) {
@@ -270,6 +279,7 @@ inline ReplayReport replay_capture(const std::string& dir) {
                             break;
                         }
                     }
+                    (void)d->eng.mark_all_unknown();
                 }
                 break;
             case Kind::MARKET_READ: {
@@ -384,6 +394,9 @@ inline ReplayReport replay_capture(const std::string& dir) {
         }
         if (sink.gap) {
             sink.gap = false;  // the GAP record itself is processed next
+        }
+        if (sink.crashed) {
+            sink.crashed = false;  // CORE_START itself is processed next and restores from committed prefix
         }
         rep.verified_through = log[pos - 1].seq;
     }

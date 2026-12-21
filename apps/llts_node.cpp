@@ -39,12 +39,14 @@
 //   telemetryd / ctrl -> restart only
 
 #include <spawn.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdarg>
 #include <new>
@@ -54,6 +56,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <random>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -76,13 +79,17 @@
 #include "llts/md/ab_feed_arbiter.hpp"
 #include "llts/md/gap_recovery_manager.hpp"
 #include "llts/md/l3_order_book.hpp"
+#include "llts/memory/allocation_guard.hpp"
+#include "llts/persistence/mmap_segmented_journal.hpp"
 #include "llts/persistence/node_market.hpp"
 #include "llts/persistence/node_decisions.hpp"
 #include "llts/persistence/node_replay.hpp"
 #include "llts/risk/inline_pretrade_risk.hpp"
 #include "llts/sim/exchange_simulator.hpp"
 #include "llts/sim/fix_venue_simulator.hpp"
+#include "llts/supervisor/arm_authority.hpp"
 #include "llts/supervisor/node_control.hpp"
+#include "llts/supervisor/node_order_ids.hpp"
 #include "llts/telemetry/latency_histogram.hpp"
 
 extern char** environ;
@@ -136,14 +143,52 @@ struct WorkerCtx {
     Names names{};
     std::string run_dir;
     bool spin{false};
+    bool writable_nc{true};  // ARC-06: strategies map NodeControl PROT_READ (only own ProcSlot is RW)
+    int32_t sup_pid{0};      // SUP-01(1): supervisor PID captured at worker attach
+    mutable bool sup_lost{false};
+    mutable uint64_t next_sup_probe_ns{0};
     uint32_t idle_loops{0};
+    uint64_t arm_token{0};  // RSK-06: per-boot ARM auth token (core + ctrl only, via environment)
 
     void heartbeat() noexcept { slot->heartbeat_ns.store(xproc_now_ns(), std::memory_order_relaxed); }
     void set_ready() noexcept {
         slot->ready_ns.store(xproc_now_ns(), std::memory_order_relaxed);
         slot->state.store(static_cast<uint32_t>(ProcState::READY), std::memory_order_release);
     }
-    [[nodiscard]] bool stop() const noexcept { return nc->shutdown.load(std::memory_order_acquire) != 0; }
+    // SUP-01(1): zero-syscall hot path while supervisor heartbeat is fresh (< 50 ms);
+    // if supervisor stops heartbeating (SIGKILL or SIGSTOP > leash), workers self-LOCK and exit.
+    [[nodiscard]] bool stop() const noexcept {
+        if (sup_lost || nc->shutdown.load(std::memory_order_acquire) != 0) {
+            return true;
+        }
+        const uint64_t hb = nc->supervisor_heartbeat_ns.load(std::memory_order_relaxed);
+        if (hb == 0) {
+            return false;
+        }
+        const uint64_t now = xproc_now_ns();
+        if (now <= hb) {
+            return false;
+        }
+        const uint64_t age = now - hb;
+        bool dead = age > nc->supervisor_leash_ns;
+        if (!dead && age > 50'000'000ULL && now >= next_sup_probe_ns) {
+            next_sup_probe_ns = now + 50'000'000ULL;
+            if (sup_pid > 0 && (::getppid() != sup_pid || (::kill(sup_pid, 0) != 0 && errno == ESRCH))) {
+                dead = true;
+            }
+        }
+        if (dead) {
+            sup_lost = true;
+            if (writable_nc) {
+                nc->oob_kill.store(1U, std::memory_order_release);
+                nc->trading_state.store(static_cast<uint32_t>(sup::TradingState::LOCKED), std::memory_order_release);
+                nc->supervisor_dead_detected.fetch_add(1, std::memory_order_relaxed);
+            }
+            slot->state.store(static_cast<uint32_t>(ProcState::DOWN), std::memory_order_release);
+            return true;
+        }
+        return false;
+    }
     void idle(bool did_work) noexcept {
         if (did_work) {
             idle_loops = 0;
@@ -161,6 +206,60 @@ struct WorkerCtx {
         }
     }
     void stat(std::size_t i, uint64_t v) noexcept { slot->stat[i].store(v, std::memory_order_relaxed); }
+};
+
+// ARC-04: best-effort mlockall (skipped under ASan/TSan where shadow memory is huge, and
+// non-fatal under unprivileged macOS where mlockall returns EPERM) + hot-path AllocationGuard.
+bool try_mlockall() noexcept {
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    return false;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+    return false;
+#else
+    return ::mlockall(MCL_CURRENT | MCL_FUTURE) == 0;
+#endif
+#else
+    return ::mlockall(MCL_CURRENT | MCL_FUTURE) == 0;
+#endif
+}
+
+struct HotAllocGuard {
+    bool armed{false};
+    uint64_t baseline_new{0};
+
+    void arm_if_node_armed(WorkerCtx& w) noexcept {
+        if (!armed && w.nc->trading_state.load(std::memory_order_acquire) ==
+                          static_cast<uint32_t>(sup::TradingState::ARMED)) {
+            w.slot->mlock_ok.store(try_mlockall() ? 1U : 0U, std::memory_order_relaxed);
+            baseline_new = memory::AllocationGuard::thread_new_count();
+            memory::AllocationGuard::arm(true);
+            armed = true;
+            w.slot->hot_allocs.store(0, std::memory_order_relaxed);
+            w.slot->alloc_guard_armed.store(1U, std::memory_order_release);
+        }
+    }
+
+    void publish(WorkerCtx& w) noexcept {
+        if (armed) {
+            w.slot->hot_allocs.store(memory::AllocationGuard::thread_new_count() - baseline_new,
+                                     std::memory_order_relaxed);
+        }
+    }
+
+    void disarm(WorkerCtx& w) noexcept {
+        if (armed) {
+            publish(w);
+            memory::AllocationGuard::disarm();
+            armed = false;
+        }
+    }
+
+    ~HotAllocGuard() noexcept {
+        if (armed) {
+            memory::AllocationGuard::disarm();
+        }
+    }
 };
 
 template <typename Ring>
@@ -206,6 +305,18 @@ protocol::ControlCommand make_cmd(protocol::ControlCmdType t, uint32_t target, u
     c.cmd_type = static_cast<uint16_t>(t);
     c.target_id = target;
     c.scope = scope;
+    return c;
+}
+
+// RSK-06: the ARM auth token travels in the environment of core and ctrl only (never in SHM,
+// never in a strategy's environment). Operator id 1 = supervisor auto-arm, 2 = ctrl.
+constexpr const char* kArmTokenEnv = "LLTS_ARM_TOKEN";
+
+protocol::ControlCommand make_authorized_cmd(protocol::ControlCmdType t, uint32_t target, uint8_t scope, uint64_t id,
+                                             uint64_t token, uint64_t operator_id) {
+    protocol::ControlCommand c = make_cmd(t, target, scope, id);
+    c.param0 = token;
+    c.param1 = operator_id;
     return c;
 }
 
@@ -496,8 +607,11 @@ int run_md_gw(WorkerCtx& w) {
     uint64_t snap_req_ns = 0;
     bool snap_inflight = false;
     uint64_t next_pub = 0, md_pub_ticks = 0;
-    bool ready = false;
+    uint64_t last_stale_pub_ns = 0, stale_published = 0;
+    bool ready = false, was_valid = false;  // also covers a restarted md-gw before its first snapshot
+    HotAllocGuard alloc_guard;
     while (!w.stop()) {
+        alloc_guard.arm_if_node_armed(w);
         bool work = false;
         const uint64_t now = xproc_now_ns();
         w.heartbeat();
@@ -543,6 +657,16 @@ int run_md_gw(WorkerCtx& w) {
         }
         const bool valid = gap.is_book_valid();
         w.nc->md_synced.store(valid ? 1U : 0U, std::memory_order_relaxed);
+        // RSK-02: while the book is not valid (gap declared, waiting for a snapshot) publish a
+        // FLAG_STALE snapshot on the transition and then every 50 ms, so core blocks new
+        // opening orders and strategies stop quoting on that instrument.
+        if (!valid && (was_valid || now - last_stale_pub_ns > 50'000'000ULL)) {
+            const auto snap = market->make_stale_snapshot(now);
+            (void)mkt.publish(snap);
+            ++stale_published;
+            last_stale_pub_ns = now;
+        }
+        was_valid = valid;
         if (valid && !ready) {
             ready = true;
             w.set_ready();
@@ -562,6 +686,8 @@ int run_md_gw(WorkerCtx& w) {
             w.nc->md_snapshots.store(market->snapshots, std::memory_order_relaxed);
             w.nc->md_snap_skipped_msgs.store(st.snapshot_skipped_msgs, std::memory_order_relaxed);
             w.nc->md_dup_msgs.store(st.line[0].msgs_duplicate + st.line[1].msgs_duplicate, std::memory_order_relaxed);
+            w.nc->md_stale_published.store(stale_published, std::memory_order_relaxed);
+            alloc_guard.publish(w);
             if ((++md_pub_ticks & 15U) == 0) {
                 w.nc->md_lat_count.store(md_lat->count(), std::memory_order_relaxed);
                 w.nc->md_lat_p50.store(md_lat->percentile(50.0), std::memory_order_relaxed);
@@ -574,6 +700,7 @@ int run_md_gw(WorkerCtx& w) {
         }
         w.idle(work);
     }
+    alloc_guard.disarm(w);
     if (recording && raw.append_pod(xproc_now_ns(), Kind::MD_END, market->published) != 0 && raw.flush_sync() &&
         capture::sync_segments(mdir)) {
         w.nc->raw_durable.store(raw.durable_seq());
@@ -608,8 +735,10 @@ int run_strategy(WorkerCtx& w, unsigned sid) {
         return 3;
     }
     fills.consumer_bind(static_cast<int32_t>(::getpid()));
-    const auto gen = static_cast<uint8_t>(w.slot->generation.load() & 63U);
-    exec::OrderIdGenerator ids(gen, static_cast<uint8_t>(sid), 0, 1);
+    const auto gen = static_cast<uint8_t>(w.slot->generation.load() & 63U);  // PRNG seed only
+    // IPC-04: (boot_epoch, incarnation) are both encoded, see node_order_ids.hpp
+    exec::OrderIdGenerator ids =
+        sup::strategy_order_ids(w.nc->boot_epoch, w.slot->generation.load(), static_cast<uint8_t>(sid));
     auto cur = mkt.cursor_at_latest();
 
     struct Local {
@@ -653,7 +782,9 @@ int run_strategy(WorkerCtx& w, unsigned sid) {
     bool ready = false;
     uint64_t next_pub = 0, last_quote_ns = 0;
     alignas(64) protocol::MarketBook5Snapshot snap{};
+    HotAllocGuard alloc_guard;
     while (!w.stop()) {
+        alloc_guard.arm_if_node_armed(w);
         bool work = false;
         const uint64_t now = xproc_now_ns();
         w.heartbeat();
@@ -695,9 +826,7 @@ int run_strategy(WorkerCtx& w, unsigned sid) {
             ready = true;
             w.set_ready();
         }
-        const bool may_trade = ready && w.nc->trading_state.load(std::memory_order_acquire) ==
-                                            static_cast<uint32_t>(sup::TradingState::ARMED) &&
-                               w.nc->quiesce.load(std::memory_order_relaxed) == 0;
+        const bool may_trade = ready && sup::exit_gate_open(*w.nc) && w.nc->quiesce.load(std::memory_order_relaxed) == 0;
         if (have && may_trade && snap.bid_levels > 0 && snap.ask_levels > 0 &&
             (snap.header.flags & protocol::FLAG_STALE) == 0) {
             ++tick;
@@ -761,10 +890,12 @@ int run_strategy(WorkerCtx& w, unsigned sid) {
             w.stat(sup::stat::kStratSnapshots, snaps);
             w.stat(sup::stat::kStratReports, reports);
             w.stat(sup::stat::kStratLive, static_cast<uint64_t>(live));
+            alloc_guard.publish(w);
             next_pub = now + 1'000'000;
         }
         w.idle(work);
     }
+    alloc_guard.disarm(w);
     return 0;
 }
 
@@ -858,8 +989,13 @@ int run_core(WorkerCtx& w) {
     }
     auto* eng = &decisions->eng;
     w.stat(sup::stat::kCoreReplayed, replayed);
+    // RSK-03 / SUP-03: nothing replayed is known to be live until the gateways' views have been
+    // reconciled (Stage 4): every non-terminal order starts UNKNOWN, with its exposure reserved.
+    w.nc->core_replay_unknown.store(eng->mark_all_unknown(), std::memory_order_relaxed);
+    w.nc->core_unknown_orders.store(eng->unknown_orders(), std::memory_order_relaxed);
     (void)wal.put(Kind::CORE_START, capture::Start{capture::kVersion, w.nc->capture_id, generation}, xproc_now_ns());
     w.nc->core_replayed.store(1, std::memory_order_release);
+    sup::CoreArmAuthority arm(w.arm_token);
     CoreSink sink{wal, orq, fl, w};
 
     // ---------------- Stage 4: reconcile with every ord-gw ----------------
@@ -911,6 +1047,7 @@ int run_core(WorkerCtx& w) {
     bool pressure = false, recovery_started = false;
     uint64_t recovery_barrier = 0, recovery_started_ns = 0, pressure_ns = 0;
     bool flat_seen = false;
+    bool md_ring_stale = false;
     auto venues_flat = [&] {
         return eng->live_orders() == 0 && w.nc->venue_live_client_orders[0].load() == 0 &&
                w.nc->venue_live_client_orders[1].load() == 0 &&
@@ -924,8 +1061,10 @@ int run_core(WorkerCtx& w) {
     uint64_t next_pub = 0;
 
     // One extra pass after shutdown so the final ledger is published (summary / tests).
+    HotAllocGuard alloc_guard;
     for (bool last_pass = false; !last_pass;) {
         last_pass = w.stop();
+        alloc_guard.arm_if_node_armed(w);
         bool work = false;
         const uint64_t now = xproc_now_ns();
         w.heartbeat();
@@ -947,37 +1086,75 @@ int run_core(WorkerCtx& w) {
         }
 
         // 1. supervisor / ctrl commands. Every command is recorded, including the ones that
-        //    are ignored (e.g. a stale ARM during back-pressure), in actual consumption order.
+        //    are ignored (e.g. a stale or unauthorized ARM), in actual consumption order.
+        auto arm_rejected = [&](uint32_t mask) {
+            w.nc->last_arm_reject_mask.store(mask, std::memory_order_relaxed);
+            w.nc->arm_rejects.fetch_add(1, std::memory_order_relaxed);
+        };
         for (auto* src : {&sc, &cc}) {
+            const sup::CmdSource cmd_src = src == &sc ? sup::CmdSource::SUPERVISOR : sup::CmdSource::CTRL;
             protocol::ControlCommand c{};
             while (src->try_pop(c)) {
                 c.header.src_id = src == &sc ? 0 : 1;
                 work = true;
+                protocol::ControlCommand scrubbed = c;
+                scrubbed.param0 = 0;  // never persist the auth token
                 const auto t = static_cast<protocol::ControlCmdType>(c.cmd_type);
                 const bool strategy = c.scope == static_cast<uint8_t>(protocol::ControlScope::STRATEGY);
                 bool apply = false;
-                if ((t == protocol::ControlCmdType::STRATEGY_FAULTED || (t == protocol::ControlCmdType::ARM_TRADING && strategy)) &&
-                    c.target_id < sup::kNumStrategies) {
+                if (t == protocol::ControlCmdType::STRATEGY_FAULTED && c.target_id < sup::kNumStrategies) {
                     apply = true;
+                } else if (t == protocol::ControlCmdType::ARM_TRADING && strategy && c.target_id < sup::kNumStrategies) {
+                    if (const uint32_t m = arm.on_strategy_arm(cmd_src, c); m != 0) {
+                        arm_rejected(m);
+                    } else {
+                        apply = true;
+                    }
                 } else if (t == protocol::ControlCmdType::ARM_TRADING && !strategy) {
-                    apply = reconciled && !w.nc->journal_fault.load() && !w.nc->quiesce.load() &&
-                            (!pressure ? wal.can_admit()
-                                       : w.nc->journal_recovery_ready.load() != 0 && c.header.ts_ns > recovery_barrier &&
-                                             wal.healthy(now) && venues_flat() && sessions_up() &&
-                                             w.nc->md_synced.load() != 0);
+                    // RSK-06 / SUP-03: authorized, versioned, and gated by Stage 4/5 + WAL back-pressure.
+                    const bool journal_ok =
+                        !w.nc->journal_fault.load(std::memory_order_acquire) &&
+                        !w.nc->quiesce.load(std::memory_order_acquire) &&
+                        (!pressure ? wal.can_admit()
+                                   : w.nc->journal_recovery_ready.load(std::memory_order_acquire) != 0 &&
+                                         c.header.ts_ns > recovery_barrier && wal.healthy(now) && venues_flat() &&
+                                         sessions_up() && w.nc->md_synced.load(std::memory_order_acquire) != 0);
+                    const sup::ArmInputs arm_in{
+                        .reconciled = reconciled,
+                        .unknown_orders = w.nc->core_unknown_orders.load(std::memory_order_relaxed),
+                        .md_synced = w.nc->md_synced.load(std::memory_order_acquire) != 0,
+                        .oob_kill = w.nc->oob_kill.load(std::memory_order_acquire) != 0,
+                        .journal_clean = journal_ok,
+                    };
+                    if (const uint32_t m = arm.on_arm(cmd_src, c, arm_in, now); m != 0) {
+                        arm_rejected(m);
+                    } else {
+                        apply = true;
+                    }
                 } else if (t == protocol::ControlCmdType::DISARM_TRADING) {
+                    (void)arm.on_disarm(cmd_src, c.command_id);
                     apply = true;
+                } else if (t == protocol::ControlCmdType::KILL_SWITCH) {
+                    // RSK-01: multi-layer kill gates inside Tier 1. value_ticks 0 = halt (always
+                    // applied), 1 = restore (authorized + versioned like ARM).
+                    const bool restore = c.value_ticks == 1;
+                    const uint32_t m = restore ? arm.on_strategy_arm(cmd_src, c) : 0U;
+                    if (m != 0) {
+                        arm_rejected(m);
+                    } else {
+                        apply = true;
+                    }
                 } else if (t == protocol::ControlCmdType::RECONCILE_REQUEST && c.target_id < sup::kNumVenues) {
                     apply = true;
                 }
                 if (!apply) {
-                    (void)wal.put(Kind::CONTROL_IGNORED, c, now);
+                    (void)wal.put(Kind::CONTROL_IGNORED, scrubbed, now);
                     continue;
                 }
-                if (!wal.put(Kind::CONTROL_APPLIED, c, now) && t == protocol::ControlCmdType::ARM_TRADING) {
+                if (!wal.put(Kind::CONTROL_APPLIED, scrubbed, now) && t == protocol::ControlCmdType::ARM_TRADING) {
                     continue;  // never arm without a record of it
                 }
-                decisions->control(c, sink);
+                decisions->control(scrubbed, sink);
                 if (t == protocol::ControlCmdType::STRATEGY_FAULTED) {
                     faulted_pending[c.target_id] = true;
                     w.nc->last_mass_cancel_ns.store(xproc_now_ns(), std::memory_order_relaxed);
@@ -993,6 +1170,7 @@ int run_core(WorkerCtx& w) {
                     if (w.nc->journal_fault.load()) {
                         capture::lock(*w.nc);  // md-gw / journald faulted concurrently: fail closed
                     }
+                    alloc_guard.arm_if_node_armed(w);
                 } else if (t == protocol::ControlCmdType::DISARM_TRADING) {
                     w.nc->trading_state.store(static_cast<uint32_t>(pressure ? sup::TradingState::CANCEL_ONLY
                                                                               : sup::TradingState::LOCKED),
@@ -1033,9 +1211,20 @@ int run_core(WorkerCtx& w) {
                 ex[v].consume(h->slot_count);
             }
         }
+        // RSK-03: link-down and ack-timeout UNKNOWN transitions happen deterministically inside
+        // Decisions::intent() from recorded STRATEGY_INPUT; trigger reconciliation if any timed out.
+        if (const uint32_t timed_out = decisions->last_ack_timeout_venues; timed_out != 0) {
+            decisions->last_ack_timeout_venues = 0;
+            for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+                const bool up = w.nc->session_active[v].load(std::memory_order_acquire) != 0;
+                if ((timed_out & (1U << v)) != 0 && reconciled && !decisions->recon[v].active && up) {
+                    start_recon(v, now);
+                }
+            }
+        }
+        w.nc->core_unknown_orders.store(eng->unknown_orders(), std::memory_order_relaxed);
         if (!reconciled && !decisions->reconciling()) {
             reconciled = true;
-            w.nc->core_unknown_orders.store(eng->unknown_reports(), std::memory_order_relaxed);
             if (!pressure) {
                 w.nc->core_reconciled.store(1, std::memory_order_release);
             }
@@ -1076,8 +1265,13 @@ int run_core(WorkerCtx& w) {
             for (int k = 0; k < 64; ++k) {
                 const Status st = mkt.try_read(mcur, &ms, sizeof(ms), bytes);
                 if (st == Status::OK) {
+                    if ((ms.header.flags & protocol::FLAG_STALE) != 0) {
+                        md_ring_stale = true;
+                        continue;
+                    }
                     ++consumed;
                     if (ms.bid_levels > 0 && ms.ask_levels > 0) {
+                        md_ring_stale = false;
                         use = ms;
                         have = true;
                     }
@@ -1100,8 +1294,10 @@ int run_core(WorkerCtx& w) {
         // 4. strategy intents, deficit round robin. The intent, its source ring, the clock
         //    sample, the venue health and the admission decision are recorded as one input.
         if (reconciled) {
+            const bool md_stale = md_ring_stale || w.nc->md_synced.load(std::memory_order_acquire) == 0;
             const uint32_t health = (w.nc->session_active[0].load(std::memory_order_relaxed) != 0 ? 1U : 0U) |
-                                    (w.nc->session_active[1].load(std::memory_order_relaxed) != 0 ? 2U : 0U);
+                                    (w.nc->session_active[1].load(std::memory_order_relaxed) != 0 ? 2U : 0U) |
+                                    (md_stale ? capture::kHealthMdStale : 0U);
             uint16_t source = 0;
             const uint32_t served = fair.run_round(
                 [&](uint16_t sid, protocol::OrderIntent& out) noexcept {
@@ -1133,9 +1329,12 @@ int run_core(WorkerCtx& w) {
         }
 
         if (now >= next_pub || last_pass) {
-            uint64_t acc = 0, rej = 0, stp = 0, mc = 0;
+            uint64_t acc = 0, rej = 0, stp = 0, mc = 0, stale_rej = 0, collar_rej = 0, kill_rej = 0;
             for (uint16_t s = 0; s < sup::kNumStrategies; ++s) {
                 const auto& st = eng->stats(s);
+                stale_rej += st.rejected_stale_md;
+                collar_rej += st.rejected_collar;
+                kill_rej += st.rejected_kill;
                 acc += st.accepted;
                 rej += st.rejected;
                 stp += st.rejected_stp;
@@ -1152,13 +1351,18 @@ int run_core(WorkerCtx& w) {
             w.stat(sup::stat::kCoreReconGhosts, decisions->ghosts);
             w.stat(sup::stat::kCoreReconOrphans, decisions->orphans);
             w.nc->core_stp_rejects.store(stp, std::memory_order_relaxed);
+            w.nc->core_stale_md_rejects.store(stale_rej, std::memory_order_relaxed);
+            w.nc->core_collar_rejects.store(collar_rej, std::memory_order_relaxed);
+            w.nc->core_kill_rejects.store(kill_rej, std::memory_order_relaxed);
             w.nc->core_position.store(eng->account_position(sup::kInstrument), std::memory_order_relaxed);
             w.nc->core_pending_buy.store(eng->account_pending_buy(sup::kInstrument), std::memory_order_relaxed);
             w.nc->core_pending_sell.store(eng->account_pending_sell(sup::kInstrument), std::memory_order_relaxed);
+            alloc_guard.publish(w);
             next_pub = now + 1'000'000;
         }
         w.idle(work);
     }
+    alloc_guard.disarm(w);
     // Final state for the offline replay's end-to-end comparison.
     (void)wal.put(Kind::CORE_STATE, decisions->state(), xproc_now_ns());
     wal.check(xproc_now_ns());
@@ -1263,13 +1467,15 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
     // so an ord-gw crash cannot discard the in-process queue's unread prefix.
     using Inbox = exec::GatewayInbox<exec::GatewayFrame>;
     std::unique_ptr<Inbox> rx;
-    std::jthread receiver;
+    // std::thread + flag, not std::jthread: Apple libc++ on the CI toolchain lacks jthread/stop_token.
+    std::thread receiver;
+    std::atomic<bool> receiver_stop{false};
     if (w.nc->split_gateway_rx != 0) {
         rx = std::make_unique<Inbox>();
-        receiver = std::jthread([&vo, cb = rx->callback(), spin = w.spin](std::stop_token stop) {
+        receiver = std::thread([&vo, &receiver_stop, cb = rx->callback(), spin = w.spin] {
             uint64_t cursor = vo.read_pos();
             uint32_t idle = 0;
-            while (!stop.stop_requested()) {
+            while (!receiver_stop.load(std::memory_order_acquire)) {
                 std::size_t len = 0;
                 uint32_t tag = 0;
                 if (const uint8_t* p = vo.peek_at(cursor, len, tag)) {
@@ -1293,18 +1499,23 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
             }
         });
     }
-    std::vector<uint8_t> fix_scratch(rx ? 0 : 4096);
+    // ARC-04: pre-size FIX scratch buffer so receiving a frame while ARMED never allocates.
+    std::vector<uint8_t> fix_scratch(rx ? 0 : 65536);
     ad.on_connect();
     ad.logon(xproc_now_ns());
     bool ready = false;
     uint64_t next_pub = 0, next_timer = 0;
+    HotAllocGuard alloc_guard;
     while (!w.stop()) {
+        alloc_guard.arm_if_node_armed(w);
         bool work = false;
         const uint64_t now = xproc_now_ns();
         w.heartbeat();
         ex.heartbeat(now);
         // Phase 4 kill-switch drill: stamp the first observation of every gate transition.
-        const uint32_t gate = w.nc->trading_state.load(std::memory_order_acquire);
+        // RSK-06: the gate is core's ARMED word AND the independent OOB kill word.
+        const uint32_t gate = static_cast<uint32_t>(sup::exit_gate_open(*w.nc) ? sup::TradingState::ARMED
+                                                                               : sup::TradingState::LOCKED);
         if (gate != last_gate) {
             const uint64_t t = xproc_now_ns();
             if (gate == static_cast<uint32_t>(sup::TradingState::LOCKED)) {
@@ -1349,12 +1560,10 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
             if (v == 1) {
                 // FIX: the session's persisted next_in is the durable cursor. Consume first; a
                 // message lost to a crash mid-processing is recovered by ResendRequest (PossDup).
-                if (fix_scratch.size() < len) {
-                    fix_scratch.resize(len);
-                }
-                std::memcpy(fix_scratch.data(), p, len);
+                const std::size_t n = std::min(len, fix_scratch.size());
+                std::memcpy(fix_scratch.data(), p, n);
                 vo.consume(len);
-                ad.on_bytes(fix_scratch.data(), len, now, on_exec);
+                ad.on_bytes(fix_scratch.data(), n, now, on_exec);
             } else {
                 ad.on_bytes(p, len, now, on_exec);
                 vo.consume(len);  // OUCH: consume after processing, at-least-once, core de-duplicates
@@ -1405,36 +1614,8 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                 protocol::OrderIntent o{};
                 std::memcpy(&o, h, sizeof(o));
                 if (o.action == static_cast<uint8_t>(protocol::OrderAction::NEW)) {
-                    const bool armed = !w.nc->journal_cancel_only.load() && !w.nc->journal_fault.load() &&
-                                       w.nc->trading_state.load(std::memory_order_acquire) ==
-                                       static_cast<uint32_t>(sup::TradingState::ARMED);
-                    if (view.find(o.client_order_id) != nullptr) {
-                        ++dups;
-                        auto r = exec::make_exec_report(o.client_order_id, 0, protocol::ExecType::REJECTED,
-                                                        protocol::OrderStatus::REJECTED, 0, 0, 0, o.instrument_id, o.side,
-                                                        now, static_cast<uint16_t>(v));
-                        r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::DUPLICATE_ORDER);
-                        push_exec(r);
-                    } else if (!armed) {
-                        // Exit gate: LOCKED -> cancel-only.
-                        ++locked;
-                        sup::GwOrderEntry* e = view.insert(o.client_order_id);
-                        if (e != nullptr) {
-                            *e = sup::GwOrderEntry{o.client_order_id, o.price_ticks, o.qty, 0, o.instrument_id, o.side,
-                                                   static_cast<uint8_t>(protocol::OrderStatus::REJECTED), o.strategy_id, 1};
-                            schedule_retire(o.client_order_id, now);
-                        }
-                        auto r = exec::make_exec_report(o.client_order_id, 0, protocol::ExecType::REJECTED,
-                                                        protocol::OrderStatus::REJECTED, 0, 0, 0, o.instrument_id, o.side,
-                                                        now, static_cast<uint16_t>(v));
-                        r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::TRADING_LOCKED);
-                        push_exec(r);
-                    } else {
-                        sup::GwOrderEntry* e = view.insert(o.client_order_id);
-                        if (e != nullptr) {
-                            *e = sup::GwOrderEntry{o.client_order_id, o.price_ticks, o.qty, o.qty, o.instrument_id, o.side,
-                                                   static_cast<uint8_t>(protocol::OrderStatus::PENDING_NEW), o.strategy_id, 1};
-                        }
+                    const sup::GwAdmit adm = sup::gw_admit_new(view, o, sup::exit_gate_open(*w.nc));
+                    if (adm == sup::GwAdmit::SEND) {
                         (void)ad.send_new(o, now);
                         const uint64_t t = xproc_now_ns();
                         if (o.header.ts_ns != 0 && t > o.header.ts_ns) {
@@ -1445,6 +1626,30 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                             }
                         }
                         ++sent;
+                    } else {
+                        auto r = exec::make_exec_report(o.client_order_id, 0, protocol::ExecType::REJECTED,
+                                                        protocol::OrderStatus::REJECTED, 0, 0, 0, o.instrument_id, o.side,
+                                                        now, static_cast<uint16_t>(v));
+                        if (adm == sup::GwAdmit::REJECT_DUPLICATE) {
+                            ++dups;
+                            r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::DUPLICATE_ORDER);
+                        } else if (adm == sup::GwAdmit::REJECT_LOCKED) {
+                            // Exit gate: LOCKED -> cancel-only.
+                            ++locked;
+                            if (view.find(o.client_order_id) != nullptr) {
+                                schedule_retire(o.client_order_id, now);
+                            }
+                            r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::TRADING_LOCKED);
+                        } else {
+                            // GW-02: the view is full -> the order could not be tracked by duplicate
+                            // detection / reconciliation / retirement: never send it.
+                            if (w.nc->gw_view_full_rejects[v].fetch_add(1, std::memory_order_relaxed) % 1024U == 0) {
+                                std::fprintf(stderr, "[ord-gw %u] order view full (%zu entries): NEW rejected\n", v,
+                                             sup::kGwOrderCap);
+                            }
+                            r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::NO_ROUTE);
+                        }
+                        push_exec(r);
                     }
                 } else {
                     sup::GwOrderEntry* e = view.find(o.client_order_id);
@@ -1480,13 +1685,15 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                 w.nc->s1_lat[v][win][3].store(hh.percentile(99.9), std::memory_order_relaxed);
             }
             w.nc->gw_view_erased[v].store(view_erased, std::memory_order_relaxed);
+            alloc_guard.publish(w);
             next_pub = now + 10'000'000;
         }
         w.idle(work);
     }
+    alloc_guard.disarm(w);
     if (rx) {
         rx->close();
-        receiver.request_stop();
+        receiver_stop.store(true, std::memory_order_release);
         receiver.join();
         w.nc->session_active[v].store(0, std::memory_order_release);
         if (!w.stop()) {
@@ -1615,7 +1822,8 @@ int run_ctrl(WorkerCtx& w) {
     while (!w.stop()) {
         w.heartbeat();
         if (w.nc->arm_request.exchange(0, std::memory_order_acq_rel) != 0) {
-            const auto c = make_cmd(protocol::ControlCmdType::ARM_TRADING, 0, static_cast<uint8_t>(protocol::ControlScope::GLOBAL), id++);
+            const auto c = make_authorized_cmd(protocol::ControlCmdType::ARM_TRADING, 0,
+                                               static_cast<uint8_t>(protocol::ControlScope::GLOBAL), id++, w.arm_token, 2);
             push_blocking(cc, c, w);
         }
         sleep_us(200);
@@ -1628,18 +1836,25 @@ int worker_main(std::size_t slot_idx, const char* tag, const char* run_dir) {
     w.slot_idx = slot_idx;
     std::snprintf(w.names.n.tag, sizeof(w.names.n.tag), "%s", tag);
     w.run_dir = run_dir;
-    ipc::ShmRegion ctl;
-    if (!ctl.attach(w.names.get(sup::kShmControl), sizeof(NodeControl), false)) {
+    const sup::SlotSpec spec = sup::kSlotSpecs[slot_idx];
+    // ARC-06: strategies get a read-only NodeControl (own ProcSlot page writable only).
+    sup::NodeControlMapping ctl;
+    if (!ctl.attach(w.names.get(sup::kShmControl), spec.role == Role::STRATEGY ? slot_idx : sup::kMaxProcs)) {
         std::fprintf(stderr, "[llts] worker %zu: control segment missing\n", slot_idx);
         return 2;
     }
-    w.nc = reinterpret_cast<NodeControl*>(ctl.header());
+    w.nc = ctl.get();
+    w.writable_nc = !ctl.read_only();
+    w.sup_pid = w.nc->supervisor_pid;
+    if (const char* tok = std::getenv(kArmTokenEnv); tok != nullptr) {
+        w.arm_token = std::strtoull(tok, nullptr, 16);
+        (void)::unsetenv(kArmTokenEnv);
+    }
     if (w.nc->magic.load(std::memory_order_acquire) != sup::kNodeMagic || w.nc->schema_hash != protocol::kSchemaHash) {
         std::fprintf(stderr, "[llts] worker %zu: SCHEMA_HASH mismatch, refusing to attach\n", slot_idx);
         return 5;
     }
     w.slot = &w.nc->procs[slot_idx];
-    const sup::SlotSpec spec = sup::kSlotSpecs[slot_idx];
     // --spin busy-polls only the hot path (exchange-sim, md-gw, core, ord-gw, strategies).
     // journald / telemetryd / ctrl keep sleeping so the spinners are not oversubscribed.
     w.spin = w.nc->spin_mode != 0 && spec.role != Role::JOURNALD && spec.role != Role::TELEMETRYD && spec.role != Role::CTRL;
@@ -1725,7 +1940,12 @@ struct Supervisor {
     ipc::ShmSpscRing in[sup::kNumStrategies], fl[sup::kNumStrategies], orq[sup::kNumVenues], ex[sup::kNumVenues], jtp, sc, cc;
     uint64_t cmd_id{1};
     uint64_t t0{0};
+    uint64_t arm_token{0};  // RSK-06: per-boot random token, handed to core + ctrl only
     bool pending_core_rearm{false};
+    // Post-core-crash ARM is retried (fresh command id) until core accepts it, like Stage 5:
+    // a single refusal (e.g. md_synced briefly 0 or WAL not yet admitting after replay) must
+    // not leave the node LOCKED forever. 0 = not retrying.
+    uint64_t core_rearm_next_ns{0}, core_rearm_deadline_ns{0}, core_rearm_rejects0{0};
     bool pending_strategy_rearm[sup::kNumStrategies]{};
     uint64_t strategy_cancel_baseline[sup::kNumStrategies]{};
     bool pending_gw_recon[sup::kNumVenues]{};
@@ -1753,6 +1973,12 @@ struct Supervisor {
             std::fclose(f);
         }
         ++epoch;
+        {
+            std::random_device rd;
+            while (arm_token == 0) {
+                arm_token = (static_cast<uint64_t>(rd()) << 32) ^ rd();
+            }
+        }
         if (FILE* f = std::fopen(ep.c_str(), "w"); f != nullptr) {
             std::fprintf(f, "%llu\n", static_cast<unsigned long long>(epoch));
             std::fclose(f);
@@ -1765,6 +1991,7 @@ struct Supervisor {
         nc->schema_hash = protocol::kSchemaHash;
         nc->boot_epoch = epoch;
         nc->supervisor_pid = static_cast<int32_t>(::getpid());
+        nc->supervisor_heartbeat_ns.store(xproc_now_ns(), std::memory_order_release);
         nc->spin_mode = spin ? 1U : 0U;
         nc->split_gateway_rx = split_gateway_rx ? 1U : 0U;
         nc->md_rate_steps_per_sec = md_rate;
@@ -1845,8 +2072,24 @@ struct Supervisor {
         ps.state.store(static_cast<uint32_t>(ProcState::STARTING), std::memory_order_release);
         ps.heartbeat_ns.store(xproc_now_ns(), std::memory_order_relaxed);
         ps.started_ns.store(xproc_now_ns(), std::memory_order_relaxed);
+        ps.alloc_guard_armed.store(0, std::memory_order_relaxed);
+        ps.hot_allocs.store(0, std::memory_order_relaxed);
+        // RSK-06: only core and ctrl receive the ARM token (strategies never see it).
+        const Role role = sup::kSlotSpecs[slot].role;
+        std::vector<char*> envp;
+        char tok_env[64];
+        for (char** e = environ; e != nullptr && *e != nullptr; ++e) {
+            if (std::strncmp(*e, kArmTokenEnv, std::strlen(kArmTokenEnv)) != 0) {
+                envp.push_back(*e);
+            }
+        }
+        if (role == Role::CORE || role == Role::CTRL) {
+            std::snprintf(tok_env, sizeof(tok_env), "%s=%016llx", kArmTokenEnv, static_cast<unsigned long long>(arm_token));
+            envp.push_back(tok_env);
+        }
+        envp.push_back(nullptr);
         pid_t pid = 0;
-        if (::posix_spawn(&pid, exe.c_str(), nullptr, nullptr, argv, environ) != 0) {
+        if (::posix_spawn(&pid, exe.c_str(), nullptr, nullptr, argv, envp.data()) != 0) {
             log("spawn failed for slot %zu", slot);
             return false;
         }
@@ -1871,7 +2114,13 @@ struct Supervisor {
     }
 
     void send_core_cmd(protocol::ControlCmdType t, uint32_t target, protocol::ControlScope scope) {
-        const auto c = make_cmd(t, target, static_cast<uint8_t>(scope), cmd_id++);
+        // ARM carries the auth token (operator 1 = supervisor); other commands do not need it.
+        const auto c = t == protocol::ControlCmdType::ARM_TRADING
+                           ? make_authorized_cmd(t, target, static_cast<uint8_t>(scope), cmd_id++, arm_token, 1)
+                           : make_cmd(t, target, static_cast<uint8_t>(scope), cmd_id++);
+        if (t == protocol::ControlCmdType::DISARM_TRADING) {
+            core_rearm_next_ns = 0;  // an explicit DISARM always wins over the crash re-arm retry
+        }
         for (int i = 0; i < 100000 && !sc.try_push(c); ++i) {
             sleep_us(10);
         }
@@ -1944,6 +2193,7 @@ struct Supervisor {
     }
 
     void reap_and_watch() {
+        nc->supervisor_heartbeat_ns.store(xproc_now_ns(), std::memory_order_relaxed);
         int status = 0;
         for (;;) {
             const pid_t p = ::waitpid(-1, &status, WNOHANG);
@@ -1993,6 +2243,33 @@ struct Supervisor {
             }
             nc->arm_request.store(1, std::memory_order_release);
             log("core replayed + reconciled -> ARM_TRADING requested via ctrl");
+            core_rearm_next_ns = now + 200'000'000ULL;
+            core_rearm_deadline_ns = now + 60'000'000'000ULL;
+            core_rearm_rejects0 = nc->arm_rejects.load(std::memory_order_relaxed);
+        }
+        if (core_rearm_next_ns != 0) {
+            if (nc->trading_state.load() == static_cast<uint32_t>(sup::TradingState::ARMED) || pending_core_rearm ||
+                nc->oob_kill.load() != 0 || nc->shutdown.load() != 0 || nc->quiesce.load() != 0 ||
+                nc->journal_fault.load() != 0 || nc->journal_recovery_ready.load() != 0) {
+                core_rearm_next_ns = 0;  // armed, superseded, or a stronger lock reason now applies
+            } else if (now > core_rearm_deadline_ns) {
+                core_rearm_next_ns = 0;
+                log("core re-arm gave up after 60 s (arm_rejects=%llu last_reject_mask=0x%x); TRADING stays LOCKED",
+                    static_cast<unsigned long long>(nc->arm_rejects.load()), nc->last_arm_reject_mask.load());
+            } else if (now > core_rearm_next_ns) {
+                // Resend only once core has refused the previous ARM (or after 1 s without an
+                // answer), so an ARM still in flight is never duplicated.
+                const uint64_t rej = nc->arm_rejects.load(std::memory_order_relaxed);
+                if (rej != core_rearm_rejects0 || now > core_rearm_next_ns + 800'000'000ULL) {
+                    if (rej != core_rearm_rejects0) {
+                        log("  core refused re-arm (reject_mask=0x%x) -> retrying ARM_TRADING",
+                            nc->last_arm_reject_mask.load());
+                    }
+                    core_rearm_rejects0 = rej;
+                    core_rearm_next_ns = now + 200'000'000ULL;
+                    nc->arm_request.store(1, std::memory_order_release);
+                }
+            }
         }
         watch_journal();
         for (unsigned v = 0; v < sup::kNumVenues; ++v) {
@@ -2091,7 +2368,13 @@ struct Supervisor {
         // Stage 5 is entered LOCKED; ARM_TRADING is its last step.
         mark_stage(5);
         nc->arm_request.store(1, std::memory_order_release);
+        uint64_t next_arm_retry = xproc_now_ns() + 200'000'000ULL;
         if (!wait_until(10'000, [&] {
+                // An ARM refused by core (e.g. md gap -> md_synced=0) is retried with a new id.
+                if (xproc_now_ns() > next_arm_retry) {
+                    nc->arm_request.store(1, std::memory_order_release);
+                    next_arm_retry = xproc_now_ns() + 200'000'000ULL;
+                }
                 return nc->trading_state.load() == static_cast<uint32_t>(sup::TradingState::ARMED);
             })) {
             return fail("Stage 5 ARM timeout");
@@ -2197,9 +2480,10 @@ struct Supervisor {
 
     // ---- Phase 4: emergency-stop drill -------------------------------------------------------
     // Even iterations: ctrl path (DISARM_TRADING -> core -> TRADING=LOCKED in SHM).
-    // Odd iterations : out-of-band path (supervisor flips the SHM gate word directly; ord-gw reads
-    //                  it before every order). Latency = command issued -> BOTH ord-gw exit gates
-    //                  have observed LOCKED. Then re-ARM through core and wait for both gates.
+    // Odd iterations : out-of-band path (supervisor sets the independent, sticky oob_kill word;
+    //                  ord-gw ANDs it into the gate before every order, core cannot clear it).
+    //                  Latency = command issued -> BOTH ord-gw exit gates have observed LOCKED.
+    //                  Operator reset: DISARM core, clear oob_kill, then re-ARM through core.
     void run_kill_drill(uint64_t count) {
         auto h_ctrl = std::make_unique<telemetry::LatencyHistogram>();
         auto h_oob = std::make_unique<telemetry::LatencyHistogram>();
@@ -2223,7 +2507,7 @@ struct Supervisor {
             const bool oob = (i & 1U) != 0;
             const uint64_t ts0 = xproc_now_ns();
             if (oob) {
-                nc->trading_state.store(static_cast<uint32_t>(sup::TradingState::LOCKED), std::memory_order_release);
+                nc->oob_kill.store(1, std::memory_order_release);
             } else {
                 send_core_cmd(protocol::ControlCmdType::DISARM_TRADING, 0, protocol::ControlScope::GLOBAL);
             }
@@ -2238,12 +2522,24 @@ struct Supervisor {
                 (oob ? h_oob : h_ctrl)->record(seen - ts0);
             }
             if (oob) {
-                // keep core consistent with the gate before re-arming
+                // Explicit operator reset of the sticky OOB kill: core is disarmed first, so
+                // clearing oob_kill alone never re-opens the gate.
                 send_core_cmd(protocol::ControlCmdType::DISARM_TRADING, 0, protocol::ControlScope::GLOBAL);
+                (void)wait_until(2'000, [&] {
+                    return nc->trading_state.load() == static_cast<uint32_t>(sup::TradingState::LOCKED);
+                });
+                nc->oob_kill.store(0, std::memory_order_release);
             }
             const uint64_t t1 = xproc_now_ns();
             send_core_cmd(protocol::ControlCmdType::ARM_TRADING, 0, protocol::ControlScope::GLOBAL);
+            uint64_t next_retry = t1 + 100'000'000ULL;
             if (wait_until(2'000, [&] {
+                    // ARM can be refused transiently (md gap): retry with a fresh command id.
+                    if (xproc_now_ns() > next_retry &&
+                        nc->trading_state.load() != static_cast<uint32_t>(sup::TradingState::ARMED)) {
+                        send_core_cmd(protocol::ControlCmdType::ARM_TRADING, 0, protocol::ControlScope::GLOBAL);
+                        next_retry = xproc_now_ns() + 100'000'000ULL;
+                    }
                     return nc->gate_arm_seen_ns[0].load(std::memory_order_acquire) >= t1 &&
                            nc->gate_arm_seen_ns[1].load(std::memory_order_acquire) >= t1;
                 })) {
@@ -2392,6 +2688,8 @@ struct Supervisor {
         const ProcSlot& gw1 = nc->procs[sup::kSlotOrdGw1];
         const ProcSlot& md = nc->procs[sup::kSlotMdGw];
         const ProcSlot& sim = nc->procs[sup::kSlotExchangeSim];
+        log("summary: arm_rejects=%llu last_arm_reject_mask=0x%x oob_kill=%u",
+            static_cast<unsigned long long>(nc->arm_rejects.load()), nc->last_arm_reject_mask.load(), nc->oob_kill.load());
         log("summary: crashes=%llu hangs=%llu arms=%llu core_pos=%lld venue_net=%lld (not quiesced: fills in flight at "
             "shutdown may differ) dup_orders=%llu stp_rejects=%llu",
             static_cast<unsigned long long>(nc->crashes_handled.load()), static_cast<unsigned long long>(nc->hangs_detected.load()),

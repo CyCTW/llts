@@ -176,6 +176,7 @@ LLTS_TEST(TsanSpmcMultiConsumerWithDeliberateOverrun) {
     std::atomic<bool> integrity_ok{true};
     std::atomic<uint64_t> slow_overruns{0};
     std::atomic<uint64_t> total_reads{0};
+    std::atomic<int> consumers_ready{0};
 
     constexpr int kNumConsumers = 4;  // 3 fast + 1 intentionally slow
     std::vector<std::thread> consumers;
@@ -187,6 +188,7 @@ LLTS_TEST(TsanSpmcMultiConsumerWithDeliberateOverrun) {
             alignas(64) uint8_t buf[256];
             std::size_t out_bytes = 0;
             uint64_t last_seq = 0;
+            consumers_ready.fetch_add(1, std::memory_order_release);
 
             while (true) {
                 const auto st = ring.try_read(cursor, buf, sizeof(buf), out_bytes);
@@ -238,6 +240,11 @@ LLTS_TEST(TsanSpmcMultiConsumerWithDeliberateOverrun) {
     }
 
     std::thread producer([&]() {
+        // Start barrier: in Release the producer could otherwise lap every consumer before it
+        // has a cursor; they would then seek to the latest, see EMPTY + done, and read nothing.
+        while (consumers_ready.load(std::memory_order_acquire) < kNumConsumers) {
+            std::this_thread::yield();
+        }
         for (uint64_t seq = 1; seq <= kCount; ++seq) {
             if (seq % 2 == 0) {
                 ring.publish(build_verified_snapshot(seq));

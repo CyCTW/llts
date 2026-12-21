@@ -6,6 +6,10 @@
 #include <cstdio>
 #include <cstring>
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include "llts/common/clock.hpp"
 #include "llts/common/platform.hpp"
 #include "llts/exec/fix_session.hpp"
@@ -153,7 +157,13 @@ inline constexpr std::size_t kSimSnapshotsServed = 4;
 inline constexpr std::size_t kJrnRecords = 0;
 }  // namespace stat
 
-struct alignas(kCacheLineSize) ProcSlot {
+// ARC-06: every ProcSlot sits on its own 16 KiB page (the Apple Silicon VM page; a multiple of
+// the 4 KiB page elsewhere). A strategy maps the whole NodeControl read-only and then re-maps
+// only its own ProcSlot page read-write, so it can heartbeat / publish its counters but cannot
+// write trading_state, oob_kill, arm_request, shutdown or any other process's slot.
+inline constexpr std::size_t kProcSlotPage = 16384;
+
+struct alignas(kProcSlotPage) ProcSlot {
     std::atomic<int32_t> pid{0};
     std::atomic<uint32_t> state{0};
     std::atomic<uint64_t> heartbeat_ns{0};
@@ -162,7 +172,11 @@ struct alignas(kCacheLineSize) ProcSlot {
     std::atomic<uint64_t> ready_ns{0};
     std::atomic<uint64_t> started_ns{0};
     std::atomic<uint64_t> stat[8]{};
+    std::atomic<uint32_t> alloc_guard_armed{0};  // ARC-04: 1 once hot-path AllocationGuard armed
+    std::atomic<uint32_t> mlock_ok{0};           // ARC-04: 1 if best-effort mlockall succeeded
+    std::atomic<uint64_t> hot_allocs{0};         // ARC-04: operator new count observed while armed
 };
+static_assert(sizeof(ProcSlot) == kProcSlotPage);
 
 // Order view kept by each ord-gw in SHM so that it survives an ord-gw restart.
 struct GwOrderEntry {
@@ -212,16 +226,17 @@ struct GwOrderView {
             }
             if (e[i].clord == clord) {
                 std::size_t hole = i;
+                e[hole] = GwOrderEntry{};  // clear immediately so erase terminates even when 100% full
                 std::size_t cur = (hole + 1U) & kMask;
                 while (e[cur].used != 0) {
                     const std::size_t home = h(e[cur].clord);
                     if (((cur - home) & kMask) >= ((cur - hole) & kMask)) {
                         e[hole] = e[cur];
                         hole = cur;
+                        e[hole] = GwOrderEntry{};
                     }
                     cur = (cur + 1U) & kMask;
                 }
-                e[hole] = GwOrderEntry{};
                 return true;
             }
             i = (i + 1U) & kMask;
@@ -247,6 +262,36 @@ struct GwOrderView {
     }
 };
 
+// ord-gw admission of one NEW order against its SHM order view (GW-02). The view is what
+// duplicate detection, reconciliation and retirement see, so an order that cannot be recorded
+// there is never sent: it is rejected back to core instead.
+enum class GwAdmit : uint8_t {
+    SEND = 0,
+    REJECT_DUPLICATE = 1,  // ClOrdID already in the view
+    REJECT_LOCKED = 2,     // exit gate closed (cancel-only)
+    REJECT_CAPACITY = 3,   // view full: cannot be tracked -> not sent
+};
+
+[[nodiscard]] inline GwAdmit gw_admit_new(GwOrderView& view, const protocol::OrderIntent& o, bool gate_open) noexcept {
+    if (view.find(o.client_order_id) != nullptr) {
+        return GwAdmit::REJECT_DUPLICATE;
+    }
+    GwOrderEntry* e = view.insert(o.client_order_id);
+    if (!gate_open) {
+        if (e != nullptr) {
+            *e = GwOrderEntry{o.client_order_id, o.price_ticks, o.qty, 0, o.instrument_id, o.side,
+                              static_cast<uint8_t>(protocol::OrderStatus::REJECTED), o.strategy_id, 1};
+        }
+        return GwAdmit::REJECT_LOCKED;
+    }
+    if (e == nullptr) {
+        return GwAdmit::REJECT_CAPACITY;
+    }
+    *e = GwOrderEntry{o.client_order_id, o.price_ticks, o.qty, o.qty, o.instrument_id, o.side,
+                      static_cast<uint8_t>(protocol::OrderStatus::PENDING_NEW), o.strategy_id, 1};
+    return GwAdmit::SEND;
+}
+
 inline constexpr uint64_t kNodeMagic = 0x4C4C54534E4F4445ULL;  // "LLTSNODE"
 
 struct NodeControl {
@@ -256,13 +301,26 @@ struct NodeControl {
     int32_t supervisor_pid{0};
     uint32_t spin_mode{0};
     uint32_t split_gateway_rx{0};  // immutable after Stage 0
+    // SUP-01(1): supervisor liveness heartbeat & leash; workers self-LOCK and exit if supervisor dies/hangs.
+    std::atomic<uint64_t> supervisor_heartbeat_ns{0};
+    uint64_t supervisor_leash_ns{2'000'000'000ULL};
+    std::atomic<uint64_t> supervisor_dead_detected{0};
 
     std::atomic<uint32_t> stage{0};
+    // Written by core only (ARM / DISARM after authorization), plus by the supervisor while core
+    // is dead (crash policy). ord-gw ANDs it with oob_kill below.
     std::atomic<uint32_t> trading_state{0};
+    // RSK-06: independent out-of-band kill word. Written only by the supervisor / OOB operator
+    // path (never by core or a strategy). Sticky: core cannot clear it and refuses ARM while it
+    // is set; only an explicit operator reset (supervisor) clears it.
+    std::atomic<uint32_t> oob_kill{0};
     std::atomic<uint32_t> shutdown{0};
     std::atomic<uint32_t> quiesce{0};
     std::atomic<uint32_t> arm_request{0};
     std::atomic<uint64_t> arm_count{0};
+    // ARM attempts refused by core (bad token, replayed command_id, unknown orders, OOB kill...)
+    std::atomic<uint64_t> arm_rejects{0};
+    std::atomic<uint32_t> last_arm_reject_mask{0};
     std::atomic<uint64_t> stage_ts_ns[6]{};
 
     // Core WAL back-pressure (see persistence/node_wal.hpp). journal_lag is in records (two
@@ -299,7 +357,8 @@ struct NodeControl {
     std::atomic<uint32_t> session_active[kNumVenues]{};
     std::atomic<uint32_t> core_replayed{0};
     std::atomic<uint32_t> core_reconciled{0};
-    std::atomic<uint64_t> core_unknown_orders{0};
+    std::atomic<uint64_t> core_unknown_orders{0};       // RSK-03: live count (replay / link down / ack timeout)
+    std::atomic<uint64_t> core_replay_unknown{0};       // orders marked UNKNOWN by the last journal replay
     std::atomic<uint64_t> core_generation{0};
 
     // Account ledger published by core (for end-to-end invariants)
@@ -313,6 +372,10 @@ struct NodeControl {
     std::atomic<uint64_t> strategy_cancel_done[kNumStrategies]{};
     std::atomic<uint64_t> strategy_cancel_done_ns[kNumStrategies]{};
     std::atomic<uint64_t> core_stp_rejects{0};
+    // RSK-01/02: Tier 1 rejects in core (md stale / collar / kill layer)
+    std::atomic<uint64_t> core_stale_md_rejects{0};
+    std::atomic<uint64_t> core_collar_rejects{0};
+    std::atomic<uint64_t> core_kill_rejects{0};
     std::atomic<uint64_t> core_recon_runs{0};
 
     // Exchange-side truth published by exchange-sim
@@ -350,6 +413,7 @@ struct NodeControl {
     std::atomic<uint64_t> md_snapshots{0};
     std::atomic<uint64_t> md_snap_skipped_msgs{0};
     std::atomic<uint64_t> md_dup_msgs{0};
+    std::atomic<uint64_t> md_stale_published{0};  // RSK-02: FLAG_STALE snapshots published by md-gw
     // md-gw open-loop latency: scheduled time (ITCH timestamp) -> applied to the book
     std::atomic<uint64_t> md_lat_count{0};
     std::atomic<uint64_t> md_lat_p50{0};
@@ -365,9 +429,83 @@ struct NodeControl {
     std::atomic<uint32_t> fault_window{0};
     std::atomic<uint64_t> s1_lat[kNumVenues][2][4]{};  // [venue][window][count,p50,p99,p999]
     std::atomic<uint64_t> gw_view_erased[kNumVenues]{};
+    std::atomic<uint64_t> gw_view_full_rejects[kNumVenues]{};  // GW-02: NEW refused, view full
 
     ProcSlot procs[kMaxProcs]{};
     GwOrderView gw_orders[kNumVenues];
+};
+
+// The exit gate every ord-gw evaluates before each NEW order: core's ARMED state, the
+// independent OOB kill word, and the journal back-pressure / fault latches. Any one closes it.
+[[nodiscard]] inline bool exit_gate_open(const NodeControl& nc) noexcept {
+    return nc.oob_kill.load(std::memory_order_acquire) == 0 &&
+           nc.journal_cancel_only.load(std::memory_order_acquire) == 0 &&
+           nc.journal_fault.load(std::memory_order_acquire) == 0 &&
+           nc.trading_state.load(std::memory_order_acquire) == static_cast<uint32_t>(TradingState::ARMED);
+}
+
+// ---------------------------------------------------------------------------------------------
+// ARC-06: role-dependent mapping of the NodeControl segment.
+//   trusted roles (supervisor, core, gateways, journald, telemetryd, ctrl): read-write
+//   strategies: whole segment PROT_READ, own ProcSlot page re-mapped PROT_READ|PROT_WRITE
+// Limits (documented): this stops a buggy strategy from writing the gate words; it is not an OS
+// sandbox - a same-uid process can still shm_open() the object itself. uid separation /
+// seccomp / sandbox profiles are Linux-phase work.
+// ---------------------------------------------------------------------------------------------
+class NodeControlMapping {
+public:
+    NodeControlMapping() noexcept = default;
+    ~NodeControlMapping() noexcept { unmap(); }
+    NodeControlMapping(const NodeControlMapping&) = delete;
+    NodeControlMapping& operator=(const NodeControlMapping&) = delete;
+
+    // slot_rw < kMaxProcs: read-only mapping except procs[slot_rw]. slot_rw >= kMaxProcs: full RW.
+    [[nodiscard]] bool attach(const char* name, std::size_t slot_rw) noexcept {
+        unmap();
+        const int fd = ::shm_open(name, O_RDWR, 0);
+        if (fd < 0) {
+            return false;
+        }
+        const auto page = static_cast<std::size_t>(::getpagesize());
+        len_ = (sizeof(NodeControl) + page - 1U) / page * page;
+        const bool read_only = slot_rw < kMaxProcs;
+        void* p = ::mmap(nullptr, len_, read_only ? PROT_READ : (PROT_READ | PROT_WRITE), MAP_SHARED, fd, 0);
+        if (p == MAP_FAILED) {
+            ::close(fd);
+            return false;
+        }
+        base_ = static_cast<uint8_t*>(p);
+        if (read_only) {
+            const auto off = static_cast<std::size_t>(
+                reinterpret_cast<uint8_t*>(&reinterpret_cast<NodeControl*>(base_)->procs[slot_rw]) - base_);
+            if (off % page != 0 || sizeof(ProcSlot) % page != 0 ||
+                ::mmap(base_ + off, sizeof(ProcSlot), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd,
+                       static_cast<off_t>(off)) == MAP_FAILED) {
+                ::close(fd);
+                unmap();
+                return false;
+            }
+        }
+        ::close(fd);
+        read_only_ = read_only;
+        return true;
+    }
+
+    [[nodiscard]] NodeControl* get() const noexcept { return reinterpret_cast<NodeControl*>(base_); }
+    [[nodiscard]] bool read_only() const noexcept { return read_only_; }
+
+    void unmap() noexcept {
+        if (base_ != nullptr) {
+            (void)::munmap(base_, len_);
+            base_ = nullptr;
+        }
+        read_only_ = false;
+    }
+
+private:
+    uint8_t* base_{nullptr};
+    std::size_t len_{0};
+    bool read_only_{false};
 };
 
 // SHM object names: "/l<tag>_<suffix>", tag is 6 hex chars (macOS limit is 31 chars).

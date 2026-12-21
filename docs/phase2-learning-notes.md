@@ -2,7 +2,7 @@
 
 > **環境快照**：Apple M3（8 Cores, ARM64 / ARMv8.6-A, macOS Darwin 27.0.0）｜OS Page Size = **16,384 B**｜Cache Line = **128 B**｜`cntfrq_el0` 回報 1 GHz，計數器實際更新量子 ≈ **41.67 ns**｜Apple Clang（C++23, `-fno-exceptions -fno-rtti`）｜CMake + Ninja
 >
-> 線上完整版（含圖表）：<https://cyctw.github.io/llts/roadmap/phase-2>
+> 線上完整版（含圖表，唯一事實來源見 [`website/roadmap/phase-2.md`](../website/roadmap/phase-2.md)）：<https://cyctw.github.io/llts/roadmap/phase-2>
 
 Phase 2 把 Phase 1 的最小交易閉環補上「出事時不會害死自己」的那一層：送單前同步風控、盤中監控與分級 Kill Switch、不干擾快路徑的控制面、可崩潰復原的持久化、行情斷線補包，以及重啟後與交易所三方對帳。
 

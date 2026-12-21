@@ -59,6 +59,7 @@ struct RecordedWorkload {
     pcfg.instrument_id = 1;
     pcfg.risk.max_long_pos = 150;
     pcfg.risk.max_short_pos = -150;
+    pcfg.risk.trading_armed = true;  // recorded replay workload explicitly arms trading
     return pcfg;
 }
 

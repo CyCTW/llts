@@ -31,6 +31,7 @@ LLTS_TEST(ReorderedReplaceDoesNotResurrectQuote) {
     wire.reset();
     using Pipe = TradingPipeline<llts::common::SimulatedClock, InventorySkewedMarketMaker, InMemoryWireTransport<64>>;
     auto pipe = std::make_unique<Pipe>(clock, mm, wire);
+    pipe->oms().set_trading_armed(true);
     LLTS_EXPECT_EQ(pipe->oms().submit_new(1, 1, Side::BUY, 100'000, 10), RejectReason::NONE);
     mm.on_order_submitted(Side::BUY, 1, 100'000, 10);
     LLTS_EXPECT_EQ(pipe->oms().request_replace(1, 2, 100'001, 10), RejectReason::NONE);
@@ -85,6 +86,7 @@ LLTS_TEST(InMemoryClosedLoopZeroAllocHotPath) {
     pcfg.instrument_id = 1;
     pcfg.risk.max_long_pos = 150;
     pcfg.risk.max_short_pos = -150;
+    pcfg.risk.trading_armed = true;
 
     auto pipeline = std::make_unique<
         TradingPipeline<llts::common::SimulatedClock, InventorySkewedMarketMaker,
@@ -298,6 +300,7 @@ LLTS_TEST(TenMillionEventDeterministicReplayTenRuns) {
     pcfg.instrument_id = 1;
     pcfg.risk.max_long_pos = 1000;
     pcfg.risk.max_short_pos = -1000;
+    pcfg.risk.trading_armed = true;
 
     // Run 10 independent 10,000,000-event deterministic replays and assert 100% Bit-identical SHA-256!
     llts::common::Sha256::Digest baseline_digest{};
@@ -465,6 +468,7 @@ LLTS_TEST(PosixLoopbackUdpTcpClosedLoop) {
     pcfg.instrument_id = 1;
     pcfg.risk.max_long_pos = 200;
     pcfg.risk.max_short_pos = -200;
+    pcfg.risk.trading_armed = true;
 
     auto pipeline = std::make_unique<
         TradingPipeline<llts::common::HardwareClock, InventorySkewedMarketMaker,

@@ -1,0 +1,589 @@
+// Spec-alignment regression tests for the multi-process node (llts_node):
+//   RSK-06  ARM authorization (token, command_id versioning, unknown/recon/md/OOB gates) and an
+//           independent, sticky OOB kill word that core cannot override
+//   ARC-06  strategies map NodeControl read-only (own ProcSlot page writable only)
+//   RSK-02  md-gw produces FLAG_STALE while its book is not valid
+//   RSK-03  real UNKNOWN count (replay / link down / ack timeout) gates Stage 4 and ARM
+//   SUP-03  Stage 2 fails while the journal tap is not drained
+//   GW-02   ord-gw rejects (never sends) an order its full SHM view cannot track
+//   ARC-04  hot roles (md-gw, strategy, core, ord-gw) arm AllocationGuard after ARM (0 new)
+//   SUP-01  workers detect supervisor death (PID/heartbeat), self-LOCK, and exit cleanly
+// Later spec-alignment items add their node-level regressions here as well.
+
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <string>
+#include <thread>
+
+#include "llts/ipc/shm_region.hpp"
+#include "llts/supervisor/arm_authority.hpp"
+#include "llts/supervisor/node_control.hpp"
+#include "tests/proc_util.hpp"
+#include "tests/test_framework.hpp"
+
+#ifndef LLTS_NODE_PATH
+#error "LLTS_NODE_PATH must point at the llts_node binary"
+#endif
+
+using namespace llts;
+using sup::NodeControl;
+
+namespace {
+
+template <typename Pred>
+bool wait_for(uint64_t timeout_ms, Pred&& p) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (p()) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return p();
+}
+
+protocol::ControlCommand arm_cmd(uint64_t id, uint64_t token, uint64_t op = 1,
+                                 protocol::ControlScope scope = protocol::ControlScope::GLOBAL) {
+    protocol::ControlCommand c{};
+    c.command_id = id;
+    c.cmd_type = static_cast<uint16_t>(protocol::ControlCmdType::ARM_TRADING);
+    c.scope = static_cast<uint8_t>(scope);
+    c.param0 = token;
+    c.param1 = op;
+    return c;
+}
+
+constexpr uint64_t kTok = 0x1234'5678'9ABC'DEF1ULL;
+const sup::ArmInputs kGood{.reconciled = true, .unknown_orders = 0, .md_synced = true, .oob_kill = false,
+                           .journal_clean = true};
+
+// Boots llts_node in its own SHM tag namespace (family 0x6 + pid) and attaches NodeControl RW
+// (the test plays the OOB operator / supervisor-side observer).
+struct Node {
+    pid_t sup{-1};
+    ipc::ShmRegion ctl;
+    NodeControl* nc{nullptr};
+    std::string run_dir;
+
+    bool boot(unsigned family, const std::vector<std::string>& extra = {}) {
+        const unsigned tag = (family << 20U) | (static_cast<unsigned>(::getpid()) & 0xFFFFFU);
+        char tag_hex[16];
+        std::snprintf(tag_hex, sizeof(tag_hex), "%06x", tag);
+        run_dir = std::string("/tmp/llts-safety-") + tag_hex;
+        (void)std::system(("rm -rf " + run_dir).c_str());
+        std::vector<std::string> args{"supervisor", "--tag", tag_hex, "--run-dir", run_dir};
+        args.insert(args.end(), extra.begin(), extra.end());
+        sup = test::spawn_exe(LLTS_NODE_PATH, args);
+        if (sup <= 0) {
+            return false;
+        }
+        char ctl_name[32];
+        std::snprintf(ctl_name, sizeof(ctl_name), "/l%s_ctl", tag_hex);
+        if (!wait_for(30'000, [&] {
+                if (!ctl.valid() && !ctl.attach(ctl_name, sizeof(NodeControl), false)) {
+                    return false;
+                }
+                return reinterpret_cast<NodeControl*>(ctl.header())->magic.load() == sup::kNodeMagic;
+            })) {
+            return false;
+        }
+        nc = reinterpret_cast<NodeControl*>(ctl.header());
+        return wait_for(90'000, [&] { return nc->stage.load() == 5 && armed(); });
+    }
+    [[nodiscard]] bool armed() const {
+        return nc->trading_state.load() == static_cast<uint32_t>(sup::TradingState::ARMED);
+    }
+    [[nodiscard]] uint64_t sent() const {
+        return nc->procs[sup::kSlotOrdGw0].stat[sup::stat::kGwOrdersSent].load() +
+               nc->procs[sup::kSlotOrdGw1].stat[sup::stat::kGwOrdersSent].load();
+    }
+    int stop() {
+        if (nc != nullptr) {
+            nc->shutdown.store(1);
+        } else if (sup > 0) {
+            ::kill(sup, SIGKILL);
+        }
+        const int rc = sup > 0 ? test::wait_exit(sup) : -1;
+        (void)std::system(("rm -rf " + run_dir).c_str());
+        return rc;
+    }
+};
+
+}  // namespace
+
+// ---------------------------------------------------------------------------------------------
+// RSK-06: ARM authorization
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(ArmRequiresTokenAndOperator) {
+    sup::CoreArmAuthority a(kTok);
+    LLTS_EXPECT_NE(a.on_arm(sup::CmdSource::CTRL, arm_cmd(1, 0), kGood, 1) & risk::kUnlockBadAuth, 0U);
+    LLTS_EXPECT_NE(a.on_arm(sup::CmdSource::CTRL, arm_cmd(2, kTok ^ 1U), kGood, 1) & risk::kUnlockBadAuth, 0U);
+    LLTS_EXPECT_NE(a.on_arm(sup::CmdSource::CTRL, arm_cmd(3, kTok, 0), kGood, 1) & risk::kUnlockBadAuth, 0U);
+    LLTS_EXPECT_FALSE(a.armed());
+    LLTS_EXPECT_EQ(a.on_arm(sup::CmdSource::CTRL, arm_cmd(4, kTok), kGood, 1), 0U);
+    LLTS_EXPECT_TRUE(a.armed());
+}
+
+LLTS_TEST(ArmRejectsReplayedOrOlderCommandId) {
+    sup::CoreArmAuthority a(kTok);
+    LLTS_EXPECT_EQ(a.on_arm(sup::CmdSource::SUPERVISOR, arm_cmd(10, kTok), kGood, 1), 0U);
+    LLTS_EXPECT_TRUE(a.on_disarm(sup::CmdSource::SUPERVISOR, 11));
+    LLTS_EXPECT_FALSE(a.armed());
+    // the same ARM delivered again (duplicate / replay) must not re-open trading
+    LLTS_EXPECT_NE(a.on_arm(sup::CmdSource::SUPERVISOR, arm_cmd(10, kTok), kGood, 1) & sup::kArmRejectReplayed, 0U);
+    LLTS_EXPECT_NE(a.on_arm(sup::CmdSource::SUPERVISOR, arm_cmd(9, kTok), kGood, 1) & sup::kArmRejectReplayed, 0U);
+    LLTS_EXPECT_FALSE(a.armed());
+    // ids are versioned per command ring: ctrl's id space is independent of the supervisor's
+    LLTS_EXPECT_EQ(a.on_arm(sup::CmdSource::CTRL, arm_cmd(5, kTok), kGood, 1), 0U);
+    LLTS_EXPECT_TRUE(a.armed());
+}
+
+LLTS_TEST(ArmRefusedUnlessEverySafetyGateHolds) {
+    struct Case {
+        sup::ArmInputs in;
+        uint32_t bit;
+    };
+    const Case cases[] = {
+        {{.reconciled = false, .unknown_orders = 0, .md_synced = true, .oob_kill = false, .journal_clean = true},
+         risk::kUnlockReconcileNotClean},
+        {{.reconciled = true, .unknown_orders = 3, .md_synced = true, .oob_kill = false, .journal_clean = true},
+         risk::kUnlockUnknownOrders},
+        {{.reconciled = true, .unknown_orders = 0, .md_synced = false, .oob_kill = false, .journal_clean = true},
+         risk::kUnlockMdInvalid},
+        {{.reconciled = true, .unknown_orders = 0, .md_synced = true, .oob_kill = true, .journal_clean = true},
+         sup::kArmRejectOobKill},
+        {{.reconciled = true, .unknown_orders = 0, .md_synced = true, .oob_kill = false, .journal_clean = false},
+         risk::kUnlockMidlogCorrupted},
+    };
+    uint64_t id = 1;
+    for (const Case& c : cases) {
+        sup::CoreArmAuthority a(kTok);
+        const uint32_t m = a.on_arm(sup::CmdSource::CTRL, arm_cmd(id++, kTok), c.in, 1);
+        LLTS_EXPECT_NE(m & c.bit, 0U);
+        LLTS_EXPECT_FALSE(a.armed());
+    }
+}
+
+LLTS_TEST(StrategyScopeArmNeedsTokenAndFreshId) {
+    sup::CoreArmAuthority a(kTok);
+    const auto st = protocol::ControlScope::STRATEGY;
+    LLTS_EXPECT_NE(a.on_strategy_arm(sup::CmdSource::SUPERVISOR, arm_cmd(1, 7, 1, st)), 0U);
+    LLTS_EXPECT_EQ(a.on_strategy_arm(sup::CmdSource::SUPERVISOR, arm_cmd(2, kTok, 1, st)), 0U);
+    LLTS_EXPECT_NE(a.on_strategy_arm(sup::CmdSource::SUPERVISOR, arm_cmd(2, kTok, 1, st)), 0U);
+}
+
+// ---------------------------------------------------------------------------------------------
+// ARC-06: a strategy's NodeControl mapping is read-only except its own ProcSlot page
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(StrategyMappingCannotWriteGateWords) {
+    char name[32];
+    std::snprintf(name, sizeof(name), "/l7%05x_ctl", static_cast<unsigned>(::getpid()) & 0xFFFFFU);
+    ipc::ShmRegion owner;
+    LLTS_REQUIRE(owner.create(name, sizeof(NodeControl), 0, false));
+    auto* nc = new (owner.header()) NodeControl{};
+    nc->trading_state.store(static_cast<uint32_t>(sup::TradingState::LOCKED));
+
+    const std::size_t slot = sup::kSlotStrategy0 + 1;
+    {
+        sup::NodeControlMapping m;
+        LLTS_REQUIRE(m.attach(name, slot));
+        LLTS_EXPECT_TRUE(m.read_only());
+        // reads see the live segment
+        nc->stage.store(4);
+        LLTS_EXPECT_EQ(m.get()->stage.load(), 4U);
+        // the strategy's own slot page is writable and shared
+        m.get()->procs[slot].heartbeat_ns.store(0xBEEF);
+        LLTS_EXPECT_EQ(nc->procs[slot].heartbeat_ns.load(), 0xBEEFULL);
+    }
+    // Gate words and other processes' slots are not writable through the strategy mapping.
+    auto target = [](NodeControl* c, int which) -> void* {
+        switch (which) {
+            case 0: return &c->trading_state;
+            case 1: return &c->arm_request;
+            case 2: return &c->oob_kill;
+            default: return &c->procs[sup::kSlotCore].heartbeat_ns;  // another process's slot
+        }
+    };
+    // 1) Kernel probe, no signal: read(2) into a read-only page fails with EFAULT. Works the same
+    //    under every sanitizer (no crash path involved).
+    {
+        sup::NodeControlMapping m;
+        LLTS_REQUIRE(m.attach(name, slot));
+        // positive control: the same probe succeeds on the strategy's own (writable) slot
+        {
+            int fds[2];
+            LLTS_REQUIRE(::pipe(fds) == 0);
+            const uint64_t v = 0xCAFEULL;
+            LLTS_REQUIRE(::write(fds[1], &v, sizeof(v)) == static_cast<ssize_t>(sizeof(v)));
+            LLTS_EXPECT_EQ(::read(fds[0], &m.get()->procs[slot].heartbeat_ns, sizeof(v)), static_cast<ssize_t>(sizeof(v)));
+            ::close(fds[0]);
+            ::close(fds[1]);
+            LLTS_EXPECT_EQ(nc->procs[slot].heartbeat_ns.load(), 0xCAFEULL);
+        }
+        for (int k = 0; k < 4; ++k) {
+            int fds[2];
+            LLTS_REQUIRE(::pipe(fds) == 0);
+            const uint64_t pattern = 0x0101010101010101ULL;
+            LLTS_REQUIRE(::write(fds[1], &pattern, sizeof(pattern)) == static_cast<ssize_t>(sizeof(pattern)));
+            errno = 0;
+            const ssize_t n = ::read(fds[0], target(m.get(), k), 4);
+            const int err = errno;
+            ::close(fds[0]);
+            ::close(fds[1]);
+            LLTS_EXPECT_EQ(n, ssize_t{-1});
+            LLTS_EXPECT_EQ(err, EFAULT);
+        }
+    }
+    // 2) A real store must fault (child process). Only without sanitizers: under TSan/ASan the
+    //    runtime keeps SIGSEGV, and its report + abort -> macOS ReportCrash of a process with
+    //    terabytes of shadow mappings stalled the test and starved the CI runner. Here the
+    //    child catches the fault itself.
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+#define LLTS_TEST_SANITIZED 1
+#endif
+#endif
+#if !defined(LLTS_TEST_SANITIZED) && !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
+    static constexpr int kFaulted = 77;
+    auto expect_fault = [&](int which) {
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            if (const int devnull = ::open("/dev/null", O_WRONLY); devnull >= 0) {
+                (void)::dup2(devnull, 2);
+            }
+            struct sigaction sa {};
+            sa.sa_handler = [](int) { ::_exit(kFaulted); };
+            sigemptyset(&sa.sa_mask);
+            (void)::sigaction(SIGSEGV, &sa, nullptr);
+            (void)::sigaction(SIGBUS, &sa, nullptr);
+            sup::NodeControlMapping m;
+            if (!m.attach(name, slot)) {
+                ::_exit(3);
+            }
+            switch (which) {
+                case 0:
+                    m.get()->trading_state.store(static_cast<uint32_t>(sup::TradingState::ARMED));
+                    break;
+                case 1:
+                    m.get()->arm_request.store(1);
+                    break;
+                case 2:
+                    m.get()->oob_kill.store(0);
+                    break;
+                default:
+                    m.get()->procs[sup::kSlotCore].heartbeat_ns.store(1);
+                    break;
+            }
+            ::_exit(42);  // reached only if the write was allowed
+        }
+        int st = 0;
+        LLTS_REQUIRE(::waitpid(pid, &st, 0) == pid);
+        LLTS_EXPECT_TRUE((WIFEXITED(st) && WEXITSTATUS(st) == kFaulted) || WIFSIGNALED(st));
+    };
+    for (int k = 0; k < 4; ++k) {
+        expect_fault(k);
+    }
+#endif
+    LLTS_EXPECT_EQ(nc->trading_state.load(), static_cast<uint32_t>(sup::TradingState::LOCKED));
+    LLTS_EXPECT_EQ(nc->arm_request.load(), 0U);
+    LLTS_EXPECT_EQ(nc->procs[sup::kSlotCore].heartbeat_ns.load(), 0ULL);
+
+    // trusted roles keep a read-write mapping
+    sup::NodeControlMapping rw;
+    LLTS_REQUIRE(rw.attach(name, sup::kMaxProcs));
+    LLTS_EXPECT_FALSE(rw.read_only());
+    rw.get()->quiesce.store(1);
+    LLTS_EXPECT_EQ(nc->quiesce.load(), 1U);
+    ipc::ShmRegion::unlink(name);
+}
+
+// ---------------------------------------------------------------------------------------------
+// RSK-06 end to end: OOB kill closes both exit gates, and an authorized ARM through ctrl -> core
+// cannot re-open them while oob_kill is set.
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(NodeOobKillIsStickyAndCoreCannotOverrideIt) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0x6U));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 50; }));
+
+    const uint64_t t0 = sup::xproc_now_ns();
+    n.nc->oob_kill.store(1);
+    LLTS_REQUIRE(wait_for(5'000, [&] {
+        return n.nc->gate_lock_seen_ns[0].load() >= t0 && n.nc->gate_lock_seen_ns[1].load() >= t0;
+    }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const uint64_t sent_locked = n.sent();
+
+    // ARM through ctrl (carries the real token): core must refuse it because of oob_kill.
+    const uint64_t rejects = n.nc->arm_rejects.load();
+    const uint64_t arms = n.nc->arm_count.load();
+    n.nc->arm_request.store(1);
+    LLTS_REQUIRE(wait_for(5'000, [&] { return n.nc->arm_rejects.load() > rejects; }));
+    LLTS_EXPECT_NE(n.nc->last_arm_reject_mask.load() & sup::kArmRejectOobKill, 0U);
+    LLTS_EXPECT_EQ(n.nc->arm_count.load(), arms);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    LLTS_EXPECT_EQ(n.sent(), sent_locked);  // gate stayed closed: not one NEW reached the wire
+    LLTS_EXPECT_EQ(n.nc->oob_kill.load(), 1U);  // nobody but the operator cleared it
+
+    // operator reset of the OOB word: trading resumes
+    n.nc->oob_kill.store(0);
+    LLTS_EXPECT_TRUE(wait_for(20'000, [&] { return n.sent() > sent_locked + 10; }));
+    LLTS_EXPECT_EQ(n.stop(), 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// RSK-02 end to end: md-gw is the producer of FLAG_STALE. A restarted md-gw (book not yet valid)
+// publishes FLAG_STALE snapshots until its snapshot resync; trading resumes afterwards.
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(NodeMdGwPublishesFlagStaleWhileBookInvalid) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0x8U));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 50; }));
+    const int32_t pid = n.nc->procs[sup::kSlotMdGw].pid.load();
+    const uint32_t restarts = n.nc->procs[sup::kSlotMdGw].restarts.load();
+    LLTS_REQUIRE(pid > 0);
+    ::kill(pid, SIGKILL);
+    LLTS_REQUIRE(wait_for(30'000, [&] {
+        return n.nc->procs[sup::kSlotMdGw].restarts.load() > restarts && n.nc->md_synced.load() != 0;
+    }));
+    // the restarted md-gw started from an invalid book: at least one FLAG_STALE snapshot
+    LLTS_EXPECT_TRUE(wait_for(5'000, [&] { return n.nc->md_stale_published.load() > 0; }));
+    const uint64_t sent = n.sent();
+    LLTS_EXPECT_TRUE(wait_for(20'000, [&] { return n.sent() > sent + 10; }));
+    std::printf("  md-gw restart: FLAG_STALE snapshots=%llu core stale-md rejects=%llu\n",
+                static_cast<unsigned long long>(n.nc->md_stale_published.load()),
+                static_cast<unsigned long long>(n.nc->core_stale_md_rejects.load()));
+    LLTS_EXPECT_EQ(n.stop(), 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// RSK-03 / SUP-03 end to end: a restarted core starts with every replayed live order UNKNOWN
+// (core_unknown_orders is a real count, no longer hard-wired to 0) and ARM only lands after
+// reconciliation brought it back to 0.
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(NodeCoreRestartReplayedOrdersUnknownUntilReconciled) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0x9U));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 100; }));
+    const uint32_t restarts = n.nc->procs[sup::kSlotCore].restarts.load();
+    const uint64_t arms = n.nc->arm_count.load();
+    // kill core while it holds live orders
+    LLTS_REQUIRE(wait_for(10'000, [&] { return n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreLiveOrders].load() > 0; }));
+    ::kill(n.nc->procs[sup::kSlotCore].pid.load(), SIGKILL);
+    uint64_t max_unknown = 0;
+    bool unknown_when_armed = false;
+    const bool rearmed = wait_for(30'000, [&] {
+        const uint64_t u = n.nc->core_unknown_orders.load();
+        max_unknown = u > max_unknown ? u : max_unknown;
+        if (n.nc->arm_count.load() > arms) {
+            unknown_when_armed = unknown_when_armed || u != 0;
+            return n.nc->procs[sup::kSlotCore].restarts.load() > restarts;
+        }
+        return false;
+    });
+    LLTS_REQUIRE(rearmed);
+    std::printf("  core restart: UNKNOWN after replay=%llu (max observed %llu), now=%llu\n",
+                static_cast<unsigned long long>(n.nc->core_replay_unknown.load()),
+                static_cast<unsigned long long>(max_unknown),
+                static_cast<unsigned long long>(n.nc->core_unknown_orders.load()));
+    LLTS_EXPECT_GT(n.nc->core_replay_unknown.load(), 0ULL);  // live orders were replayed as UNKNOWN
+    LLTS_EXPECT_FALSE(unknown_when_armed);
+    LLTS_EXPECT_EQ(n.nc->core_unknown_orders.load(), 0ULL);
+    LLTS_EXPECT_EQ(n.stop(), 0);
+}
+
+// SUP-03: while journald is stopped and the WAL ring tap left by the previous core is undrained,
+// the restarted core restores the full prefix (disk + retained ring tail) and stays safely locked
+// (CANCEL_ONLY / never ARMED) until journald is replaced, drains the tap, and venues reconcile.
+LLTS_TEST(NodeStage2FailsWhileJournalTapNotDrained) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0xAU));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 50; }));
+    const int32_t jpid = n.nc->procs[sup::kSlotJournald].pid.load();
+    LLTS_REQUIRE(jpid > 0);
+    const uint32_t core_restarts = n.nc->procs[sup::kSlotCore].restarts.load();
+    ::kill(jpid, SIGSTOP);  // journald stops consuming the tap; >500ms triggers WAL stale CANCEL_ONLY, 2s watchdog kills it
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    ::kill(n.nc->procs[sup::kSlotCore].pid.load(), SIGKILL);
+    bool armed_while_undrained = false;
+    // Wait until journald is detected as hung and replaced; meanwhile core must NOT re-arm while
+    // journald is stopped / tap is undrained.
+    const bool hung_handled = wait_for(30'000, [&] {
+        armed_while_undrained = armed_while_undrained ||
+                                (n.nc->procs[sup::kSlotCore].restarts.load() > core_restarts &&
+                                 n.nc->hangs_detected.load() == 0 && n.armed());
+        return n.nc->hangs_detected.load() > 0 && n.nc->procs[sup::kSlotCore].restarts.load() > core_restarts;
+    });
+    LLTS_EXPECT_TRUE(hung_handled);
+    LLTS_EXPECT_FALSE(armed_while_undrained);
+    // Once journald is restarted and drains the tap, core reconciles and re-arms cleanly.
+    LLTS_EXPECT_TRUE(wait_for(30'000, [&] { return n.nc->journal_lag.load() == 0 && n.armed(); }));
+    const uint64_t sent = n.sent();
+    LLTS_EXPECT_TRUE(wait_for(20'000, [&] { return n.sent() > sent + 10; }));
+    LLTS_EXPECT_EQ(n.stop(), 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// GW-02: ord-gw never sends an order it cannot record in its SHM view
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(GwViewFullRejectsInsteadOfSendingUntracked) {
+    auto view = std::make_unique<sup::GwOrderView>();
+    auto order = [](uint64_t id) {
+        protocol::OrderIntent o{};
+        o.client_order_id = id;
+        o.price_ticks = 100;
+        o.qty = 2;
+        o.instrument_id = 1;
+        o.side = static_cast<uint8_t>(protocol::Side::BUY);
+        o.action = static_cast<uint8_t>(protocol::OrderAction::NEW);
+        return o;
+    };
+    LLTS_EXPECT_TRUE(sup::gw_admit_new(*view, order(1), true) == sup::GwAdmit::SEND);
+    LLTS_EXPECT_TRUE(sup::gw_admit_new(*view, order(1), true) == sup::GwAdmit::REJECT_DUPLICATE);
+    LLTS_EXPECT_TRUE(sup::gw_admit_new(*view, order(2), false) == sup::GwAdmit::REJECT_LOCKED);
+    LLTS_REQUIRE(view->find(2) != nullptr);
+    LLTS_EXPECT_EQ(view->find(2)->status, static_cast<uint8_t>(protocol::OrderStatus::REJECTED));
+    // fill the table to capacity
+    for (uint64_t id = 3; id <= sup::kGwOrderCap; ++id) {
+        LLTS_REQUIRE(sup::gw_admit_new(*view, order(id), true) == sup::GwAdmit::SEND);
+    }
+    // full: the next NEW is rejected, never sent untracked (previously: sent, not in the view)
+    LLTS_EXPECT_TRUE(sup::gw_admit_new(*view, order(sup::kGwOrderCap + 1), true) == sup::GwAdmit::REJECT_CAPACITY);
+    LLTS_EXPECT_TRUE(view->find(sup::kGwOrderCap + 1) == nullptr);
+    // duplicates of tracked orders are still detected when full
+    LLTS_EXPECT_TRUE(sup::gw_admit_new(*view, order(7), true) == sup::GwAdmit::REJECT_DUPLICATE);
+    // retiring one terminal entry from a 100% full table must terminate, keep every other
+    // entry reachable, and free room again
+    LLTS_EXPECT_TRUE(view->erase(2));
+    LLTS_EXPECT_TRUE(view->find(2) == nullptr);
+    LLTS_EXPECT_TRUE(view->find(1) != nullptr);
+    LLTS_EXPECT_TRUE(view->find(sup::kGwOrderCap) != nullptr);
+    LLTS_EXPECT_TRUE(sup::gw_admit_new(*view, order(sup::kGwOrderCap + 1), true) == sup::GwAdmit::SEND);
+    LLTS_EXPECT_TRUE(view->find(sup::kGwOrderCap + 1) != nullptr);
+}
+
+// ---------------------------------------------------------------------------------------------
+// ARC-04: hot roles arm AllocationGuard after ARM and stay at 0 dynamic allocations even
+// across online reconciliation (ord-gw restart) and snapshot recovery (md-gw restart).
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(NodeHotRolesZeroAllocAfterArm) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0xBU));
+    // Wait until every hot role has armed its AllocationGuard and processed some live flow.
+    const std::size_t hot_slots[] = {sup::kSlotMdGw, sup::kSlotOrdGw0, sup::kSlotOrdGw1,
+                                     sup::kSlotCore, sup::kSlotStrategy0, sup::kSlotStrategy0 + 1};
+    LLTS_REQUIRE(wait_for(20'000, [&] {
+        for (std::size_t s : hot_slots) {
+            if (n.nc->procs[s].alloc_guard_armed.load(std::memory_order_acquire) == 0) {
+                return false;
+            }
+        }
+        return n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreAccepted].load() >= 10;
+    }));
+    // Trigger online reconciliation while core is ARMED (previously allocated Recon map/vector).
+    const uint64_t recon_before = n.nc->core_recon_runs.load(std::memory_order_relaxed);
+    const pid_t gw0_pid = n.nc->procs[sup::kSlotOrdGw0].pid.load(std::memory_order_acquire);
+    LLTS_REQUIRE(gw0_pid > 0);
+    ::kill(gw0_pid, SIGKILL);
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->core_recon_runs.load(std::memory_order_relaxed) > recon_before; }));
+    // Wait for restarted ord-gw0 to also arm its AllocationGuard.
+    LLTS_REQUIRE(wait_for(20'000, [&] {
+        return n.nc->procs[sup::kSlotOrdGw0].pid.load(std::memory_order_acquire) != gw0_pid &&
+               n.nc->procs[sup::kSlotOrdGw0].alloc_guard_armed.load(std::memory_order_acquire) != 0;
+    }));
+    // Also trigger a snapshot recovery on md-gw while ARMED (previously allocated snapshot vectors).
+    const uint64_t snaps_before = n.nc->md_snapshots.load(std::memory_order_relaxed);
+    const pid_t md_pid = n.nc->procs[sup::kSlotMdGw].pid.load(std::memory_order_acquire);
+    LLTS_REQUIRE(md_pid > 0);
+    ::kill(md_pid, SIGKILL);
+    LLTS_REQUIRE(wait_for(20'000, [&] {
+        return n.nc->procs[sup::kSlotMdGw].pid.load(std::memory_order_acquire) != md_pid &&
+               n.nc->md_snapshots.load(std::memory_order_relaxed) > snaps_before &&
+               n.nc->procs[sup::kSlotMdGw].alloc_guard_armed.load(std::memory_order_acquire) != 0;
+    }));
+    // Give all roles a brief moment of live traffic after recovery, then verify zero allocs.
+    const uint64_t acc_after = n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreAccepted].load();
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreAccepted].load() >= acc_after + 10; }));
+
+    for (std::size_t s : hot_slots) {
+        LLTS_EXPECT_EQ(n.nc->procs[s].alloc_guard_armed.load(std::memory_order_acquire), 1U);
+        LLTS_EXPECT_EQ(n.nc->procs[s].hot_allocs.load(std::memory_order_relaxed), 0ULL);
+    }
+    // Only the 2 injected SIGKILL crashes (ord-gw0 + md-gw); no SIGABRT from AllocationGuard.
+    LLTS_EXPECT_EQ(n.nc->crashes_handled.load(std::memory_order_relaxed), 2ULL);
+    LLTS_EXPECT_EQ(n.stop(), 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// SUP-01(1): if the supervisor dies abruptly (SIGKILL), workers detect supervisor loss,
+// self-LOCK the exit gate (oob_kill=1, trading_state=LOCKED), and exit instead of running
+// orphaned on unlinked SHM.
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(NodeWorkersSelfLockAndExitWhenSupervisorDies) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0xCU));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 10; }));
+
+    std::array<pid_t, sup::kNumSlots> wpids{};
+    for (std::size_t s = 0; s < sup::kNumSlots; ++s) {
+        wpids[s] = n.nc->procs[s].pid.load(std::memory_order_acquire);
+        LLTS_REQUIRE(wpids[s] > 0);
+    }
+    const pid_t sup_pid = n.sup;
+    LLTS_REQUIRE(sup_pid > 0);
+    // Kill ONLY the supervisor process by its exact PID.
+    ::kill(sup_pid, SIGKILL);
+    int st = 0;
+    LLTS_REQUIRE(::waitpid(sup_pid, &st, 0) == sup_pid);
+    n.sup = -1;
+
+    // Workers must detect supervisor death, self-LOCK (oob_kill=1, TRADING=LOCKED), and all exit.
+    LLTS_EXPECT_TRUE(wait_for(10'000, [&] {
+        if (n.nc->oob_kill.load(std::memory_order_acquire) == 0 ||
+            n.nc->trading_state.load(std::memory_order_acquire) != static_cast<uint32_t>(sup::TradingState::LOCKED) ||
+            n.nc->supervisor_dead_detected.load(std::memory_order_relaxed) == 0) {
+            return false;
+        }
+        for (pid_t p : wpids) {
+            if (::kill(p, 0) == 0 || errno != ESRCH) {
+                return false;
+            }
+        }
+        return true;
+    }));
+    LLTS_EXPECT_EQ(n.nc->oob_kill.load(std::memory_order_acquire), 1U);
+    LLTS_EXPECT_EQ(n.nc->trading_state.load(std::memory_order_acquire),
+                   static_cast<uint32_t>(sup::TradingState::LOCKED));
+    LLTS_EXPECT_GT(n.nc->supervisor_dead_detected.load(std::memory_order_relaxed), 0ULL);
+
+    // Clean up any leftover SHM segments for this test tag (supervisor was SIGKILL'd).
+    sup::ShmNames sn{};
+    const unsigned tag = (0xCU << 20U) | (static_cast<unsigned>(::getpid()) & 0xFFFFFU);
+    std::snprintf(sn.tag, sizeof(sn.tag), "%06x", tag);
+    char buf[48]{};
+    const char* fixed[] = {sup::kShmControl, sup::kShmMdLineA, sup::kShmMdLineB, sup::kShmSnapReq, sup::kShmSnapResp,
+                           sup::kShmMarket, sup::kShmJournalTap, sup::kShmSupCmd, sup::kShmCtrlCmd};
+    for (const char* s : fixed) {
+        sn.make(buf, sizeof(buf), s);
+        ipc::ShmRegion::unlink(buf);
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        for (const char* s : {sup::kShmVenueIn, sup::kShmVenueOut, sup::kShmOrder, sup::kShmExec, sup::kShmIntent,
+                              sup::kShmFill}) {
+            sn.make_idx(buf, sizeof(buf), s, i);
+            ipc::ShmRegion::unlink(buf);
+        }
+    }
+    (void)std::system(("rm -rf " + n.run_dir).c_str());
+}
+
+LLTS_TEST_MAIN()

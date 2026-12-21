@@ -439,6 +439,32 @@ void truncate_last_segment(const std::string& dir, int keep) {
     f.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
 }
 
+// Number of records of the newest segment to keep so the cut lands right after an input whose
+// next record is a regenerated output (live core lost its tail between input and output). -1 if none.
+int keep_before_first_output(const std::string& dir) {
+    const std::string last = capture::Journal::list_segments(dir).back().second;
+    std::ifstream f(last, std::ios::binary);
+    f.seekg(0, std::ios::end);
+    const auto len = static_cast<std::size_t>(f.tellg());
+    std::size_t pos = sizeof(persistence::SegmentFileHeader);
+    bool prev_input = false;
+    for (int k = 0; pos + sizeof(persistence::SegmentRecordHeader) <= len; ++k) {
+        persistence::SegmentRecordHeader h{};
+        f.seekg(static_cast<std::streamoff>(pos));
+        f.read(reinterpret_cast<char*>(&h), sizeof(h));
+        if (h.commit_magic != persistence::kRecordCommitMagic) {
+            break;
+        }
+        const bool out = capture::is_output(static_cast<capture::Kind>(h.kind));
+        if (out && prev_input) {
+            return k;
+        }
+        prev_input = !out;
+        pos += (sizeof(h) + h.payload_len + 7U) & ~std::size_t{7};
+    }
+    return -1;
+}
+
 void flip_byte(const std::string& path, std::size_t off) {
     std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
     f.seekg(static_cast<std::streamoff>(off));
@@ -507,6 +533,12 @@ LLTS_TEST(NodeCleanRunReplaysDeterministicallyAndRejectsDamage) {
     // the prefix verifies, but without CORE_STATE the verdict is never OK.
     LLTS_EXPECT_EQ(replay_damaged(r, "journal-truncated", [&](const std::string& d) { truncate_last_segment(d + "/journal", 200); }),
                    capture::ReplayStatus::INCOMPLETE);
+    // Lost tail cut between an input and its output: still a shorter log, never MISMATCH.
+    const int keep = keep_before_first_output(r.capture + "/journal");
+    LLTS_REQUIRE(keep > 0);
+    LLTS_EXPECT_EQ(replay_damaged(r, "journal-cut-before-output",
+                                  [&](const std::string& d) { truncate_last_segment(d + "/journal", keep); }),
+                   capture::ReplayStatus::INCOMPLETE);
     cleanup(r);
 }
 
@@ -531,7 +563,9 @@ LLTS_TEST(NodeStoppedJournaldGoesCancelOnlyFlattensAndRecovers) {
 LLTS_TEST(NodeSlowJournaldNeverLosesRecords) {
     // A journald that keeps up with only a fraction of the load: alerts, CANCEL_ONLY and
     // recoveries as needed, but never a gap, and the capture replays completely.
-    const NodeRun r = run_node("--duration-ms 2000 --jtp-slots 4096 --journal-delay-us 3000 --replay");
+    // 2048 slots (1024 frames): CANCEL_ONLY at 768 records of lag. With 4096 a slow sanitizer
+    // runner produced too little load in 2 s to pass 75 % (it reached only the 50 % alert).
+    const NodeRun r = run_node("--duration-ms 2000 --jtp-slots 2048 --journal-delay-us 3000 --replay");
     const bool ok = r.status == 0 && jf(r, "gap_first") == 0 && r.out.find("replay: status=OK") != std::string::npos;
     dump_on_failure(r, ok);
     LLTS_EXPECT_TRUE(ok);

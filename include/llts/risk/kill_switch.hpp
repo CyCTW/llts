@@ -69,11 +69,17 @@ template <std::size_t MaxInstruments = 64,
           std::size_t MaxPendingDirectives = 64>
 class MultiLayerKillSwitch {
 public:
-    static constexpr uint64_t kDefaultAuthToken = 0xA11CE'5AFE'2026ULL;
+    // RSK-07: no hardcoded default auth token. A default-constructed instance starts in
+    // LOCKED_STARTUP with expected_auth_token_ == 0 and refuses every try_unlock() until
+    // an operator/config injects a non-zero token via the constructor or reset(token, ...).
+    MultiLayerKillSwitch() noexcept { reset(0); }
 
-    MultiLayerKillSwitch() noexcept { reset(); }
+    explicit MultiLayerKillSwitch(uint64_t expected_auth_token,
+                                  uint64_t watchdog_timeout_ns = 1'000'000'000ULL) noexcept {
+        reset(expected_auth_token, watchdog_timeout_ns);
+    }
 
-    void reset(uint64_t expected_auth_token = kDefaultAuthToken,
+    void reset(uint64_t expected_auth_token = 0,
                uint64_t watchdog_timeout_ns = 1'000'000'000ULL) noexcept {
         expected_auth_token_ = expected_auth_token;
         watchdog_timeout_ns_ = watchdog_timeout_ns;
@@ -263,7 +269,7 @@ public:
                                               const UnlockSafetyConditions& conds,
                                               uint64_t now_ns) noexcept {
         UnlockRejectMask rej = kUnlockOk;
-        if (auth.auth_token == 0 || auth.operator_id == 0 ||
+        if (expected_auth_token_ == 0 || auth.auth_token == 0 || auth.operator_id == 0 ||
             auth.auth_token != expected_auth_token_) {
             rej |= kUnlockBadAuth;
         }
@@ -371,7 +377,7 @@ private:
         }
     }
 
-    uint64_t expected_auth_token_{kDefaultAuthToken};
+    uint64_t expected_auth_token_{0};
     uint64_t watchdog_timeout_ns_{1'000'000'000ULL};
     uint64_t last_heartbeat_ns_{0};
     GlobalKillLevel global_level_{GlobalKillLevel::LOCKED_STARTUP};

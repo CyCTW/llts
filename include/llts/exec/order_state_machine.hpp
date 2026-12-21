@@ -25,7 +25,7 @@ struct PreTradeRiskConfig {
     int64_t max_order_qty{500};
     int64_t max_notional_ticks{100'000'000'000LL};
     int64_t price_collar_bps{500};  // 500 bps = 5.00% max deviation from ref_price (0 = disabled)
-    bool trading_armed{true};
+    bool trading_armed{false};      // RSK-07: Fail-Safe Default (TRADING=LOCKED until explicitly armed)
     bool kill_flag{false};
 };
 
@@ -705,6 +705,35 @@ public:
     [[nodiscard]] int64_t total_filled_buy() const noexcept { return total_filled_buy_; }
     [[nodiscard]] int64_t total_filled_sell() const noexcept { return total_filled_sell_; }
     [[nodiscard]] uint64_t active_order_count() const noexcept { return active_order_count_; }
+
+    // RSK-03: LinkDown / Timeout -> UNKNOWN (exposure stays reserved). The UNKNOWN row of the
+    // transition table then accepts the late reports (or reconciliation) that resolve it.
+    // Session lost: every non-terminal order becomes UNKNOWN. Returns the number marked.
+    uint32_t on_link_down() noexcept {
+        uint32_t n = 0;
+        for (std::size_t i = 0; i < MaxOrders; ++i) {
+            if (slot_occupied(i) && mark_unknown(active_orders_[i])) {
+                ++n;
+            }
+        }
+        return n;
+    }
+    // No acknowledgement for one order within the caller's timeout (PENDING_* only).
+    bool on_ack_timeout(uint64_t clord_id) noexcept {
+        ManagedOrder* o = find_order(clord_id);
+        if (o == nullptr || (o->state != OrderState::PENDING_NEW && o->state != OrderState::PENDING_CANCEL &&
+                             o->state != OrderState::PENDING_REPLACE)) {
+            return false;
+        }
+        return mark_unknown(*o);
+    }
+    [[nodiscard]] uint64_t unknown_order_count() const noexcept {
+        uint64_t n = 0;
+        for (std::size_t i = 0; i < MaxOrders; ++i) {
+            n += (slot_occupied(i) && active_orders_[i].state == OrderState::UNKNOWN) ? 1U : 0U;
+        }
+        return n;
+    }
     [[nodiscard]] uint64_t total_orders_submitted() const noexcept {
         return total_orders_submitted_;
     }
@@ -736,6 +765,14 @@ public:
     }
 
 private:
+    static bool mark_unknown(ManagedOrder& o) noexcept {
+        if (o.state == OrderState::EMPTY || o.state == OrderState::UNKNOWN || is_terminal_state(o.state)) {
+            return false;
+        }
+        o.state = OrderState::UNKNOWN;  // reserved_qty untouched: exposure kept until resolved
+        return true;
+    }
+
     // A report names `new_id`, unknown to the table: if it is the replacement requested by an
     // order still in PENDING_REPLACE, the venue has already executed that replace and its
     // REPLACED is behind on the (reordering) exec path. Apply the replace now from the requested

@@ -17,6 +17,12 @@ SUMMARY="$ROOT/regression_summary.md"
 overall=0
 rows=()
 
+# IPC-05: fail fast if generated schema artifacts drifted from schema/canonical_events.yaml.
+if ! python3 "$ROOT/scripts/codegen/gen_schema.py" --check; then
+  echo "[FAIL] Schema codegen out of date; run: python3 scripts/codegen/gen_schema.py" >&2
+  exit 1
+fi
+
 dir_for() {
   case "$1" in
     Debug) echo "$ROOT/build-debug" ;;

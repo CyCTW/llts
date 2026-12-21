@@ -4,19 +4,19 @@
 
 ---
 
-## 模組 1：時鐘子系統（`TscClock` 與無除法線性校準）
+## 模組 1：時鐘子系統（`HardwareClock` 與無除法線性校準）
 
-低延遲系統在快路徑絕不能呼叫 `clock_gettime(CLOCK_MONOTONIC)`（尤其在未走 vDSO 或虛擬化環境下可能落入 syscall）。LLTS 定義 `ClockConcept`（Live / Replay 透過依賴注入切換），Live 模式使用硬體週期計數器搭配 **`__uint128_t` 定點無除法線性轉換**：
+低延遲系統在快路徑絕不能呼叫 `clock_gettime(CLOCK_MONOTONIC)`（尤其在未走 vDSO 或虛擬化環境下可能落入 syscall）。LLTS 定義 `ClockConcept`（Live / Replay 透過依賴注入切換），Live 模式由 **`HardwareClock`**（`include/llts/common/clock.hpp`）使用硬體計數器搭配 **`__uint128_t` 定點無除法線性轉換**：
 
-| 平台 | 底層硬體計數器指令 | 特性與注意事項 |
+| 平台 | 底層硬體計數器指令 | 特性與現況說明（RSK-14） |
 | :--- | :--- | :--- |
-| **Apple Silicon (ARM64)** | `mrs %0, cntvct_el0`（輔以 `isb` 序列化邊界） | 固定頻率系統計數器（`cntfrq_el0`，Apple M 系列通常為 24 MHz，約 41.67 ns 解析度）；嚴格單調且跨核同步，不會受 CPU 動態降頻影響。 |
-| **Linux x86-64** | `rdtsc` / `rdtscp`（量測起點配 `lfence`，終點配 `rdtscp` + `lfence`） | 須於啟動時檢核 `invariant_tsc` 與 `nonstop_tsc` 旗標；高解析度（~0.3 ns/cycle）。 |
-| **網卡硬體時戳** | Linux `SO_TIMESTAMPING` + PTP (`ptp4l`/`phc2sys`) | Phase 4 起用於量測真實網卡線速延遲 `Lwire`，避免將核心協定棧排隊混入 `Lapp`。 |
+| **Apple Silicon (ARM64)** | `mrs %0, cntvct_el0`（輔以 `isb` 序列化邊界） | 實測 Apple M3 上 `cntfrq_el0` 回報 1 GHz，但硬體計數器實際每 **41.67 ns（相當於 24 MHz）** 步進一次；嚴格單調且跨核同步，不受動態降頻影響。 |
+| **Linux x86-64** | `rdtsc` / `rdtscp` | 啟動期 `invariant_tsc` / `nonstop_tsc` 檢核列為 Linux 階段待辦（目前僅於建構時校準）。 |
+| **網卡硬體時戳** | Linux `SO_TIMESTAMPING` + PTP | 列為 Linux 實機階段項目，單機 macOS 模擬不含網卡硬體時戳。 |
 
 ### 無除法奈秒轉換公式
 
-背景校準執行緒定期取樣 `(tsc_base, ns_base)` 並計算定點乘數 `mult`（位移量 `shift = 32`），快路徑將硬體 ticks 轉為奈秒僅需一次 128-bit 乘法與右移（**零除法指令**）：
+`HardwareClock` 目前於建構時呼叫一次 `calibrate()` 取樣 `(base_ticks, base_ns)` 並計算定點乘數 `mult`（位移量 `shift = 32`），無背景校準執行緒（因 `cntvct_el0` 為固定頻率時基，單機測試期間無顯著漂移；長跑背景重校列為 Linux 生產強化項）：
 
 ```cpp
 inline uint64_t ticks_to_ns(uint64_t now_ticks, const ClockCalib& c) noexcept {
@@ -50,8 +50,8 @@ inline uint64_t ticks_to_ns(uint64_t now_ticks, const ClockCalib& c) noexcept {
 ### A/B 雙線無分支仲裁（Arbitration）
 交易所 Multicast 行情通常提供實體獨立的 Feed A 與 Feed B 冗餘線路。`llts-md-gw` 同時輪詢雙線：
 - **快路徑正常序號**：維護 `expected_seq`，任一線路先抵達且 `pkt.seq == expected_seq` 立即放行並遞增 `expected_seq`；另一線隨後到達的 `pkt.seq < expected_seq` 直接靜默丟棄。
-- **亂序暫存緩衝（Reorder Window）**：若 `pkt.seq > expected_seq` 且落在小型定長環形重排窗（例如 64 格）內，暫存並啟動微秒級計時等待另一線補齊；逾時未補齊即標記缺口並由 Warm Path 發起 TCP Snapshot / Recovery 請求。
-- **同序異文隔離（Same-Seq Payload Mismatch）**：在稽核／安全模式下比對相同序號雙線封包校驗和（或關鍵欄位）；一旦發現同序號卻內容不同，立即標記該頻道 `FLAG_STALE` 告警並鎖定開倉，防止網卡 DMA 靜默位元翻轉或上游資料汙染。
+- **亂序暫存緩衝（Reorder Window，GW-04）**：`AbFeedArbiter` 預設暫存 **128 格**、單線逾時 **1 ms**、雙線缺口寬限 **50 µs**（因 macOS 排程與 SHM pipe 批次抖動需要較寬容限）；逾時未補齊即宣告缺口並由 `GapRecoveryManager` 發起快照補包，同時 `md-gw` 對下游持續發布 `FLAG_STALE` 快照。
+- **同序異文處置（Same-Seq Payload Mismatch）**：實作比對雙線同序號封包內容，偵測到異文時遞增 `content_mismatches` 計數器告警並採先到者（不直接鎖倉，以先保留可用性並提供觀測指標為 MVP 取捨；是否改為自動鎖倉待組 C 評估）。
 
 ### Snapshot + Incremental 無縫補包狀態機
 
@@ -78,160 +78,155 @@ sequenceDiagram
 
 LLTS 的委託簿核心同時支援全逐筆 L3（Order-by-Order）與聚合價位 L2，並設計為對 L1/L2 CPU 快取極度友善：
 
-1. **訂單查詢（Order Lookup）**：開放定址平鋪雜湊表（Flat Open-Addressing Hash Map，2 的冪次容量 + Robin Hood 或線性探測），以 `venue_order_id` 映射到 `SlabObjectPool` 內的 `OrderNode`（零鏈結配置、單快取行命中）。
+1. **訂單查詢（Order Lookup，RSK-13）**：開放定址平鋪雜湊表（2 的冪次容量 + **backward-shift 刪除線性探測**，零墓碑堆積），以 `venue_order_id` 映射到 `SlabObjectPool` 內的 `OrderNode`。
 2. **同價位時間優先（Price-Time FIFO）**：`PriceLevel` 透過**侵入式雙向鏈表（Intrusive Doubly-Linked List）**串接同價位所有 `OrderNode`，任意委託取消或部分成交皆為 `O(1)` 指標摘除。
-3. **最佳價位定位（Best Bid / Best Ask）**：採用 **定長陣列價梯 + 兩層 64-bit 階層式位元圖（Hierarchical 64-bit Bitmap）**。
-   - 每個價位是否非空對應 1 個 bit；
-   - 尋找最優買價（最高非零位元）或最優賣價（最低非零位元）直接對應單條硬體指令 `std::countl_zero`（`clz`）與 `std::countr_zero`（`ctz`），**嚴格 `O(1)`（~2–3 cycles）**。
-4. **差分驗證器（Differential Oracle）**：測試套件內建一份極簡、易於人工審計但較慢的 `std::map` 參考委託簿，對同一批 1,000 萬筆市場事件逐筆比對最優五檔價量與訂單數，要求 **100% 逐筆零差異**。
+3. **最佳價位定位（Best Bid / Best Ask）**：採用 **4,096 tick 固定價梯視窗 + 兩層 64-bit 階層式位元圖（Hierarchical 64-bit Bitmap）**。
+   - **視窗內嚴格 `O(1)`**：直接對應單條硬體指令 `std::countl_zero` / `std::countr_zero`；
+   - **視窗外退化邊界**：超出 4,096 tick 視窗的極端掛單落入有界 overflow 陣列，必要時觸發零配置原地 `reanchor`（`O(窗大小)`）以維持視窗居中。
+4. **差分驗證器（Differential Oracle）**：測試套件內建 `std::map` 參考委託簿，對大量隨機事件逐筆比對最優五檔價量與訂單數，要求 **100% 逐筆零差異**。
 
 ---
 
-## 模組 5：多策略靜態派發與執行預算 Watchdog
+## 模組 5：多策略管理與執行 Watchdog 現況（RSK-08，待組 C 拍板）
 
-- **編譯期靜態派發（Zero Virtual Overhead）**：在單程序直通模式下，策略容器透過 C++20 `StrategyConcept` 與 `std::tuple<StratA, StratB, ...>` + fold expression 進行靜態展開派發，免除 `vtable` 間接跳轉與分支預測失誤。
-- **獨立子帳本（Strategy Sub-Ledger）**：每個策略在 `llts-core` 內皆有獨立的部位、掛單上限、當日損益與錯誤計數。
-- **執行時間 Watchdog**：多策略共跑時，每次策略回呼前後記錄 `TscClock` 差值；若某策略單次事件處理超時（或連續觸發異常拒單/熔斷），Watchdog 自動將其降級或隔離並撤銷其殘單，**保護同核心或同系統其他策略的尾延遲**。
+- **單程序管線（`TradingPipeline`）**：目前以單一模板參數 `StrategyT` 零虛擬派發執行，尚未實作 `std::tuple<StratA, StratB, ...>` 多策略容器與單次回呼計時 Watchdog（待組 C 拍板）。
+- **多程序節點（`llts_node`）**：採「一策略一獨立程序」搭配 `MultiStrategyCore` 內的每策略獨立子帳本與赤字輪詢排程（`FairIntentScheduler`），由 `supervisor` 執行程序級心跳看門狗（預設 250 ms），並於策略故障或卡死時自動觸發 `STRATEGY_FAULTED` 與批撤。
 
 ---
 
 ## 模組 6：Tier 1 同步 Pre-trade 風控（7 項檢查 + 最壞曝險 + STP）
 
-所有委託在離開 `llts-core` 之前**必須同步通過** `InlinePreTradeRisk`。整份帳戶風控狀態壓縮於熱快取行內，目標延遲 **P50 < 25–50 ns**。
+所有委託在離開 `llts-core` 之前**必須同步通過** `InlinePreTradeRisk`（單程序與多程序節點 `MultiStrategyCore` 皆已串接；`PreTradeRiskConfig` / `RiskConfig` 預設 `trading_armed = false` 以貫徹 Fail-Safe Default）。
 
-### 同步 7 項強制風控檢查清單
+### 同步 7 項強制風控檢查清單（RSK-01 / RSK-02 / RSK-09 / RSK-12）
 
 | 序號 | 檢查項目 | 檢查公式與不變量 | 違規處置 |
 | :--- | :--- | :--- | :--- |
-| **1** | **系統與多級急停閘門** | `global_armed && !kill_flags && !instrument_stale && strategy_enabled` | 立即拒絕，寫入風控拒單碼 |
-| **2** | **價格合理性（Fat-Finger Price Collar）** | 限價須落於參考價（最新價或 BBO 中價）之 `±collar_bps` 內，且不得超出交易所漲跌停價 `[lower_limit, upper_limit]` | 拒絕異常偏移報價 |
-| **3** | **單筆數量與名目金額上限** | `0 < qty <= max_order_qty` 且 `__int128(price_ticks) * qty <= max_order_notional`（防 64-bit 溢位） | 拒絕胖手指巨量委託 |
-| **4** | **最壞在途部位曝險（Worst-Case Position）** | 買單：`pos + pending_buy + hw_reserved_buy + qty <= max_long`<br>賣單：`pos - pending_sell - hw_reserved_sell - qty >= max_short` | 拒絕超限開倉（平倉縮減曝險可依規則放行） |
-| **5** | **全局／帳戶未實現虧損與保證金上限** | `realized_pnl + mark_to_market_unrealized_pnl >= -max_daily_loss` | 觸發超虧拒絕並可自動聯動策略級 Kill Switch |
-| **6** | **滑動視窗頻率限制（Token Bucket / Rate Limit）** | 每秒 / 每 10ms 委託筆數與撤單比（OTR）不得超過交易所限流與內部防失控上限 | 拒絕超頻發單，防策略迴圈打爆交易所連線 |
-| **7** | **跨策略自成交防護（Self-Trade Prevention, STP）** | 檢查同帳戶風控域內相反方向之活躍掛單最優價：買單價 `>= best_own_ask` 或賣單價 `<= best_own_bid` | 依設定採 `CancelNewest`（直接攔截新單）或 `CancelOldest` |
+| **1** | **系統與多級急停閘門** | `global_gate == ACTIVE && account_gate && instrument_gate && strategy_gate` | 立即拒絕（`KILL_SWITCH`） |
+| **2** | **價格合理性（Fat-Finger Price Collar）** | 限價須落於參考價（BBO 中價）之 `±collar_bps` 內，且不得超出漲跌停 `[lower_limit, upper_limit]` | 拒絕異常偏移報價（`INVALID_PRICE`） |
+| **3** | **單筆數量與名目金額上限** | `0 < qty <= max_order_qty` 且 `__int128(price_ticks) * qty <= max_order_notional`（防 64-bit 溢位） | 拒絕胖手指巨量委託（`INVALID_QTY` / `RISK_LIMIT`） |
+| **4** | **最壞在途部位曝險（Worst-Case Position）** | 買單：`pos + pending_buy + hw_reserved_buy + qty <= max_long`<br>賣單：`pos - pending_sell - hw_reserved_sell - qty >= max_short` | 拒絕超限開倉（`RISK_LIMIT`） |
+| **5** | **滑動視窗頻率限制（Token Bucket / Rate Limit）** | 單位時間委託筆數不得超過策略與風控限流上限 | 拒絕超頻發單（`THROTTLED`） |
+| **6** | **跨策略自成交防護（STP）** | 比對同帳戶相反方向之活躍掛單；`InlinePreTradeRisk` 直接拒單（`kRiskRejectSelfTrade`），`MultiStrategyCore` 支援 **`REJECT_INCOMING`**（相當於 CancelNewest）與 **`CANCEL_RESTING`**（相當於 CancelOldest） | 依策略阻擋新單或先撤既有掛單（`SELF_TRADE`） |
+| **7** | **行情時效與健康閘門（MD Freshness / `FLAG_STALE`）** | 行情狀態須為 `VALID`（非 `FLAG_STALE` / `md_synced != 0`）且 `now_ns - last_md_ns <= max_md_age_ns` | 拒絕依賴過期行情之新開倉單（撤單永不封鎖） |
+
+::: info 為何「虧損上限」不在 Tier 1 同步 7 項內？（RSK-09 設計理由）
+盤中未實現損益（MtM PnL）與 OTR 需依即時行情與成交持續重算，放在每筆委託的同步熱路徑會增加跨快取行讀取。實作中將其移至 **Tier 2 `IntradayRiskMonitor`**，觸發軟限時自動升級為 `LEVEL1_REDUCE_ONLY`、觸發硬限時升級為 `LEVEL2_HARD_FLATTEN` 寫入 Kill Switch，再由 Tier 1 檢查 1 同步生效。
+:::
 
 ::: danger 風控額度釋放的絕對禁令
 - **預扣時機**：`OrderIntent(New)` 通過風控的瞬間即原子計入 `pending_buy` / `pending_sell`。
-- **禁止提前釋放**：當策略送出 `Cancel` 使委託進入 `PendingCancel` 狀態時，**嚴禁扣減 `pending_qty`**！唯有收到交易所明確的 `Canceled`、`Rejected` 或 `Filled` 終態回報，才依實際未成交量精準釋放對應額度。
+- **禁止提前釋放**：當策略送出 `Cancel` 使委託進入 `PENDING_CANCEL` 或因斷線／逾時轉入 `UNKNOWN` 時，**嚴禁扣減 `pending_qty`**！唯有收到明確終態或對帳結案後，才精準釋放對應額度。
 :::
 
 ---
 
-## 模組 7：六層獨立 Kill Switch 與合規防線
+## 模組 7：多層獨立 Kill Switch 與合規防線（位置 × 嚴重度對照，RSK-05 / RSK-06 / RSK-07）
 
-任何依賴「只有策略自己檢查一個布林旗標」的急停機制在生產環境都是脆弱的（策略若陷入死迴圈或網路阻塞，根本讀不到旗標）。LLTS 參照 SEC Rule 15c3-5 與 MiFID II RTS 6 思維，構築 **6 層彼此獨立的急停防線**：
+LLTS 將急停體系區分為**執行位置（L1–L6）**與**嚴重度分級（`GlobalKillLevel`）**兩個維度，且預設啟動一律鎖定（`LOCKED_STARTUP` / `trading_armed = false`），授權解鎖不設硬編碼預設 token（必須由操作員或 supervisor 顯式注入非零 token）：
 
-| 層級 | 名稱 | 觸發位置與作用範圍 | 獨立性保障 |
+| 位置層級 | 對應實作元件與嚴重度分級 | 節點（`llts_node`）現況 | 獨立性保障 |
 | :--- | :--- | :--- | :--- |
-| **L1** | **策略內部熔斷** | `llts-strategy` 內部異常計數、單策略回撤超限 | 僅停止單策略，不影響他策略 |
-| **L2** | **`llts-core` 策略／帳戶級急停** | 封鎖目標策略或帳戶所有新單並自動發起 Mass Cancel | 即使策略程序活死鎖或暴走，核心仍可於微秒內徹底截斷 |
-| **L3** | **`llts-core` 全域急停** | 全帳戶切換為 `DISARMED` / `CANCEL_ONLY`，拒絕一切新單 | 由 `llts-ctrl`、風控虧損閾值或 `supervisor` 觸發 |
-| **L4** | **`llts-ord-gw` 最後出口閘門（OOB Kill Gate）** | 位於 TCP `send()` 前最後一行檢查的獨立原子旗標（可由獨立 CLI/OOB 指令直接寫入 SHM 觸發） | **即使 `llts-core` 本身發生 Bug 狂送新單，出口閘門仍可在 100% 獨立路徑物理攔截** |
-| **L5** | **硬體 BAR0 Kill Register** | 直接寫入 FPGA / Verilator HAL `HalControlRegisters.kill_switch` 暫存器 + 5ms 心跳看門狗 | 軟體全面凍結時，硬體 5ms 內自動拉閘斷絕所有硬體快路徑送單 |
-| **L6** | **交易所端 Cancel-on-Disconnect（COD）** | 向交易所申請連線層級 COD 機制；極端災難時直接斷開 `ord-gw` TCP 連線 | 主機斷電、核心崩潰或網路黑洞時的終極外部安全網 |
+| **L1 策略內部** | `IntradayRiskMonitor` 建議 `STRATEGY_KILL` | 單程序 / ChaosNode 驗證；節點由 supervisor 心跳與 core 策略閘門接管 | 僅隔離單策略 |
+| **L2 Core 策略／標的／帳戶級** | `MultiLayerKillSwitch` 策略／標的／帳戶閘門 + `MassCancelDirective` | **已接入節點**：`core` 處理 `KILL_SWITCH` 指令，轉入 `InlinePreTradeRisk` 對應閘門 | 策略活死鎖時核心仍可微秒截斷 |
+| **L3 Core 全域級** | `GlobalKillLevel`：`LOCKED_STARTUP` / `ACTIVE` / `LEVEL1_REDUCE_ONLY` / `LEVEL2_HARD_FLATTEN` | **已接入節點**：`trading_state`（`LOCKED`/`ARMED`），ARM 經 `CoreArmAuthority` 授權與去重 | 解鎖需驗證 token、版本、對帳、`unknown == 0`、`md_synced` 與 `!oob_kill` |
+| **L4 `ord-gw` 出口閘門（OOB）** | `NodeControl::oob_kill`（獨立 sticky 原子字）+ `LEVEL3_OOB_DISCONNECT` | **已接入節點**：`ord-gw` 驗證 `ARMED && !oob_kill`，僅 supervisor / OOB 路徑可寫，`core` 無法覆寫 | 即使 `core` 發生 Bug 狂送新單或重送 ARM，出口閘門仍物理攔截 |
+| **L5 硬體 BAR0 + 看門狗** | `HalControlRegisters.kill_switch` + RTL 獨立 1 µs 看門狗（即時優先權） | Phase 5 HAL / Verilator RTL 驗證（HAL 接入節點待組 C） | 連續滿載 RX 下急停 0 拍等待、看門狗準時觸發鎖死 TX |
+| **L6 交易所 COD** | `ExchangeSimulator` 斷線自動撤單（COD） | Phase 2 測試與 ChaosNode 驗證；`llts_node` 模擬器尚未接斷線 COD 路徑 | 主機斷電或網路黑洞的最終外部安全網 |
 
 ---
 
-## 模組 8：表驅動亂序容錯 OMS 與多閘道 SOR
+## 模組 8：表驅動亂序容錯 OMS 與跨場 SOR（RSK-03 / RSK-04 / RSK-10 / GW-03）
 
-### 為什麼必須是「表驅動亂序容錯狀態機」？
-在真實高速交易所環境中，回報順序並不總是照教科書演進：
-- 撤單請求送出後，可能先收到 `PartialFill`、接著再收到 `Fill`、最後才收到 `CancelReject`（即 **撤單競態**）；
-- 甚至在某些多引擎或 Drop Copy 路徑中，極端情況下 `Fill` 可能比 `NewAck` 更早抵達本地。
+### 顯式狀態轉移表（11 狀態，對應 `include/llts/exec/order_state_machine.hpp`）
 
-LLTS OMS 採用 **顯式狀態轉移表 `TransitionTable[CurrentState][ExecEvent]`**，所有非法或亂序轉移都有明確語意而非未定義行為：
+`OrderStateMachine` 定義 11 個狀態（`EMPTY`、`PENDING_NEW`、`WORKING`、`PARTIALLY_FILLED`、`PENDING_CANCEL`、`PENDING_REPLACE`、`FILLED`、`CANCELED`、`REJECTED`、`REPLACED`、`UNKNOWN`），每筆委託同時間只允許一次在途改單或撤單（`PENDING_CANCEL`/`PENDING_REPLACE` 期間再改撤會在本地回傳 `THROTTLED`）。多程序節點 `MultiStrategyCore` 目前支援 `NEW` 與 `CANCEL`（尚未支援 `REPLACE`，待組 C 拍板），且兩套 OMS 皆已實作 `LINK_DOWN` / `ACK_TIMEOUT` → **`UNKNOWN`**（保留曝險不釋放）：
 
 ```mermaid
 stateDiagram-v2
-    [*] --> PendingNew: "Risk OK & Sent"
-    PendingNew --> Open: "NewAck"
-    PendingNew --> PartiallyFilled: "PartialFill (早到容錯)"
-    PendingNew --> Filled: "FullFill (早到容錯)"
-    PendingNew --> Rejected: "NewReject (釋放全額)"
-    PendingNew --> Unknown: "LinkDown / Timeout (保留額度)"
+    [*] --> PENDING_NEW: "Risk OK & Sent"
+    PENDING_NEW --> WORKING: "NEW_ACK"
+    PENDING_NEW --> PARTIALLY_FILLED: "PARTIAL_FILL (早到容錯)"
+    PENDING_NEW --> FILLED: "FULL_FILL (早到容錯)"
+    PENDING_NEW --> REJECTED: "NEW_REJECT (釋放全額)"
+    PENDING_NEW --> UNKNOWN: "LINK_DOWN / ACK_TIMEOUT (保留額度)"
 
-    Open --> PartiallyFilled: "PartialFill"
-    Open --> Filled: "FullFill (釋放殘額)"
-    Open --> PendingCancel: "CancelSent (不釋放額度!)"
-    Open --> Unknown: "LinkDown (保留額度)"
+    WORKING --> PARTIALLY_FILLED: "PARTIAL_FILL"
+    WORKING --> FILLED: "FULL_FILL (釋放殘額)"
+    WORKING --> PENDING_CANCEL: "CANCEL_SENT (不釋放額度!)"
+    WORKING --> PENDING_REPLACE: "REPLACE_SENT (預留最壞差額)"
+    WORKING --> UNKNOWN: "LINK_DOWN / ACK_TIMEOUT (保留額度)"
 
-    PartiallyFilled --> PartiallyFilled: "PartialFill (去重 exec_id)"
-    PartiallyFilled --> Filled: "FullFill"
-    PartiallyFilled --> PendingCancel: "CancelSent (不釋放額度!)"
+    PARTIALLY_FILLED --> PARTIALLY_FILLED: "PARTIAL_FILL (去重 exec_id)"
+    PARTIALLY_FILLED --> FILLED: "FULL_FILL"
+    PARTIALLY_FILLED --> PENDING_CANCEL: "CANCEL_SENT (不釋放額度!)"
+    PARTIALLY_FILLED --> PENDING_REPLACE: "REPLACE_SENT"
+    PARTIALLY_FILLED --> UNKNOWN: "LINK_DOWN (保留額度)"
 
-    PendingCancel --> PartiallyFilled: "PartialFill (競態成交: 維持 PendingCancel!)"
-    PendingCancel --> Filled: "FullFill (競態全成: 終態)"
-    PendingCancel --> Canceled: "CancelAck (釋放剩餘 leaves_qty)"
-    PendingCancel --> Open: "CancelReject (仍掛單)"
-    PendingCancel --> Unknown: "LinkDown (保留額度)"
+    PENDING_CANCEL --> PENDING_CANCEL: "PARTIAL_FILL (競態成交: 維持 PENDING_CANCEL!)"
+    PENDING_CANCEL --> FILLED: "FULL_FILL (競態全成: 終態)"
+    PENDING_CANCEL --> CANCELED: "CANCELED (釋放剩餘 leaves_qty)"
+    PENDING_CANCEL --> WORKING: "CANCEL_REJECT (cum_qty == 0)"
+    PENDING_CANCEL --> PARTIALLY_FILLED: "CANCEL_REJECT (cum_qty > 0)"
+    PENDING_CANCEL --> UNKNOWN: "LINK_DOWN / ACK_TIMEOUT (保留額度)"
 
-    Unknown --> Open: "三方對帳確認仍掛單"
-    Unknown --> Canceled: "三方對帳確認已撤"
-    Unknown --> Filled: "三方對帳確認已成"
+    PENDING_REPLACE --> REPLACED: "REPLACED (舊單終態，新 ClOrdID 轉 WORKING/PARTIALLY_FILLED)"
+    PENDING_REPLACE --> WORKING: "REPLACE_REJECT (cum_qty == 0)"
+    PENDING_REPLACE --> PARTIALLY_FILLED: "REPLACE_REJECT (cum_qty > 0)"
+    PENDING_REPLACE --> FILLED: "FULL_FILL (競態全成)"
+    PENDING_REPLACE --> UNKNOWN: "LINK_DOWN / ACK_TIMEOUT (保留額度)"
+
+    UNKNOWN --> WORKING: "對帳確認仍掛單"
+    UNKNOWN --> PARTIALLY_FILLED: "遲來 PARTIAL_FILL"
+    UNKNOWN --> CANCELED: "遲來 CANCELED / 對帳確認已撤"
+    UNKNOWN --> FILLED: "遲來 FULL_FILL"
+    UNKNOWN --> REJECTED: "遲來 REJECTED / Ghost 結案"
 ```
 
-- **冪等去重**：每筆委託記錄已處理之 `exec_id` 集合／最新序號，重送回報絕不重複加計成交量。
-- **SOR 與 Session Striping**：當同一個交易所提供多條獨立 TCP Order Entry Session（用以避開單條連線限流或降低排隊延遲）時，SOR 依據 `instrument_id` 或 `client_order_id` 一致性分流（同一筆委託的新單與後續撤單必走同一 Session），並在某 Session 斷線時自動將**後續新單**切流至健康 Session（但絕不自動重送 `Unknown` 舊單）。
+- **冪等去重**：每筆委託記錄已處理之 `exec_id` 集合，重送回報絕不重複加計成交量。
+- **跨場 SOR（`SmartOrderRouter`，GW-03）**：目前實作為**跨場路由**（在 OUCH 場與 FIX 場之間依延遲、手續費與連線健康度選擇被動／主動路徑）；同交易所多條 Session 的 **Session Striping** 尚未實作，列為待辦。
 
 ---
 
-## 模組 9：RCU 雙緩衝非阻塞控制面
+## 模組 9：QSBR 多槽 RCU 非阻塞控制面（RSK-11）
 
-盤中調參（修改風控上限、調整做市報價價差、開關標的）若使用讀寫鎖（`std::shared_mutex`），會立刻引入系統呼叫或快取行寫者餓死毛刺。LLTS 採用 **RCU 雙緩衝（Ping-Pong Double Buffering）**：
-
-1. 記憶體預分配兩份完整設定表 `ConfigSlot[2]` 與一個原子索引 `std::atomic<uint32_t> active_slot`。
-2. `llts-ctrl` 將新參數寫入非活躍槽位 `next = 1 - active_slot`，驗證校驗和無誤後，送出 `ControlCommand(opcode = RcuSwap, param_value = next, target_version = v+1)` 至 Command Ring。
-3. `llts-core` 在**事件迴圈的安全點（Safepoint，即兩筆市場事件邊界之間）**消費該指令，驗證版本號連續性後執行單次切換，並立刻寫入一條 `ControlAppliedEvent` 至 Event Journal。
-4. **確定性保證**：離線重播時，引擎讀到 `ControlAppliedEvent` 會在完全相同的事件序號處切換到相同設定版本，確保盤中人工調參也能 100% 重播復現！
+盤中調參不可使用讀寫鎖。實作採用 **QSBR 多槽 `RcuParamStore`（預設 4 槽，`include/llts/control/rcu_param_store.hpp`）** 而非最初草案的 2 槽 ping-pong：
+- **為何改為 QSBR 多槽**：2 槽 ping-pong 在讀者尚未離開舊槽時無法安全覆寫；4 槽搭配靜默期（Quiescent-State-Based Reclamation）epoch 追蹤，可徹底避免 ABA 與讀者滯留覆寫問題。
+- **控制指令現況**：Phase 2 `ControlPlane`（`include/llts/control/control_plane.hpp`）定義了獨立的 `ControlOpCode` / `ControlRequest` / `ControlAppliedRecord` 並驗證冪等與版本檢核；多程序節點則透過 canonical `ControlCommand`（`cc` / `sc` Ring）執行授權 ARM/DISARM/KILL/RECONCILE。兩套控制面收斂與接入節點**待組 C 拍板**。
 
 ---
 
-## 模組 10：`mmap` Journal、三方對帳與 Hot Standby Fencing
+## 模組 10：`mmap` Journal、對帳與 Hot Standby Fencing（JRN-04 / GW-01 / SUP-04）
 
-### Event Journal 持久化策略對照
+### Event Journal 持久化策略對照（JRN-04）
 
 ::: tip 多程序節點的現況
-`llts_node` 的 WAL 由 core 單一寫入者經有界 ring 交給 journald，group commit 後才釋放 ring；行情由 md-gw 獨立記錄。反壓、GAP、崩潰恢復與離線重播的完整契約見[核心 WAL 反壓與混合 Journaling](/specs/journal-backpressure)。以下兩種模式描述的是 `MmapSegmentedJournal` 本身的能力與 Phase 2/4 的單程序實驗。
+`llts_node` 的 WAL 由 core 單一寫入者經有界 ring 交給 journald，group commit（`msync` + `fsync`）後才釋放 ring；行情由 md-gw 獨立記錄。反壓、GAP、崩潰恢復與離線重播的完整契約見[核心 WAL 反壓與混合 Journaling](/specs/journal-backpressure)。以下兩種模式描述的是 `MmapSegmentedJournal` 本身的能力與 Phase 2/4 的單程序實驗。
 :::
 
-- **預分配 `mmap` 滾動分段（預設模式）**：`llts-journald` 預先建立固定大小（如 256 MB）的零填充分段檔並 `mmap` 順序寫入，由背景執行緒定期呼叫 `msync` / `fdatasync`；Hot Path 零磁碟延遲。若機器瞬間斷電可能遺失最後數毫秒尚未落盤的尾端事件，啟動時交由三方對帳補齊。
-- **嚴格 WAL 模式（對照實驗模式）**：Phase 2/4 同步提供可選嚴格模式——強制 `OrderIntent` 完成 `fdatasync` 後才放行上線送單，用於量化持久化保證與尾延遲之間的真實權衡。
+- **預分配 `mmap` 滾動分段（預設模式）**：順序寫入分段檔，提供 `kill -9` 安全（資料已進入 OS page cache）；機器瞬間斷電可能遺失尚未 `msync` 之尾端，開機以對帳補齊。背景 `msync` flusher 類別已實作於 `MmapSegmentedJournal`（於 Phase 2 測試驗證）。
+- **嚴格 WAL 模式（`StrictWal`，對照實驗模式）**：強制每筆 `OrderIntent` 完成 `fdatasync` 才放行送單——**此模式本質上會對快路徑產生磁碟反壓（刻意作為對照實驗以量化持久化與尾延遲取捨）**，僅用於 Phase 2 基準與 `ChaosNode`（S10），不作為多程序節點熱路徑預設。
 
-### 三方對帳（Three-Way Reconciliation）與異常處置
-重啟（Stage 4）或盤中定時比對三方狀態：**本地 OMS（Local）** vs **交易所查詢（Venue Open Orders）** vs **獨立回報通道（Drop Copy）**：
+### 三方對帳 vs 節點閘道視圖對帳（GW-01，待組 C 拍板）
+- **Phase 2 單程序 / `ThreeWayReconciler`**：已完整實作並以 1,000 次 `kill -9` 驗證 **Local vs Venue Open Orders vs Drop Copy** 三方對帳（Missing Fill 補帳、Orphan 撤單、Ghost 結案）。
+- **Phase 3+ 多程序節點現況**：`llts_node` Stage 4 目前執行 **`core ↔ ord-gw` 閘道視圖對帳**（比對 `ord-gw` 持久化於 SHM 的 `GwOrderView`，且 `ord-gw` 已修補表滿拒單以防未追蹤委託），尚未從交易所查詢 Open Orders 或接入獨立 Drop Copy（是否接入節點**待組 C 拍板**）。
 
-| 差異型態 | 定義 | 強制安全處置 |
-| :--- | :--- | :--- |
-| **漏收成交（Missing Fill）** | 交易所／Drop Copy 有成交，本地因崩潰未落盤 | 自動依 `exec_id` 冪等補帳，更新持倉與已實現 PnL |
-| **孤兒單（Orphan Order）** | 交易所仍掛著活躍委託，但本地帳本查無紀錄（崩潰前剛送出未落盤） | 立即發起自動撤單（或將其納管入帳並計入最壞曝險），未處置前禁止解鎖 `ARM_TRADING` |
-| **幽靈單（Ghost Order）** | 本地認為仍在掛單，但交易所回報不存在 | 向 Drop Copy 交叉核對是否已成交或已撤，確認終態後修正本地帳本並告警 |
-
-### Hot Standby HA 與 Fencing（防腦裂）
-- Primary 持續將定序事件流複寫至 Standby（Standby 即時執行相同的 OMS/風控狀態機，維持熱帳本但出口處於封鎖態）。
-- **Fencing 鐵律**：Standby 偵測 Primary 心跳失聯後，**絕不可直接開始下單**！必須先透過外部仲裁（例如交易所 Session 強制搶佔登出舊主、電源/網路交換器埠隔離或分散式租約 Epoch 失效）**證明舊主已無法向交易所送出任何封包**，並完成一次三方對帳清零 `Unknown` 單後，才允許接管成為新 Primary。
+### Hot Standby HA 與 Fencing（SUP-04，待組 C 拍板）
+- **已驗證範圍**：`ha::HaNode`、`ha::FencingGate` 與 `tests/ha_failover_harness.hpp` 已完成 100 次雙主故障注入（50 `SIGKILL` + 50 `SIGSTOP`），達成 0 重複、0 遺失、0 epoch 倒退。
+- **目前限制**：HA Standby 與 `FencingGate` **尚未整合進 `llts_node`**（目前節點只有單一 `core` 且 epoch 固定為 1，也沒有 Snapshot 與 Standby 日誌複寫）。是否將 Standby 核心整合進節點**待組 C 拍板**。
 
 ---
 
-## 模組 11：全路徑觀測與遙測（T0–T5 HDR Histogram）
+## 模組 11：全路徑觀測與遙測（ARC-07，待組 C 拍板）
 
-每筆關鍵交易鏈路皆帶有輕量 6 點時間戳探針（`TraceSpan`），採背景聚合為 **HDR Histogram（高動態範圍直方圖）**，避免高估或低估長尾：
-
-```text
-  T0            T1             T2             T3             T4             T5
-[網卡/Socket收包]──[Feed解碼完成]──[委託簿更新完]──[策略產生意圖]──[風控+OMS通過]──[送出網卡/Socket]
-  └──── Feed ────┘  └──── Book ───┘  └─── Strat ──┘  └─── Risk ───┘  └─── Encode ───┘
-  └────────────────────────── Internal Tick-to-Trade (Lapp) ──────────────────────────┘
-```
-
-- 除延遲分布外，`llts-telemetryd` 同步追蹤盤中即時 **PnL（已實現 + Mark-to-Market）**、**OTR（委託成交比）**、**Ring 水位** 與 **Drop Counter**。
+- **目標藍圖**：6 點 `TraceSpan`（T0–T5）搭配各程序獨立 Probe Ring（drop-on-full）與 Prometheus 匯出。
+- **目前實作**：`md-gw` 與 `ord-gw` 在進程內以 `LatencyHistogram`（HDR）量測 open-loop 行情延遲與跨程序 T2T（`md-gw rx → ord-gw tx`）並寫回 `NodeControl`；`llts-telemetryd` 每 200 ms 讀取 `NodeControl` 計數器寫入 `telemetry.log`。獨立 Probe Ring 與 T0–T5 `TraceSpan` 尚未實作（待組 C / Linux 階段評估）。
 
 ---
 
-## 模組 12：商品主檔（Instrument Master）與交易日曆
+## 模組 12：商品主檔（Instrument Master）與交易日曆（ARC-09）
 
-- 開盤前由不可變靜態檔載入所有交易標的之 `instrument_id`、`symbol`、`tick_size`、`lot_size`、`price_scale`、合約乘數、當日漲跌停價與盤別時段（集合競價 / 連續撮合 / 午休 / 收盤）。
-- 交易日曆提供精準的盤別狀態切換事件，讓風控與策略在集合競價不可撤單期、熔斷暫停期或臨近收盤強平窗皆能以確定性事件驅動。
+- **目前實作狀態**：**未實作（單商品 MVP）**。目前僅以設定欄位提供 `tick_size` 與單一商品常數 `kInstrument = 1`；完整不可變商品主檔與盤別交易日曆列為後續多商品擴充項目。
 
 ---
 

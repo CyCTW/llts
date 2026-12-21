@@ -53,7 +53,7 @@ flowchart TB
 
     FEED -.->|"md-gw 原始行情記錄 (獨立)"| JRN
     EXEC -.->|"core 單一寫入者 WAL<br/>(有界 ring, 滿載降級 CANCEL_ONLY)"| JRN
-    EXEC -.->|"Probe Ring"| TEL
+    EXEC -.->|"SHM NodeControl 計數器 (現況)"| TEL
     JRN --> REC
     JRN --> BT
 
@@ -68,7 +68,7 @@ flowchart TB
 | 執行平面 | 目標延遲預算 | 執行模型與硬體資源 | 允許動作 | 嚴格禁止事項 | 核心元件 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Plane 0**<br>**HW Fast Path**<br>*(硬體快路徑)* | **110 ns – 500 ns**<br>*(322.26 MHz 下 < 35–64 cycles)* | FPGA / Verilator SystemVerilog RTL 固定管線（AXI4-Stream Cut-Through） | 封包邊界解析、CAM 預武裝規則比對、硬體額度檢查、封包樣板填值送出、DMA Audit 回報 | 動態記憶體配置、複雜動態委託簿維護、跨策略狀態協調、自主無限次重送 | `axi_eth_rx_parser`、`hw_trigger_cam`、`hw_inline_risk_gate`、`tx_template_patcher` |
-| **Plane 1**<br>**SW Hot Path**<br>*(軟體快路徑)* | **300 ns – 2 µs**<br>*(內部 Tick-to-Trade P50；直通模式 < 500 ns)* | 專用孤立核心（Linux `isolcpus` / `nohz_full`；macOS 效能核心鎖定）、Spin-Poll 事件迴圈 | 預分配 Slab 存取、無鎖 SPSC/SPMC 讀寫、位元運算、定點整數運算、靜態派發、寫入 Probe Timestamp | `malloc`/`new`/`free`、任何 `syscall`、Mutex / CondVar、C++ Exception Throw、`std::string` 格式化、磁碟 I/O | `FeedHandler`、`OrderBook`、`StrategyContainer`、`InlinePreTradeRisk`、`OMS`、`SOR`、`OrderGw` |
+| **Plane 1**<br>**SW Hot Path**<br>*(軟體快路徑)* | **300 ns – 2 µs**<br>*(單程序管線 / `--spin`；macOS 預設 idle-sleep P50 約 44 µs)* | 目標為 Linux 孤立核心（`isolcpus` / `nohz_full`）Spin-Poll；macOS 無法綁核且核心數有限，故多程序節點預設空轉 256 次後 `usleep(20)`，開啟 `--spin` 才切為純忙等 | 預分配 Slab 存取、無鎖 SPSC/SPMC 讀寫、位元運算、定點整數運算、靜態派發、寫入 Probe Timestamp | `malloc`/`new`/`free`、熱迴圈內阻塞式 `syscall`、Mutex / CondVar、C++ Exception Throw、`std::string` 格式化、磁碟 I/O | `FeedHandler`、`OrderBook`、`StrategyContainer`、`InlinePreTradeRisk`、`OMS`、`SOR`、`OrderGw` |
 | **Plane 2**<br>**Warm Path**<br>*(溫路徑)* | **10 µs – 5 ms**<br>*(允許短暫排隊，絕不反壓 Plane 1)* | 一般 OS 排程執行緒／獨立工作程序，允許非阻塞或背景系統呼叫 | `mmap` 順序寫入 Journal、非同步 `msync`/`fdatasync`、TCP 補包、Drop Copy 三方對帳、HDR Histogram 彙整、盤中 PnL/OTR 計算 | 持有會阻塞 Plane 1 的鎖、覆寫或原地竄改 Hot Path 擁有之狀態 | `llts-journald`、`llts-telemetryd`、Gap Recovery、Reconciler、Standby Replicator |
 | **Plane 3**<br>**Control & Cold Path**<br>*(控制與離線面)* | **1 ms – 數秒**<br>*(人工操作、批次編譯與離線分析)* | 標準 API 服務、CLI、Python 分析腳本、背景離線重播引擎 | 認證授權（RBAC）、稽核日誌寫入、策略參數驗證與 RCU 快照建構、HAL 規則靜態風控編譯、SQLite/DuckDB/ClickHouse 分析、微結構回測 | 直接讀寫 Hot Path 內部變數（必須經由 Command Ring 或 RCU 指標於事件邊界生效） | `llts-ctrl`、Rule Compiler、OOB Kill Switch、Deterministic Replay Runner、Backtester |
 
@@ -83,7 +83,7 @@ flowchart TB
 三份獨立設計在底層公理上高度收斂，這五條鐵律是後續所有程式碼審查（Code Review）與自動化不變量測試的最高判準：
 
 ### 鐵律 1：快慢嚴格分離與零反壓（Zero Backpressure on Hot Path）
-- SW Hot Path 啟動後即執行記憶體預分配與頁表鎖定（`mlockall` / 預觸碰所有頁面），進入 `armed` 狀態後**全域 `operator new` 計數必須嚴格為 0**（測試與預發環境中直接以自訂 allocator hook 在 `armed` 後觸發 `abort()`）。
+- SW Hot Path 啟動後即完成記憶體預分配，並於進入 `armed` 狀態後開啟 `AllocationGuard`（`abort_on_violation = true`），確保**全域 `operator new` 計數嚴格為 0**（已同時落實於單程序 `TradingPipeline` 與多程序 `llts_node` 的 `md-gw`、`strategy`、`core`、`ord-gw`，包含線上對帳、快照補包與分段切換路徑）。`mlockall` 於非 Sanitizer 建置下採 best-effort 呼叫（無特權 macOS 環境會回傳 `EPERM`，鎖頁為 Linux 目標環境保證）。
 - 遙測探針與非同步日誌若因下游消費不及造成 Ring 滿溢，策略是**明確計數丟棄（drop counter 遞增並上報異常）或觸發告警**。
 - **Journal 是例外：它不能丟，因此不是「零反壓」，而是「有界反壓 + 明確降級」**（現況，見[核心 WAL 反壓與混合 Journaling](/specs/journal-backpressure)）：core 對 WAL ring 只嘗試一次、絕不自旋；lag 達 50 % 告警、75 % 或 journald 停止時鎖為 `CANCEL_ONLY`（新單停止、撤單與回報照常）；ring 真的滿了就寫入可驗證的 `GAP` 標記並鎖存 fault，而不是覆寫或靜默丟棄。
 
@@ -92,10 +92,9 @@ flowchart TB
 - 寫入者完全不需要 Mutex 或複雜的 CAS 迴圈即可更新本地狀態；跨核心資料傳遞全面採 `alignas(128)`（兼顧 x86 64B 與 Apple Silicon 128B cache line 避免 False Sharing）的無鎖 SPSC / SPMC Ring，傳遞不可變（Immutable）POD 事件。
 
 ### 鐵律 3：事件溯源與 Bit-identical 確定性
-- 任何會導致非確定性的外部輸入——牆上時鐘（`ClockConcept`）、網路封包收發（`TransportConcept`）、控制面參數變更（`ControlAppliedEvent`）、硬體自主觸發結果（`HwAuditEvent`）——皆被抽象為顯式事件並錄入定序日誌（Sequenced Event Journal）。
-- 多程序節點的現況：core 的 WAL 記錄它實際消費的輸入（含時間、來源 ring、venue 健康、准入決策、讀到的行情發布序號與 CRC），md-gw 另外記錄原始 A/B 行情；`llts_node replay` 以相同程式碼重建並逐筆比對。重播範圍與限制（策略、ord-gw、交易所不重播）見[核心 WAL 反壓與混合 Journaling](/specs/journal-backpressure#replay)。
-- **Live、Replay 與 Backtest 共用同一份核心邏輯二進位碼**。給予完全相同的輸入事件流，任意重跑 N 次產生的 `OrderIntent` 與帳本狀態雜湊（SHA-256）必須 **100% Bit-identical**。
-- 所有價格採 `int64_t` 定點 ticks（例如 1 tick = 10⁻⁴ 或商品主檔定義之最小跳動單位），禁用浮點數以杜絕跨平台/優化層級造成的捨入飄移。
+- 單程序管線（`TradingPipeline`）將時鐘（`ClockConcept`）、網路封包收發（`TransportConcept`）與事件流錄入定序日誌，**單程序 Live、Replay 與 Backtest 共用同一份 `TradingPipeline` 程式碼**，相同輸入重跑 N 次產生的 `OrderIntent` 與帳本 SHA-256 **100% Bit-identical**。
+- **多程序節點現況**：core 的 WAL 記錄它實際消費的輸入（含時間、來源 ring、venue 健康、行情失效旗標、准入決策、讀到的行情發布序號與 CRC），md-gw 另外記錄原始 A/B 行情；`llts_node replay` 共用 `capture::Decisions` 與 `capture::Market` 重建並逐筆比對（策略、ord-gw、交易所不重播，詳見[核心 WAL 反壓與混合 Journaling](/specs/journal-backpressure#replay)）。多程序節點核心（`MultiStrategyCore` + Tier 1 `InlinePreTradeRisk`）與單程序 `TradingPipeline` 是否收斂為單一核心**待組 C 拍板**。
+- 所有價格採 `int64_t` 定點 ticks（例如 1 tick = 10⁻⁴），禁用浮點數以杜絕跨平台或最佳化層級造成的捨入飄移。
 
 ### 鐵律 4：同步風控與交易安全不變量優先
 - Tier 1 Pre-trade 風控必須位於送單前的**同步路徑（Inline）**，且以最壞情況（Worst-Case In-Flight Exposure）計算曝險：
@@ -112,10 +111,10 @@ flowchart TB
 
 ## 三、`ChannelConcept` 與兩種部署拓撲：現況與規劃 {#channel-concept}
 
-LLTS 不把「單程序低延遲」與「多程序崩潰隔離」視為互斥選項。原規劃是以 C++20 `Concept` 抽象統一的通訊介面，讓相同的核心邏輯在**編譯期零額外開銷**下切換兩種拓撲。實作至 Phase 6 後，實際狀態如下——**兩種拓撲共用的是領域模組與訊息格式，不是同一份組裝程式碼**：
+LLTS 同時提供**單線程直通拓撲**（開發驗證、微結構回測與極致單策略延遲）與**多程序 SHM 匯流排拓撲**（崩潰隔離、多策略與多閘道）。原規劃是以 C++20 `Concept` 抽象統一通訊介面、零改動切換兩種拓撲；實作至 Phase 6 後，**兩種拓撲共用的是領域模組與 POD 訊息格式，而非同一份組裝程式碼**（是否收斂為單一核心架構**待組 C 拍板**）：
 
 ```cpp
-// include/llts/common/platform.hpp（現況）
+// include/llts/common/platform.hpp — 目前實際定義的 Ring 契約
 namespace llts {
 template <typename Ch, typename T>
 concept ChannelConcept = requires(Ch& ch, const T& item, T& out) {
@@ -132,33 +131,33 @@ concept ChannelConcept = requires(Ch& ch, const T& item, T& out) {
 
 ```mermaid
 flowchart LR
-    subgraph RTC["模式 A：單線程直通拓撲 (Run-to-Completion / In-Process Direct)"]
+    subgraph RTC["模式 A：單線程直通組裝 (TradingPipeline)"]
         direction LR
-        A1["Feed Decoder"] -->|"inline call"| A2["L3 OrderBook"]
-        A2 -->|"inline call"| A3["Strategy"]
-        A3 -->|"inline call"| A4["Inline Risk + OMS"]
-        A4 -->|"inline call"| A5["Order Gateway"]
+        A1["Feed Decoder"] -->|"inline call / 0 ns"| A2["L3 OrderBook"]
+        A2 -->|"inline call / 0 ns"| A3["Strategy"]
+        A3 -->|"inline call / 0 ns"| A4["OrderStateMachine + Risk"]
+        A4 -->|"inline call / 0 ns"| A5["TransportConcept"]
     end
 
-    subgraph SHM["模式 B：多程序 SHM 匯流排拓撲 (Process-Isolated Production)"]
+    subgraph SHM["模式 B：多程序 SHM 匯流排組裝 (llts_node + MultiStrategyCore)"]
         direction LR
-        B1["llts-md-gw"] -->|"SHM SPMC Ring"| B2["llts-strategy ×N"]
-        B2 -->|"SHM SPSC Ring"| B3["llts-core<br/>(Risk + OMS + SOR)"]
-        B3 -->|"SHM SPSC Ring"| B4["llts-ord-gw ×K"]
+        B1["llts-md-gw"] -->|"SHM SPMC Ring"| B2["llts-strategy ×2"]
+        B2 -->|"SHM SPSC Ring"| B3["llts-core<br/>(MultiStrategyCore + Tier 1 Risk + SOR)"]
+        B3 -->|"SHM SPSC Ring"| B4["llts-ord-gw ×2 (OUCH/FIX)"]
     end
 ```
 
 | 比較維度 | 模式 A：單線程直通（`core::TradingPipeline`） | 模式 B：SHM 多程序（`apps/llts_node.cpp`） |
 | :--- | :--- | :--- |
-| **適用階段與場景** | Phase 0–2 開發驗證、確定性回測、單策略極致延遲 | Phase 3+ 多策略、多閘道隔離、崩潰自癒 |
-| **跨模組呼叫開銷** | 同執行緒函式呼叫（可 inline） | 每跳一次跨核快取行轉移 + acquire/release（實測見 [Phase 3](/roadmap/phase-3)、[Phase 4](/roadmap/phase-4) 報告） |
-| **故障隔離能力** | 單一模組崩潰拖垮整個程序 | 單策略崩潰不影響 core / ord-gw，core 自動批撤殘單 |
-| **共用的部分（現況）** | 領域模組：L3 book、A/B 仲裁、gap 補包、Inline risk、`MultiStrategyCore`、SOR、OUCH/FIX codec；64 B / 256 B POD 訊息格式 | 同左 |
-| **不同的部分（現況）** | 組裝碼（事件迴圈、ring 讀寫、對帳流程）各自一份 | 組裝碼各自一份；多程序版另有 supervisor、SHM fence、WAL 反壓 |
-| **確定性重播（現況）** | `core::DeterministicRuntime` / 回測器在程序內重跑 | live core 與 `llts_node replay` 共用 `capture::Decisions` 與 `capture::Market`，以注入的 Sink 區分「寫 WAL + ring」與「比對 WAL」，**不經 `ChannelConcept`** |
+| **適用階段與場景** | Phase 0–2 開發驗證、Phase 4 微優化、Phase 6 確定性回測與 S01–S15 混沌驗證 | Phase 3+ 多策略隔離、多場 OUCH+FIX、崩潰自癒與 S16–S21 混沌驗證 |
+| **跨模組呼叫開銷** | 同執行緒函式呼叫（可 inline，0 ns） | 每跳一次跨核快取行轉移 + acquire/release（`--spin` 約 40–80 ns；macOS 預設 idle-sleep 約數十 µs，實測見 [Phase 3](/roadmap/phase-3)、[Phase 4](/roadmap/phase-4) 報告） |
+| **故障隔離與權限邊界** | 單一模組崩潰拖垮整個程序，共用同一個 OS Process 權限 | 單策略崩潰不影響 core / ord-gw，`core` 自動批撤殘單；策略以 `PROT_READ` 映射 `NodeControl`（僅自身 `ProcSlot` 頁可寫）且無對外連線；OS 層 seccomp/sandbox 列為 Linux 待辦 |
+| **共用的部分（現況）** | 領域模組：L3 book、A/B 仲裁、gap 補包、`InlinePreTradeRisk`、SOR、OUCH/FIX codec；64 B / 256 B POD 訊息格式 | 同左（`MultiStrategyCore` 已串接 Tier 1 `InlinePreTradeRisk`） |
+| **不同的部分（現況）** | 組裝碼（事件迴圈、`OrderStateMachine`）各自一份 | 組裝碼各自一份；多程序版另有 supervisor、SHM fence、WAL 反壓與線上閘道對帳 |
+| **確定性重播（現況）** | `DeterministicReplayRunner` / 回測器在程序內重跑 `TradingPipeline` | live core 與 `llts_node replay` 共用 `capture::Decisions` 與 `capture::Market`，以注入的 Sink 區分「寫 WAL + ring」與「比對 WAL」，**不經 `ChannelConcept`** |
 
-::: warning 規劃，尚未實作
-以 `DirectChannel` / `ShmRingChannel` policy 讓**同一份**組裝碼在兩種拓撲間「零行差異」切換，目前**沒有**實作；早期版本本節所稱的「Phase 3 零改動切換」與「0 行差異」不成立。要達成需要把 peek/consume、overrun/epoch 與崩潰 fence 語意納入 concept，並把 `llts_node` 的事件迴圈改寫為 policy-based。
+::: warning 規劃，尚未實作（待組 C 拍板）
+以 `DirectChannel` / `ShmRingChannel` policy 讓**同一份**組裝碼在兩種拓撲間「零行差異」切換，目前**沒有**實作；早期版本本節所稱的「Phase 3 零改動切換」與「0 行差異」不成立。要達成需要把 peek/consume、overrun/epoch 與崩潰 fence 語意納入 concept，並決定是否統一兩套核心（待組 C 拍板）。
 :::
 
 ---

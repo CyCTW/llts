@@ -1,6 +1,8 @@
 # Phase 1 學習筆記與實戰報告：最小交易閉環 MVP、二進位協定、O(1) L3 委託簿與確定性重播
 
 > **環境快照**：Apple M3（8 Cores, ARM64 / ARMv8.6-A, macOS Darwin 27.0.0）｜OS Page Size = **16,384 B (16 KB)**｜L1/L2 Cache Line = **128 B**｜`cntfrq_el0` = **1,000,000,000 Hz (1 GHz)**｜編譯器：Apple Clang 21.0.0（C++23, `-fno-exceptions -fno-rtti`）｜建置：CMake 3.30.1 + Ninja
+>
+> **唯一事實來源（BLD-05）**：本檔為離線摘要，完整且持續維護之版本見 [`website/roadmap/phase-1.md`](../website/roadmap/phase-1.md)（線上版：<https://cyctw.github.io/llts/roadmap/phase-1>）。
 
 本筆記紀錄 LLTS **Phase 1（最小交易閉環 MVP）** 的完整架構實作、實測過程中於 Apple M3 抓出的三大真實工程陷阱（OMS Tombstone 退化 72× 加速、16KB 分頁邊界取樣共振、事件溯源定序邊界），以及全部 1,000 萬筆差分/重播、120 萬組 Codec Fuzz 與 POSIX Socket 閉環實測數據。
 

@@ -36,7 +36,7 @@ flowchart LR
     end
     subgraph OPS["韌性與驗證（Phase 2/3/6）"]
         JRN["mmap Journal / Snapshot<br/>三方對帳"]
-        SUP["Supervisor Stage 0–5<br/>HA epoch fencing"]
+        SUP["Supervisor Stage 0–5<br/>HA fencing（獨立 harness）"]
         BT["微結構回測 + Markout<br/>混沌套件 21 情境"]
     end
     EX -- "MoldUDP64/ITCH A+B" --> AB --> GR --> BOOK --> STRAT --> OMS --> RISK --> OUCH -- "SoupBinTCP/OUCH" --> EX
@@ -50,12 +50,12 @@ flowchart LR
 | 層 | 主要元件 | 設計重點 |
 | :--- | :--- | :--- |
 | 地基（Phase 0） | `HardwareClock`（`cntvct_el0`）、128 B 對齊 SPSC/SPMC、16 KB Magic Ring、Slab pool、YAML → C++/Python/SV 單一來源 schema | 快路徑 0 配置；ARM64 弱序 + TSan 提早抓記憶體序錯誤 |
-| 交易閉環（Phase 1） | ITCH/OUCH/SoupBinTCP 零拷貝編解碼、O(1) L3 簿、FIFO 交易所模擬器、表驅動 OMS、做市 MVP | 時鐘與傳輸層依賴注入 → Live / Replay / Backtest 共用同一份程式碼 |
-| 風控與耐久（Phase 2） | 7 項同步風控、多層 Kill Switch、RCU 熱調參、mmap Journal（`AsyncMmap` / `StrictWal`）、三方對帳 | 未收到終態前不釋放額度；斷線 / 逾時 = Unknown，不猜測重送 |
-| 多程序與 HA（Phase 3） | `llts_node` supervisor + 10 個工作程序、SHM 匯流排（`producer_epoch`）、A/B 仲裁、多策略、FIX 4.4 + SOR、Primary/Standby fencing | 逐角色崩潰隔離；任何時刻 0 雙主 |
-| OS 與傳輸（Phase 4） | 開迴路壓測（CO 修正）、Sparse Burst + `dry_run`、單變量 A/B、零拷貝傳輸契約 + ef_vi/DPDK/AF_XDP mock | 先有尺規再最佳化；不過門檻就回退 |
-| 軟硬體協同（Phase 5） | HAL 四通道、Rule Compiler、額度防雙花協定、SwMock / ShmDevice / Verilator RTL | 三個後端與軟體黃金參考逐位元相同 |
-| 回測與混沌（Phase 6） | 佇列位置回測、延遲模型、markout、21 個混沌情境、一鍵回歸 | 同一份交易程式碼；不變量以節點看不到的真相驗證 |
+| 交易閉環（Phase 1） | ITCH/OUCH/SoupBinTCP 零拷貝編解碼、O(1) L3 簿、FIFO 交易所模擬器、表驅動 OMS、做市 MVP | 時鐘與傳輸層依賴注入 → 單程序 `TradingPipeline` 在 Live / Replay / Backtest 共用同一份程式碼（多程序 `llts_node` 使用 `MultiStrategyCore` + 內嵌 `InlinePreTradeRisk`，兩套組裝是否收斂待組 C 拍板） |
+| 風控與耐久（Phase 2） | 7 項同步風控、多層 Kill Switch、RCU 熱調參、mmap Journal（`AsyncMmap` / `StrictWal`）、三方對帳 | 預設 `trading_armed = false`、無硬編碼解鎖 token；未收到終態前不釋放額度；斷線 / 逾時 = `UNKNOWN`，不猜測重送 |
+| 多程序與 HA（Phase 3） | `llts_node` supervisor + 10 個工作程序、SHM 匯流排（`producer_epoch`）、A/B 仲裁、多策略、FIX 4.4 + OUCH 雙市場 SOR、Primary/Standby fencing（獨立 harness） | 逐角色崩潰隔離、獨立 sticky OOB Kill Gate、策略唯讀 `NodeControl`、worker 偵測 supervisor 死亡自鎖；HA fencing 100 次切換 0 雙主（尚未接進 `llts_node`，待組 C 拍板） |
+| OS 與傳輸（Phase 4） | 開迴路壓測（CO 修正）、Sparse Burst + `dry_run`、單變量 A/B、零拷貝傳輸契約 + ef_vi/DPDK/AF_XDP mock | 先有尺規再最佳化；不過門檻就回退；Linux `SystemHealthChecker` / `Lwire` 尚未實作 |
+| 軟硬體協同（Phase 5） | HAL 四通道（128 B BAR0）、Rule Compiler、額度防雙花協定（雙單調水位）、SwMock / ShmDevice / Verilator RTL | 三個後端與軟體黃金參考逐位元相同；RTL 看門狗與緊急 Kill 獨立於 `op_ready`（HAL 尚未接入 `llts_node`，待組 C 拍板） |
+| 回測與混沌（Phase 6） | 佇列位置回測、延遲模型、markout、21 個混沌情境、一鍵回歸 | 回測與 S01–S15 執行於單程序 `TradingPipeline` / `ChaosNode`；S16–S21 執行於真實多程序 `llts_node`（BLD-01） |
 
 ---
 
@@ -71,7 +71,7 @@ flowchart LR
 | Phase 5 | 1M 封包 golden = SwMock = Shm = **Verilator RTL**；首 byte 進 → 首 byte 出 **18 cycles**（@322.26 MHz 假設 55.9 ns）；10 萬步交叉壓測 0 超額 0 雙花；看門狗恰於 5 ms 鎖門 | [Phase 5](/roadmap/phase-5) |
 | Phase 6 | 零延遲全可見回測 = Phase 1 閉環（SHA 相同）；佇列回測 **6.12 M events/s**；markout 58 ns/fill；延遲 ≥ 100 µs 使做市 markout 轉負；21 個混沌情境 21/21（Release 2.6 s） | [Phase 6](/roadmap/phase-6) |
 
-**測試規模**：31 個 CTest 目標（含 RTL 共模擬與 lint、混沌套件），Debug(ASan+UBSan)、TSan（`halt_on_error=1`）、Release 三種建置全綠，乾淨建置 0 warning；一鍵回歸：`scripts/regression.sh`。
+**測試規模**：38 個 CTest 目標（含 RTL 共模擬與 lint、跨執行緒閘道回報測試、核心 WAL 反壓與混合重播測試、多程序安全測試 `test_node_safety`、schema codegen 檢查 `test_schema_codegen_check` 與混沌套件；未裝 Verilator 時為 36 個），Debug(ASan+UBSan)、TSan（`halt_on_error=1`）、Release 三種建置全綠，乾淨建置 0 warning；一鍵回歸：`scripts/regression.sh`；GitHub Actions CI（`.github/workflows/ci.yml`）於每次 push/PR 自動執行 schema 檢查、文件建置與 macOS 三組 CTest（不含 Verilator）。
 
 ---
 
@@ -81,18 +81,19 @@ flowchart LR
 
 | 類別 | 限制 | 出處 |
 | :--- | :--- | :--- |
+| 架構 | **兩套組裝並存（ARC-01 / ARC-02）**：單程序 `TradingPipeline`（Live/Replay/Backtest 與混沌 S01–S15）與多程序 `llts_node`（`MultiStrategyCore` + 內嵌 `InlinePreTradeRisk`）並存；是否收斂成單一核心待組 C 拍板 | 規格對齊審查 |
 | 平台 | **macOS 無法綁核 / 隔離核心**（Apple Silicon 忽略 affinity tag），沒有 `isolcpus` / `nohz_full` / C-states / NUMA / HugePages；`--spin` 模式尾延遲受排程影響（急停 P99 1.53 ms、殺策略他策略 P99 +84%） | Phase 3、4 |
-| 平台 | `perf` / `perf c2c` / `osnoise`、LTO/PGO **未做** | Phase 4 |
+| 平台 | `SystemHealthChecker`、`perf` / `perf c2c` / `osnoise`、LTO/PGO **未做** | Phase 4 |
 | 量測 | 所有延遲都是軟體時戳的 `Lapp`；沒有 NIC 硬體時戳、沒有 `Lwire`；M3 計數器 41.67 ns 量化使 < 100 ns 的分位數只能批次計時 | Phase 0–6 |
 | 量測 | Sparse Burst P99.9/P50 < 2.5–3× **未達成**（最佳 11.8×，持續熱參考也是 12.9×） | Phase 4 |
-| 測試 | 混沌 S15 要求快讀者全數收齊訊息。CTest 保留套件的 `RUN_SERIAL`，另開 CTest 同跑八份 TSan 節點演練時仍可能因排程延遲丟訊息。 | Phase 6 |
+| 測試 | **混沌套件受測組裝分工（BLD-01）**：S01–S15 執行於 in-process `ChaosNode`（`TradingPipeline` + `InlinePreTradeRisk` + `StrictWal`），僅 S16–S21 執行於真實多程序 `llts_node`（是否移植 S04/S05/S10/S14 至 `llts_node` 待組 C 拍板）。此外 S15 要求快讀者全數收齊訊息，CTest 保留 `RUN_SERIAL`。 | Phase 6 |
 | 網路 | **Kernel bypass 只有 mock 後端**（ef_vi / DPDK / AF_XDP 只實作契約與一致性測試）；`AF_XDP` 降 60%、`ef_vi` < 2 µs wire-to-wire 未驗證 | Phase 4 |
-| 網路 | 行情 A/B 是兩條 SHM 位元組管道、ord-gw 與交易所之間是 SHM pipe，不是真正的 multicast / TCP；HA 兩個 core 在同一台機器、共用 SHM 控制區，沒有跨機網路分割 | Phase 3 |
+| 網路 | 行情 A/B 是兩條 SHM 位元組管道、ord-gw 與交易所之間是 SHM pipe，不是真正的 UDP Multicast / TCP；**SBE 尚未實作**，COD 僅為模擬交易所選項（GW-05）；**HA fencing 僅於獨立 `ha_failover_harness` 驗證，尚未整合進 `llts_node`**（SUP-04，待組 C 拍板） | Phase 3 |
 | 耐久 | **`StrictWal` 不保證斷電耐久**：macOS `msync(MS_SYNC)`/`fsync` 只交給磁碟控制器，需 `F_FULLFSYNC`（毫秒級）；`kill -9` 模型（OS 存活）下不遺失 | Phase 2 |
 | 耐久 | 磁碟滿以 `RLIMIT_FSIZE` 模擬，未測真實檔案系統滿載 / EIO | Phase 6 |
 | 協定 | FIX Session 只實作本系統需要的子集（無加密、Reject / Logout 邊界情況不完整） | Phase 3 |
-| 硬體 | **RTL 未合成、未做時序收斂**，250 / 322.26 MHz 是假設；TX 假設 MAC 永遠 ready；cut-through 觸發前不檢查 FCS；一包最多一單；沒有實體 FPGA | Phase 5 |
-| 硬體 | CI（GitHub Actions）不跑 Verilator，只有本機完整跑 RTL 目標 | Phase 5 |
+| 硬體 | **RTL 未合成、未做時序收斂**，250 / 322.26 MHz 是假設；TX 假設 MAC 永遠 ready；cut-through 觸發前不檢查 FCS；一包最多一單；沒有實體 FPGA；HAL 尚未接入 `llts_node`（HAL-01，待組 C 拍板） | Phase 5 |
+| 硬體 / CI | GitHub Actions CI（`.github/workflows/ci.yml`）會跑 schema `--check`、文件建置與 macOS Debug/TSan/Release 全部非 RTL CTest，但**不跑 Verilator**；本機安裝 Verilator 後才完整執行 RTL lint 與共模擬 | Phase 5 / BLD-02 |
 | 回測 | 行情為合成資料；佇列回測沒有市場衝擊；交易所內部處理時間假設為 0；延遲分佈來自 M3 `Lapp` | Phase 6 |
 | 時鐘 | 時鐘跳動只靠牆鐘 vs 單調鐘偵測，沒有 PTP / 交易所時戳交叉檢查 | Phase 6 |
 
@@ -102,7 +103,7 @@ flowchart LR
 
 依投入產出排序：
 
-1. **Linux x86-64 實體機基準線**：`isolcpus` + `nohz_full` + `rcu_nocbs` 隔離 2–4 顆核心、關 C-states / turbo 固定頻率、HugePages、IRQ 親和性；用 `SystemHealthChecker` 在啟動時驗證這些條件，不滿足就拒絕 ARM。先重跑 Phase 3/4 的 `--spin` 尾延遲與急停 P99，這是 macOS 上唯一明顯未達標的一組數字。
+1. **Linux x86-64 實體機基準線**：`isolcpus` + `nohz_full` + `rcu_nocbs` 隔離 2–4 顆核心、關 C-states / turbo 固定頻率、HugePages、IRQ 親和性；補齊並啟用 `SystemHealthChecker`（尚未實作）在啟動時驗證這些條件，不滿足就拒絕 ARM。先重跑 Phase 3/4 的 `--spin` 尾延遲與急停 P99，這是 macOS 上唯一明顯未達標的一組數字。
 2. **硬體時戳與 `Lwire`**：網卡 `SO_TIMESTAMPING`（RX/TX 硬體時戳）+ PTP；或光纖分接 tap。把 `TimestampSource` 契約接上真實來源，讓所有報告同時有 `Lapp` 與 `Lwire`。
 3. **真實 kernel bypass 後端**：先 `AF_XDP`（zero-copy、`XDP_REDIRECT`），再 `ef_vi`（Solarflare/AMD X2/X3）或 DPDK；同一份傳輸契約（C1–C6）與 Phase 4 一致性測試直接沿用，目標是 SHA-256 與 mock 後端相同。
 4. **耐久性**：Linux 上 `O_DIRECT` + `fdatasync` 或 NVMe 帶 PLP 的裝置；對 `StrictWal` 做真實斷電（或 `dm-flakey`）測試；磁碟滿 / EIO 用 `dm-error` 注入，取代 `RLIMIT_FSIZE`。

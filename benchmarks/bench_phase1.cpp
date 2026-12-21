@@ -300,6 +300,7 @@ int main() {
         pcfg.instrument_id = 1;
         pcfg.risk.max_long_pos = 1'000'000'000;
         pcfg.risk.max_short_pos = -1'000'000'000;
+        pcfg.risk.trading_armed = true;
 
         auto pipe = std::make_unique<
             TradingPipeline<HardwareClock, InventorySkewedMarketMaker, InMemoryWireTransport<64>>>(

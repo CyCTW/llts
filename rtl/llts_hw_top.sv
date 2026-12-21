@@ -5,10 +5,13 @@
 //   s_axis -> axi_eth_rx_parser -> hw_trigger_cam -> hw_inline_risk_gate -> tx_template_patcher -> m_axis
 //                                                         \-> audit (RULE_FIRED / RISK_BLOCKED)
 //
-// Host ops (MMIO writes, time-base ticks) are accepted only between packets (op_ready); a write
-// that arrives mid-packet is held by the posted-write interface until the packet has left the
-// pipeline, so a bank flip always lands on a packet boundary and every audit of the old bank
-// precedes its BANK_COMMIT audit.
+// Host ops:
+//   * Emergency kill / arm (HAL_ADDR_ARM_KILL) and heartbeat (HAL_ADDR_HEARTBEAT) have
+//     immediate priority and are accepted without waiting for RX to go idle (HAL-04 / C01).
+//   * The 1 us time-base strobe (`tick`) advances unconditionally on every pulse (never gated
+//     by `op_ready` or RX traffic), so the hardware watchdog always trips on time.
+//   * Rule / template / bank-select writes are accepted on packet boundaries (!busy) so a bank
+//     flip never tears an in-flight packet and every audit of the old bank precedes BANK_COMMIT.
 module llts_hw_top
   import llts_pkg::*;
 (
@@ -52,9 +55,12 @@ module llts_hw_top
 
   // ---------------- submodule wiring ----------------
   logic        sop, in_pkt, md_valid, md_is_bid, md_is_ask, seq_valid;
-  logic [63:0] seq_value, last_mold_seq;
+  logic [63:0] seq_value, last_mold_seq, contig_mold_seq;
+  logic [15:0] seq_count;
   logic [31:0] md_instrument, md_shares;
   logic [63:0] md_price;
+  logic        kill_audit_pending, wd_audit_pending;
+  logic [63:0] kill_audit_ts, wd_audit_ts;
 
   logic        c1_valid, hit_valid, hit_bank, hit_one_shot;
   logic [3:0]  hit_slot;
@@ -82,22 +88,27 @@ module llts_hw_top
 
   assign s_axis_tready = 1'b1;
 
+  // ---------------- MMIO decode (pre-arbitration) ----------------
+  wire aligned          = (mmio_addr[2:0] == 3'd0);
+  wire in_rules         = (mmio_addr[15:11] == 5'b00010);   // 0x1000 .. 0x17FF
+  wire in_tmpl          = (mmio_addr[15:11] == 5'b00100);   // 0x2000 .. 0x27FF
+  wire mmio_is_arm_kill = mmio_valid && aligned && !in_rules && !in_tmpl && (mmio_addr == HAL_ADDR_ARM_KILL);
+  wire mmio_is_hb       = mmio_valid && aligned && !in_rules && !in_tmpl && (mmio_addr == HAL_ADDR_HEARTBEAT);
+  wire mmio_urgent      = (mmio_is_arm_kill && !kill_audit_pending) || mmio_is_hb;
+
   assign busy = s_axis_tvalid || in_pkt || md_valid || c1_valid || hit_valid || fire_valid ||
-                g_audit_valid || tx_busy;
-  assign op_ready = !busy;
+                g_audit_valid || tx_busy || kill_audit_pending || wd_audit_pending;
+  assign op_ready = !busy || mmio_urgent;
   assign dbg_pipe = {tx_busy, fire_valid, hit_valid, c1_valid, md_valid, in_pkt};
 
   wire mmio_acc = mmio_valid && op_ready;
-  wire tick_acc = tick && op_ready && !mmio_valid;
+  wire tick_acc = tick;  // HAL-04 / C01: independent 1 us time base, never blocked by RX or MMIO
 
-  // ---------------- MMIO decode ----------------
-  wire aligned  = (mmio_addr[2:0] == 3'd0);
-  wire in_rules = (mmio_addr[15:11] == 5'b00010);   // 0x1000 .. 0x17FF
-  wire in_tmpl  = (mmio_addr[15:11] == 5'b00100);   // 0x2000 .. 0x27FF
   wire rule_wr  = mmio_acc && aligned && in_rules && (mmio_addr[10] != bank);
   wire tmpl_wr  = mmio_acc && aligned && in_tmpl;
   wire ctl_wr   = mmio_acc && aligned && !in_rules && !in_tmpl;
   wire seq_wr   = ctl_wr && (mmio_addr == HAL_ADDR_TCP_SEQ);
+  wire port_wr  = ctl_wr && (mmio_addr == HAL_ADDR_UDP_PORT);
 
   wire new_arm  = mmio_wdata[0];
   wire new_kill = mmio_wdata[32];
@@ -106,8 +117,9 @@ module llts_hw_top
   axi_eth_rx_parser u_parser (
       .clk, .rst_n,
       .s_tdata(s_axis_tdata), .s_tkeep(s_axis_tkeep), .s_tvalid(s_axis_tvalid), .s_tlast(s_axis_tlast),
-      .cfg_udp_port(udp_port),
-      .sop, .seq_valid, .seq_value, .in_pkt, .md_valid, .md_instrument, .md_is_bid, .md_is_ask, .md_shares, .md_price);
+      .cfg_udp_port(udp_port), .port_wr_en(port_wr),
+      .sop, .seq_valid, .seq_value, .seq_count, .in_pkt, .md_valid, .md_instrument, .md_is_bid, .md_is_ask,
+      .md_shares, .md_price);
 
   hw_trigger_cam u_cam (
       .clk, .rst_n,
@@ -145,8 +157,17 @@ module llts_hw_top
   logic [15:0] aud_inst;
   logic [7:0]  aud_flags;
 
-  wire [31:0] wd_next = (wd_count == 32'hFFFF_FFFF) ? wd_count : wd_count + 32'd1;
-  wire        wd_fire = tick_acc && arm && !wd_tripped && (wd_timeout != 32'd0) && (wd_next >= wd_timeout);
+  wire        hb_wr     = ctl_wr && (mmio_addr == HAL_ADDR_HEARTBEAT);
+  wire        rearm_wr  = ctl_wr && (mmio_addr == HAL_ADDR_ARM_KILL) && new_arm && !arm;
+  wire        wd_clear  = hb_wr || rearm_wr;
+  wire [31:0] wd_next   = (wd_count == 32'hFFFF_FFFF) ? wd_count : wd_count + 32'd1;
+  wire        wd_fire   = tick_acc && !wd_clear && arm && !wd_tripped && (wd_timeout != 32'd0) && (wd_next >= wd_timeout);
+  wire        kill_fire = ctl_wr && (mmio_addr == HAL_ADDR_ARM_KILL) && new_kill && !kill;
+  wire        bank_fire = ctl_wr && (mmio_addr == HAL_ADDR_BANK_SELECT);
+  wire [63:0] seq_end   = seq_value + {48'd0, seq_count} - 64'd1;
+
+  wire        kill_aud_busy = g_audit_valid || kill_audit_pending;
+  wire        wd_aud_busy   = g_audit_valid || kill_audit_pending || kill_fire || bank_fire;
 
   always_comb begin
     aud_fire    = 1'b0;
@@ -167,15 +188,24 @@ module llts_hw_top
       aud_qty     = g_audit_qty;
       aud_inst    = g_audit_inst;
       aud_flags   = g_audit_flags;
-    end else if (ctl_wr && mmio_addr == HAL_ADDR_ARM_KILL && new_kill && !kill) begin
+    end else if (kill_audit_pending) begin
       aud_fire = 1'b1;
       aud_code = 8'(HW_AUDIT_CODE_KILL_ASSERTED);
-    end else if (ctl_wr && mmio_addr == HAL_ADDR_BANK_SELECT) begin
-      aud_fire  = 1'b1;
+      aud_ts   = kill_audit_ts;
+    end else if (kill_fire) begin
+      aud_fire = 1'b1;
+      aud_code = 8'(HW_AUDIT_CODE_KILL_ASSERTED);
+    end else if (bank_fire) begin
+      aud_fire    = 1'b1;
       aud_code    = 8'(HW_AUDIT_CODE_BANK_COMMIT);
       aud_key     = {16'd0, mmio_wdata[63:32], HAL_BANK_COMMIT_RULE};
-      aud_clordid = last_mold_seq;  // commit point: last market-data sequence on the old bank
-      aud_flags = {7'd0, mmio_wdata[0]};
+      aud_clordid = last_mold_seq;    // C02: monotonic high watermark processed on old bank
+      aud_price   = contig_mold_seq;  // C02: contiguous watermark for new bank lower bound
+      aud_flags   = {7'd0, mmio_wdata[0]};
+    end else if (wd_audit_pending) begin
+      aud_fire = 1'b1;
+      aud_code = 8'(HW_AUDIT_CODE_WATCHDOG_TRIP);
+      aud_ts   = wd_audit_ts;
     end else if (wd_fire) begin
       aud_fire = 1'b1;
       aud_code = 8'(HW_AUDIT_CODE_WATCHDOG_TRIP);
@@ -219,17 +249,30 @@ module llts_hw_top
       blocked_cnt  <= '0;
       last_rx_ts   <= '0;
       audit_seq    <= '0;
-      pkt_bank     <= 1'b0;
-      last_mold_seq <= '0;
-      audit_valid  <= 1'b0;
-      audit_data   <= '0;
+      pkt_bank           <= 1'b0;
+      last_mold_seq      <= '0;
+      contig_mold_seq    <= '0;
+      kill_audit_pending <= 1'b0;
+      kill_audit_ts      <= '0;
+      wd_audit_pending   <= 1'b0;
+      wd_audit_ts        <= '0;
+      audit_valid        <= 1'b0;
+      audit_data         <= '0;
     end else begin
       // packet boundary: latch the bank for the whole packet
       if (sop) begin
         pkt_bank   <= bank;
         last_rx_ts <= now_ns;
       end
-      if (seq_valid)     last_mold_seq <= seq_value;
+      if (seq_valid) begin
+        // C02: monotonic high watermark + contiguous watermark (gaps keep contig pinned).
+        if (seq_end > last_mold_seq) begin
+          last_mold_seq <= seq_end;
+        end
+        if (seq_value <= contig_mold_seq + 64'd1 && seq_end > contig_mold_seq) begin
+          contig_mold_seq <= seq_end;
+        end
+      end
       if (fired_pulse)   fired_cnt   <= fired_cnt + 64'd1;
       if (blocked_pulse) blocked_cnt <= blocked_cnt + 64'd1;
 
@@ -261,9 +304,26 @@ module llts_hw_top
       end
 
       if (tick_acc) begin
-        now_ns   <= now_ns + HAL_TICK_NS;
-        wd_count <= wd_next;
-        if (wd_fire) wd_tripped <= 1'b1;
+        now_ns <= now_ns + HAL_TICK_NS;
+        if (!wd_clear) begin
+          wd_count <= wd_next;
+          if (wd_fire) wd_tripped <= 1'b1;
+        end
+      end
+
+      // Pending audit latches when kill or watchdog trip collides with a gate audit on the same cycle.
+      if (kill_fire && kill_aud_busy) begin
+        kill_audit_pending <= 1'b1;
+        kill_audit_ts      <= now_ns;
+      end else if (kill_audit_pending && !g_audit_valid) begin
+        kill_audit_pending <= 1'b0;
+      end
+
+      if (wd_fire && (wd_aud_busy || wd_audit_pending)) begin
+        wd_audit_pending <= 1'b1;
+        wd_audit_ts      <= now_ns + HAL_TICK_NS;
+      end else if (wd_audit_pending && !wd_aud_busy) begin
+        wd_audit_pending <= 1'b0;
       end
 
       audit_valid <= aud_fire;

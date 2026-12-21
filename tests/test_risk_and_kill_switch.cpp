@@ -437,6 +437,28 @@ LLTS_TEST(IntradayMonitor_And_MultiLayerKillSwitch_WithExchangeCod) {
     LLTS_EXPECT_NE(snap_age.breach_mask & kBreachUnackedOrderAge, 0U);
     LLTS_EXPECT_EQ(snap_age.recommended_action, EscalationAction::LEVEL3_OOB_DISCONNECT);
 
+    // RSK-07: a default-constructed MultiLayerKillSwitch has no hardcoded default token and
+    // refuses every unlock attempt (including 0 and the former default constant) until a non-zero
+    // token is injected via constructor / reset().
+    {
+        MultiLayerKillSwitch<> unconfigured;
+        const UnlockSafetyConditions all_ok{true, 0, true, true, true};
+        LLTS_EXPECT_NE(unconfigured.try_unlock(UnlockAuthorization{0, 1, 1}, all_ok, 1'000ULL) & kUnlockBadAuth, 0U);
+        LLTS_EXPECT_NE(unconfigured.try_unlock(UnlockAuthorization{0xA11CE'5AFE'2026ULL, 1, 2}, all_ok, 1'000ULL) &
+                           kUnlockBadAuth,
+                       0U);
+        LLTS_EXPECT_EQ(unconfigured.global_level(), GlobalKillLevel::LOCKED_STARTUP);
+        LLTS_EXPECT_FALSE(unconfigured.is_oob_egress_open());
+
+        unconfigured.reset(0xCAFE'BABE'7777ULL);
+        LLTS_EXPECT_NE(unconfigured.try_unlock(UnlockAuthorization{0xA11CE'5AFE'2026ULL, 1, 3}, all_ok, 1'000ULL) &
+                           kUnlockBadAuth,
+                       0U);
+        LLTS_EXPECT_EQ(unconfigured.try_unlock(UnlockAuthorization{0xCAFE'BABE'7777ULL, 1, 4}, all_ok, 1'000ULL),
+                       kUnlockOk);
+        LLTS_EXPECT_EQ(unconfigured.global_level(), GlobalKillLevel::ACTIVE);
+    }
+
     // ---------------- Multi-Layer Kill Switch + Startup Iron Law + Exchange COD ----------------
     auto risk = std::make_unique<InlinePreTradeRisk<>>();
     MultiLayerKillSwitch<> ks;

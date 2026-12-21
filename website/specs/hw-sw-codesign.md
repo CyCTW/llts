@@ -49,33 +49,48 @@ flowchart LR
     CH4 -->|"Poll & Reconcile"| OMS
 ```
 
-### 通道 1：`HalControlRegisters`（MMIO BAR0 控制與狀態暫存器）
+::: info 節點整合現況（HAL-01，待組 C 拍板）
+目前 HAL 四通道契約、Rule Compiler、防雙花額度協定（`HwQuotaCoordinator`）與三套後端（`SwMockDevice`、`ShmDevice`、`VerilatorDevice`）皆已完成獨立與聯合驗證，但**尚未接入多程序節點 `llts_node`**（`llts-core` 目前無 HAL 心跳餵狗、稽核入帳或 `llts-journald` 硬體事件落盤；`llts_node hw-sim` 目前以獨立裝置程序供 `ShmDevice` 測試啟動）。是否將硬體快路徑組入 `llts_node` **待組 C 拍板**。
+:::
+
+### 通道 1：`HalControlRegisters`（128 Bytes MMIO BAR0 控制與狀態暫存器，HAL-02）
+
+早期草案誤估總長為 64 B（實際欄位為 72 B）；實作採 **128 B BAR0**（`include/llts/hal/hal_contract.hpp`）並對每個暫存器加上編譯期 `offsetof` 斷言，確保 C++ 與 SystemVerilog 位址完全對齊：
 
 ```cpp
 struct alignas(64) HalControlRegisters {
-    // --- Software -> Hardware (Control Plane / MMIO Write) ---
-    uint32_t magic;                // 固定識別魔數 0x4C4C5453 ("LLTS")
-    uint32_t schema_ver;           // HAL 契約版本號
-    uint32_t global_arm;           // 0 = DISARMED (安全鎖定), 1 = ARMED
-    uint32_t kill_switch;          // 1 = 硬體立即拉閘鎖死 TX (L5 Kill Switch)
-    uint32_t active_bank_select;   // 0 或 1: 單次 32-bit 原子寫入完成 Double-Bank 切換
-    uint32_t active_bank_version;  // 軟體單調遞增版號，隨 Audit 回報驗證
-    uint64_t sw_heartbeat_seq;     // 軟體每 ~1ms 遞增寫入，重置硬體 5ms 看門狗計數器
-    uint64_t hw_quota_epoch;       // 額度切分代數，防舊規則殘留
+    // --- Software -> Hardware (Control / MMIO Write) ---
+    uint32_t magic;                // 0x00  固定魔數 0x4C4C5453 ("LLTS")
+    uint32_t schema_ver;           // 0x04  HAL 契約版本號
+    uint32_t global_arm;           // 0x08  0 = DISARMED, 1 = ARMED
+    uint32_t kill_switch;          // 0x0C  1 = 硬體立即拉閘鎖死 TX (L5 Kill Switch)
+    uint32_t active_bank_select;   // 0x10  0 或 1: 單次原子寫入完成 Double-Bank 切換
+    uint32_t active_bank_version;  // 0x14  軟體單調遞增版號，隨 Audit 回報驗證
+    uint64_t sw_heartbeat_seq;     // 0x18  軟體定期遞增寫入，重置硬體看門狗計數器
+    uint64_t hw_quota_epoch;       // 0x20  額度切分代數，防舊規則殘留
 
     // --- Hardware -> Software (Read-Only Telemetry / Status) ---
-    uint32_t hw_status_flags;      // bit0=ARMED, bit1=KILLED, bit2=WATCHDOG_TRIPPED
-    uint32_t hw_active_bank_ack;   // 硬體確認當前生效之 Bank (0/1)
-    uint64_t hw_fired_count;       // 累計硬體觸發送單次數
-    uint64_t hw_blocked_count;     // 累計遭硬體風控/額度/看門狗攔截次數
-    uint64_t hw_last_rx_ts_ns;     // 最近一筆收包之硬體 PTP 時戳
+    uint32_t hw_status_flags;      // 0x28  bit0=ARMED, bit1=KILLED, bit2=WD_TRIPPED, bit3=MMIO_VIOLATION
+    uint32_t hw_active_bank_ack;   // 0x2C  硬體確認當前生效之 Bank (0/1)
+    uint64_t hw_fired_count;       // 0x30  累計硬體觸發送單次數
+    uint64_t hw_blocked_count;     // 0x38  累計遭硬體風控/額度/看門狗攔截次數
+    uint64_t hw_last_rx_ts_ns;     // 0x40  最近一筆收包之硬體時戳
+
+    // --- Runtime Config & Reserved ---
+    uint32_t cfg_wd_timeout_ticks; // 0x48  看門狗逾時門檻 (預設 5,000 ticks = 5 ms)
+    uint32_t pad0;                 // 0x4C
+    uint32_t cfg_tcp_seq_next;     // 0x50  下一個 TX TCP Sequence Number
+    uint32_t pad1;                 // 0x54
+    uint16_t cfg_udp_dst_port;     // 0x58  監聽行情 UDP 目的埠 (預設 15000)
+    uint16_t pad2[3];              // 0x5A..0x5F
+    uint64_t reserved[4];          // 0x60..0x7F 預留擴充
 };
-static_assert(sizeof(HalControlRegisters) == 64);
+static_assert(sizeof(HalControlRegisters) == 128);
 ```
 
-### 通道 2：`HalTriggerRule`（Double-Bank 原子換表規則項目）
+### 通道 2：`HalTriggerRule`（Double-Bank 原子換表規則項目，64 Bytes，HAL-03）
 
-硬體內部配置 **Bank 0 與 Bank 1 兩套完整規則記憶體**。軟體永遠只寫入**非活躍（Inactive）Bank**；寫入完畢後，對 `active_bank_select` 執行一次 32-bit 原子寫入，硬體在**下一個封包邊界（Packet Boundary）**無縫切換生效規則，徹底消除「規則改寫一半時被行情命中」的半更新撕裂問題。
+硬體內部配置 **Bank 0 與 Bank 1 兩套規則記憶體**（每 Bank 16 條規則）。軟體永遠只寫入**非活躍（Inactive）Bank**（誤寫活躍 Bank 會被硬體丟棄並拉起 `MMIO_VIOLATION`）；寫入完畢後寫入 `HAL_ADDR_BANK_SELECT`，硬體在**封包邊界**切換生效規則，並於 `BANK_COMMIT` 稽核攜帶經頻道與 MoldUDP64 session 驗證的單調最高序號（`client_order_id = last_mold_seq`）與連續水位（`price_ticks = contig_mold_seq`），防止無關封包、重送或亂序缺口導致 CPU 與硬體對同一訊號重複下單。
 
 ```cpp
 struct alignas(64) HalTriggerRule {
@@ -87,30 +102,33 @@ struct alignas(64) HalTriggerRule {
     int32_t  allocated_qty_quota;  // [20..23] 本規則專屬「已預扣」硬體額度上限
     int32_t  consumed_qty;         // [24..27] 硬體端已消耗量 (硬體單獨遞增)
     uint8_t  enabled;              // [28]     0=停用, 1=啟用
-    uint8_t  compare_op;           // [29]     0: <=, 1: >= (例如賣一價 <= 門檻即狙擊買進)
+    uint8_t  compare_op;           // [29]     0: <=, 1: >=
     uint8_t  trigger_side;         // [30]     監看行情側 (0=Bid, 1=Ask)
     uint8_t  one_shot;             // [31]     1 = 觸發一次後硬體立即將 enabled 清零自鎖
-    uint64_t base_client_order_id; // [32..39] 預配給本規則之 ClientOrderId 基底
+    uint64_t base_client_order_id; // [32..39] 預配給本規則之 ClientOrderId 基底 (實際 = base + fired_count)
     uint64_t rule_epoch;           // [40..47] 所屬規則版號
-    uint64_t reserved[2];          // [48..63] 補齊 64B 對齊
+    int32_t  order_qty;            // [48..51] 單次觸發下單數量
+    int32_t  order_price_offset;   // [52..55] 相對觸發行情價之價格偏移 (ticks)
+    uint32_t fired_count;          // [56..59] 硬體累計觸發次數 (用於遞增 ClOrdID)
+    uint32_t reserved;             // [60..63] 補齊 64B 對齊
 };
 static_assert(sizeof(HalTriggerRule) == 64);
 ```
 
-### 通道 3：`HalOrderTemplate`（預組封包樣板，256 Bytes）
+### 通道 3：`HalOrderTemplate`（預組封包樣板，256 Bytes，HAL-03）
 
-為了在 35 cycles 內將委託發出網路，硬體不會從零組裝 Ethernet/IP/TCP/OUCH 標頭，而是預先由軟體填妥所有靜態位元組（目的 MAC、IP、Port、Account、Symbol、Side），硬體僅在觸發當下動態修補（Patch）**價格、數量、`ClientOrderId`、TCP Seq/Ack 與增量 Checksum**：
+硬體僅在觸發當下動態修補（Patch）**價格、數量、`ClientOrderId`、TCP Seq 與 RFC 1624 增量 Checksum**：
 
 ```cpp
 struct alignas(64) HalOrderTemplate {
     uint16_t template_id;          // 樣板編號
-    uint16_t frame_length;         // 完整 Ethernet Frame 長度 (<= 224B)
+    uint16_t frame_length;         // 完整 Ethernet Frame 長度 (60 <= frame_length <= 240B)
     uint16_t clordid_offset;       // ClientOrderId 在封包內的 byte 位移
     uint16_t price_offset;         // 委託價在封包內的 byte 位移
     uint16_t qty_offset;           // 委託量在封包內的 byte 位移
     uint16_t tcp_seq_offset;       // TCP Sequence Number 位移
-    uint16_t ip_csum_offset;       // IPv4 / TCP Checksum 位移
-    uint16_t flags;                // 樣板協定型態 (OUCH / SBE / FIX-Bin)
+    uint16_t ip_csum_offset;       // IPv4 Checksum 位移 (靜態，不重算)
+    uint16_t flags;                // bit0 = 啟用 TCP Seq 與增量 TCP Checksum 修補
     uint8_t  frame_bytes[240];     // 預組靜態二進位封包內容
 };
 static_assert(sizeof(HalOrderTemplate) == 256);
@@ -118,7 +136,7 @@ static_assert(sizeof(HalOrderTemplate) == 256);
 
 ### 通道 4：`HalAuditEvent`（硬體 → 軟體 DMA 單向稽核 Ring）
 
-與[內部二進位協定](/specs/canonical-protocol)中定義的 64B `HwAuditEvent` 完全同構：硬體每觸發一次發單、攔截一次異常、完成一次 Bank 切換或觸發看門狗，皆透過 DMA Ring 推送事件給 `llts-core` 並由 `llts-journald` 落盤，讓硬體行為 100% 納入事件溯源與重播體系。
+直接沿用[內部二進位協定](/specs/canonical-protocol)中定義的 64B `HwAuditEvent`（`src_id = 0x4857`），涵蓋 `RULE_FIRED`、`RISK_BLOCKED`、`WATCHDOG_TRIP`、`BANK_COMMIT` 與 `KILL_ASSERTED`。在獨立 HAL 驗證環境中由 `HwQuotaCoordinator` 消費並對帳；整合進 `llts-core` / `llts-journald` 列待組 C 拍板（HAL-01）。
 
 ---
 
@@ -153,45 +171,52 @@ flowchart LR
 - 只要某條規則被行情命中並成功發射一筆委託，硬體邏輯在**同一個時脈週期內立即將該規則的 `enabled` 位元清零（自鎖）**。
 - 即使網路出現封包風暴或連續 1,000 筆滿足條件的價格跳動，硬體也絕不會連發失控；必須等待軟體端消費 `HwAuditEvent`、完成帳務檢視並顯式透過新 Bank 重新武裝後，才能再次觸發。
 
-### 3. 5ms 軟體心跳硬體看門狗（Hardware Dead-Man's Switch）
-- 軟體核心（`llts-core`）每 `1 ms` 遞增寫入 `HalControlRegisters.sw_heartbeat_seq`。
-- 硬體內部維護一個單調倒數計數器（設定為 **5 ms**，於 322.26 MHz 下約 `1,611,300 cycles`）。
-- 一旦軟體發生核心崩潰、OS 掛起、PCIe 異常或死鎖導致超過 5 ms 未更新心跳，硬體看門狗**無需任何軟體介入，於單週期內自動拉起 `WATCHDOG_TRIPPED` 並物理封鎖 TX 發射閘門**，防止失去大腦監控的 FPGA 成為脫韁野馬。
+### 3. 5ms 軟體心跳硬體看門狗與獨立急停優先權（HAL-04 / C01）
+- 軟體核心定期寫入 `HalControlRegisters.sw_heartbeat_seq` 重置看門狗計數器（預設 `5,000` ticks，1 µs/tick = **5 ms**）。
+- **RTL 獨立時間基準與急停優先權**：`rtl/llts_hw_top.sv` 中 `tick` 時基與 `HAL_ADDR_ARM_KILL`／`HAL_ADDR_HEARTBEAT` 皆**不受 `op_ready` 或連續滿載 RX 封包阻塞**——即使 100% 線速連續收包無任何空拍，看門狗仍於精確門檻週期拉起 `WATCHDOG_TRIPPED`、急停 MMIO 於 0 等待拍立即鎖存，且透過 pending audit 鎖存器保證與門控稽核同拍碰撞時不遺失 `KILL_ASSERTED` / `WATCHDOG_TRIP` 稽核；而換 Bank／規則寫入則仍於封包邊界仲裁以防規則撕裂。
+- **模擬時基假設說明**：為讓 Golden、`SwMockDevice`、`ShmDevice` 與 `VerilatorDevice` 四套後端能逐位元比對，離線等價模擬以明確的 `tick(n)` 操作流推進 1 µs 時基（上實板 Stage D 時改接 FPGA 內部自由運行 1 µs 分頻脈衝即可直驅同一 `tick` 埠）。
 
 ---
 
 ## 四、四階段硬體模擬演進與 4 模組 SystemVerilog RTL
 
-LLTS 絕不在 Phase 0 就急於跳入 Verilog 除錯，而是採循序漸進的四階段演進，每一階段皆共用相同的 HAL 契約與 100% 相同的自動化測試向量（含 Day-1 黃金撤單競態與軟硬體交叉壓測）：
+LLTS 採循序漸進的四階段演進，各階段共用相同 HAL 契約與自動化等價測試向量（HAL-05 / HAL-06）：
 
-| 演進階段 | HAL 後端實作 | 核心驗證目標 | 晉級驗收門檻 |
+| 演進階段 | HAL 後端實作 | 核心驗證目標 | 實測驗收結果 |
 | :--- | :--- | :--- | :--- |
-| **Stage A** | **`SwEmulatedHal`** *(純 C++ 進程內)* | 驗證 Rule Compiler 靜態風控、Double-Bank 換表、額度硬分割四步收回與 OMS 接管入帳邏輯 | 10 萬次交叉壓測 0 超額、0 腦裂；與 Replay 100% Bit-identical |
-| **Stage B** | **`ShmDevice`** *(獨立 `llts-hw-sim` 行程)* | 引入**旁聽模式（Passive Shadow / Snooping）**：硬體程序獨立旁聽行情並計算預期觸發，與軟體參考模型比對但不真正送單 | 100 萬筆行情向量旁聽決策與參考模型 **0 差異** |
-| **Stage C** | **`VerilatorDevice`** *(SystemVerilog RTL 聯合模擬)* | 撰寫 4 模組可綜合 SystemVerilog RTL，以 Verilator 編譯為 C++ 週期精確模型掛載至 HAL，輸出 VCD/FST 波形分析每個 clock cycle | 100 萬～1,000 萬組向量 RTL 與軟體參考模型 **0 差異**；322.26 MHz 下 RX→TX 觸發 **< 35–64 cycles（~110–256 ns）**；斷心跳 5ms 內 100% 鎖門 |
-| **Stage D** *(選配)* | **`PcieDevice`** *(實體 FPGA 板卡)* | 選配對接 Corundum / Xilinx Alveo 等真實 PCIe 10GbE/25GbE FPGA 板卡執行線速驗證 | 實機光纖迴環量測 wire-to-wire 次微秒延遲 |
+| **Stage A** | **`SwMockDevice`** *(純 C++ 進程內)* | 驗證 Rule Compiler 靜態風控、Double-Bank 換表、額度硬分割四步收回與訊號歸屬（含 C02 無關封包／重送／亂序回歸） | 10 萬步交叉壓測 0 超額、0 雙發、0 重複；1M 封包與 Golden 100% Bit-identical |
+| **Stage B** | **`ShmDevice`** *(獨立 `llts_node hw-sim` 行程)* | 完整跨程序 HAL 後端（真正產生 TX frame 與 DMA Audit，驗證強度高於單純旁聽模式） | 1M 封包與 Golden / `SwMockDevice` **0 差異** |
+| **Stage C** | **`VerilatorDevice`** *(SystemVerilog RTL 聯合模擬)* | 4 模組可綜合 SystemVerilog RTL 週期精確聯合模擬（`verilator --lint-only -Wall` 0 警告） | 1M 封包 RTL 與 Golden / SwMock / Shm **0 差異**；首 RX beat → 首 TX beat 實測 **18 cycles**（邏輯 6 cycles）；連續 RX 下急停 0 拍等待、看門狗準時觸發 |
+| **Stage D** *(選配)* | **`PcieDevice`** *(實體 FPGA 板卡)* | 選配對接實體 10GbE/25GbE FPGA 板卡，以自由運行時鐘分頻驅動 `tick` | 未實作（無實體板卡） |
 
-### 4 模組可綜合 SystemVerilog RTL 架構與週期預算
+### 4 模組可綜合 SystemVerilog RTL 架構與實測週期拆解（HAL-06）
 
-以 10GbE 64-bit AXI4-Stream 匯流排（時脈頻率 **322.26 MHz**，每週期 **3.103 ns**，吞吐 20.6 Gbps 餘裕）為基準，四個可綜合 RTL 模組採全管線 Cut-Through 設計：
+以 10GbE 64-bit AXI4-Stream 匯流排（322.26 MHz，每週期 3.103 ns）為基準，四個可綜合 RTL 模組採全管線 Cut-Through 設計：
 
 ```mermaid
 flowchart LR
-    RX["AXI4-Stream RX<br/>(64-bit @ 322.26 MHz)"] --> M1["1. axi_eth_rx_parser<br/>(邊界解碼 Eth/IP/UDP/ITCH)<br/>~8 cycles"]
-    M1 --> M2["2. hw_trigger_cam<br/>(並行 CAM 規則比對<br/>Double-Bank + One-Shot)<br/>~4 cycles"]
-    M2 --> M3["3. hw_inline_risk_gate<br/>(預扣額度 / Kill /<br/>5ms Watchdog 硬體閘門)<br/>~3 cycles"]
-    M3 --> M4["4. tx_template_patcher<br/>(樣板讀取 / 動態填值 /<br/>增量 Checksum 輸出)<br/>~12 cycles"]
-    M4 --> TX["AXI4-Stream TX<br/>(發射至 10GbE MAC)"]
-    M3 -.->|"DMA Audit FIFO"| AUDIT["PCIe / Verilator<br/>HalAuditEvent Ring"]
+    RX["AXI4-Stream RX<br/>(64-bit @ 322.26 MHz)"] --> M1["1. axi_eth_rx_parser<br/>(beat 12 抽出 price 與頻道/session 驗證)<br/>12 beats 收包 + 1 拍"]
+    M1 --> M2["2. hw_trigger_cam<br/>(C1 並行比對 + C2 優先編碼)<br/>2 cycles"]
+    M2 --> M3["3. hw_inline_risk_gate<br/>(G1 預扣額度 / Kill / Watchdog)<br/>1 cycle"]
+    M3 --> M4["4. tx_template_patcher<br/>(P1 拆欄 + P2 增量 Checksum + TX)<br/>2 cycles 至首 TX beat"]
+    M4 --> TX["AXI4-Stream TX<br/>(首 RX beat → 首 TX beat 共 18 cycles)"]
+    M3 -.->|"DMA Audit"| AUDIT["HalAuditEvent 輸出埠"]
 ```
 
-| RTL 模組檔名 | 核心微架構設計 | 估計管線延遲 (322.26 MHz) |
+| RTL 模組檔名 | 實作微架構細節 | 實測管線延遲（322.26 MHz） |
 | :--- | :--- | :--- |
-| **`axi_eth_rx_parser.sv`** | 狀態機解析 64-bit AXI4-Stream Beat：直接於封包流過第 5–8 個 beat 時即時抽出 `instrument_id`、`side`、`price_ticks`、`qty` 與 `venue_seq`，**無需等待完整封包寫入 SRAM（Cut-Through）**。 | ~8 cycles (~25 ns) |
-| **`hw_trigger_cam.sv`** | 並行檢索活躍 Bank 之 `HalTriggerRule` 陣列（以 Register File / BRAM 實作）；單週期完成商品比對、價格方向比較（`<=`/`>=`）與最小量檢查，命中時若 `one_shot == 1` 同步寫回清零 `enabled`。 | ~4 cycles (~12 ns) |
-| **`hw_inline_risk_gate.sv`** | 強制串接於觸發與發射之間的物理安全門：同步驗證 `global_arm == 1`、`kill_switch == 0`、`!watchdog_tripped`、`consumed_qty + ord_qty <= allocated_qty_quota`；通過則遞增 `consumed_qty` 並同步推入 `HwAuditEvent` FIFO。 | ~3 cycles (~9 ns) |
-| **`tx_template_patcher.sv`** | 依 `template_id` 讀取 BRAM 預組封包，於流式輸出至 TX MAC 過程中原地替換 `ClientOrderId`、價格、數量、TCP 序號與增量 Checksum（RFC 1624 單週期差量更新）。 | ~12–16 cycles (~37–50 ns) |
-| **總計 Cut-Through 觸發延遲** | **封包關鍵欄位抵達至首個委託位元組離站（不含外部 PHY 延遲）** | **~27–31 cycles (~84–96 ns，嚴格 < 35 cycles / 110 ns 目標)** |
+| **`axi_eth_rx_parser.sv`** | 串流解析 Eth/IPv4/UDP/MoldUDP64/ITCH `'A'`；於 beat 5–7 驗證 UDP 埠與鎖存的 10-byte MoldUDP64 session 後才推進單調／連續水位，於 **beat 12**（`price` 位於 ITCH 末端）即輸出 `md_valid`（不等待 FCS）。 | 12 beats 串流抵達 + 1 cycle 暫存 |
+| **`hw_trigger_cam.sv`** | 2 Bank × 16 條規則 FF 陣列；C1 單拍並行比對 16 條規則，C2 優先編碼最小命中槽並讀出規則參數；`one_shot` 命中同拍由 gate 回寫清零 `enabled`。 | 2 cycles |
+| **`hw_inline_risk_gate.sv`** | G1 單拍檢查 `arm`、`!kill`、`!wd_tripped`、配額與樣板有效；放行即遞增 `consumed_qty`/`fired_count` 並輸出 `RULE_FIRED`，攔截則輸出 `RISK_BLOCKED`。 | 1 cycle |
+| **`tx_template_patcher.sv`** | P1 讀樣板與計算欄位差量，P2 完成 RFC 1624 增量 TCP Checksum 並啟動 64-bit AXI4-Stream TX 輸出。 | 2 cycles 至首個 TX beat |
+| **總計 Cut-Through 觸發延遲** | **首個 RX beat（SOP）抵達至首個 TX beat 離站（邏輯處理僅 6 cycles）** | **實測固定 18 cycles（~55.9 ns @ 322.26 MHz，遠低於 35 cycles 目標）** |
+
+::: warning 目前 RTL 模擬範圍與限制（HAL-06）
+- 單一封包最多觸發一筆委託（僅解析 `mold_count == 1` 之單一 ITCH AddOrder `'A'`）；
+- Cut-Through 決策在 beat 12，不檢核 Ethernet FCS；
+- TX MAC 假設永遠 ready（未實作 `m_axis_tready` 反壓）；
+- 目前僅完成 Verilator lint（`-Wall` 0 警告）與 1M 封包週期精確聯合模擬，**尚未送入 FPGA 綜合器（Vivado/Quartus）做時序收斂**。
+:::
 
 ---
 

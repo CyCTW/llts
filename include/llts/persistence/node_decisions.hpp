@@ -10,8 +10,8 @@
 // (MARKET_READ -> md-gw raw capture), venue reports, reconciliation rows and controls.
 // No clocks, ring polling, RNG or reads of mutable supervisor state in here.
 
-#include <map>
-#include <vector>
+#include <algorithm>
+#include <array>
 
 #include "llts/core/multi_strategy_core.hpp"
 #include "llts/exec/order_id_codec.hpp"
@@ -22,9 +22,11 @@
 
 namespace llts::capture {
 
+inline constexpr uint32_t kHealthMdStale = 1U << 16;
+
 struct Input {
     protocol::OrderIntent order;
-    uint32_t healthy;  // bit v = venue v session up, sampled once per scheduling round
+    uint32_t healthy;  // bit v = venue v session up; kHealthMdStale = md stale / unsynced
     uint16_t ring;     // strategy ring the intent was taken from
     uint16_t enabled;  // admission gate: ARMED && WAL headroom && !quiesce
 };
@@ -84,14 +86,88 @@ struct Decisions {
     exec::SmartOrderRouter<2> sor;
     uint64_t local_seq{0};
     uint64_t ghosts{0}, orphans{0};
+    int64_t last_quote_mid{0};
+    uint64_t last_quote_ns{0};
+    // RSK-03: tracked deterministically from recorded STRATEGY_INPUT (health + ts) so live core
+    // and offline replay execute identical UNKNOWN transitions.
+    uint32_t prev_venue_healthy{3U};
+    uint64_t next_ack_scan_ns{0};
+    uint32_t last_ack_timeout_venues{0};
+    static constexpr uint64_t kAckTimeoutNs = 5'000'000'000ULL;
+
+    // ARC-04: fixed-capacity, pre-allocated reconciliation table so online reconciliation while
+    // ARMED performs zero dynamic heap allocations (sorted on recon_end for deterministic order).
+    static constexpr std::size_t kReconGwCap = 1U << 16;  // >= 2 * sup::kGwOrderCap (load <= 50%)
+    static constexpr std::size_t kReconMask = kReconGwCap - 1U;
+    static constexpr std::size_t kReconCandCap = 16384;
 
     struct Recon {
+        struct GwSlot {
+            uint64_t clord{0};
+            uint32_t gen{0};
+            protocol::ExecutionReport report{};
+        };
+
         bool active{false};
         uint64_t request{0};
-        std::map<uint64_t, protocol::ExecutionReport> gw;  // ordered: deterministic adoption order
+        uint32_t gen{1};
+        std::array<GwSlot, kReconGwCap> gw_slots{};
+        std::array<uint32_t, sup::kGwOrderCap> gw_active{};
+        std::size_t gw_active_count{0};
         // Orders live at the moment RECONCILE_REQUEST was queued. Only these can be ghosts:
         // anything dispatched later sits behind the request in the order ring.
-        std::vector<uint64_t> candidates;
+        std::array<uint64_t, kReconCandCap> candidates{};
+        std::size_t candidate_count{0};
+
+        [[nodiscard]] static std::size_t hash_key(uint64_t k) noexcept {
+            k ^= k >> 31;
+            k *= 0x9E3779B97F4A7C15ULL;
+            return static_cast<std::size_t>(k >> 40) & kReconMask;
+        }
+        void clear() noexcept {
+            gw_active_count = 0;
+            candidate_count = 0;
+            if (++gen == 0) {
+                for (auto& s : gw_slots) {
+                    s.gen = 0;
+                }
+                gen = 1;
+            }
+        }
+        void insert_gw(uint64_t clord, const protocol::ExecutionReport& r) noexcept {
+            std::size_t i = hash_key(clord);
+            for (std::size_t n = 0; n < kReconGwCap; ++n) {
+                GwSlot& s = gw_slots[i];
+                if (s.gen != gen) {
+                    s.clord = clord;
+                    s.gen = gen;
+                    s.report = r;
+                    if (gw_active_count < gw_active.size()) {
+                        gw_active[gw_active_count++] = static_cast<uint32_t>(i);
+                    }
+                    return;
+                }
+                if (s.clord == clord) {
+                    s.report = r;
+                    return;
+                }
+                i = (i + 1U) & kReconMask;
+            }
+        }
+        [[nodiscard]] bool has_gw(uint64_t clord) const noexcept {
+            std::size_t i = hash_key(clord);
+            for (std::size_t n = 0; n < kReconGwCap; ++n) {
+                const GwSlot& s = gw_slots[i];
+                if (s.gen != gen) {
+                    return false;
+                }
+                if (s.clord == clord) {
+                    return true;
+                }
+                i = (i + 1U) & kReconMask;
+            }
+            return false;
+        }
     };
     Recon recon[kVenues];
 
@@ -101,6 +177,21 @@ struct Decisions {
         }
         eng.set_account_limits(core::AccountLimits{300, 300});
         eng.set_stp_policy(core::StpPolicy::REJECT_INCOMING);
+        // RSK-01/02: Tier 1 gate in front of every NEW (kill layers, collar, md staleness, hw_reserved).
+        eng.enable_inline_risk(true);
+        eng.configure_instrument_risk(sup::kInstrument, risk::InstrumentRiskConfig{
+                                                            .lower_limit_ticks = 0,
+                                                            .upper_limit_ticks = 0,
+                                                            .max_collar_bps = 500,
+                                                            .max_collar_ticks = 0,
+                                                            .max_order_qty = 1000,
+                                                            .max_order_notional_ticks = 1'000'000'000'000LL,
+                                                            .max_long_pos = 300,
+                                                            .max_short_pos = 300,
+                                                            .max_md_age_ns = 2'000'000'000ULL,
+                                                            .stp_enabled = false,
+                                                            .atomic_replace = false,
+                                                        });
         sor.set_venue_count(2);
         sor.venue(0).taker_fee_x = 3000;
         sor.venue(1).taker_fee_x = 2000;
@@ -109,8 +200,17 @@ struct Decisions {
     }
 
     void quote(const protocol::MarketBook5Snapshot& ms, uint64_t now) {
+        const bool stale = (ms.header.flags & protocol::FLAG_STALE) != 0;
         if (ms.bid_levels && ms.ask_levels) {
-            sor.update_quote(0, ms.bids[0].price_ticks, ms.bids[0].qty, ms.asks[0].price_ticks, ms.asks[0].qty, now);
+            const int64_t mid = (ms.bids[0].price_ticks + ms.asks[0].price_ticks) / 2;
+            if (!stale) {
+                sor.update_quote(0, ms.bids[0].price_ticks, ms.bids[0].qty, ms.asks[0].price_ticks, ms.asks[0].qty, now);
+                last_quote_mid = mid;
+                last_quote_ns = now;
+            }
+            eng.on_market_data(sup::kInstrument, mid, now, stale);
+        } else if (stale) {
+            eng.set_md_stale(sup::kInstrument);
         }
     }
 
@@ -139,7 +239,16 @@ struct Decisions {
     template <class Sink>
     void intent(const Input& in, uint64_t now, Sink& s) {
         for (unsigned v = 0; v < kVenues; ++v) {
-            sor.venue(v).healthy = (in.healthy & (1U << v)) != 0;
+            const bool up = (in.healthy & (1U << v)) != 0;
+            sor.venue(v).healthy = up;
+            if (((prev_venue_healthy & (1U << v)) != 0) && !up) {
+                (void)eng.mark_venue_unknown(static_cast<uint8_t>(v));
+            }
+        }
+        prev_venue_healthy = in.healthy & 3U;
+        if (now >= next_ack_scan_ns) {
+            next_ack_scan_ns = now + 100'000'000ULL;
+            last_ack_timeout_venues |= eng.mark_ack_timeouts(now, kAckTimeoutNs);
         }
         auto x = in.order;
         auto reject = [&](protocol::RejectReason why) {
@@ -167,6 +276,11 @@ struct Decisions {
                 return reject(protocol::RejectReason::NONE);
             }
             x.header.src_id = static_cast<uint16_t>(venue);
+        }
+        if ((in.healthy & kHealthMdStale) != 0) {
+            eng.set_md_stale(sup::kInstrument);
+        } else if (last_quote_ns != 0) {
+            eng.on_market_data(sup::kInstrument, last_quote_mid, last_quote_ns, false);
         }
         const auto rej = eng.on_intent(x, now, dispatcher(s));
         if (rej != protocol::RejectReason::NONE) {
@@ -217,6 +331,18 @@ struct Decisions {
                 eng.set_trading_armed(false);
                 (void)eng.mass_cancel_all(dispatcher(s));
                 break;
+            case protocol::ControlCmdType::KILL_SWITCH: {
+                const auto g = c.value_ticks == 1 ? risk::TradingGateState::ACTIVE : risk::TradingGateState::HALTED;
+                const auto scope = static_cast<protocol::ControlScope>(c.scope);
+                if (scope == protocol::ControlScope::STRATEGY && c.target_id < sup::kNumStrategies) {
+                    eng.set_strategy_gate(static_cast<uint16_t>(c.target_id), g);
+                } else if (scope == protocol::ControlScope::INSTRUMENT) {
+                    eng.set_instrument_gate(c.target_id, g);
+                } else if (scope == protocol::ControlScope::GLOBAL) {
+                    eng.set_account_gate(g);
+                }
+                break;
+            }
             default:
                 break;  // RECONCILE_REQUEST: the RECON_REQUEST record that follows carries it
         }
@@ -229,18 +355,17 @@ struct Decisions {
         Recon& rc = recon[req.target_id];
         rc.active = true;
         rc.request = req.command_id;
-        rc.gw.clear();
-        rc.candidates.clear();
+        rc.clear();
         eng.for_each_live([&](const core::CoreOrder& o) {
-            if (o.venue == req.target_id) {
-                rc.candidates.push_back(o.clord);
+            if (o.venue == req.target_id && rc.candidate_count < kReconCandCap) {
+                rc.candidates[rc.candidate_count++] = o.clord;
             }
         });
     }
 
     void recon_row(unsigned v, const protocol::ExecutionReport& r) {
         if (v < kVenues && recon[v].active) {
-            recon[v].gw[r.client_order_id] = r;
+            recon[v].insert_gw(r.client_order_id, r);
         }
     }
 
@@ -250,9 +375,10 @@ struct Decisions {
             return false;
         }
         Recon& rc = recon[v];
-        for (uint64_t clord : rc.candidates) {
+        for (std::size_t ci = 0; ci < rc.candidate_count; ++ci) {
+            const uint64_t clord = rc.candidates[ci];
             const core::CoreOrder* lo = eng.order(clord);
-            if (lo == nullptr || core::is_terminal(lo->state) || rc.gw.count(clord) != 0) {
+            if (lo == nullptr || core::is_terminal(lo->state) || rc.has_gw(clord)) {
                 continue;  // resolved by a report that preceded the snapshot, or live at the venue
             }
             // Ghost: journaled but the gateway never received it.
@@ -268,8 +394,18 @@ struct Decisions {
                 notify(s, corr, owner);
             }
         }
-        for (const auto& [clord, r] : rc.gw) {
-            if (eng.order(clord) != nullptr || r.leaves_qty <= 0) {
+        // Sort active gateway slots by ascending ClOrdID in-place (zero-alloc) for deterministic adoption order.
+        std::sort(rc.gw_active.begin(), rc.gw_active.begin() + static_cast<std::ptrdiff_t>(rc.gw_active_count),
+                  [&](uint32_t a, uint32_t b) noexcept { return rc.gw_slots[a].clord < rc.gw_slots[b].clord; });
+        for (std::size_t gi = 0; gi < rc.gw_active_count; ++gi) {
+            const auto& slot = rc.gw_slots[rc.gw_active[gi]];
+            const uint64_t clord = slot.clord;
+            const protocol::ExecutionReport& r = slot.report;
+            if (eng.order(clord) != nullptr) {
+                (void)eng.resolve_unknown_live(clord);  // the gateway holds it live: no longer UNKNOWN
+                continue;
+            }
+            if (r.leaves_qty <= 0) {
                 continue;
             }
             // Orphan: live at the venue, unknown locally -> adopt and cancel.
@@ -290,8 +426,7 @@ struct Decisions {
             }
         }
         rc.active = false;
-        rc.gw.clear();
-        rc.candidates.clear();
+        rc.clear();
         return true;
     }
 
@@ -339,12 +474,27 @@ struct Decisions {
                 if (!decode(p, n, c)) {
                     return false;
                 }
-                if (c.scope == static_cast<uint8_t>(protocol::ControlScope::STRATEGY) && c.target_id < sup::kNumStrategies) {
+                {
                     const auto t = static_cast<protocol::ControlCmdType>(c.cmd_type);
-                    if (t == protocol::ControlCmdType::STRATEGY_FAULTED) {
-                        eng.set_strategy_state(static_cast<uint16_t>(c.target_id), core::StrategyState::FAULTED);
-                    } else if (t == protocol::ControlCmdType::ARM_TRADING) {
-                        eng.set_strategy_state(static_cast<uint16_t>(c.target_id), core::StrategyState::ACTIVE);
+                    if (c.scope == static_cast<uint8_t>(protocol::ControlScope::STRATEGY) &&
+                        c.target_id < sup::kNumStrategies) {
+                        if (t == protocol::ControlCmdType::STRATEGY_FAULTED) {
+                            eng.set_strategy_state(static_cast<uint16_t>(c.target_id), core::StrategyState::FAULTED);
+                        } else if (t == protocol::ControlCmdType::ARM_TRADING) {
+                            eng.set_strategy_state(static_cast<uint16_t>(c.target_id), core::StrategyState::ACTIVE);
+                        }
+                    }
+                    if (t == protocol::ControlCmdType::KILL_SWITCH) {
+                        const auto g =
+                            c.value_ticks == 1 ? risk::TradingGateState::ACTIVE : risk::TradingGateState::HALTED;
+                        const auto scope = static_cast<protocol::ControlScope>(c.scope);
+                        if (scope == protocol::ControlScope::STRATEGY && c.target_id < sup::kNumStrategies) {
+                            eng.set_strategy_gate(static_cast<uint16_t>(c.target_id), g);
+                        } else if (scope == protocol::ControlScope::INSTRUMENT) {
+                            eng.set_instrument_gate(c.target_id, g);
+                        } else if (scope == protocol::ControlScope::GLOBAL) {
+                            eng.set_account_gate(g);
+                        }
                     }
                 }
                 return true;

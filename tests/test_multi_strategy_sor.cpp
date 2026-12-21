@@ -355,6 +355,146 @@ LLTS_TEST(ms_randomized_invariants) {
     LLTS_EXPECT_GT(c->duplicate_execs(), 0ULL);
 }
 
+// RSK-01/02: the Tier 1 inline gate inside the node core (kill layers, collar, md staleness,
+// hw_reserved). Budget / STP / throttle stay in the budget layer.
+std::unique_ptr<Core> make_tier1_core() {
+    auto c = make_core();
+    c->enable_inline_risk(true);
+    risk::InstrumentRiskConfig cfg{};
+    cfg.max_collar_bps = 500;      // 5 % around the reference price
+    cfg.max_long_pos = 120;
+    cfg.max_short_pos = 120;
+    cfg.max_md_age_ns = 1'000'000;  // 1 ms
+    c->configure_instrument_risk(1, cfg);
+    return c;
+}
+
+LLTS_TEST(ms_tier1_blocks_new_orders_without_fresh_market_data) {
+    auto c = make_tier1_core();
+    Sink s;
+    // no market data yet -> stale
+    LLTS_EXPECT_EQ(c->on_intent(intent(1, 0, Side::BUY, 100, 1), 10, s), RejectReason::RISK_LIMIT);
+    LLTS_EXPECT_EQ(c->stats(0).rejected_stale_md, 1ULL);
+    c->on_market_data(1, 100, 10, false);
+    LLTS_EXPECT_EQ(c->on_intent(intent(2, 0, Side::BUY, 100, 1), 20, s), RejectReason::NONE);
+    // FLAG_STALE snapshot (gap / md-gw down): opening orders blocked, cancels still flow
+    c->on_market_data(1, 100, 30, true);
+    LLTS_EXPECT_EQ(c->on_intent(intent(3, 0, Side::BUY, 100, 1), 40, s), RejectReason::RISK_LIMIT);
+    protocol::OrderIntent cx = intent(2, 0, Side::BUY, 100, 1);
+    cx.action = static_cast<uint8_t>(protocol::OrderAction::CANCEL);
+    cx.orig_client_order_id = 2;
+    LLTS_EXPECT_EQ(c->on_intent(cx, 41, s), RejectReason::NONE);
+    LLTS_EXPECT_EQ(s.cancels(), 1U);
+    // fresh again, then too old (> 1 ms without an update)
+    c->on_market_data(1, 100, 50, false);
+    LLTS_EXPECT_EQ(c->on_intent(intent(4, 0, Side::BUY, 100, 1), 60, s), RejectReason::NONE);
+    LLTS_EXPECT_EQ(c->on_intent(intent(5, 0, Side::BUY, 100, 1), 50 + 2'000'000, s), RejectReason::RISK_LIMIT);
+    c->set_md_stale(1);
+    LLTS_EXPECT_EQ(c->on_intent(intent(6, 0, Side::BUY, 100, 1), 50 + 2'000'001, s), RejectReason::RISK_LIMIT);
+    LLTS_EXPECT_EQ(c->stats(0).rejected_stale_md, 4ULL);
+}
+
+LLTS_TEST(ms_tier1_price_collar_and_kill_layers) {
+    auto c = make_tier1_core();
+    Sink s;
+    c->on_market_data(1, 1000, 1, false);
+    LLTS_EXPECT_EQ(c->on_intent(intent(1, 0, Side::BUY, 1051, 1), 2, s), RejectReason::INVALID_PRICE);  // +5.1 %
+    LLTS_EXPECT_EQ(c->on_intent(intent(2, 0, Side::SELL, 949, 1), 2, s), RejectReason::INVALID_PRICE);
+    LLTS_EXPECT_EQ(c->on_intent(intent(3, 0, Side::BUY, 1050, 1), 2, s), RejectReason::NONE);
+    LLTS_EXPECT_EQ(c->stats(0).rejected_collar, 2ULL);
+    // strategy kill: only strategy 1 is halted
+    c->set_strategy_gate(1, risk::TradingGateState::HALTED);
+    LLTS_EXPECT_EQ(c->on_intent(intent(4, 1, Side::BUY, 1000, 1), 3, s), RejectReason::KILL_SWITCH);
+    LLTS_EXPECT_EQ(c->on_intent(intent(5, 0, Side::BUY, 1000, 1), 3, s), RejectReason::NONE);
+    c->set_strategy_gate(1, risk::TradingGateState::ACTIVE);
+    // instrument kill / account kill block everyone
+    c->set_instrument_gate(1, risk::TradingGateState::HALTED);
+    LLTS_EXPECT_EQ(c->on_intent(intent(6, 0, Side::BUY, 1000, 1), 4, s), RejectReason::KILL_SWITCH);
+    c->set_instrument_gate(1, risk::TradingGateState::ACTIVE);
+    c->set_account_gate(risk::TradingGateState::HALTED);
+    LLTS_EXPECT_EQ(c->on_intent(intent(7, 2, Side::BUY, 1000, 1), 5, s), RejectReason::KILL_SWITCH);
+    c->set_account_gate(risk::TradingGateState::ACTIVE);
+    LLTS_EXPECT_EQ(c->on_intent(intent(8, 2, Side::BUY, 1000, 1), 6, s), RejectReason::NONE);
+    LLTS_EXPECT_EQ(c->stats(1).rejected_kill + c->stats(0).rejected_kill + c->stats(2).rejected_kill, 3ULL);
+}
+
+LLTS_TEST(ms_tier1_worst_case_includes_hw_reserved) {
+    auto c = make_tier1_core();
+    Sink s;
+    c->on_market_data(1, 1000, 1, false);
+    LLTS_EXPECT_EQ(c->on_intent(intent(1, 0, Side::BUY, 1000, 50), 2, s), RejectReason::NONE);
+    // the budget layer alone would allow +50 more (account 150); hardware already reserves 30
+    c->set_hw_reserved(1, 30, 0);
+    LLTS_EXPECT_EQ(c->on_intent(intent(2, 1, Side::BUY, 1000, 50), 3, s), RejectReason::RISK_LIMIT);  // 50+30+50 > 120
+    LLTS_EXPECT_EQ(c->on_intent(intent(3, 1, Side::BUY, 1000, 40), 3, s), RejectReason::NONE);         // 50+30+40 = 120
+    c->set_hw_reserved(1, 0, 0);
+    LLTS_EXPECT_EQ(c->on_intent(intent(4, 2, Side::BUY, 1000, 30), 4, s), RejectReason::NONE);         // 90+30 = 120
+}
+
+// RSK-03: LinkDown / AckTimeout / unreconciled replay -> UNKNOWN, exposure kept until resolved.
+LLTS_TEST(ms_unknown_on_link_down_keeps_exposure_until_resolved) {
+    auto c = make_core();
+    Sink s;
+    auto on_venue = [](protocol::OrderIntent in, uint16_t v) {
+        in.header.src_id = v;
+        return in;
+    };
+    LLTS_REQUIRE(c->on_intent(on_venue(intent(1, 0, Side::BUY, 100, 5), 1), 10, s) == RejectReason::NONE);
+    LLTS_REQUIRE(c->on_intent(on_venue(intent(2, 0, Side::BUY, 99, 5), 1), 10, s) == RejectReason::NONE);
+    LLTS_REQUIRE(c->on_intent(on_venue(intent(3, 1, Side::BUY, 98, 5), 0), 10, s) == RejectReason::NONE);
+    LLTS_EXPECT_TRUE(c->on_exec(rep(1, ExecType::NEW_ACK, 0, 0)));
+    // venue 1 session lost: its two orders become UNKNOWN, venue 0 untouched
+    LLTS_EXPECT_EQ(c->mark_venue_unknown(1), 2U);
+    LLTS_EXPECT_EQ(c->unknown_orders(), 2ULL);
+    LLTS_EXPECT_TRUE(c->order(1)->state == core::CoreOrderState::UNKNOWN);
+    LLTS_EXPECT_TRUE(c->order(3)->state == core::CoreOrderState::PENDING_NEW);
+    LLTS_EXPECT_EQ(c->account_pending_buy(1), 15);  // nothing released
+    // late fill on an UNKNOWN order: applied, resolves it
+    LLTS_EXPECT_TRUE(c->on_exec(rep(1, ExecType::PARTIAL_FILL, 2, 501)));
+    LLTS_EXPECT_TRUE(c->order(1)->state == core::CoreOrderState::LIVE);
+    LLTS_EXPECT_EQ(c->unknown_orders(), 1ULL);
+    LLTS_EXPECT_EQ(c->account_position(1), 2);
+    // mass cancel reaches the UNKNOWN order (cancel emitted, still UNKNOWN until answered)
+    Sink mc;
+    LLTS_EXPECT_EQ(c->mass_cancel_strategy(0, mc), 2U);
+    LLTS_EXPECT_EQ(mc.cancels(), 2U);
+    LLTS_EXPECT_TRUE(c->order(2)->state == core::CoreOrderState::UNKNOWN);
+    LLTS_EXPECT_EQ(c->unknown_orders(), 1ULL);
+    // reconciliation: the gateway still holds id 2 live -> resolved to its pre-UNKNOWN intent
+    LLTS_EXPECT_TRUE(c->resolve_unknown_live(2));
+    LLTS_EXPECT_TRUE(c->order(2)->state == core::CoreOrderState::PENDING_CANCEL);
+    LLTS_EXPECT_EQ(c->unknown_orders(), 0ULL);
+    LLTS_EXPECT_TRUE(c->on_exec(rep(2, ExecType::CANCELED, 0, 502)));
+    LLTS_EXPECT_EQ(c->account_pending_buy(1), 8);  // 3 (id 1 leaves) + 5 (id 3)
+}
+
+LLTS_TEST(ms_unknown_on_ack_timeout_and_after_replay) {
+    auto c = make_core();
+    Sink s;
+    LLTS_REQUIRE(c->on_intent(intent(1, 0, Side::SELL, 120, 3), 1'000, s) == RejectReason::NONE);
+    LLTS_REQUIRE(c->on_intent(intent(2, 0, Side::SELL, 121, 3), 4'000, s) == RejectReason::NONE);
+    LLTS_EXPECT_TRUE(c->on_exec(rep(2, ExecType::NEW_ACK, 0, 0)));
+    // only the un-acked order times out; the returned venue mask says which venue to reconcile
+    LLTS_EXPECT_EQ(c->mark_ack_timeouts(3'000, 5'000), 0U);
+    LLTS_EXPECT_EQ(c->mark_ack_timeouts(7'000, 5'000), 1U);
+    LLTS_EXPECT_EQ(c->unknown_orders(), 1ULL);
+    LLTS_EXPECT_TRUE(c->order(1)->state == core::CoreOrderState::UNKNOWN);
+    LLTS_EXPECT_TRUE(c->on_exec(rep(1, ExecType::REJECTED, 0, 601)));  // terminal answer closes it
+    LLTS_EXPECT_EQ(c->unknown_orders(), 0ULL);
+    LLTS_EXPECT_EQ(c->account_pending_sell(1), 3);
+    // core restart: replayed orders are UNKNOWN until reconciled
+    LLTS_EXPECT_EQ(c->mark_all_unknown(), 1U);
+    LLTS_EXPECT_EQ(c->unknown_orders(), 1ULL);
+    // a crossing STP cancel must not silently drop the UNKNOWN marker
+    Sink x;
+    c->set_stp_policy(core::StpPolicy::CANCEL_RESTING);
+    LLTS_EXPECT_EQ(c->on_intent(intent(5, 1, Side::BUY, 125, 1), 8'000, x), RejectReason::NONE);
+    LLTS_EXPECT_EQ(x.cancels(), 1U);
+    LLTS_EXPECT_EQ(c->unknown_orders(), 1ULL);
+    LLTS_EXPECT_TRUE(c->on_exec(rep(2, ExecType::CANCELED, 0, 602)));
+    LLTS_EXPECT_EQ(c->unknown_orders(), 0ULL);
+}
+
 LLTS_TEST(ms_fair_scheduler_flooder_cannot_starve) {
     core::FairIntentScheduler<4> sch(4);
     for (uint16_t i = 0; i < 3; ++i) {

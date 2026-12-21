@@ -19,7 +19,12 @@ namespace llts::core {
 //   - cross-strategy self-trade prevention (STP) against all of the account's resting orders;
 //   - mass cancel of one strategy (crash / watchdog) without touching the others;
 //   - exec_id de-duplication and worst-case exposure accounting identical to Phase 2:
-//     cancel sent != canceled; exposure is released only on a terminal report.
+//     cancel sent != canceled; exposure is released only on a terminal report;
+//   - RSK-01/02: optional Tier 1 gate (enable_inline_risk): every NEW additionally passes the
+//     Phase 2 InlinePreTradeRisk checks the budget layer does not cover - multi-layer kill gates
+//     (global / account / strategy / instrument), price collar + limit up/down, market-data
+//     staleness (FLAG_STALE / age) and worst-case exposure including hw_reserved. llts_node
+//     always enables it; the budget layer keeps position / STP / throttle bookkeeping.
 // ---------------------------------------------------------------------------------------------
 
 enum class StrategyState : uint8_t {
@@ -57,6 +62,9 @@ enum class CoreOrderState : uint8_t {
     FILLED = 4,
     CANCELED = 5,
     REJECTED = 6,
+    // RSK-03: link down / ack timeout / replayed after a core restart - the venue-side state is
+    // not known. Exposure stays reserved; any report or a reconciliation resolves it.
+    UNKNOWN = 7,
 };
 
 [[nodiscard]] inline constexpr bool is_terminal(CoreOrderState s) noexcept {
@@ -74,6 +82,8 @@ struct CoreOrder {
     uint8_t side{0};
     uint8_t venue{0};
     CoreOrderState state{CoreOrderState::EMPTY};
+    CoreOrderState prev_state{CoreOrderState::EMPTY};  // state before it became UNKNOWN
+    uint64_t sent_ns{0};                                // last NEW / CANCEL dispatch (ack timeout)
     // intrusive per-(instrument, side) list of the account's resting orders (for STP)
     int32_t prev{-1};
     int32_t next{-1};
@@ -88,6 +98,9 @@ struct StrategyStats {
     uint64_t rejected_stp{0};
     uint64_t rejected_throttle{0};
     uint64_t rejected_state{0};
+    uint64_t rejected_kill{0};      // Tier 1: multi-layer kill / halt gate
+    uint64_t rejected_collar{0};    // Tier 1: price collar / limit up-down
+    uint64_t rejected_stale_md{0};  // Tier 1: FLAG_STALE / md age
     uint64_t stp_cancels{0};
     uint64_t fills{0};
     uint64_t mass_canceled{0};
@@ -108,8 +121,11 @@ public:
     static constexpr std::size_t kHashCap = MaxOrders * 2U;
     static constexpr std::size_t kDedupCap = 65536;
 
+    using Tier1Risk = risk::InlinePreTradeRisk<MaxInstruments, 1, MaxStrategies>;
+
     MultiStrategyCore()
-        : orders_(std::make_unique<CoreOrder[]>(MaxOrders)),
+        : tier1_(std::make_unique<Tier1Risk>()),
+          orders_(std::make_unique<CoreOrder[]>(MaxOrders)),
           index_(std::make_unique<int32_t[]>(kHashCap)),
           index_keys_(std::make_unique<uint64_t[]>(kHashCap)),
           dedup_(std::make_unique<uint64_t[]>(kDedupCap)) {
@@ -142,9 +158,12 @@ public:
             b = -1;
         }
         armed_ = false;
+        tier1_->reset();
+        tier1_->set_global_gate(risk::TradingGateState::HALTED);
         duplicate_execs_ = 0;
         unknown_reports_ = 0;
         live_orders_ = 0;
+        unknown_orders_ = 0;
     }
 
     void configure_strategy(uint16_t sid, const StrategyBudget& b) noexcept {
@@ -159,8 +178,36 @@ public:
 
     void set_account_limits(const AccountLimits& l) noexcept { acct_limits_ = l; }
     void set_stp_policy(StpPolicy p) noexcept { stp_policy_ = p; }
-    void set_trading_armed(bool armed) noexcept { armed_ = armed; }
+    void set_trading_armed(bool armed) noexcept {
+        armed_ = armed;
+        tier1_->set_global_gate(armed ? risk::TradingGateState::ACTIVE : risk::TradingGateState::HALTED);
+    }
     [[nodiscard]] bool trading_armed() const noexcept { return armed_; }
+
+    // ---------------- RSK-01/02: Tier 1 inline pre-trade gate ----------------
+    void enable_inline_risk(bool on) noexcept { tier1_on_ = on; }
+    [[nodiscard]] bool inline_risk_enabled() const noexcept { return tier1_on_; }
+    // Collar / limit band / size / worst-case position (incl. hw_reserved) / md age per
+    // instrument. STP and throttling stay in the budget layer (the Tier 1 copies are disabled).
+    void configure_instrument_risk(uint32_t inst, risk::InstrumentRiskConfig cfg) noexcept {
+        cfg.stp_enabled = false;
+        tier1_->configure_instrument(inst, cfg);
+    }
+    // Reference price + freshness. `stale` = FLAG_STALE seen or the feed is not BOOK_SYNCED.
+    void on_market_data(uint32_t inst, int64_t ref_price_ticks, uint64_t now_ns, bool stale) noexcept {
+        tier1_->on_market_data(inst, ref_price_ticks, now_ns,
+                               stale ? risk::MdHealthState::STALE : risk::MdHealthState::VALID);
+    }
+    void set_md_stale(uint32_t inst) noexcept { tier1_->set_md_health(inst, risk::MdHealthState::STALE); }
+    void set_hw_reserved(uint32_t inst, int64_t hw_buy, int64_t hw_sell) noexcept {
+        tier1_->set_hw_reserved(inst, hw_buy, hw_sell);
+    }
+    void set_account_gate(risk::TradingGateState st) noexcept { tier1_->set_account_gate(0, st); }
+    void set_strategy_gate(uint16_t sid, risk::TradingGateState st) noexcept { tier1_->set_strategy_gate(sid, st); }
+    void set_instrument_gate(uint32_t inst, risk::TradingGateState st) noexcept {
+        tier1_->set_instrument_gate(inst, st);
+    }
+    [[nodiscard]] const Tier1Risk& inline_risk() const noexcept { return *tier1_; }
 
     void set_strategy_state(uint16_t sid, StrategyState st) noexcept {
         if (sid < MaxStrategies) {
@@ -226,6 +273,36 @@ public:
                 return reject(s, protocol::RejectReason::RISK_LIMIT, s.stats.rejected_risk);
             }
         }
+        if (tier1_on_) {
+            // Tier 1 sees the account's exposure as tracked here (single account 0).
+            tier1_->set_position_state(in.instrument_id, ap.pos, ap.pending_buy, ap.pending_sell);
+            const risk::RiskOrderRequest req{
+                .client_order_id = in.client_order_id,
+                .orig_client_order_id = 0,
+                .now_ns = now_ns,
+                .price_ticks = in.price_ticks,
+                .qty = qty,
+                .orig_order_leaves_qty = 0,
+                .instrument_id = in.instrument_id,
+                .account_id = 0,
+                .strategy_id = sid,
+                .side = side,
+                .action = protocol::OrderAction::NEW,
+            };
+            const risk::RiskRejectMask m = tier1_->evaluate(req);
+            if (m != risk::kRiskOk) {
+                if ((m & (risk::kRiskRejectHalted | risk::kRiskRejectReduceOnly)) != 0) {
+                    return reject(s, protocol::RejectReason::KILL_SWITCH, s.stats.rejected_kill);
+                }
+                if ((m & risk::kRiskRejectStaleMd) != 0) {
+                    return reject(s, protocol::RejectReason::RISK_LIMIT, s.stats.rejected_stale_md);
+                }
+                if ((m & risk::kRiskRejectPriceCollar) != 0) {
+                    return reject(s, protocol::RejectReason::INVALID_PRICE, s.stats.rejected_collar);
+                }
+                return reject(s, protocol::RejectReason::RISK_LIMIT, s.stats.rejected_risk);
+            }
+        }
         if (!s.bucket.can_consume(now_ns)) {
             return reject(s, protocol::RejectReason::THROTTLED, s.stats.rejected_throttle);
         }
@@ -252,6 +329,7 @@ public:
         o.side = in.side;
         o.venue = static_cast<uint8_t>(in.header.src_id);
         o.state = CoreOrderState::PENDING_NEW;
+        o.sent_ns = now_ns;
         insert_index(o.clord, idx);
         book_link(idx);
         if (side == protocol::Side::BUY) {
@@ -279,10 +357,15 @@ public:
         if (requester < MaxStrategies && o.strategy != requester) {
             return protocol::RejectReason::UNKNOWN_ORDER;  // isolation: cannot cancel others' orders
         }
-        if (is_terminal(o.state) || o.state == CoreOrderState::PENDING_CANCEL) {
+        if (is_terminal(o.state) || o.state == CoreOrderState::PENDING_CANCEL ||
+            (o.state == CoreOrderState::UNKNOWN && o.prev_state == CoreOrderState::PENDING_CANCEL)) {
             return protocol::RejectReason::NONE;
         }
-        o.state = CoreOrderState::PENDING_CANCEL;
+        if (o.state == CoreOrderState::UNKNOWN) {
+            o.prev_state = CoreOrderState::PENDING_CANCEL;  // stays UNKNOWN until resolved
+        } else {
+            o.state = CoreOrderState::PENDING_CANCEL;
+        }
         emit(make_cancel_action(o));
         return protocol::RejectReason::NONE;
     }
@@ -298,12 +381,9 @@ public:
         uint32_t n = 0;
         for (std::size_t i = 0; i < MaxOrders; ++i) {
             CoreOrder& o = orders_[i];
-            if (o.state == CoreOrderState::PENDING_NEW || o.state == CoreOrderState::LIVE) {
-                if (o.strategy == sid) {
-                    o.state = CoreOrderState::PENDING_CANCEL;
-                    emit(make_cancel_action(o));
-                    ++n;
-                }
+            if (o.strategy == sid && mark_cancel_sent(o)) {
+                emit(make_cancel_action(o));
+                ++n;
             }
         }
         strat_[sid].stats.mass_canceled += n;
@@ -315,14 +395,67 @@ public:
         uint32_t n = 0;
         for (std::size_t i = 0; i < MaxOrders; ++i) {
             CoreOrder& o = orders_[i];
-            if (o.state == CoreOrderState::PENDING_NEW || o.state == CoreOrderState::LIVE) {
-                o.state = CoreOrderState::PENDING_CANCEL;
+            if (mark_cancel_sent(o)) {
                 emit(make_cancel_action(o));
                 ++n;
             }
         }
         return n;
     }
+
+    // ---------------- RSK-03: UNKNOWN (link down / ack timeout / unreconciled replay) ----------------
+
+    // Session to `venue` lost (ord-gw crash / logout): every non-terminal order routed there
+    // becomes UNKNOWN. Returns the number of orders newly marked.
+    uint32_t mark_venue_unknown(uint8_t venue) noexcept {
+        uint32_t n = 0;
+        for (std::size_t i = 0; i < MaxOrders; ++i) {
+            CoreOrder& o = orders_[i];
+            if (o.venue == venue && to_unknown(o)) {
+                ++n;
+            }
+        }
+        return n;
+    }
+    // Every non-terminal order (core restarted from its journal: nothing is known until the
+    // gateways' views have been reconciled).
+    uint32_t mark_all_unknown() noexcept {
+        uint32_t n = 0;
+        for (std::size_t i = 0; i < MaxOrders; ++i) {
+            n += to_unknown(orders_[i]) ? 1U : 0U;
+        }
+        return n;
+    }
+    // PENDING_NEW / PENDING_CANCEL older than `timeout_ns` without any venue answer. Returns a
+    // bit set of the venues that got new UNKNOWN orders (bit v = venue v), so the caller can
+    // reconcile exactly those.
+    uint32_t mark_ack_timeouts(uint64_t now_ns, uint64_t timeout_ns) noexcept {
+        uint32_t venues = 0;
+        for (std::size_t i = 0; i < MaxOrders; ++i) {
+            CoreOrder& o = orders_[i];
+            if ((o.state == CoreOrderState::PENDING_NEW || o.state == CoreOrderState::PENDING_CANCEL) && o.sent_ns != 0 &&
+                now_ns > o.sent_ns && now_ns - o.sent_ns > timeout_ns && to_unknown(o)) {
+                venues |= 1U << (o.venue & 31U);
+            }
+        }
+        return venues;
+    }
+    // Reconciliation found the order in the gateway's live view: it exists, restore the state it
+    // had before it became UNKNOWN. Returns true if it was UNKNOWN.
+    bool resolve_unknown_live(uint64_t clord) noexcept {
+        const int32_t idx = find(clord);
+        if (idx < 0) {
+            return false;
+        }
+        CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
+        if (o.state != CoreOrderState::UNKNOWN) {
+            return false;
+        }
+        leave_unknown(o, o.prev_state == CoreOrderState::PENDING_CANCEL ? CoreOrderState::PENDING_CANCEL
+                                                                          : CoreOrderState::LIVE);
+        return true;
+    }
+    [[nodiscard]] uint64_t unknown_orders() const noexcept { return unknown_orders_; }
 
     // Apply one execution report. Returns false for duplicates / unknown orders.
     bool on_exec(const protocol::ExecutionReport& r) noexcept {
@@ -343,11 +476,17 @@ public:
         PosState& sp = s.pos[o.instrument];
         PosState& ap = acct_[o.instrument];
         const bool buy = o.side == static_cast<uint8_t>(protocol::Side::BUY);
+        if (o.state == CoreOrderState::UNKNOWN && r.exec_type != static_cast<uint8_t>(protocol::ExecType::NONE)) {
+            // Any venue answer resolves UNKNOWN; terminal reports close it below.
+            leave_unknown(o, o.prev_state == CoreOrderState::PENDING_CANCEL ? CoreOrderState::PENDING_CANCEL
+                                                                              : CoreOrderState::LIVE);
+        }
         switch (static_cast<protocol::ExecType>(r.exec_type)) {
             case protocol::ExecType::NEW_ACK:
                 if (o.state == CoreOrderState::PENDING_NEW) {
                     o.state = CoreOrderState::LIVE;
                 }
+                o.sent_ns = 0;
                 return true;
             case protocol::ExecType::PARTIAL_FILL:
             case protocol::ExecType::FILL: {
@@ -391,6 +530,7 @@ public:
                 if (o.state == CoreOrderState::PENDING_CANCEL) {
                     o.state = CoreOrderState::LIVE;
                 }
+                o.sent_ns = 0;
                 return true;
             case protocol::ExecType::NONE:
                 return false;
@@ -439,8 +579,14 @@ public:
 
     void restore_cancel(uint64_t clord) noexcept {
         const int32_t idx = find(clord);
-        if (idx >= 0 && !is_terminal(orders_[static_cast<std::size_t>(idx)].state)) {
-            orders_[static_cast<std::size_t>(idx)].state = CoreOrderState::PENDING_CANCEL;
+        if (idx < 0) {
+            return;
+        }
+        CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
+        if (o.state == CoreOrderState::UNKNOWN) {
+            o.prev_state = CoreOrderState::PENDING_CANCEL;
+        } else if (!is_terminal(o.state)) {
+            o.state = CoreOrderState::PENDING_CANCEL;
         }
     }
 
@@ -549,6 +695,9 @@ private:
 
     void close(int32_t idx, CoreOrderState st) noexcept {
         CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
+        if (o.state == CoreOrderState::UNKNOWN && unknown_orders_ > 0) {
+            --unknown_orders_;
+        }
         o.state = st;
         book_unlink(idx);
         StrategySlot& s = strat_[o.strategy];
@@ -562,6 +711,41 @@ private:
         // order; recycle only when the free list runs dry.
         retired_[retired_head_ & (MaxOrders - 1U)] = idx;
         ++retired_head_;
+    }
+
+    // Cancel requested for a live order: PENDING_NEW / LIVE -> PENDING_CANCEL; UNKNOWN stays
+    // UNKNOWN (remembering the cancel). Returns true if a cancel must be emitted.
+    bool mark_cancel_sent(CoreOrder& o) noexcept {
+        if (o.state == CoreOrderState::PENDING_NEW || o.state == CoreOrderState::LIVE) {
+            o.state = CoreOrderState::PENDING_CANCEL;
+            return true;
+        }
+        if (o.state == CoreOrderState::UNKNOWN && o.prev_state != CoreOrderState::PENDING_CANCEL) {
+            o.prev_state = CoreOrderState::PENDING_CANCEL;
+            return true;
+        }
+        return false;
+    }
+
+    bool to_unknown(CoreOrder& o) noexcept {
+        if (o.state != CoreOrderState::PENDING_NEW && o.state != CoreOrderState::LIVE &&
+            o.state != CoreOrderState::PENDING_CANCEL) {
+            return false;
+        }
+        o.prev_state = o.state;
+        o.state = CoreOrderState::UNKNOWN;
+        ++unknown_orders_;
+        return true;
+    }
+
+    void leave_unknown(CoreOrder& o, CoreOrderState to) noexcept {
+        if (o.state == CoreOrderState::UNKNOWN) {
+            o.state = to;
+            o.sent_ns = 0;
+            if (unknown_orders_ > 0) {
+                --unknown_orders_;
+            }
+        }
     }
 
     [[nodiscard]] bool crosses_own(uint32_t inst, protocol::Side side, int64_t px) const noexcept {
@@ -587,8 +771,7 @@ private:
             if (o.state == CoreOrderState::PENDING_CANCEL) {
                 continue;
             }
-            if (side == protocol::Side::BUY ? o.price <= px : o.price >= px) {
-                o.state = CoreOrderState::PENDING_CANCEL;
+            if ((side == protocol::Side::BUY ? o.price <= px : o.price >= px) && mark_cancel_sent(o)) {
                 ++strat_[o.strategy].stats.stp_cancels;
                 emit(make_cancel_action(o));
             }
@@ -724,6 +907,8 @@ private:
         return true;
     }
 
+    std::unique_ptr<Tier1Risk> tier1_;
+    bool tier1_on_{false};
     std::unique_ptr<CoreOrder[]> orders_;
     std::unique_ptr<int32_t[]> index_;
     std::unique_ptr<uint64_t[]> index_keys_;
@@ -742,6 +927,7 @@ private:
     uint64_t duplicate_execs_{0};
     uint64_t unknown_reports_{0};
     uint64_t live_orders_{0};
+    uint64_t unknown_orders_{0};
 };
 
 // Deficit round robin over N strategy intent queues: each round every strategy may dequeue at

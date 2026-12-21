@@ -4,17 +4,21 @@
 
 ## 已拍板架構決策
 
-- **目標市場與協定模型**：純傳統集中式交易所二進位模型（ITCH / OUCH / FIX / SBE + 自建 FIFO 模擬撮合器）
+- **目標市場與協定模型**：純傳統集中式交易所二進位模型（ITCH / OUCH / FIX + 自建 FIFO 模擬撮合器；SBE 規劃中、尚未實作）
 - **核心語言**：C++20/23（核心與模擬器）+ Python（分析、控制面腳本與測試編排）
 - **開發與驗證環境**：macOS（Apple Silicon）全程開發與驗證（強化 ARM64 弱記憶體序驗證、零動態配置、確定性重播、相對加速比與 Verilator RTL 週期精確模擬；Linux 專屬 OS/Kernel Bypass 層預留抽象介面）
-- **軟硬體整合**：HAL 四通道契約 + 軟體模擬 + Verilator SystemVerilog RTL 聯合模擬
+- **軟硬體整合**：HAL 四通道契約 + 軟體模擬 + Verilator SystemVerilog RTL 聯合模擬（獨立驗證平台，尚未接入 `llts_node`）
 
-完整架構設計與 Phase 0–6 學習路線圖請見 [docs/architecture-plan.md](docs/architecture-plan.md)，Phase 0 / 1 / 2 / 3 / 4 / 5 / 6 實作細節與本機實測數據請見 [docs/phase0-learning-notes.md](docs/phase0-learning-notes.md)、[docs/phase1-learning-notes.md](docs/phase1-learning-notes.md)、[docs/phase2-learning-notes.md](docs/phase2-learning-notes.md)、[docs/phase3-learning-notes.md](docs/phase3-learning-notes.md)、[docs/phase4-learning-notes.md](docs/phase4-learning-notes.md)、[docs/phase5-learning-notes.md](docs/phase5-learning-notes.md)、[docs/phase6-learning-notes.md](docs/phase6-learning-notes.md)；全專案總結見 <https://cyctw.github.io/llts/roadmap/summary>。
+> **文件唯一事實來源（BLD-05）**：現行架構規格、協定契約與 Phase 0–6 完整實測報告統一維護於 `website/`（線上版：<https://cyctw.github.io/llts/>、全專案總結：<https://cyctw.github.io/llts/roadmap/summary>）。`docs/architecture-plan.md` 與 `docs/phase0-learning-notes.md`–`docs/phase6-learning-notes.md` 保留為歷史藍圖與離線摘要，若有出入以 `website/` 為準。
 
 ## 快速建置與驗證（macOS Apple Silicon / Linux）
 
+GitHub Actions CI（`.github/workflows/ci.yml`）會於每次 push / PR 自動執行 `gen_schema.py --check`、VitePress 文件建置，以及 macOS Debug（ASan+UBSan）/ TSan / Release 全部非 RTL CTest（Verilator RTL 目標於本機安裝 Verilator 後自動納入 CTest）。
+
 ```bash
-# 重新生成（或驗證）單一事實來源通用訊息格式（C++ 與 Python）
+# 重新生成（或驗證）單一事實來源通用訊息格式（4 份輸出：
+# include/llts/protocol/canonical_events.hpp、scripts/codegen/llts_events.py、
+# include/llts/hal/hal_constants.hpp、rtl/llts_pkg.sv；同時由 CTest test_schema_codegen_check 強制把關）
 python3 scripts/codegen/gen_schema.py --check
 
 # 1. Debug（ASan + UBSan）完整單元測試、黃金撤單競態與 100 萬事件重播

@@ -26,8 +26,21 @@ struct SnapOrderWire {
 // covered ITCH sequence, not a second copy of the local publication ID.
 class Market {
 public:
+    static constexpr std::size_t kMaxSnapOrders = 65536;
+
     explicit Market(uint64_t generation) : generation_(generation), gap(sup::kInstrument) {
         book.clear(sup::kInstrument, 1);
+        // ARC-04: pre-allocate snapshot order buffer before entering the hot loop.
+        pending.orders.reserve(kMaxSnapOrders);
+    }
+
+    void reset_pending() noexcept {
+        pending.as_of_seq = 0;
+        pending.instrument_id = 0;
+        pending.last_trade_price_ticks = 0;
+        pending.last_trade_qty = 0;
+        pending.total_volume = 0;
+        pending.orders.clear();  // preserves reserved capacity
     }
 
     // Applies one recorded md-gw input. Returns false only for a kind md-gw never records.
@@ -57,7 +70,7 @@ public:
                 arb.poll(now, downstream);
                 return true;
             case Kind::MD_REQUEST:
-                pending = {};
+                reset_pending();
                 have_header = false;
                 return true;
             case Kind::MD_SNAPSHOT_HEADER: {
@@ -68,11 +81,11 @@ public:
                     return true;
                 }
                 std::memcpy(&h, p, n);
-                if (h.n_orders > 65536 || h.instrument != sup::kInstrument) {
+                if (h.n_orders > kMaxSnapOrders || h.instrument != sup::kInstrument) {
                     ++ignored;
                     return true;
                 }
-                pending = {};
+                reset_pending();
                 pending.as_of_seq = h.as_of_seq;
                 pending.instrument_id = h.instrument;
                 pending.last_trade_price_ticks = h.last_px;
@@ -80,7 +93,6 @@ public:
                 pending.total_volume = h.total_volume;
                 expected_orders = h.n_orders;
                 have_header = true;
-                pending.orders.reserve(h.n_orders);
                 return true;
             }
             case Kind::MD_SNAPSHOT_ORDERS:
@@ -112,6 +124,12 @@ public:
             default:
                 return false;
         }
+    }
+
+    // RSK-02: publish a FLAG_STALE notification snapshot while the book is invalid (header.seq = 0
+    // so it does not consume a capture publication ID).
+    [[nodiscard]] protocol::MarketBook5Snapshot make_stale_snapshot(uint64_t now) const noexcept {
+        return book.to_book5_snapshot(0, now, 0, protocol::FLAG_END_OF_PACKET | protocol::FLAG_STALE);
     }
 
     uint64_t generation_, published{0}, snapshots{0}, ignored{0};

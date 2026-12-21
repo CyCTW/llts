@@ -217,8 +217,9 @@ LLTS_TEST(MmapSegmentedJournal_Rolling_StrictWal_TailSkip_And_MidLogCorruption) 
                        1);
         ::close(fd);
 
+        constexpr uint64_t kTestAuthToken = 0x5EED'0001'2026ULL;
         auto risk = std::make_unique<InlinePreTradeRisk<>>();
-        auto ks = std::make_unique<MultiLayerKillSwitch<>>();
+        auto ks = std::make_unique<MultiLayerKillSwitch<>>(kTestAuthToken);
         ReconcilableOmsLedger ledger;
         ExchangeSimulator::VenueOpenOrdersSnapshot empty_venue{};
         std::vector<ExchangeSimulator::DropCopyRecord> empty_dc{};
@@ -230,7 +231,7 @@ LLTS_TEST(MmapSegmentedJournal_Rolling_StrictWal_TailSkip_And_MidLogCorruption) 
 
         // Attempt to unlock MUST BE REJECTED due to mid-log corruption!
         const auto conds = ThreeWayReconciler::make_unlock_conditions(rep, true, true);
-        const UnlockAuthorization auth{MultiLayerKillSwitch<>::kDefaultAuthToken, 1, 999};
+        const UnlockAuthorization auth{kTestAuthToken, 1, 999};
         const auto rej = ks->try_unlock(auth, conds, 5000ULL);
         LLTS_EXPECT_NE(rej & kUnlockMidlogCorrupted, 0U);
         LLTS_EXPECT_EQ(ks->global_level(), GlobalKillLevel::LOCKED_STARTUP);

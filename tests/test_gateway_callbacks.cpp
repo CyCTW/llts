@@ -26,12 +26,16 @@ struct Framework {
     OuchInboundDecoded order{};
     unsigned sends{0};
     bool tick{false}, fail_send{false}, disconnect{false}, ok{true};
-    std::jthread rx;
+    // std::thread + flag, not std::jthread: Apple libc++ on the CI toolchain lacks jthread/stop_token.
+    std::thread rx;
+    std::atomic<bool> stop{false};
 
     ~Framework() {
-        rx.request_stop();
+        stop.store(true, std::memory_order_release);
         request.release();
-        rx.join();
+        if (rx.joinable()) {
+            rx.join();
+        }
     }
 
     std::size_t poll_md(uint8_t* dst, std::size_t cap) noexcept {
@@ -53,10 +57,10 @@ struct Framework {
     }
 
     void start(auto cb) {
-        rx = std::jthread([this, cb](std::stop_token stop) {
+        rx = std::thread([this, cb] {
             for (;;) {
                 request.acquire();
-                if (stop.stop_requested()) {
+                if (stop.load(std::memory_order_acquire)) {
                     return;
                 }
                 memory::ScopedNoAlloc guard;
@@ -151,7 +155,9 @@ LLTS_TEST(GatewayEarlyCallbacksPreserveOrderRiskAndJournalReplay) {
     sdk.start(wire.callback());
     common::SimulatedClock clock(100);
     Script strategy;
-    auto pipe = std::make_unique<Pipeline>(clock, strategy, wire);
+    core::PipelineConfig cfg{};
+    cfg.risk.trading_armed = true;
+    auto pipe = std::make_unique<Pipeline>(clock, strategy, wire, cfg);
     persistence::BinaryEventJournalWriter journal;
     journal.open_memory(16 * 1024, clock.now_ns());
     uint64_t seq = 0;
@@ -194,7 +200,7 @@ LLTS_TEST(GatewayEarlyCallbacksPreserveOrderRiskAndJournalReplay) {
     LLTS_EXPECT_EQ(pipe->oms().active_order_count(), 0U);
     LLTS_REQUIRE(journal.flush_and_finalize());
     const auto& log = journal.memory_buffer();
-    const auto replay = persistence::DeterministicReplayRunner::replay_buffer(log.data(), log.size(), {}, Script{});
+    const auto replay = persistence::DeterministicReplayRunner::replay_buffer(log.data(), log.size(), cfg, Script{});
     LLTS_EXPECT_EQ(replay.status, persistence::JournalStatus::OK);
     LLTS_EXPECT_EQ(replay.records_replayed, seq);
     LLTS_EXPECT_EQ(replay.orders_emitted, pipe->orders_sent());
@@ -212,7 +218,9 @@ LLTS_TEST(GatewayDisconnectDuringSendKeepsEarlyAckAndBlocksSecondOrder) {
         Script script;
         script.two_orders = true;
         common::SimulatedClock clock(100);
-        auto pipe = std::make_unique<Pipeline>(clock, script, wire);
+        core::PipelineConfig cfg{};
+        cfg.risk.trading_armed = true;
+        auto pipe = std::make_unique<Pipeline>(clock, script, wire, cfg);
         sdk.tick = true;
         LLTS_EXPECT_EQ(pipe->poll_once(), 1U);
         LLTS_EXPECT_EQ(sdk.sends, 1U);

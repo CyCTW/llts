@@ -96,6 +96,16 @@ if(LLTS_ENABLE_TSAN)
                          PROPERTIES ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1")
 endif()
 
+# Spec-alignment regressions for the multi-process node (RSK-06, ARC-06, ...)
+llts_add_test(test_node_safety tests/test_node_safety.cpp)
+target_compile_definitions(test_node_safety PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
+add_dependencies(test_node_safety llts_node)
+set_tests_properties(test_node_safety PROPERTIES TIMEOUT 600)
+llts_add_test(test_node_order_ids tests/test_node_order_ids.cpp)
+target_compile_definitions(test_node_order_ids PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
+add_dependencies(test_node_order_ids llts_node)
+set_tests_properties(test_node_order_ids PROPERTIES TIMEOUT 600)
+
 # Phase 5 Tests (HAL, Rule Compiler, anti-double-spend protocol)
 llts_add_test(test_phase5_rule_compiler tests/test_phase5_rule_compiler.cpp)
 llts_add_test(test_phase5_hal_equivalence tests/test_phase5_hal_equivalence.cpp)
@@ -167,6 +177,12 @@ set_tests_properties(test_phase6_chaos_suite PROPERTIES TIMEOUT 1800 RUN_SERIAL 
 if(LLTS_ENABLE_TSAN)
     set_tests_properties(test_phase6_chaos_suite PROPERTIES ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1")
 endif()
+# Each of these boots a full llts_node cluster (~12 processes with 2 s heartbeat watchdogs).
+# Two at once on a small runner (macos-15: 3 vCPU / 7 GB) under ASan/TSan starves the
+# watchdogs and, for ASan, the runner itself. They still run in parallel with everything else.
+set_tests_properties(test_gateway_node test_supervisor_multiprocess test_phase4_node_drills
+                     test_journal_backpressure_node test_node_safety test_node_order_ids
+                     PROPERTIES RESOURCE_LOCK llts_node_cluster)
 
 add_executable(test_schema_interop_dump tests/test_schema_interop_dump.cpp)
 target_link_libraries(test_schema_interop_dump PRIVATE llts::core)
@@ -174,6 +190,11 @@ add_test(
     NAME test_python_interop
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_python_interop.py
             $<TARGET_FILE:test_schema_interop_dump>
+)
+# IPC-05: enforce that generated C++/Python/HAL/RTL schema bindings match schema/canonical_events.yaml.
+add_test(
+    NAME test_schema_codegen_check
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/codegen/gen_schema.py --check
 )
 
 # Apps
@@ -193,7 +214,7 @@ set_tests_properties(test_rd_strategies PROPERTIES TIMEOUT 900)
 
 # Phase 3 multi-process node: llts-supervisor + journald/telemetryd/ctrl/md-gw/ord-gw/core/strategy/exchange-sim
 add_executable(llts_node apps/llts_node.cpp)
-target_link_libraries(llts_node PRIVATE llts::core)
+target_link_libraries(llts_node PRIVATE llts::core llts::alloc_guard)
 
 # Benchmarks
 add_executable(bench_phase0 benchmarks/bench_phase0.cpp)

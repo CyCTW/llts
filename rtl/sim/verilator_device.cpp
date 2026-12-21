@@ -218,6 +218,134 @@ void VerilatorDevice::idle_cycles(uint32_t n) noexcept {
     }
 }
 
+VerilatorDevice::ContinuousRxStats VerilatorDevice::run_continuous_rx_burst(
+    const std::vector<std::vector<uint8_t>>& frames,
+    bool assert_tick, uint64_t tick_start_beat,
+    bool assert_mmio, uint64_t mmio_start_beat, uint32_t mmio_addr, uint64_t mmio_value) noexcept {
+    ContinuousRxStats st{};
+    impl_->wait_ready();
+    auto* t = impl_->top.get();
+    bool mmio_pending = false;
+    bool mmio_done = false;
+    uint64_t beat_idx = 0;
+    uint64_t gate_closed_beat = UINT64_MAX;
+    uint64_t total_cycles = 0;
+
+    auto read_flags = [&]() noexcept -> uint32_t {
+        // status_regs qword 5 low dword (word 10) = offset 0x28 hw_status_flags
+        return t->status_regs[10];
+    };
+
+    for (const auto& frame : frames) {
+        if (frame.empty()) {
+            continue;
+        }
+        const std::size_t beats = (frame.size() + 7U) / 8U;
+        for (std::size_t b = 0; b < beats; ++b) {
+            uint64_t d = 0;
+            uint8_t keep = 0;
+            for (unsigned l = 0; l < 8; ++l) {
+                const std::size_t i = b * 8U + l;
+                if (i < frame.size()) {
+                    d |= static_cast<uint64_t>(frame[i]) << (8U * l);
+                    keep = static_cast<uint8_t>(keep | (1U << l));
+                }
+            }
+            t->s_axis_tdata = d;
+            t->s_axis_tkeep = keep;
+            t->s_axis_tlast = (b + 1 == beats) ? 1 : 0;
+            t->s_axis_tvalid = 1;
+            t->tick = (assert_tick && beat_idx >= tick_start_beat) ? 1 : 0;
+            if (assert_mmio && !mmio_done && beat_idx >= mmio_start_beat) {
+                mmio_pending = true;
+                t->mmio_valid = 1;
+                t->mmio_addr = static_cast<uint16_t>(mmio_addr);
+                t->mmio_wdata = mmio_value;
+            } else {
+                t->mmio_valid = 0;
+            }
+
+            impl_->eval_half(false);
+            const bool ready = t->op_ready != 0;
+            if (ready) {
+                ++st.op_ready_cycles;
+            }
+            const bool sop = t->s_axis_tvalid != 0 && (t->dbg_pipe & 1U) == 0;
+            impl_->eval_half(true);
+            ++impl_->cycle;
+            if (sop) {
+                impl_->last_sop_edge = impl_->cycle;
+            }
+            if (mmio_pending && ready) {
+                st.mmio_wait_cycles = beat_idx - mmio_start_beat;
+                mmio_pending = false;
+                mmio_done = true;
+            }
+            const uint32_t flags = read_flags();
+            if ((flags & kHalStatusKilled) != 0 && st.kill_latch_beat == UINT64_MAX) {
+                st.kill_latch_beat = beat_idx;
+                if (gate_closed_beat == UINT64_MAX) {
+                    gate_closed_beat = total_cycles;
+                }
+            }
+            if ((flags & kHalStatusWdTripped) != 0 && st.wd_trip_beat == UINT64_MAX) {
+                st.wd_trip_beat = beat_idx;
+                if (gate_closed_beat == UINT64_MAX) {
+                    gate_closed_beat = total_cycles;
+                }
+            }
+            if (t->audit_valid != 0) {
+                // Byte 62 of HwAuditEvent is audit_code (word 15 byte 2).
+                // An audit appearing on audit_valid at edge C was approved by G1 at edge C-1:
+                // if gate closed at edge G, any G1 approval at edge >= G+1 (audit_valid at >= G+2)
+                // would be an illegal post-gate approval.
+                const uint8_t code = static_cast<uint8_t>((t->audit_data[15] >> 16) & 0xFFU);
+                if (code == static_cast<uint8_t>(protocol::HwAuditCode::RULE_FIRED)) {
+                    if (gate_closed_beat != UINT64_MAX && total_cycles >= gate_closed_beat + 2) {
+                        ++st.fired_after_gate;
+                    } else {
+                        ++st.fired_before_gate;
+                    }
+                }
+            }
+            if (t->m_axis_tvalid != 0 && t->m_axis_tlast != 0) {
+                ++st.tx_frames_total;
+            }
+            impl_->sample_outputs();
+            ++beat_idx;
+            ++total_cycles;
+        }
+    }
+    t->s_axis_tvalid = 0;
+    t->s_axis_tlast = 0;
+    t->tick = 0;
+    t->mmio_valid = 0;
+    st.total_beats = beat_idx;
+
+    // Drain any in-flight pipeline stages & pending audits cleanly after burst ends.
+    while (t->busy != 0) {
+        impl_->eval_half(false);
+        impl_->eval_half(true);
+        ++impl_->cycle;
+        if (t->audit_valid != 0) {
+            const uint8_t code = static_cast<uint8_t>((t->audit_data[15] >> 16) & 0xFFU);
+            if (code == static_cast<uint8_t>(protocol::HwAuditCode::RULE_FIRED)) {
+                if (gate_closed_beat != UINT64_MAX && total_cycles >= gate_closed_beat + 2) {
+                    ++st.fired_after_gate;
+                } else {
+                    ++st.fired_before_gate;
+                }
+            }
+        }
+        if (t->m_axis_tvalid != 0 && t->m_axis_tlast != 0) {
+            ++st.tx_frames_total;
+        }
+        impl_->sample_outputs();
+        ++total_cycles;
+    }
+    return st;
+}
+
 HalControlRegisters VerilatorDevice::read_status() noexcept {
     sync();
     uint8_t raw[128];

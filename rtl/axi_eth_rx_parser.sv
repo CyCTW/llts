@@ -7,9 +7,10 @@
 //   beat 1  bytes 12..13  ethertype == 0x0800
 //   beat 2  byte  23      IPv4 protocol == 17 (UDP)
 //   beat 4  bytes 36..37  UDP dst port == cfg_udp_port
-//   beat 6  bytes 52..55  MoldUDP64 sequence[63:32]
-//   beat 7  bytes 56..59  MoldUDP64 sequence[31:0] -> seq_valid (commit-point tracking)
-//   beat 7  bytes 60..63  MoldUDP64 message count == 1, message length == 36
+//   beat 5  bytes 42..47  MoldUDP64 session[0..5]
+//   beat 6  bytes 48..51  MoldUDP64 session[6..9], bytes 52..55 sequence[63:32]
+//   beat 7  bytes 56..59  MoldUDP64 sequence[31:0], bytes 60..61 count -> seq_valid (validated channel/session)
+//   beat 7  bytes 62..63  message length == 36
 //   beat 8  byte  64      ITCH type == 'A'
 //   beat 10 byte  83      side, bytes 84..87 shares
 //   beat 11 bytes 88..91  instrument, bytes 92..95 price[63:32]
@@ -22,9 +23,11 @@ module axi_eth_rx_parser (
     input  logic        s_tvalid,
     input  logic        s_tlast,
     input  logic [15:0] cfg_udp_port,
+    input  logic        port_wr_en,
     output logic        sop,
     output logic        seq_valid,
     output logic [63:0] seq_value,
+    output logic [15:0] seq_count,
     output logic        in_pkt,
     output logic        md_valid,
     output logic [31:0] md_instrument,
@@ -36,6 +39,10 @@ module axi_eth_rx_parser (
 
   logic [7:0]  beat;
   logic        ok;
+  logic        session_latched;
+  logic [79:0] expected_session;
+  logic [47:0] sess_hi_q;
+  logic [79:0] pkt_sess_q;
   logic [7:0]  side_q;
   logic [31:0] shares_q;
   logic [31:0] inst_q;
@@ -47,30 +54,43 @@ module axi_eth_rx_parser (
   endfunction
 
   wire full = (s_tkeep == 8'hFF) && !s_tlast;
+  wire [79:0] b6_sess   = {sess_hi_q, lane(s_tdata, 0), lane(s_tdata, 1), lane(s_tdata, 2), lane(s_tdata, 3)};
+  wire [63:0] b7_mseq   = {seq_hi_q, lane(s_tdata, 0), lane(s_tdata, 1), lane(s_tdata, 2), lane(s_tdata, 3)};
+  wire [15:0] b7_mcnt   = {lane(s_tdata, 4), lane(s_tdata, 5)};
+  wire        b7_hdr_ok = ok && (s_tkeep[5:0] == 6'h3F) && (b7_mseq != 64'd0) &&
+                          (b7_mcnt != 16'd0) && (b7_mcnt != 16'hFFFF);
 
   assign sop = s_tvalid && !in_pkt;
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin
-      in_pkt        <= 1'b0;
-      beat          <= 8'd0;
-      ok            <= 1'b0;
-      md_valid      <= 1'b0;
-      side_q        <= 8'd0;
-      shares_q      <= 32'd0;
-      inst_q        <= 32'd0;
-      price_hi_q    <= 32'd0;
-      seq_hi_q      <= 32'd0;
-      seq_valid     <= 1'b0;
-      seq_value     <= 64'd0;
-      md_instrument <= 32'd0;
-      md_is_bid     <= 1'b0;
-      md_is_ask     <= 1'b0;
-      md_shares     <= 32'd0;
-      md_price      <= 64'd0;
+      in_pkt           <= 1'b0;
+      beat             <= 8'd0;
+      ok               <= 1'b0;
+      session_latched  <= 1'b0;
+      expected_session <= '0;
+      sess_hi_q        <= '0;
+      pkt_sess_q       <= '0;
+      md_valid         <= 1'b0;
+      side_q           <= 8'd0;
+      shares_q         <= 32'd0;
+      inst_q           <= 32'd0;
+      price_hi_q       <= 32'd0;
+      seq_hi_q         <= 32'd0;
+      seq_valid        <= 1'b0;
+      seq_value        <= 64'd0;
+      seq_count        <= 16'd0;
+      md_instrument    <= 32'd0;
+      md_is_bid        <= 1'b0;
+      md_is_ask        <= 1'b0;
+      md_shares        <= 32'd0;
+      md_price         <= 64'd0;
     end else begin
       md_valid  <= 1'b0;
       seq_valid <= 1'b0;
+      if (port_wr_en) begin
+        session_latched <= 1'b0;
+      end
       if (s_tvalid) begin
         if (!in_pkt) begin
           ok     <= full;
@@ -83,16 +103,30 @@ module axi_eth_rx_parser (
             8'd1:  ok <= ok && full && ({lane(s_tdata, 4), lane(s_tdata, 5)} == 16'h0800);
             8'd2:  ok <= ok && full && (lane(s_tdata, 7) == 8'd17);
             8'd4:  ok <= ok && full && ({lane(s_tdata, 4), lane(s_tdata, 5)} == cfg_udp_port);
+            8'd5: begin
+              ok        <= ok && full;
+              sess_hi_q <= {lane(s_tdata, 2), lane(s_tdata, 3), lane(s_tdata, 4),
+                            lane(s_tdata, 5), lane(s_tdata, 6), lane(s_tdata, 7)};
+            end
             8'd6: begin
-              ok       <= ok && full;
-              seq_hi_q <= {lane(s_tdata, 4), lane(s_tdata, 5), lane(s_tdata, 6), lane(s_tdata, 7)};
+              ok         <= ok && full && (!session_latched || (b6_sess == expected_session));
+              pkt_sess_q <= b6_sess;
+              seq_hi_q   <= {lane(s_tdata, 4), lane(s_tdata, 5), lane(s_tdata, 6), lane(s_tdata, 7)};
             end
             8'd7: begin
-              ok        <= ok && full && ({lane(s_tdata, 4), lane(s_tdata, 5)} == 16'd1)
-                                      && ({lane(s_tdata, 6), lane(s_tdata, 7)} == 16'd36);
-              // frames reaching byte 59 (>= 60 B) latch their sequence, valid or not
-              seq_valid <= (s_tkeep[3:0] == 4'hF);
-              seq_value <= {seq_hi_q, lane(s_tdata, 0), lane(s_tdata, 1), lane(s_tdata, 2), lane(s_tdata, 3)};
+              // C02: only emit seq_valid after verifying Eth/IPv4/UDP/port, MoldUDP64 session,
+              // complete header, and valid non-zero sequence & count.
+              if (b7_hdr_ok) begin
+                if (!session_latched) begin
+                  session_latched  <= 1'b1;
+                  expected_session <= pkt_sess_q;
+                end
+                seq_valid <= 1'b1;
+                seq_value <= b7_mseq;
+                seq_count <= b7_mcnt;
+              end
+              ok <= b7_hdr_ok && full && (b7_mcnt == 16'd1) &&
+                    ({lane(s_tdata, 6), lane(s_tdata, 7)} == 16'd36);
             end
             8'd8:  ok <= ok && full && (lane(s_tdata, 0) == 8'h41);
             8'd10: begin

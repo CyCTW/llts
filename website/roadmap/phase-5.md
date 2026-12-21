@@ -72,12 +72,13 @@ canonical `EventHeader` 有一個欄位叫 `type`，生成 SV packed struct 時�
 3. host 在同一批裡同時讀到 FIRED 與 BANK_COMMIT，先處理 reclaim，於是把序號 N 的訊號交還給 CPU。
 4. CPU 對同一個訊號再下一單。
 
-修法是讓**提交點（commit point）**本身帶資訊。BANK_COMMIT 稽核的 `client_order_id` 填入「在舊 bank 下處理的最後一個 MoldUDP64 序號」，`HalDeviceModel`、`GoldenInterpreter`、RTL 三邊都這樣做。host 端則對每個 (rule, version) 實例記一個序號視窗 `(live_from, dead_after]`：
+修法是讓**提交點（commit point）**本身帶資訊，並避免無關封包、重送或亂序封包倒退水位（規格對齊後續修正 C02）：
 
-- 序號落在視窗內的訊號歸硬體，CPU 一律不下單。
-- 已退役的實例改放進 tombstone 表，等序號超過才清掉。
+- Parser 必須先驗證乙太網路型別 `0x0800`、IPv4 UDP、符合設定的 `udp_port`、鎖定 10-byte MoldUDP64 `session`，以及 `mold_seq != 0` 且封包長度／`mold_count` 有效後，才更新序號水位。
+- 裝置同時維護兩個**單調不減**水位：`last_mold_seq`（見過的最大有效 Mold 序號，作為舊 bank 歸屬上界）與 `contig_mold_seq`（已連續收齊的最大 Mold 序號，作為新 bank 歸屬下界）；`BANK_COMMIT` 的 `client_order_id` 攜帶 `last_mold_seq`、`price_ticks` 攜帶 `contig_mold_seq`（`HalDeviceModel`、`GoldenInterpreter`、`llts_hw_top.sv` 三邊逐位元一致）。
+- host 端 `HwQuotaCoordinator` 對每個 `(rule, version)` 實例記錄 `(live_from, dead_after]` 歸屬視窗，無關封包、重送或舊序號絕不縮短已退役規則的歸屬區間，亂序／缺口會保留未決歸屬直到連續收齊為止，徹底消除 CPU 落後換 bank 時與硬體重複下單的競態。
 
-修完之後 10 萬步 `DOUBLE=0`。另外保留了 `naive_no_ownership` 負向對照：關掉序號歸屬時 `DOUBLE=605`，證明測試確實抓得到這個競態。
+修完之後 10 萬步 `DOUBLE=0`，且 SwMock 與 Verilator 在「落後換 bank + 穿插無關目的埠／session／重送／舊序號／缺口封包」回歸測試下均 0 重複下單。另外保留了 `naive_no_ownership` 負向對照：關掉序號歸屬時 `DOUBLE=605`，證明測試確實抓得到這個競態。
 
 ### 4. Drain 迴圈的重入
 
@@ -90,9 +91,14 @@ coordinator 在 `on_audit` 裡可能立刻 publish 新 bank，publish 又會產�
 - naive 共用額度：曝險 200。
 - 硬分割：曝險 100，CPU 被風控拒絕。
 
-### 6. Host op 只在封包邊界生效
+### 6. Host op 封包邊界原子性 vs 緊急 Kill／看門狗優先權（HAL-04 / C01 修正）
 
-RTL 的 `op_ready` 只在 parser / patcher 都不忙時才拉高，MMIO 與 tick 因此自然落在封包之間，翻 bank 不會撕裂一個封包的規則查找。`rtl_bank_flip_injected_mid_packet_lands_on_boundary` 在 beat 0..12 的每一拍注入翻轉，新舊 bank 各觸發一次，共 26 例，結果 0 torn、0 diff。代價是 host 寫入最多延後一個封包（約 13–26 cycles）。
+RTL 的 `BANK_SELECT`、規則表與樣板寫入只在 parser / patcher 都不忙（`!busy`）時才接受，使翻 bank 自然落在封包之間，不會撕裂單一封包的規則查找（`rtl_bank_flip_injected_mid_packet_lands_on_boundary` 在 beat 0..12 注入翻轉共 26 例，0 torn、0 diff）。
+
+在規格對齊修正（HAL-04 / C01）中，**安全相關通道與封包邊界解耦**：
+- 看門狗 `tick_acc = tick` **不再受 `op_ready` 或 `mmio_valid` 閘控**；即使 RX 100% 滿載連續背對背收包（0 idle beats），看門狗仍於 `wd_timeout` 精準跳脫，不會被封包吞掉。
+- `HAL_ADDR_ARM_KILL` 與 `HAL_ADDR_HEARTBEAT` 具備緊急優先權（`mmio_urgent`），`op_ready = !busy || mmio_urgent`，在連續 RX 流量下寫入急停或心跳 **0 週期等待**、立刻鎖死 `hw_inline_risk_gate` 出口（已在傳輸中的 TX 幀仍完整送完不截斷）。
+- 補上 `kill_audit_pending` / `wd_audit_pending` 鎖存器，確保急停／看門狗與 `RULE_FIRED` 同拍碰撞時稽核事件絕不遺失。
 
 ### 7. 增量 checksum 的奇數位移
 
@@ -108,15 +114,15 @@ Verilator 生成的 C++ 無法通過本專案的 `-Wconversion -Wold-style-cast`
 
 | 驗收項目 | 結果 |
 | :--- | :--- |
-| golden / SwMock / ShmDevice(thread) / ShmDevice(process) 1M 封包 | **SHA-256 全相同**：tx=9,637、audits=124,206（fired 9,637 / blocked 114,149 / wd 8 / bank 401 / kill 11）；tx_sha256 `64d87fd243f07956…98088b83c2`、audit_sha256 `d7847af1e509386f…c0b356919c` |
-| + Verilator RTL 1M 封包（seed 不同的另一份 tape） | **golden = SwMock = Shm(process) = RTL**：tx=9,524、audits=120,513；tx_sha256 `64c00028e2688a58…3648ba2`、audit_sha256 `b72e3de7a7103795…c817b30` |
+| golden / SwMock / ShmDevice(thread) / ShmDevice(process) 1M 封包 | **SHA-256 全相同**：tx=9,637、audits=124,206（fired 9,637 / blocked 114,149 / wd 8 / bank 401 / kill 11）；tx_sha256 `64d87fd243f07956…98088b83c2`（不變）、audit_sha256 `ee6178d9ddaa6d1c…c1ec4b83`（C02 修正 `BANK_COMMIT` 雙單調水位後更新，原 `d7847af1…c0b356919c`） |
+| + Verilator RTL 1M 封包（seed 不同的另一份 tape） | **golden = SwMock = Shm(process) = RTL**：tx=9,524、audits=120,513；tx_sha256 `64c00028e2688a58…3648ba2`（不變）、audit_sha256 `83641bd0db45919c…41cab3e`（C02 修正後更新，原 `b72e3de7…c817b30`） |
 | 增量 checksum vs 全量重算 | 160,000 frame 全一致 |
-| 看門狗 | SwMock 468/468、RTL 102/102 次超過 5 ms 的心跳缺口，**恰在第 5000 tick 鎖門**，0 誤觸 |
-| 防雙花交叉壓測（看門狗逾時、CPU/HW 同時下單、額度耗盡、觸發中翻 bank） | SwMock+延遲 10 萬步、SwMock 10 萬步、Shm 2 萬步、**RTL 10 萬步**：`OVER=0 LEDGER=0 DUP=0 DOUBLE=0 UNKNOWN=0`，峰值曝險 ±100 = 上限 |
+| 看門狗與連續 RX 緊急 Kill（HAL-04 / C01） | SwMock 468/468、RTL 102/102 次超過 5 ms 心跳缺口恰於第 5000 tick 鎖門；連續 100×100 B（0 idle beats）背對背串流下 `ARM_KILL` 與 `tick` 皆 **0 週期延遲**、0 閘門後誤送 |
+| 防雙花交叉壓測與無關封包換 bank（C02） | SwMock+延遲 10 萬步、SwMock 10 萬步、Shm 2 萬步、**RTL 10 萬步**：`OVER=0 LEDGER=0 DUP=0 DOUBLE=0 UNKNOWN=0`，峰值曝險 ±100 = 上限；SwMock 與 RTL 落後換 bank 穿插無關埠／session／重送／舊序號／缺口封包回歸全通過（每訊號最多送一次） |
 | 負向對照 | 共用額度：曝險 200 > 100；關掉序號歸屬：`DOUBLE=605` |
 | Rule Compiler | round trip（手寫程式 + 300 個隨機程式）逐位元一致；25 個非法程式各自以預期訊息拒絕 |
 | RTL lint | `verilator --lint-only -Wall`：**0 warning** |
-| 建置 / 測試 | Debug（ASan+UBSan）、TSan（`halt_on_error=1`）、Release：**29/29 × 3 全綠**，乾淨重建 0 warning |
+| 建置 / 測試 | Debug（ASan+UBSan）、TSan（`halt_on_error=1`）、Release：**38/38 × 3 全綠**（含 Verilator），乾淨重建 0 warning |
 
 ---
 
@@ -173,11 +179,11 @@ cycle 422       rdy=1                op_ready：host MMIO / tick 可以進來
 
 - **沒有合成、沒有時序收斂**：250 / 322.26 MHz 是假設；16 路 64-bit 比較器與 priority encoder 能否在 322 MHz 一拍完成，未經驗證。
 - TX 端假設 MAC 永遠 ready（沒有 `tready` 反壓）。
-- host op 延後到封包邊界；樣板 ≤ 104 B 才能在 back-to-back 觸發下維持線速。
+- 非緊急 host op（`BANK_SELECT`、規則表、樣板）仍延後到封包邊界以防撕裂查找（緊急 `ARM_KILL` / `HEARTBEAT` 與看門狗 `tick` 已改為 0 週期直通）；樣板 ≤ 104 B 才能在 back-to-back 觸發下維持線速。
 - 一個封包最多下一單（slot 最小者勝出）。
 - cut-through 在觸發前**不檢查 FCS / CRC**，壞封包仍可能觸發（真實系統要靠後續撤單或 MAC 層丟棄）。
-- ShmDevice 的 MMIO 與 RX 走同一條 pipe，因此彼此序列化。
-- CI 不跑 Verilator：CMake 找不到 Verilator 時會跳過 RTL 目標並印出訊息，本機有安裝則完整跑。
+- ShmDevice 的 MMIO 與 RX 走同一條 pipe，因此彼此序列化；且模擬模型的時間推進仍由 host 呼叫 `tick()` 驅動（實體板卡需接自由運行的板端時鐘分頻脈衝）。
+- GitHub Actions CI（`.github/workflows/ci.yml`）執行非 RTL 的全部 macOS Debug/TSan/Release CTest 與 schema `--check`，不跑 Verilator；本機有安裝 Verilator 時完整執行 RTL 目標。
 
 ---
 

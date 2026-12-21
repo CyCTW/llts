@@ -4,7 +4,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <vector>
 
 #include "llts/common/platform.hpp"
 #include "llts/md/itch_codec.hpp"
@@ -211,37 +210,38 @@ public:
                                             risk::InlinePreTradeRisk<RI, RA, RS, RStp>& risk_eng) {
         const uint64_t S = snap.as_of_seq;
 
-        // Collect all buffered incremental messages strictly newer than S (seq > S).
-        std::vector<BufferedItchMsg> tail;
-        tail.reserve(buf_count_);
+        // Collect all buffered incremental messages strictly newer than S (seq > S)
+        // into the pre-allocated member scratch buffer (ARC-04: zero heap allocation).
+        std::size_t tail_count = 0;
         for (std::size_t i = 0; i < buf_count_; ++i) {
             const auto& item = buffer_[(buf_head_ + i) % MaxBufferedMsgs];
             if (item.seq > S) {
-                tail.push_back(item);
+                tail_buf_[tail_count++] = item;
             }
         }
 
         // Sort by seq and deduplicate (handles out-of-order / duplicate packets during recovery!).
-        std::sort(tail.begin(), tail.end(),
+        auto tail_end = tail_buf_.begin() + static_cast<std::ptrdiff_t>(tail_count);
+        std::sort(tail_buf_.begin(), tail_end,
                   [](const BufferedItchMsg& a, const BufferedItchMsg& b) { return a.seq < b.seq; });
-        tail.erase(std::unique(tail.begin(), tail.end(),
+        tail_end = std::unique(tail_buf_.begin(), tail_end,
                                [](const BufferedItchMsg& a, const BufferedItchMsg& b) {
                                    return a.seq == b.seq;
-                               }),
-                   tail.end());
+                               });
+        tail_count = static_cast<std::size_t>(tail_end - tail_buf_.begin());
 
         // Strict Junction Verification:
         //   If any live delta arrived with seq > S, the very first MUST be S + 1 and the
         //   entire tail must be contiguous without internal holes!
         //   If not, the snapshot is stale/behind our buffer -> reject and ask for a fresher one!
-        if (!tail.empty()) {
-            if (tail.front().seq != S + 1ULL) {
+        if (tail_count > 0) {
+            if (tail_buf_[0].seq != S + 1ULL) {
                 ++snapshots_rejected_stale_;
                 risk_eng.set_md_health(instrument_id_, risk::MdHealthState::RECOVERING);
                 return false;
             }
-            for (std::size_t i = 1; i < tail.size(); ++i) {
-                if (tail[i].seq != tail[i - 1U].seq + 1ULL) {
+            for (std::size_t i = 1; i < tail_count; ++i) {
+                if (tail_buf_[i].seq != tail_buf_[i - 1U].seq + 1ULL) {
                     ++snapshots_rejected_stale_;
                     risk_eng.set_md_health(instrument_id_, risk::MdHealthState::RECOVERING);
                     return false;
@@ -259,9 +259,9 @@ public:
 
         // Seamlessly splice contiguous incremental messages seq >= S + 1!
         uint64_t last_applied = S;
-        for (const auto& m : tail) {
-            apply_itch_msg(book, m.msg);
-            last_applied = m.seq;
+        for (std::size_t i = 0; i < tail_count; ++i) {
+            apply_itch_msg(book, tail_buf_[i].msg);
+            last_applied = tail_buf_[i].seq;
         }
 
         // Sanity verify: two-sided book must not be crossed!
@@ -332,6 +332,7 @@ private:
     uint64_t expected_seq_{1};
 
     std::array<BufferedItchMsg, MaxBufferedMsgs> buffer_{};
+    std::array<BufferedItchMsg, MaxBufferedMsgs> tail_buf_{};
     std::size_t buf_head_{0};
     std::size_t buf_count_{0};
 
