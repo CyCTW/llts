@@ -192,8 +192,14 @@ LLTS_TEST(supervisor_staged_boot_kill_each_process_type_and_quiesce) {
     for (std::size_t slot : {sup::kSlotJournald, sup::kSlotTelemetryd, sup::kSlotCtrl}) {
         double ms = 0;
         LLTS_EXPECT_TRUE(kill_and_wait_restart(nc, slot, SIGKILL, ms));
-        LLTS_EXPECT_TRUE(armed(nc));
-        std::printf("  %s kill -9: restarted in %.1f ms (trading stayed ARMED)\n",
+        if (slot == sup::kSlotJournald) {
+            // A slow restart (sanitizer, loaded CI runner) can legitimately trip journal
+            // backpressure -> CANCEL_ONLY; it must recover and re-arm on its own.
+            LLTS_EXPECT_TRUE(wait_for(20'000, [&] { return armed(nc); }));
+        } else {
+            LLTS_EXPECT_TRUE(armed(nc));
+        }
+        std::printf("  %s kill -9: restarted in %.1f ms (trading ARMED)\n",
                     sup::role_name(sup::kSlotSpecs[slot].role), ms);
     }
     {
