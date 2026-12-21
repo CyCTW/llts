@@ -419,8 +419,51 @@ capture::ReplayStatus replay_damaged(const NodeRun& r, const char* name, Fn dama
 }
 
 // Keeps the first `keep` records of the newest segment and zeroes the rest.
+// Records in one segment file (committed records from the start).
+int segment_records(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    f.seekg(0, std::ios::end);
+    const auto len = static_cast<std::size_t>(f.tellg());
+    std::size_t pos = sizeof(persistence::SegmentFileHeader);
+    int n = 0;
+    while (pos + sizeof(persistence::SegmentRecordHeader) <= len) {
+        persistence::SegmentRecordHeader h{};
+        f.seekg(static_cast<std::streamoff>(pos));
+        f.read(reinterpret_cast<char*>(&h), sizeof(h));
+        if (h.commit_magic != persistence::kRecordCommitMagic) {
+            break;
+        }
+        ++n;
+        pos += (sizeof(h) + h.payload_len + 7U) & ~std::size_t{7};
+    }
+    return n;
+}
+
+// The newest segment that holds a real tail (>= kTailRecords records). A run can end right after
+// the WAL rolled to a fresh segment holding only a handful of records; cutting "200 records" of
+// that segment would cut nothing. Segments after the chosen one are the part of the lost tail.
+constexpr int kTailRecords = 400;
+std::string tail_segment(const std::string& dir, std::vector<std::string>* later = nullptr) {
+    const auto segs = capture::Journal::list_segments(dir);
+    std::size_t i = segs.size() - 1;
+    while (i > 0 && segment_records(segs[i].second) < kTailRecords) {
+        --i;
+    }
+    if (later != nullptr) {
+        for (std::size_t j = i + 1; j < segs.size(); ++j) {
+            later->push_back(segs[j].second);
+        }
+    }
+    return segs[i].second;
+}
+
+// Keep the first `keep` records of the tail segment; everything after it is lost.
 void truncate_last_segment(const std::string& dir, int keep) {
-    const std::string last = capture::Journal::list_segments(dir).back().second;
+    std::vector<std::string> later;
+    const std::string last = tail_segment(dir, &later);
+    for (const auto& l : later) {
+        std::filesystem::remove(l);
+    }
     std::fstream f(last, std::ios::in | std::ios::out | std::ios::binary);
     f.seekg(0, std::ios::end);
     const auto len = static_cast<std::size_t>(f.tellg());
@@ -439,10 +482,10 @@ void truncate_last_segment(const std::string& dir, int keep) {
     f.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
 }
 
-// Number of records of the newest segment to keep so the cut lands right after an input whose
+// Number of records of the tail segment to keep so the cut lands right after an input whose
 // next record is a regenerated output (live core lost its tail between input and output). -1 if none.
 int keep_before_first_output(const std::string& dir) {
-    const std::string last = capture::Journal::list_segments(dir).back().second;
+    const std::string last = tail_segment(dir);
     std::ifstream f(last, std::ios::binary);
     f.seekg(0, std::ios::end);
     const auto len = static_cast<std::size_t>(f.tellg());

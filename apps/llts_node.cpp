@@ -1706,11 +1706,21 @@ int run_core(WorkerCtx& w) {
                 const auto t = static_cast<protocol::ControlCmdType>(c.cmd_type);
                 const bool strategy = c.scope == static_cast<uint8_t>(protocol::ControlScope::STRATEGY);
                 bool apply = false;
+                uint32_t reject_mask = 0;
+                // Group C decision 7: every ctrl-sourced command gets an answer the CLI can read.
+                const auto answer_ctrl = [&](sup::CtrlResult r) {
+                    if (cmd_src != sup::CmdSource::CTRL) {
+                        return;
+                    }
+                    w.nc->ctrl_result_mask.store(reject_mask, std::memory_order_relaxed);
+                    w.nc->ctrl_result.store(static_cast<uint32_t>(r), std::memory_order_relaxed);
+                    w.nc->ctrl_result_command_id.store(c.command_id, std::memory_order_release);
+                };
                 if (t == protocol::ControlCmdType::STRATEGY_FAULTED && c.target_id < sup::kNumStrategies) {
                     apply = true;
                 } else if (t == protocol::ControlCmdType::ARM_TRADING && strategy && c.target_id < sup::kNumStrategies) {
                     if (const uint32_t m = arm.on_strategy_arm(cmd_src, c); m != 0) {
-                        arm_rejected(m);
+                        arm_rejected(reject_mask = m);
                     } else {
                         apply = true;
                     }
@@ -1731,7 +1741,7 @@ int run_core(WorkerCtx& w) {
                         .journal_clean = journal_ok,
                     };
                     if (const uint32_t m = arm.on_arm(cmd_src, c, arm_in, now); m != 0) {
-                        arm_rejected(m);
+                        arm_rejected(reject_mask = m);
                     } else {
                         apply = true;
                     }
@@ -1744,7 +1754,7 @@ int run_core(WorkerCtx& w) {
                     const bool restore = c.value_ticks == 1;
                     const uint32_t m = restore ? arm.on_strategy_arm(cmd_src, c) : 0U;
                     if (m != 0) {
-                        arm_rejected(m);
+                        arm_rejected(reject_mask = m);
                     } else {
                         apply = true;
                     }
@@ -1753,9 +1763,11 @@ int run_core(WorkerCtx& w) {
                 }
                 if (!apply) {
                     (void)wal.put(Kind::CONTROL_IGNORED, scrubbed, now);
+                    answer_ctrl(reject_mask != 0 ? sup::CtrlResult::REJECTED : sup::CtrlResult::IGNORED);
                     continue;
                 }
                 if (!wal.put(Kind::CONTROL_APPLIED, scrubbed, now) && t == protocol::ControlCmdType::ARM_TRADING) {
+                    answer_ctrl(sup::CtrlResult::IGNORED);
                     continue;  // never arm without a record of it
                 }
                 decisions->control(scrubbed, sink);
@@ -1782,6 +1794,7 @@ int run_core(WorkerCtx& w) {
                 } else if (t == protocol::ControlCmdType::RECONCILE_REQUEST) {
                     start_recon(c.target_id, now);
                 }
+                answer_ctrl(sup::CtrlResult::APPLIED);  // after trading_state reflects it
             }
         }
 
@@ -2807,24 +2820,82 @@ int run_journald(WorkerCtx& w) {
 }
 
 int run_telemetryd(WorkerCtx& w) {
+    // Group C decision 7: telemetryd reads the latency statistics md-gw (open-loop market data
+    // latency) and both ord-gws (cross-process T2T) keep in NodeControl, derives rates, and
+    // publishes one consistent snapshot (seqlock) for `llts_node ctl <tag> stats` plus a line in
+    // telemetry.log. Prometheus export, TraceSpan and RBAC are deferred to the Linux phase.
     const std::string path = w.run_dir + "/telemetry.log";
     FILE* f = std::fopen(path.c_str(), "a");
     w.set_ready();
     uint64_t next = 0;
+    uint64_t prev_ts = 0;
+    uint64_t prev_orders = 0;
+    uint64_t prev_md = 0;
+    NodeControl& nc = *w.nc;
     while (!w.stop()) {
         const uint64_t now = xproc_now_ns();
         w.heartbeat();
-        if (now >= next && f != nullptr) {
-            const ProcSlot& gw0 = w.nc->procs[sup::kSlotOrdGw0];
-            const ProcSlot& core = w.nc->procs[sup::kSlotCore];
-            std::fprintf(f, "t=%llu stage=%u trading=%u core_acc=%llu gw0_sent=%llu t2t_p50=%llu p99=%llu pos=%lld\n",
-                         static_cast<unsigned long long>(now), w.nc->stage.load(), w.nc->trading_state.load(),
-                         static_cast<unsigned long long>(core.stat[sup::stat::kCoreAccepted].load()),
-                         static_cast<unsigned long long>(gw0.stat[sup::stat::kGwOrdersSent].load()),
-                         static_cast<unsigned long long>(gw0.stat[sup::stat::kGwT2tP50].load()),
-                         static_cast<unsigned long long>(gw0.stat[sup::stat::kGwT2tP99].load()),
-                         static_cast<long long>(w.nc->core_position.load()));
-            std::fflush(f);
+        if (now >= next) {
+            const ProcSlot& core = nc.procs[sup::kSlotCore];
+            const ProcSlot& md = nc.procs[sup::kSlotMdGw];
+            const ProcSlot* gws[sup::kNumVenues] = {&nc.procs[sup::kSlotOrdGw0], &nc.procs[sup::kSlotOrdGw1]};
+            const uint64_t md_lat[5] = {nc.md_lat_count.load(), nc.md_lat_p50.load(), nc.md_lat_p99.load(),
+                                        nc.md_lat_p999.load(), nc.md_lat_max.load()};
+            uint64_t t2t[sup::kNumVenues][3]{};
+            uint64_t orders = 0;
+            for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+                t2t[v][0] = gws[v]->stat[sup::stat::kGwT2tP50].load();
+                t2t[v][1] = gws[v]->stat[sup::stat::kGwT2tP99].load();
+                t2t[v][2] = gws[v]->stat[sup::stat::kGwT2tP999].load();
+                orders += gws[v]->stat[sup::stat::kGwOrdersSent].load();
+            }
+            const uint64_t md_msgs = md.stat[sup::stat::kMdForwarded].load();
+            const uint64_t dt = prev_ts == 0 ? 0 : now - prev_ts;
+            const auto rate = [dt](uint64_t cur, uint64_t prev) -> uint64_t {
+                return dt == 0 || cur < prev ? 0 : (cur - prev) * 1'000'000'000ULL / dt;
+            };
+            const uint64_t orders_ps = rate(orders, prev_orders);
+            const uint64_t md_ps = rate(md_msgs, prev_md);
+            prev_ts = now;
+            prev_orders = orders;
+            prev_md = md_msgs;
+            const uint64_t lag = nc.journal_lag.load();
+
+            const uint64_t seq = nc.tel_seq.load(std::memory_order_relaxed);
+            nc.tel_seq.store(seq + 1, std::memory_order_relaxed);  // odd: writing
+            std::atomic_thread_fence(std::memory_order_release);
+            nc.tel_ts_ns.store(now, std::memory_order_relaxed);
+            for (unsigned k = 0; k < 5; ++k) {
+                nc.tel_md_lat[k].store(md_lat[k], std::memory_order_relaxed);
+            }
+            for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+                for (unsigned k = 0; k < 3; ++k) {
+                    nc.tel_t2t[v][k].store(t2t[v][k], std::memory_order_relaxed);
+                }
+            }
+            nc.tel_orders_per_s.store(orders_ps, std::memory_order_relaxed);
+            nc.tel_md_msgs_per_s.store(md_ps, std::memory_order_relaxed);
+            nc.tel_journal_lag.store(lag, std::memory_order_relaxed);
+            nc.tel_samples.fetch_add(1, std::memory_order_relaxed);
+            nc.tel_seq.store(seq + 2, std::memory_order_release);
+
+            if (f != nullptr) {
+                std::fprintf(f,
+                             "t=%llu stage=%u trading=%u core_acc=%llu gw0_sent=%llu t2t_p50=%llu p99=%llu pos=%lld"
+                             " md_lat_n=%llu md_p50=%llu md_p99=%llu md_p999=%llu md_max=%llu gw1_t2t_p50=%llu"
+                             " gw1_p99=%llu orders_ps=%llu md_ps=%llu jlag=%llu\n",
+                             static_cast<unsigned long long>(now), nc.stage.load(), nc.trading_state.load(),
+                             static_cast<unsigned long long>(core.stat[sup::stat::kCoreAccepted].load()),
+                             static_cast<unsigned long long>(gws[0]->stat[sup::stat::kGwOrdersSent].load()),
+                             static_cast<unsigned long long>(t2t[0][0]), static_cast<unsigned long long>(t2t[0][1]),
+                             static_cast<long long>(nc.core_position.load()),
+                             static_cast<unsigned long long>(md_lat[0]), static_cast<unsigned long long>(md_lat[1]),
+                             static_cast<unsigned long long>(md_lat[2]), static_cast<unsigned long long>(md_lat[3]),
+                             static_cast<unsigned long long>(md_lat[4]), static_cast<unsigned long long>(t2t[1][0]),
+                             static_cast<unsigned long long>(t2t[1][1]), static_cast<unsigned long long>(orders_ps),
+                             static_cast<unsigned long long>(md_ps), static_cast<unsigned long long>(lag));
+                std::fflush(f);
+            }
             next = now + 200'000'000;
         }
         sleep_us(1000);
@@ -2845,12 +2916,54 @@ int run_ctrl(WorkerCtx& w) {
     }
     w.set_ready();
     uint64_t id = (static_cast<uint64_t>(w.slot->generation.load()) << 32) | 1U;
+    // Group C decision 7: CLI requests newer than the last ack are forwarded. A ctrl crash
+    // between push and ack makes its replacement forward that request again under a new
+    // command id; every forwarded type (ARM / DISARM / KILL_SWITCH / RECONCILE) is idempotent.
     while (!w.stop()) {
         w.heartbeat();
         if (w.nc->arm_request.exchange(0, std::memory_order_acq_rel) != 0) {
-            const auto c = make_authorized_cmd(protocol::ControlCmdType::ARM_TRADING, 0,
-                                               static_cast<uint8_t>(protocol::ControlScope::GLOBAL), id++, w.arm_token, 2);
-            push_blocking(cc, c, w);
+            if (w.nc->operator_hold.load(std::memory_order_acquire) != 0) {
+                // Group C decision 7: an operator DISARM / halt outranks automatic re-arming.
+                w.nc->ctrl_auto_arm_suppressed.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                const auto c = make_authorized_cmd(protocol::ControlCmdType::ARM_TRADING, 0,
+                                                   static_cast<uint8_t>(protocol::ControlScope::GLOBAL), id++,
+                                                   w.arm_token, 2);
+                push_blocking(cc, c, w);
+            }
+        }
+        const uint64_t req = w.nc->cli_req_seq.load(std::memory_order_acquire);
+        if (req != w.nc->cli_ack_seq.load(std::memory_order_relaxed)) {
+            const auto t = static_cast<protocol::ControlCmdType>(w.nc->cli_req_type.load(std::memory_order_relaxed));
+            const auto scope = static_cast<protocol::ControlScope>(w.nc->cli_req_scope.load(std::memory_order_relaxed));
+            const uint32_t target = w.nc->cli_req_target.load(std::memory_order_relaxed);
+            const int64_t value = w.nc->cli_req_value.load(std::memory_order_relaxed);
+            const uint64_t op = w.nc->cli_req_operator.load(std::memory_order_relaxed);
+            const bool global = scope == protocol::ControlScope::GLOBAL;
+            const bool supported =
+                t == protocol::ControlCmdType::ARM_TRADING || t == protocol::ControlCmdType::DISARM_TRADING ||
+                t == protocol::ControlCmdType::KILL_SWITCH ||
+                (t == protocol::ControlCmdType::RECONCILE_REQUEST && scope == protocol::ControlScope::GATEWAY);
+            sup::CliAck ack = sup::CliAck::REFUSED;
+            uint64_t cmd_id = 0;
+            if (supported) {
+                if (t == protocol::ControlCmdType::DISARM_TRADING ||
+                    (t == protocol::ControlCmdType::KILL_SWITCH && global && value == 0)) {
+                    w.nc->operator_hold.store(1, std::memory_order_release);  // before core sees it
+                }
+                cmd_id = id++;
+                auto c = make_authorized_cmd(t, target, static_cast<uint8_t>(scope), cmd_id, w.arm_token, op);
+                c.value_ticks = value;
+                push_blocking(cc, c, w);
+                if (t == protocol::ControlCmdType::ARM_TRADING && global) {
+                    w.nc->operator_hold.store(0, std::memory_order_release);
+                }
+                w.nc->ctrl_cli_commands.fetch_add(1, std::memory_order_relaxed);
+                ack = sup::CliAck::SUBMITTED;
+            }
+            w.nc->cli_ack_command_id.store(cmd_id, std::memory_order_relaxed);
+            w.nc->cli_ack_status.store(static_cast<uint32_t>(ack), std::memory_order_relaxed);
+            w.nc->cli_ack_seq.store(req, std::memory_order_release);
         }
         sleep_us(200);
     }
@@ -3935,6 +4048,261 @@ int supervisor_main(int argc, char** argv) {
     return s.run();
 }
 
+// ---------------------------------------------------------------------------------------------
+// Group C decision 7: local operator CLI. `llts_node ctl <tag> <verb>` attaches the node's
+// NodeControl segment (the SHM permission of the user running the node is the only access
+// control; RBAC is deferred to the Linux phase). Trading commands go through the CLI mailbox to
+// llts-ctrl, which signs them with the per-boot ARM token, and the CLI waits for core's answer.
+// ---------------------------------------------------------------------------------------------
+const char* trading_name(uint32_t t) {
+    switch (static_cast<sup::TradingState>(t)) {
+        case sup::TradingState::LOCKED: return "LOCKED";
+        case sup::TradingState::ARMED: return "ARMED";
+        case sup::TradingState::CANCEL_ONLY: return "CANCEL_ONLY";
+    }
+    return "?";
+}
+
+bool cli_wait(uint64_t timeout_ms, const std::function<bool()>& pred) {
+    const uint64_t deadline = xproc_now_ns() + timeout_ms * 1'000'000ULL;
+    while (!pred()) {
+        if (xproc_now_ns() > deadline) {
+            return false;
+        }
+        sleep_us(500);
+    }
+    return true;
+}
+
+int ctl_status(const NodeControl& nc) {
+    std::printf("stage=%u trading=%s oob_kill=%u operator_hold=%u arm_count=%llu arm_rejects=%llu "
+                "last_arm_reject_mask=0x%x cli_commands=%llu auto_arm_suppressed=%llu\n",
+                nc.stage.load(), trading_name(nc.trading_state.load()), nc.oob_kill.load(), nc.operator_hold.load(),
+                static_cast<unsigned long long>(nc.arm_count.load()),
+                static_cast<unsigned long long>(nc.arm_rejects.load()), nc.last_arm_reject_mask.load(),
+                static_cast<unsigned long long>(nc.ctrl_cli_commands.load()),
+                static_cast<unsigned long long>(nc.ctrl_auto_arm_suppressed.load()));
+    std::printf("journal: lag=%llu fault=%u cancel_only=%u  core: pos=%lld unknown=%llu reconciled=%u  "
+                "hw: ready=%u fired=%llu reserved=%lld\n",
+                static_cast<unsigned long long>(nc.journal_lag.load()), nc.journal_fault.load(),
+                nc.journal_cancel_only.load(), static_cast<long long>(nc.core_position.load()),
+                static_cast<unsigned long long>(nc.core_unknown_orders.load()), nc.core_reconciled.load(),
+                nc.hw_device_ready.load(), static_cast<unsigned long long>(nc.hw_fired.load()),
+                static_cast<long long>(nc.hw_reserved.load()));
+    for (std::size_t s = 0; s < sup::kNumSlots; ++s) {
+        const ProcSlot& p = nc.procs[s];
+        std::printf("  slot %2zu %-14s pid=%-7d state=%u restarts=%u gen=%u\n", s,
+                    sup::role_name(sup::kSlotSpecs[s].role), p.pid.load(), p.state.load(), p.restarts.load(),
+                    p.generation.load());
+    }
+    return 0;
+}
+
+int ctl_stats(const NodeControl& nc, uint64_t timeout_ms) {
+    if (!cli_wait(timeout_ms, [&] { return nc.tel_samples.load(std::memory_order_acquire) != 0; })) {
+        std::fprintf(stderr, "ctl: telemetryd has not published a snapshot yet\n");
+        return 3;
+    }
+    uint64_t ts = 0, md[5]{}, t2t[sup::kNumVenues][3]{}, ops = 0, mps = 0, lag = 0, samples = 0;
+    for (;;) {
+        const uint64_t s0 = nc.tel_seq.load(std::memory_order_acquire);
+        if ((s0 & 1U) != 0) {
+            sleep_us(50);
+            continue;
+        }
+        ts = nc.tel_ts_ns.load(std::memory_order_relaxed);
+        for (unsigned k = 0; k < 5; ++k) {
+            md[k] = nc.tel_md_lat[k].load(std::memory_order_relaxed);
+        }
+        for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+            for (unsigned k = 0; k < 3; ++k) {
+                t2t[v][k] = nc.tel_t2t[v][k].load(std::memory_order_relaxed);
+            }
+        }
+        ops = nc.tel_orders_per_s.load(std::memory_order_relaxed);
+        mps = nc.tel_md_msgs_per_s.load(std::memory_order_relaxed);
+        lag = nc.tel_journal_lag.load(std::memory_order_relaxed);
+        samples = nc.tel_samples.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (nc.tel_seq.load(std::memory_order_relaxed) == s0) {
+            break;
+        }
+    }
+    const uint64_t now = xproc_now_ns();
+    std::printf("telemetry: samples=%llu age_ms=%llu orders_per_s=%llu md_msgs_per_s=%llu journal_lag=%llu\n",
+                static_cast<unsigned long long>(samples),
+                static_cast<unsigned long long>(now > ts ? (now - ts) / 1'000'000ULL : 0),
+                static_cast<unsigned long long>(ops), static_cast<unsigned long long>(mps),
+                static_cast<unsigned long long>(lag));
+    std::printf("md_latency_ns: count=%llu p50=%llu p99=%llu p999=%llu max=%llu\n",
+                static_cast<unsigned long long>(md[0]), static_cast<unsigned long long>(md[1]),
+                static_cast<unsigned long long>(md[2]), static_cast<unsigned long long>(md[3]),
+                static_cast<unsigned long long>(md[4]));
+    for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+        std::printf("t2t_ns venue%u: p50=%llu p99=%llu p999=%llu\n", v, static_cast<unsigned long long>(t2t[v][0]),
+                    static_cast<unsigned long long>(t2t[v][1]), static_cast<unsigned long long>(t2t[v][2]));
+    }
+    return 0;
+}
+
+// Submit one command through the mailbox; returns 0 applied, 4 refused / rejected / ignored,
+// 5 timeout.
+int ctl_submit(NodeControl& nc, protocol::ControlCmdType t, protocol::ControlScope scope, uint32_t target,
+               int64_t value, uint64_t op, uint64_t timeout_ms) {
+    const auto me = static_cast<int32_t>(::getpid());
+    const bool owned = cli_wait(timeout_ms, [&] {
+        int32_t cur = 0;
+        if (nc.cli_owner.compare_exchange_strong(cur, me, std::memory_order_acq_rel)) {
+            return true;
+        }
+        // A CLI that died holding the mailbox is replaced.
+        return cur != 0 && ::kill(cur, 0) != 0 && errno == ESRCH &&
+               nc.cli_owner.compare_exchange_strong(cur, me, std::memory_order_acq_rel);
+    });
+    if (!owned) {
+        std::fprintf(stderr, "ctl: mailbox busy\n");
+        return 5;
+    }
+    const auto release = [&] { nc.cli_owner.store(0, std::memory_order_release); };
+    // A request left by a dead CLI is still answered by ctrl first.
+    if (!cli_wait(timeout_ms, [&] { return nc.cli_ack_seq.load(std::memory_order_acquire) == nc.cli_req_seq.load(); })) {
+        std::fprintf(stderr, "ctl: llts-ctrl is not answering\n");
+        release();
+        return 5;
+    }
+    const uint64_t seq = nc.cli_req_seq.load() + 1;
+    nc.cli_req_type.store(static_cast<uint32_t>(t), std::memory_order_relaxed);
+    nc.cli_req_scope.store(static_cast<uint32_t>(scope), std::memory_order_relaxed);
+    nc.cli_req_target.store(target, std::memory_order_relaxed);
+    nc.cli_req_value.store(value, std::memory_order_relaxed);
+    nc.cli_req_operator.store(op, std::memory_order_relaxed);
+    nc.cli_req_seq.store(seq, std::memory_order_release);
+    if (!cli_wait(timeout_ms, [&] { return nc.cli_ack_seq.load(std::memory_order_acquire) == seq; })) {
+        std::fprintf(stderr, "ctl: llts-ctrl did not take the request\n");
+        release();
+        return 5;
+    }
+    const auto ack = static_cast<sup::CliAck>(nc.cli_ack_status.load(std::memory_order_relaxed));
+    const uint64_t id = nc.cli_ack_command_id.load(std::memory_order_relaxed);
+    release();
+    if (ack != sup::CliAck::SUBMITTED) {
+        std::fprintf(stderr, "ctl: llts-ctrl refused the command\n");
+        return 4;
+    }
+    if (!cli_wait(timeout_ms, [&] { return nc.ctrl_result_command_id.load(std::memory_order_acquire) >= id; })) {
+        std::printf("command_id=0x%llx submitted; no answer from core yet\n", static_cast<unsigned long long>(id));
+        return 5;
+    }
+    const bool mine = nc.ctrl_result_command_id.load(std::memory_order_acquire) == id;
+    const auto r = static_cast<sup::CtrlResult>(nc.ctrl_result.load(std::memory_order_relaxed));
+    const uint32_t mask = nc.ctrl_result_mask.load(std::memory_order_relaxed);
+    const char* rs = !mine                           ? "answered (later command already decided)"
+                     : r == sup::CtrlResult::APPLIED  ? "APPLIED"
+                     : r == sup::CtrlResult::REJECTED ? "REJECTED"
+                                                      : "IGNORED";
+    std::printf("command_id=0x%llx result=%s reject_mask=0x%x trading=%s operator_hold=%u\n",
+                static_cast<unsigned long long>(id), rs, mine ? mask : 0U, trading_name(nc.trading_state.load()),
+                nc.operator_hold.load());
+    return !mine || r == sup::CtrlResult::APPLIED ? 0 : 4;
+}
+
+int ctl_main(int argc, char** argv) {
+    if (argc < 4) {
+        std::fprintf(stderr,
+                     "usage: %s ctl <tag> status|stats|arm|disarm|kill|restore|reconcile VENUE|oob-kill|oob-reset\n"
+                     "       [--strategy N | --instrument N] [--operator N] [--timeout-ms N]\n",
+                     argv[0]);
+        return 1;
+    }
+    Names names;
+    std::snprintf(names.n.tag, sizeof(names.n.tag), "%s", argv[2]);
+    const std::string verb = argv[3];
+    auto scope = protocol::ControlScope::GLOBAL;
+    uint32_t target = 0;
+    uint64_t op = 1000U + static_cast<uint64_t>(::getuid());
+    uint64_t timeout_ms = 3000;
+    int i = 4;
+    if (verb == "reconcile") {
+        if (argc < 5) {
+            std::fprintf(stderr, "ctl: reconcile needs a venue\n");
+            return 1;
+        }
+        scope = protocol::ControlScope::GATEWAY;
+        target = static_cast<uint32_t>(std::strtoul(argv[4], nullptr, 10));
+        i = 5;
+    }
+    for (; i < argc; i += 2) {
+        const std::string a = argv[i];
+        const char* v = i + 1 < argc ? argv[i + 1] : nullptr;
+        if (v == nullptr) {
+            std::fprintf(stderr, "ctl: %s needs a value\n", a.c_str());
+            return 1;
+        }
+        if (a == "--strategy") {
+            scope = protocol::ControlScope::STRATEGY;
+            target = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+        } else if (a == "--instrument") {
+            scope = protocol::ControlScope::INSTRUMENT;
+            target = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+        } else if (a == "--operator") {
+            op = std::strtoull(v, nullptr, 10);
+        } else if (a == "--timeout-ms") {
+            timeout_ms = std::strtoull(v, nullptr, 10);
+        } else {
+            std::fprintf(stderr, "ctl: unknown option %s\n", a.c_str());
+            return 1;
+        }
+    }
+    sup::NodeControlMapping ctl;
+    if (!ctl.attach(names.get(sup::kShmControl), sup::kMaxProcs)) {
+        std::fprintf(stderr, "ctl: no node with tag %s\n", names.n.tag);
+        return 2;
+    }
+    NodeControl& nc = *ctl.get();
+    if (nc.magic.load(std::memory_order_acquire) != sup::kNodeMagic || nc.schema_hash != protocol::kSchemaHash) {
+        std::fprintf(stderr, "ctl: SCHEMA_HASH mismatch, refusing to attach\n");
+        return 2;
+    }
+    using T = protocol::ControlCmdType;
+    if (verb == "status") {
+        return ctl_status(nc);
+    }
+    if (verb == "stats") {
+        return ctl_stats(nc, timeout_ms);
+    }
+    if (verb == "arm") {
+        return ctl_submit(nc, T::ARM_TRADING, scope, target, 0, op, timeout_ms);
+    }
+    if (verb == "disarm") {
+        return ctl_submit(nc, T::DISARM_TRADING, protocol::ControlScope::GLOBAL, 0, 0, op, timeout_ms);
+    }
+    if (verb == "kill" || verb == "restore") {
+        return ctl_submit(nc, T::KILL_SWITCH, scope, target, verb == "restore" ? 1 : 0, op, timeout_ms);
+    }
+    if (verb == "reconcile") {
+        return ctl_submit(nc, T::RECONCILE_REQUEST, scope, target, 0, op, timeout_ms);
+    }
+    if (verb == "oob-kill") {
+        // RSK-06 out-of-band path: bypasses ctrl and core and closes every ord-gw exit gate.
+        nc.oob_kill.store(1, std::memory_order_release);
+        std::printf("oob_kill=1\n");
+        return 0;
+    }
+    if (verb == "oob-reset") {
+        // Explicit operator reset of the sticky OOB kill: only once core is no longer ARMED, so
+        // clearing it never re-opens the gate by itself.
+        if (nc.trading_state.load(std::memory_order_acquire) == static_cast<uint32_t>(sup::TradingState::ARMED)) {
+            std::fprintf(stderr, "ctl: disarm first (trading is ARMED)\n");
+            return 4;
+        }
+        nc.oob_kill.store(0, std::memory_order_release);
+        std::printf("oob_kill=0\n");
+        return 0;
+    }
+    std::fprintf(stderr, "ctl: unknown verb %s\n", verb.c_str());
+    return 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3965,6 +4333,9 @@ int main(int argc, char** argv) {
             default: return 2;
         }
     }
+    if (argc >= 2 && std::strcmp(argv[1], "ctl") == 0) {
+        return ctl_main(argc, argv);
+    }
     if (argc >= 5 && std::strcmp(argv[1], "worker") == 0) {
         const auto slot = static_cast<std::size_t>(std::strtoul(argv[2], nullptr, 10));
         if (slot >= sup::kNumSlots) {
@@ -3982,7 +4353,8 @@ int main(int argc, char** argv) {
                  "              [--strategy SID=NAME]...\n"
                  "  %s strategies\n"
                  "  %s replay <run-dir>/capture-<boot-epoch>\n"
-                 "  %s hw-sim <shm-prefix>\n",
-                 argv[0], argv[0], argv[0], argv[0]);
+                 "  %s hw-sim <shm-prefix>\n"
+                 "  %s ctl <tag> status|stats|arm|disarm|kill|restore|reconcile VENUE|oob-kill|oob-reset [opts]\n",
+                 argv[0], argv[0], argv[0], argv[0], argv[0]);
     return 1;
 }

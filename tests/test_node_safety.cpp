@@ -416,29 +416,39 @@ LLTS_TEST(NodeCoreRestartReplayedOrdersUnknownUntilReconciled) {
     Node n;
     LLTS_REQUIRE(n.boot(0x9U));
     LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 100; }));
-    const uint32_t restarts = n.nc->procs[sup::kSlotCore].restarts.load();
-    const uint64_t arms = n.nc->arm_count.load();
-    // kill core while it holds live orders
-    LLTS_REQUIRE(wait_for(10'000, [&] { return n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreLiveOrders].load() > 0; }));
-    ::kill(n.nc->procs[sup::kSlotCore].pid.load(), SIGKILL);
-    uint64_t max_unknown = 0;
-    bool unknown_when_armed = false;
-    const bool rearmed = wait_for(30'000, [&] {
-        const uint64_t u = n.nc->core_unknown_orders.load();
-        max_unknown = u > max_unknown ? u : max_unknown;
-        if (n.nc->arm_count.load() > arms) {
-            unknown_when_armed = unknown_when_armed || u != 0;
-            return n.nc->procs[sup::kSlotCore].restarts.load() > restarts;
-        }
-        return false;
-    });
-    LLTS_REQUIRE(rearmed);
-    std::printf("  core restart: UNKNOWN after replay=%llu (max observed %llu), now=%llu\n",
-                static_cast<unsigned long long>(n.nc->core_replay_unknown.load()),
-                static_cast<unsigned long long>(max_unknown),
-                static_cast<unsigned long long>(n.nc->core_unknown_orders.load()));
-    LLTS_EXPECT_GT(n.nc->core_replay_unknown.load(), 0ULL);  // live orders were replayed as UNKNOWN
-    LLTS_EXPECT_FALSE(unknown_when_armed);
+    // Kill the primary core while it holds live orders. The live-order counter is published
+    // periodically, so the core may hold none at the exact instant of the kill (nothing to
+    // replay as UNKNOWN): then the cycle is repeated, up to three kills.
+    uint64_t replay_unknown = 0;
+    for (int attempt = 0; attempt < 3 && replay_unknown == 0; ++attempt) {
+        const uint64_t arms = n.nc->arm_count.load();
+        const uint64_t takeovers = n.nc->ha_takeovers.load();
+        const uint64_t restarts = n.nc->crashes_handled.load();
+        LLTS_REQUIRE(wait_for(10'000, [&] {
+            return n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreLiveOrders].load() > 2;
+        }));
+        ::kill(n.nc->ha_primary_pid.load(), SIGKILL);
+        uint64_t max_unknown = 0;
+        bool unknown_when_armed = false;
+        const bool rearmed = wait_for(30'000, [&] {
+            const uint64_t u = n.nc->core_unknown_orders.load();
+            max_unknown = u > max_unknown ? u : max_unknown;
+            if (n.nc->arm_count.load() > arms) {
+                unknown_when_armed = unknown_when_armed || u != 0;
+                return n.nc->crashes_handled.load() > restarts || n.nc->ha_takeovers.load() > takeovers;
+            }
+            return false;
+        });
+        LLTS_REQUIRE(rearmed);
+        replay_unknown = n.nc->core_replay_unknown.load();
+        std::printf("  core restart %d: UNKNOWN after replay=%llu (max observed %llu), now=%llu\n", attempt + 1,
+                    static_cast<unsigned long long>(replay_unknown), static_cast<unsigned long long>(max_unknown),
+                    static_cast<unsigned long long>(n.nc->core_unknown_orders.load()));
+        LLTS_EXPECT_FALSE(unknown_when_armed);
+        // The next kill needs a warm standby again.
+        LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->ha_standby_warm.load() == 1; }));
+    }
+    LLTS_EXPECT_GT(replay_unknown, 0ULL);  // live orders were replayed as UNKNOWN
     LLTS_EXPECT_EQ(n.nc->core_unknown_orders.load(), 0ULL);
     LLTS_EXPECT_EQ(n.stop(), 0);
 }

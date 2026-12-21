@@ -194,7 +194,7 @@ stateDiagram-v2
 
 盤中調參不可使用讀寫鎖。實作採用 **QSBR 多槽 `RcuParamStore`（預設 4 槽，`include/llts/control/rcu_param_store.hpp`）** 而非最初草案的 2 槽 ping-pong：
 - **為何改為 QSBR 多槽**：2 槽 ping-pong 在讀者尚未離開舊槽時無法安全覆寫；4 槽搭配靜默期（Quiescent-State-Based Reclamation）epoch 追蹤，可徹底避免 ABA 與讀者滯留覆寫問題。
-- **控制指令現況**：Phase 2 `ControlPlane`（`include/llts/control/control_plane.hpp`）定義了獨立的 `ControlOpCode` / `ControlRequest` / `ControlAppliedRecord` 並驗證冪等與版本檢核；多程序節點則透過 canonical `ControlCommand`（`cc` / `sc` Ring）執行授權 ARM/DISARM/KILL/RECONCILE。兩套控制面收斂與接入節點**待組 C 拍板**。
+- **控制指令現況**：Phase 2 `ControlPlane`（`include/llts/control/control_plane.hpp`）定義了獨立的 `ControlOpCode` / `ControlRequest` / `ControlAppliedRecord` 並驗證冪等與版本檢核；多程序節點則透過 canonical `ControlCommand`（`cc` / `sc` Ring）執行授權 ARM/DISARM/KILL/RECONCILE。組 C 決策 7：節點的操作員入口為本地 CLI `llts_node ctl`，經 `llts-ctrl` 簽署後送入 `cc`，core 對每筆 ctrl 指令回覆 `APPLIED`/`IGNORED`/`REJECTED`（見[多程序拓撲](/architecture/process-lifecycle)）；`ControlPlane` 與 RCU 參數更新接入節點、RBAC 與 gRPC 遠端介面延後至 Linux 階段。
 
 ---
 
@@ -259,10 +259,11 @@ stateDiagram-v2
 
 ---
 
-## 模組 11：全路徑觀測與遙測（ARC-07，待組 C 拍板）
+## 模組 11：全路徑觀測與遙測（ARC-07，組 C 決策 7）
 
 - **目標藍圖**：6 點 `TraceSpan`（T0–T5）搭配各程序獨立 Probe Ring（drop-on-full）與 Prometheus 匯出。
-- **目前實作**：`md-gw` 與 `ord-gw` 在進程內以 `LatencyHistogram`（HDR）量測 open-loop 行情延遲與跨程序 T2T（`md-gw rx → ord-gw tx`）並寫回 `NodeControl`；`llts-telemetryd` 每 200 ms 讀取 `NodeControl` 計數器寫入 `telemetry.log`。獨立 Probe Ring 與 T0–T5 `TraceSpan` 尚未實作（待組 C / Linux 階段評估）。
+- **目前實作**：`md-gw` 與 `ord-gw` 在進程內以 `LatencyHistogram`（HDR）量測 open-loop 行情延遲與跨程序 T2T（`md-gw rx → ord-gw tx`）並寫回 `NodeControl`；`llts-telemetryd` 每 200 ms 讀取這些延遲統計（行情 count/P50/P99/P99.9/max、兩個 venue 的 T2T P50/P99/P99.9）與速率，以 seqlock 發布 `tel_*` 遙測快照供 `llts_node ctl <tag> stats` 讀取，並寫入 `telemetry.log`。
+- **延後至 Linux 階段**：Prometheus 匯出、獨立 Probe Ring、T0–T5 `TraceSpan` 與控制面 RBAC。
 
 ---
 

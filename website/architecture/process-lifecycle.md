@@ -59,8 +59,8 @@ flowchart TB
 | :--- | :---: | :---: | :--- |
 | `llts-supervisor` | 1 | Stage 0 | 主程序，管理 SHM、Stage 0–5 與心跳看門狗；supervisor 崩潰時整個節點依序安全停機（組 C 決議 4，**不做 Attach 接管**）；OS `launchd`/`systemd` 單元列為 Linux 階段 |
 | `llts-journald` | 1 | Stage 1 | 消費 `core` 私有 WAL ring（`jtp`），group commit 後才釋放槽位，並把剛持久化的 frame 複寫給熱備 core（`rpl0`/`rpl1`）；行情由 `md-gw` 自行記錄至 `capture-<epoch>/market/`（詳見[核心 WAL 反壓與混合 Journaling](/specs/journal-backpressure)） |
-| `llts-telemetryd` | 1 | Stage 1 | 每 200 ms 讀取 `NodeControl` 計數器寫入 `telemetry.log`；尚無 Probe Ring、T0–T5 `TraceSpan` 與 Prometheus 匯出（待組 C 拍板） |
-| `llts-ctrl` | 1 | Stage 1 | 監看 `arm_request` 並帶 per-boot 授權 token 透過 `cc` ring 送出 `ARM_TRADING`；尚無 gRPC/CLI、RBAC、RCU 與 HAL 規則編譯接入（待組 C 拍板） |
+| `llts-telemetryd` | 1 | Stage 1 | 每 200 ms 讀取 `md-gw` 行情延遲與兩個 `ord-gw` 的 T2T 統計，計算下單／行情速率，以 seqlock 發布遙測快照（`llts_node ctl <tag> stats` 讀取）並寫入 `telemetry.log`（組 C 決策 7）。Prometheus 匯出、Probe Ring 與 T0–T5 `TraceSpan` **延後至 Linux 階段** |
+| `llts-ctrl` | 1 | Stage 1 | 唯一持有 per-boot ARM token 的程序：把 supervisor 的 `arm_request` 與本地 CLI（`llts_node ctl`）的操作指令簽署後經 `cc` ring 送入 core（組 C 決策 7）。RBAC、gRPC 遠端介面、RCU 與 HAL 規則編譯接入**延後至 Linux 階段** |
 | `exchange-sim` | 1 | Stage 1 | 測試用模擬交易所（OUCH + FIX 雙場與 A/B 行情產生器），隨 Stage 1 一併啟動 |
 | `llts-core` | 1 主 + 1 熱備 | Stage 2（熱備於 Stage 2 後啟動，Stage 5 上膛前須就緒） | 單一帳戶風控域（`MultiStrategyCore` + `InlinePreTradeRisk` Tier 1 閘門 + SOR + 三方對帳與 drop copy）；熱備以快照 + WAL + journald 複寫保持同步，主 core 心跳停止 500 ms 後以新 fencing epoch 接手（SUP-04，組 C 決議 5） |
 | `llts-md-gw` | 1 | Stage 3 | A/B 仲裁、Gap 補包、L3 建簿、發布 256B `MarketBook5Snapshot`；補包／無效簿期間主動發出 `FLAG_STALE` |
@@ -74,8 +74,8 @@ flowchart TB
 | :--- | :--- | :--- | :--- | :--- |
 | **`llts-supervisor`** | 1 / 節點 | Control / Infra | 建立並初始化 SHM Segment 與持久化 `boot_epoch`、依 Stage 0–5 編排啟動順序、執行主迴圈零 syscall 心跳看門狗、維護自身 `supervisor_heartbeat_ns`、接管崩潰清理與自動撤單協調 | 僅具本地程序啟動/訊號權限與 SHM 管理權；獨立掌控 `oob_kill` 與 per-boot ARM token（僅透過環境變數交給 `core` 與 `ctrl`） |
 | **`llts-journald`** | 1 / 節點 | Warm Path | 消費 core 的私有 WAL ring（`jtp`），依序寫入 `capture-<epoch>/journal/` 的 `mmap` 分段，group commit（`msync` + `fsync`）成功後才前移 ring 讀指標；公布 `journal_durable` 後，把剛持久化的 frame 推給非主 core 的複寫 ring（不阻塞，滿了就丟棄並計數，熱備從磁碟補讀）。行情由 md-gw 自行記錄到 `capture-<epoch>/market/`。core 狀態快照由熱備 core 寫入 `capture-<epoch>/snapshot/` | 唯一擁有 core WAL 目錄寫入權的程序；變慢或停止時 core 依[反壓狀態機](/specs/journal-backpressure)降級為 `CANCEL_ONLY`，不會讓 core 自旋卡死 |
-| **`llts-telemetryd`** | 1 / 節點 | Warm Path | 現況為每 200 ms 讀 `NodeControl` 計數器寫入 `telemetry.log`（HDR 統計由 `md-gw`/`ord-gw` 自行彙整寫回）；Probe Ring 與 T0–T5 `TraceSpan` 規劃中（待組 C 拍板） | 唯讀檢視計數器並輸出本地日誌 |
-| **`llts-ctrl`** | 1 / 節點 | Control Path | 現況負責將 `arm_request` 轉為帶 per-boot 授權 token 與遞增 `command_id` 的 `ARM_TRADING` 指令送入 `cc` ring；完整 gRPC/CLI、鑑權與 `ControlPlane`/RCU 接入規劃中（待組 C 拍板） | 持有 per-boot ARM token；所有指令皆須通過 `core` 的 `CoreArmAuthority` 驗證與去重 |
+| **`llts-telemetryd`** | 1 / 節點 | Warm Path | 讀取 `md-gw`/`ord-gw` 以 HDR 直方圖彙整寫回的延遲統計（行情 count/P50/P99/P99.9/max、各 venue T2T P50/P99/P99.9），發布遙測快照並寫 `telemetry.log`；Prometheus、Probe Ring 與 `TraceSpan` 延後至 Linux 階段 | 唯讀檢視統計，只寫 `tel_*` 快照欄位與本地日誌；崩潰時無狀態重啟 |
+| **`llts-ctrl`** | 1 / 節點 | Control Path | 將 `arm_request` 與 CLI 信箱中的 ARM / DISARM / KILL_SWITCH / RECONCILE 指令轉為帶 per-boot 授權 token、操作員 ID 與遞增 `command_id` 的 `ControlCommand` 送入 `cc` ring；操作員 DISARM／全域急停後設 `operator_hold`，丟棄自動重新武裝請求直到操作員再次 ARM | 持有 per-boot ARM token；所有指令皆須通過 `core` 的 `CoreArmAuthority` 驗證與去重 |
 | **`llts-md-gw`** | × M（現況 1） | SW Hot Path | 接收 A/B 行情（單機以 SHM BytePipe 模擬）、A/B 仲裁、Gap 補包、L3 建簿、自行記錄原始輸入至 `capture-<epoch>/market/` 並發布 256B `MarketBook5Snapshot`；無效簿期間定期發布 `FLAG_STALE` 快照 | 無下單憑證與下單連線能力；ARM 後開啟 `AllocationGuard`（0 動態配置） |
 | **`llts-ord-gw`** | × K（現況 2：OUCH + FIX） | SW Hot Path | 維護 OUCH/FIX Session 與 SHM `GwOrderView`；表滿時拒絕新單不送線（GW-02）；出口閘門同時驗證 `ARMED && !oob_kill && !journal_cancel_only && !journal_fault`（RSK-06） | 唯一持有交易所連線的程序；ARM 後開啟 `AllocationGuard`（0 動態配置） |
 | **`llts-core`** | × 帳戶風控域（現況 1） | SW Hot Path | 執行 Tier 1 同步風控（`InlinePreTradeRisk` 含 collar、行情時效、多層 kill、`hw_reserved`）＋策略預算與跨策略 STP、OMS（含 `UNKNOWN` 狀態）、跨場 SOR、三方對帳（core × 閘道視圖 × 交易所 Open Orders，並消費交易所 drop copy）、有界 WAL 記錄與 `CANCEL_ONLY` 反壓降級 | 無直接外網連線；ARM 經 `CoreArmAuthority` 授權與版本去重；無法清除獨立 sticky `oob_kill`；ARM 後開啟 `AllocationGuard`（0 動態配置） |
@@ -86,6 +86,25 @@ flowchart TB
 `llts_node` 的每個策略槽位執行編譯期註冊表中的一個項目（`--strategy <sid>=<name>`，預設 `demo` 為原本的示範策略）；回測過的 `StrategyConcept` 策略不需修改即可放上節點，意圖環與 fill ring 的格式見[節點策略程序與意圖環格式](/architecture/node-strategies)。
 
 ---
+
+### 操作員 CLI 與遙測（組 C 決策 7）
+
+`llts_node ctl <tag> <verb>` 是本地操作員介面。它直接掛上節點的 `NodeControl` 共享記憶體；能否操作只取決於執行節點的使用者的 SHM 權限（**RBAC 延後至 Linux 階段**）。
+
+| 指令 | 路徑 | 說明 |
+| :--- | :--- | :--- |
+| `status` | 唯讀 | 階段、`TRADING`、`oob_kill`、`operator_hold`、ARM 次數／拒絕遮罩、journal、core 部位、硬體快路徑與各槽位 pid／狀態／重啟次數 |
+| `stats` | 唯讀 | telemetryd 遙測快照：行情延遲、各 venue T2T、下單／行情速率、journal lag 與快照年齡 |
+| `arm` / `disarm` | CLI 信箱 → ctrl → `cc` → core | 全域 ARM 經 `CoreArmAuthority` 完整檢核；`arm --strategy N` 為策略層 ARM |
+| `kill` / `restore` | 同上 | `KILL_SWITCH`，`--strategy N` / `--instrument N` / 預設全域；`restore` 需授權 |
+| `reconcile VENUE` | 同上 | 對該 venue 發起三方對帳 |
+| `oob-kill` / `oob-reset` | 直接寫 `oob_kill` | 帶外急停不經 ctrl 與 core；重設僅在 core 不是 `ARMED` 時允許 |
+
+信箱一次只服務一個 CLI（`cli_owner` 為其 pid，持有者已死時可接手）。ctrl 回覆 `SUBMITTED`／`REFUSED` 與 `command_id`；core 對每個 ctrl 來源指令寫回 `APPLIED`、`IGNORED` 或 `REJECTED`（含 ARM 拒絕遮罩），CLI 以結束碼回報：0 已套用、4 拒絕／忽略、5 逾時。ctrl 在 push 與回覆之間崩潰時，重啟的 ctrl 會以新的 `command_id` 再送一次；所有可轉送的指令皆為冪等。
+
+操作員 `disarm` 或全域 `kill` 會設 `operator_hold`：之後 core 接管或 journal 恢復觸發的自動 `arm_request` 由 ctrl 丟棄並計入 `ctrl_auto_arm_suppressed`，直到操作員再下 `arm`。恢復流程不會推翻操作員的決定。
+
+遙測：`llts-telemetryd` 每 200 ms 讀取 `md-gw` 與 `ord-gw` 以 HDR 直方圖寫回 `NodeControl` 的延遲統計，以 seqlock（`tel_seq` 寫入期間為奇數）發布一致的 `tel_*` 快照，並在 `telemetry.log` 追加一行。Prometheus 匯出、獨立 Probe Ring 與 T0–T5 `TraceSpan` **延後至 Linux 階段**。
 
 ## 二、為何採用「`llts-supervisor` + OS（`launchd`/`systemd`）」兩層管理？
 

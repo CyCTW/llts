@@ -91,6 +91,19 @@ enum class TradingState : uint32_t {
     CANCEL_ONLY = 2,
 };
 
+// Group C decision 7: answers on the operator CLI path.
+enum class CliAck : uint32_t {
+    NONE = 0,
+    SUBMITTED = 1,  // ctrl pushed the authorized command into cc
+    REFUSED = 2,    // ctrl does not forward this command type
+};
+enum class CtrlResult : uint32_t {
+    NONE = 0,
+    APPLIED = 1,   // CONTROL_APPLIED written to the WAL and executed
+    IGNORED = 2,   // CONTROL_IGNORED (unsupported target or not journaled)
+    REJECTED = 3,  // ARM / restore refused by CoreArmAuthority (see ctrl_result_mask)
+};
+
 inline constexpr std::size_t kMaxProcs = 16;
 inline constexpr std::size_t kNumStrategies = 2;  // strategy processes (intent / fill ring pairs)
 // Group C (RSK-08): one strategy process may host a StrategyGroup of up to kMaxGroupMembers
@@ -418,6 +431,43 @@ struct NodeControl {
     std::atomic<uint64_t> hw_orders_adopted{0};      // core: RULE_FIRED orders now in the OMS
     std::atomic<uint32_t> hw_kill{1};                // core's last kill write (exit gate closed)
     std::atomic<uint32_t> fault_hw_skip_heartbeat{0};  // fault injection: core stops heartbeats
+
+    // ---- Group C decision 7: local operator CLI (llts_node ctl) -> llts-ctrl -> cc -> core ----
+    // One request at a time: a CLI process takes cli_owner (its pid; a dead owner may be
+    // replaced), fills the cli_req_* fields and publishes cli_req_seq. llts-ctrl, the only
+    // holder of the per-boot ARM token, turns it into an authorized ControlCommand, answers in
+    // cli_ack_* and pushes it into cc. core reports its decision on every ctrl-sourced command
+    // in ctrl_result_* (written result first, command id last).
+    std::atomic<int32_t> cli_owner{0};
+    std::atomic<uint64_t> cli_req_seq{0};
+    std::atomic<uint32_t> cli_req_type{0};   // protocol::ControlCmdType
+    std::atomic<uint32_t> cli_req_scope{0};  // protocol::ControlScope
+    std::atomic<uint32_t> cli_req_target{0};
+    std::atomic<int64_t> cli_req_value{0};   // KILL_SWITCH: 0 halt, 1 restore
+    std::atomic<uint64_t> cli_req_operator{0};
+    std::atomic<uint64_t> cli_ack_seq{0};
+    std::atomic<uint32_t> cli_ack_status{0};  // CliAck
+    std::atomic<uint64_t> cli_ack_command_id{0};
+    std::atomic<uint32_t> ctrl_result{0};     // CtrlResult
+    std::atomic<uint32_t> ctrl_result_mask{0};  // ARM reject mask when ctrl_result == REJECTED
+    std::atomic<uint64_t> ctrl_result_command_id{0};
+    std::atomic<uint64_t> ctrl_cli_commands{0};  // ctrl: CLI requests forwarded to core
+    // Operator hold: set by an operator DISARM or global halt, cleared by an operator ARM. While
+    // set, ctrl drops the supervisor's automatic re-arm requests (after a core takeover or a
+    // journal recovery) so a recovery never overrides an operator decision.
+    std::atomic<uint32_t> operator_hold{0};
+    std::atomic<uint64_t> ctrl_auto_arm_suppressed{0};
+
+    // Telemetry snapshot, published by llts-telemetryd every 200 ms from the latency
+    // histograms md-gw / ord-gw keep (seqlock: tel_seq odd while writing).
+    std::atomic<uint64_t> tel_seq{0};
+    std::atomic<uint64_t> tel_samples{0};
+    std::atomic<uint64_t> tel_ts_ns{0};
+    std::atomic<uint64_t> tel_md_lat[5]{};          // count, p50, p99, p999, max (ns)
+    std::atomic<uint64_t> tel_t2t[kNumVenues][3]{};  // p50, p99, p999 (ns)
+    std::atomic<uint64_t> tel_orders_per_s{0};      // NEW orders sent by both gateways
+    std::atomic<uint64_t> tel_md_msgs_per_s{0};
+    std::atomic<uint64_t> tel_journal_lag{0};
 
     std::atomic<uint32_t> stage{0};
     // Written by core only (ARM / DISARM after authorization), plus by the supervisor while core
