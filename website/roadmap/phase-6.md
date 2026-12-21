@@ -209,7 +209,7 @@ S04、S05、S10、S14 原本只在 in-process `ChaosNode` 驗證。組 C 決策 
 | # | 情境 | 注入（節點） | 預期不變量 | 結果 |
 | :--- | :--- | :--- | :--- | :---: |
 | S04N | 委託 session 斷線 | `fault_session_drop_ms[0] = 30`：venue 0 OUCH session 斷 30 ms；交易所 COD（撤單不經死 session，只走 drop copy）；斷線前剛寫出的訊息在死鏈路上遺失 | 斷線期間 0 則訊息到達交易所；重新登入後 core 自動對該場所三方對帳、0 unknown；0 重複單；交易恢復 | ✅ |
-| S05N | 拒單風暴 | `--reject-breaker 20`；交易所 200 ms 內拒絕每筆新單 | 連續拒單熔斷 → STRATEGY_KILL（kill 旗標 + 批撤）、被熔斷策略之後 0 筆被接受、拒單數 ≤ 2× 門檻 × 策略槽；操作員以 `llts_node ctl arm --strategy N` 恢復；重播 OK | ✅ |
+| S05N | 拒單風暴 | `--reject-breaker 20`；交易所拒絕每筆新單，直到熔斷觸發（上限 3 s，與建置速度無關） | 連續拒單熔斷 → STRATEGY_KILL（kill 旗標 + 批撤）、被熔斷策略之後 0 筆被接受（同時在 venue 1 交易的策略會被那邊的 ACK 歸零計數，故不限制總拒單數）；操作員以 `llts_node ctl arm --strategy N` 恢復；重播 OK | ✅ |
 | S10N | 磁碟滿 | journald 執行中把 `RLIMIT_FSIZE` 降為 1 byte，下一個 WAL 分段配置失敗 | journal fault 鎖存、fail-closed（離開 `ARMED`）、之後 0 新單、不自動重新武裝；重播判定 `INCOMPLETE`（不會是錯的歷史） | ✅ |
 | S14N | 急停時有在途單 | `llts_node ctl estop`（OOB kill + 經 ctrl 的 `CANCEL_ALL`） | 急停後 0 新單、兩個交易所 0 在場單、core 歸零；`oob-reset` + `arm` 後交易恢復 | ✅ |
 
