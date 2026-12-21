@@ -154,7 +154,9 @@ public:
     // GW-01 three-way reconciliation (Group C decision 3): venue drop copy fed into the core and
     // per-order differences between the core ledger and the venue's open-order snapshot.
     uint64_t dropcopy_applied{0};   // fill reached the core through the drop copy first
-    std::array<uint32_t, Traits::kStrategies> consec_rejects{};  // decision 8 reject breaker
+    // Decision 8 reject breaker: consecutive venue rejects per (strategy, venue), index
+    // sid * kVenues + venue. Per venue, so acks from a healthy venue do not mask a storm on another.
+    std::array<uint32_t, Traits::kStrategies * Traits::kVenues> consec_rejects{};
     uint64_t reject_breaker_trips{0};
     uint64_t dropcopy_seen{0};      // fill already applied through the gateway
     uint64_t dropcopy_deferred{0};  // order unknown / terminal / successor / other venue: gateway decides
@@ -447,11 +449,12 @@ public:
             (void)eng.recheck_loss(dispatcher(s));  // loss limit at the last mark, after the fill
         }
         if (applied && cfg_.max_consecutive_rejects != 0 && owner >= 0 &&
-            static_cast<std::size_t>(owner) < Traits::kStrategies) {
+            static_cast<std::size_t>(owner) < Traits::kStrategies && venue < Traits::kVenues) {
             const auto sid = static_cast<uint16_t>(owner);
+            auto& run = consec_rejects[static_cast<std::size_t>(sid) * Traits::kVenues + venue];
             if (et == protocol::ExecType::REJECTED) {
-                if (++consec_rejects[sid] >= cfg_.max_consecutive_rejects) {
-                    consec_rejects[sid] = 0;
+                if (++run >= cfg_.max_consecutive_rejects) {
+                    run = 0;
                     if (!eng.strategy_killed(sid)) {
                         (void)eng.kill_strategy(sid, true, dispatcher(s));
                         ++reject_breaker_trips;
@@ -459,7 +462,7 @@ public:
                 }
             } else if (et == protocol::ExecType::NEW_ACK || et == protocol::ExecType::FILL ||
                        et == protocol::ExecType::PARTIAL_FILL) {
-                consec_rejects[sid] = 0;
+                run = 0;
             }
         }
     }

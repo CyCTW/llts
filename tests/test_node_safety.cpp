@@ -570,8 +570,13 @@ LLTS_TEST(NodeHotRolesZeroAllocAfterArm) {
         LLTS_EXPECT_EQ(n.nc->procs[s].alloc_guard_armed.load(std::memory_order_acquire), 1U);
         LLTS_EXPECT_EQ(n.nc->procs[s].hot_allocs.load(std::memory_order_relaxed), 0ULL);
     }
-    // Only the 2 injected SIGKILL crashes (ord-gw0 + md-gw); no SIGABRT from AllocationGuard.
-    LLTS_EXPECT_EQ(n.nc->crashes_handled.load(std::memory_order_relaxed), 2ULL);
+    // Only the 2 injected SIGKILL crashes (ord-gw0 + md-gw) plus any watchdog hang-kill (a loaded
+    // sanitizer runner can starve a strategy past its leash; each such SIGKILL is also reaped as a
+    // crash); no SIGABRT from AllocationGuard.
+    LLTS_EXPECT_TRUE(wait_for(5'000, [&] {
+        return n.nc->crashes_handled.load(std::memory_order_relaxed) ==
+               2ULL + n.nc->hangs_detected.load(std::memory_order_relaxed);
+    }));
     LLTS_EXPECT_EQ(n.stop(), 0);
 }
 

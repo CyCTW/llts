@@ -1040,8 +1040,8 @@ void s05n(Result& r) {
         }
     }
     check(r, "0 orders accepted for a killed strategy after its kill", none_after_kill, fmt("killed mask=0x%x", killed));
-    // No bound on the total number of venue rejects: a strategy that also trades on venue 1
-    // resets its consecutive count with every ack there and legitimately never trips.
+    // No bound on the total number of venue rejects: the breaker counts per (strategy, venue), but
+    // how many NEWs each strategy routes to venue 0 before its own trip depends on routing.
     const uint64_t trips = n.nc->core_reject_breaker_trips.load();
     const uint64_t rejects = n.nc->sim_rejects_injected[0].load();
     for (unsigned s = 0; s < sup::kNumStrategies; ++s) {
