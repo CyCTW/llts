@@ -177,6 +177,12 @@ set_tests_properties(test_phase6_chaos_suite PROPERTIES TIMEOUT 1800 RUN_SERIAL 
 if(LLTS_ENABLE_TSAN)
     set_tests_properties(test_phase6_chaos_suite PROPERTIES ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1")
 endif()
+# Each of these boots a full llts_node cluster (~12 processes with 2 s heartbeat watchdogs).
+# Two at once on a small runner (macos-15: 3 vCPU / 7 GB) under ASan/TSan starves the
+# watchdogs and, for ASan, the runner itself. They still run in parallel with everything else.
+set_tests_properties(test_gateway_node test_supervisor_multiprocess test_phase4_node_drills
+                     test_journal_backpressure_node test_node_safety test_node_order_ids
+                     PROPERTIES RESOURCE_LOCK llts_node_cluster)
 
 add_executable(test_schema_interop_dump tests/test_schema_interop_dump.cpp)
 target_link_libraries(test_schema_interop_dump PRIVATE llts::core)
