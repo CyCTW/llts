@@ -12,6 +12,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -81,9 +82,23 @@ struct Node {
     [[nodiscard]] bool armed() const {
         return nc->trading_state.load() == static_cast<uint32_t>(sup::TradingState::ARMED);
     }
-    // Runs `llts_node ctl <tag> args...` and returns its exit code.
+    // Operator ARM. core may refuse an ARM transiently (e.g. a market data gap leaves md_synced
+    // = 0 for a moment); like the supervisor, the operator simply asks again.
+    bool arm(std::vector<std::string> extra = {}) const {
+        return wait_for(30'000, [&] {
+            std::vector<std::string> a{"arm"};
+            a.insert(a.end(), extra.begin(), extra.end());
+            return cli(a) == 0 && armed();
+        });
+    }
+    // Runs `llts_node ctl <tag> args...` and returns its exit code. Generous answer timeout:
+    // sanitizer builds on a loaded CI runner can be several times slower than locally.
     int cli(std::vector<std::string> args) const {
         args.insert(args.begin(), {"ctl", tag});
+        if (args.size() > 2 && args[2] != "status" && args[2] != "frobnicate" &&
+            std::find(args.begin(), args.end(), "--timeout-ms") == args.end()) {
+            args.insert(args.end(), {"--timeout-ms", "15000"});
+        }
         const pid_t p = test::spawn_exe(LLTS_NODE_PATH, args);
         return p > 0 ? test::wait_exit(p) : -1;
     }
@@ -141,8 +156,7 @@ LLTS_TEST(NodeOperatorCliCommandsGoThroughCtrlToCore) {
     LLTS_EXPECT_EQ(n.nc->ctrl_result.load(), static_cast<uint32_t>(sup::CtrlResult::IGNORED));
     LLTS_EXPECT_EQ(n.cli({"frobnicate"}), 1);
 
-    LLTS_EXPECT_EQ(n.cli({"arm", "--operator", "7"}), 0);
-    LLTS_EXPECT_TRUE(n.armed());
+    LLTS_EXPECT_TRUE(n.arm({"--operator", "7"}));
     LLTS_EXPECT_EQ(n.nc->operator_hold.load(), 0U);
     LLTS_EXPECT_GE(n.nc->ctrl_cli_commands.load(), 8ULL);
 
@@ -157,8 +171,7 @@ LLTS_TEST(NodeOperatorCliCommandsGoThroughCtrlToCore) {
     LLTS_EXPECT_EQ(n.cli({"disarm"}), 0);
     LLTS_EXPECT_EQ(n.cli({"oob-reset"}), 0);
     LLTS_EXPECT_EQ(n.nc->oob_kill.load(), 0U);
-    LLTS_EXPECT_EQ(n.cli({"arm"}), 0);
-    LLTS_EXPECT_TRUE(n.armed());
+    LLTS_EXPECT_TRUE(n.arm());
     LLTS_EXPECT_EQ(n.stop_and_replay(), 0);
 }
 
@@ -174,8 +187,7 @@ LLTS_TEST(NodeOperatorCliSurvivesCtrlRestart) {
     }));
     LLTS_EXPECT_EQ(n.cli({"disarm", "--timeout-ms", "10000"}), 0);
     LLTS_EXPECT_FALSE(n.armed());
-    LLTS_EXPECT_EQ(n.cli({"arm", "--timeout-ms", "10000"}), 0);
-    LLTS_EXPECT_TRUE(n.armed());
+    LLTS_EXPECT_TRUE(n.arm());
     LLTS_EXPECT_EQ(n.stop_and_replay(), 0);
 }
 
