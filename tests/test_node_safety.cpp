@@ -15,6 +15,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -203,14 +204,61 @@ LLTS_TEST(StrategyMappingCannotWriteGateWords) {
         m.get()->procs[slot].heartbeat_ns.store(0xBEEF);
         LLTS_EXPECT_EQ(nc->procs[slot].heartbeat_ns.load(), 0xBEEFULL);
     }
-    // Writing a gate word through the strategy mapping must fault (child process).
+    // Gate words and other processes' slots are not writable through the strategy mapping.
+    auto target = [](NodeControl* c, int which) -> void* {
+        switch (which) {
+            case 0: return &c->trading_state;
+            case 1: return &c->arm_request;
+            case 2: return &c->oob_kill;
+            default: return &c->procs[sup::kSlotCore].heartbeat_ns;  // another process's slot
+        }
+    };
+    // 1) Kernel probe, no signal: read(2) into a read-only page fails with EFAULT. Works the same
+    //    under every sanitizer (no crash path involved).
+    {
+        sup::NodeControlMapping m;
+        LLTS_REQUIRE(m.attach(name, slot));
+        // positive control: the same probe succeeds on the strategy's own (writable) slot
+        {
+            int fds[2];
+            LLTS_REQUIRE(::pipe(fds) == 0);
+            const uint64_t v = 0xCAFEULL;
+            LLTS_REQUIRE(::write(fds[1], &v, sizeof(v)) == static_cast<ssize_t>(sizeof(v)));
+            LLTS_EXPECT_EQ(::read(fds[0], &m.get()->procs[slot].heartbeat_ns, sizeof(v)), static_cast<ssize_t>(sizeof(v)));
+            ::close(fds[0]);
+            ::close(fds[1]);
+            LLTS_EXPECT_EQ(nc->procs[slot].heartbeat_ns.load(), 0xCAFEULL);
+        }
+        for (int k = 0; k < 4; ++k) {
+            int fds[2];
+            LLTS_REQUIRE(::pipe(fds) == 0);
+            const uint64_t pattern = 0x0101010101010101ULL;
+            LLTS_REQUIRE(::write(fds[1], &pattern, sizeof(pattern)) == static_cast<ssize_t>(sizeof(pattern)));
+            errno = 0;
+            const ssize_t n = ::read(fds[0], target(m.get(), k), 4);
+            const int err = errno;
+            ::close(fds[0]);
+            ::close(fds[1]);
+            LLTS_EXPECT_EQ(n, ssize_t{-1});
+            LLTS_EXPECT_EQ(err, EFAULT);
+        }
+    }
+    // 2) A real store must fault (child process). Not under TSan: its fault path SIGKILLs the
+    //    child opaquely and stalled the whole test past the CI timeout. Elsewhere the child
+    //    catches the fault itself, bypassing sanitizer report / symbolizer / ReportCrash.
+#if !(defined(__SANITIZE_THREAD__) || (defined(__has_feature) && __has_feature(thread_sanitizer)))
+    static constexpr int kFaulted = 77;
     auto expect_fault = [&](int which) {
         const pid_t pid = ::fork();
         if (pid == 0) {
-            // the expected fault would make a sanitizer runtime print a full report: silence it
             if (const int devnull = ::open("/dev/null", O_WRONLY); devnull >= 0) {
                 (void)::dup2(devnull, 2);
             }
+            struct sigaction sa {};
+            sa.sa_handler = [](int) { ::_exit(kFaulted); };
+            sigemptyset(&sa.sa_mask);
+            (void)::sigaction(SIGSEGV, &sa, nullptr);
+            (void)::sigaction(SIGBUS, &sa, nullptr);
             sup::NodeControlMapping m;
             if (!m.attach(name, slot)) {
                 ::_exit(3);
@@ -226,20 +274,19 @@ LLTS_TEST(StrategyMappingCannotWriteGateWords) {
                     m.get()->oob_kill.store(0);
                     break;
                 default:
-                    m.get()->procs[sup::kSlotCore].heartbeat_ns.store(1);  // another process's slot
+                    m.get()->procs[sup::kSlotCore].heartbeat_ns.store(1);
                     break;
             }
             ::_exit(42);  // reached only if the write was allowed
         }
         int st = 0;
         LLTS_REQUIRE(::waitpid(pid, &st, 0) == pid);
-        const bool wrote = WIFEXITED(st) && WEXITSTATUS(st) == 42;
-        LLTS_EXPECT_FALSE(wrote);
-        LLTS_EXPECT_FALSE(WIFEXITED(st) && WEXITSTATUS(st) == 3);
+        LLTS_EXPECT_TRUE((WIFEXITED(st) && WEXITSTATUS(st) == kFaulted) || WIFSIGNALED(st));
     };
     for (int k = 0; k < 4; ++k) {
         expect_fault(k);
     }
+#endif
     LLTS_EXPECT_EQ(nc->trading_state.load(), static_cast<uint32_t>(sup::TradingState::LOCKED));
     LLTS_EXPECT_EQ(nc->arm_request.load(), 0U);
     LLTS_EXPECT_EQ(nc->procs[sup::kSlotCore].heartbeat_ns.load(), 0ULL);
