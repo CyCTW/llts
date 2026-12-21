@@ -671,18 +671,25 @@ private:
         if (fd_ < 0) {
             return false;
         }
-        if (::ftruncate(fd_, static_cast<off_t>(cfg_.segment_size_bytes)) != 0) {
+        // A segment that cannot be allocated (disk full, file-size limit) or mapped is removed
+        // again when this call created it (exclusive mode), so a failed rollover never leaves
+        // an empty segment that a reader would take for a damaged one.
+        const auto fail_new_segment = [&] {
             ::close(fd_);
             fd_ = -1;
+            if (cfg_.exclusive) {
+                (void)::unlink(path);
+            }
             return false;
+        };
+        if (::ftruncate(fd_, static_cast<off_t>(cfg_.segment_size_bytes)) != 0) {
+            return fail_new_segment();
         }
 
         void* ptr = ::mmap(nullptr, cfg_.segment_size_bytes, PROT_READ | PROT_WRITE, MAP_SHARED,
                            fd_, 0);
         if (ptr == MAP_FAILED) {
-            ::close(fd_);
-            fd_ = -1;
-            return false;
+            return fail_new_segment();
         }
 
         mapped_ = static_cast<uint8_t*>(ptr);

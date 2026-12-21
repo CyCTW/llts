@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Phase 6: one-click chaos suite. Builds llts_chaos (Release by default), runs all 21
+# Phase 6: one-click chaos suite. Builds llts_chaos (Release by default), runs all 25
 # production-disaster scenarios and prints / writes the summary table.
 #
 #   scripts/chaos/run_chaos.sh                  # Release build in build-release/

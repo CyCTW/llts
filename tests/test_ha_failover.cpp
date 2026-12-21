@@ -20,10 +20,12 @@ LLTS_TEST(ha_election_takeover_demotion_unit) {
     auto blk = std::make_unique<ha::HaControlBlock>();
     ha::HaNode a(blk.get(), 0, 100);
     ha::HaNode b(blk.get(), 1, 101);
+    ha::HaNode c(blk.get(), 2, 102);
     LLTS_EXPECT_TRUE(a.try_acquire_initial(1000));
     LLTS_EXPECT_FALSE(b.try_acquire_initial(1000));
     LLTS_EXPECT_EQ(a.epoch(), 1ULL);
     LLTS_EXPECT_FALSE(b.maybe_take_over(1500, 1000));  // heartbeat fresh
+    LLTS_EXPECT_FALSE(c.maybe_take_over(1500, 1000));  // second standby watches epoch 1
     LLTS_EXPECT_TRUE(a.tick(1800) == ha::HaRole::PRIMARY);
     LLTS_EXPECT_FALSE(b.maybe_take_over(2700, 1000));
     // a pauses; b takes over
@@ -32,6 +34,17 @@ LLTS_TEST(ha_election_takeover_demotion_unit) {
     LLTS_EXPECT_EQ(blk->primary_pid.load(), 101);
     LLTS_EXPECT_EQ(ha::owner_epoch(blk->primary_owner.load()), 2ULL);
     LLTS_EXPECT_EQ(ha::owner_pid(blk->primary_owner.load()), 101);
+    // A second standby that loads the new epoch before the winner's first heartbeat is visible
+    // (simulated: heartbeat word still the dead primary's) must not fence the fresh primary:
+    // it only takes over from an epoch it has watched unchanged for a whole timeout.
+    {
+        const uint64_t fresh = blk->primary_hb_ns.load();
+        blk->primary_hb_ns.store(1800);
+        LLTS_EXPECT_FALSE(c.maybe_take_over(3001, 1000));  // was watching epoch 1; now 2: watch again
+        LLTS_EXPECT_FALSE(c.maybe_take_over(3500, 1000));
+        LLTS_EXPECT_EQ(blk->fencing_epoch.load(), 2ULL);
+        blk->primary_hb_ns.store(fresh);
+    }
     // a wakes up: still believes it is primary until its next tick
     LLTS_EXPECT_FALSE(a.still_primary());
     LLTS_EXPECT_TRUE(a.tick(3100) == ha::HaRole::STANDBY);

@@ -164,7 +164,7 @@ flowchart LR
 
 | 比較維度 | 模式 A：單程序（`core::TradingPipeline`） | 模式 B：SHM 多程序（`apps/llts_node.cpp`） |
 | :--- | :--- | :--- |
-| **適用場景** | 確定性回測、重播、微優化、S01–S15 混沌驗證 | 多策略隔離、多場 OUCH+FIX、崩潰自癒與 S16–S21 混沌驗證 |
+| **適用場景** | 確定性回測、重播、微優化、S01–S15 混沌驗證 | 多策略隔離、多場 OUCH+FIX、崩潰自癒與 S16–S21、S04N/S05N/S10N/S14N 混沌驗證 |
 | **階段通道** | `FifoChannel`，`pump()` run-to-completion | SHM ring；每跳一次跨核快取行轉移 + acquire/release（`--spin` 約 40–80 ns；macOS 預設 idle-sleep 約數十 µs） |
 | **故障隔離** | 單一程序 | 單策略崩潰不影響 core / ord-gw，core 自動批撤殘單；策略以 `PROT_READ` 映射 `NodeControl` |
 | **交易核心** | `core::TradingCore<PipelineCoreTraits>` | `core::TradingCore<NodeCoreTraits>`（同一份程式碼） |

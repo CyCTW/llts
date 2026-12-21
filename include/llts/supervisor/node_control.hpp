@@ -458,6 +458,22 @@ struct NodeControl {
     std::atomic<uint32_t> operator_hold{0};
     std::atomic<uint64_t> ctrl_auto_arm_suppressed{0};
 
+    // ---- Group C decision 8: chaos scenarios S04 / S05 / S10 / S14 against the real node ----
+    std::atomic<uint32_t> core_reject_breaker{0};          // --reject-breaker N (recorded UPDATE_PARAM)
+    std::atomic<uint64_t> core_reject_breaker_trips{0};
+    std::atomic<uint32_t> core_strategy_killed_mask{0};    // bit s: core strategy slot s killed
+    std::atomic<uint32_t> fault_sim_reject_ms[kNumVenues]{};  // S05: venue rejects every NEW for N ms
+    std::atomic<uint64_t> sim_rejects_injected[kNumVenues]{};
+    std::atomic<uint32_t> fault_session_drop_ms[kNumVenues]{};  // S04: ord-gw session down for N ms
+    std::atomic<uint64_t> session_drops[kNumVenues]{};          // ord-gw: drops taken
+    std::atomic<uint32_t> session_down[kNumVenues]{};           // ord-gw: 1 while its session is down
+    std::atomic<uint64_t> venue_cod_canceled[kNumVenues]{};     // exchange-sim: canceled on disconnect
+    std::atomic<uint64_t> venue_lost_in_flight[kNumVenues]{};   // exchange-sim: messages lost on the dead link
+    std::atomic<uint64_t> gw_sent_while_down[kNumVenues]{};     // must stay 0
+    std::atomic<uint64_t> core_session_recons{0};               // core: reconciles after a session returned
+    std::atomic<uint32_t> fault_journal_fsize{0};  // S10: journald caps its file size -> next segment fails
+    std::atomic<uint64_t> journal_disk_full{0};    // journald: segment allocation refused
+
     // Telemetry snapshot, published by llts-telemetryd every 200 ms from the latency
     // histograms md-gw / ord-gw keep (seqlock: tel_seq odd while writing).
     std::atomic<uint64_t> tel_seq{0};

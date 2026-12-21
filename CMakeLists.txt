@@ -170,7 +170,8 @@ endif()
 llts_add_test(test_phase6_backtest tests/test_phase6_backtest.cpp)
 set_tests_properties(test_phase6_backtest PROPERTIES TIMEOUT 900)
 
-# Phase 6 chaos suite: 21 production-disaster scenarios (one executable, one ctest entry).
+# Phase 6 chaos suite: 21 production-disaster scenarios + 4 ported to the real llts_node
+# (Group C decision 8: S04N / S05N / S10N / S14N); one executable, one ctest entry.
 add_executable(llts_chaos tests/chaos/chaos_suite.cpp)
 target_include_directories(llts_chaos PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(llts_chaos PRIVATE llts::core llts::alloc_guard)

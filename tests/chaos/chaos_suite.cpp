@@ -1,6 +1,6 @@
 // Phase 6: production-disaster chaos suite.
 //
-// 21 scenarios, each = injection method + expected invariants + automatic verdict.
+// 25 scenarios, each = injection method + expected invariants + automatic verdict.
 //   S01-S07, S10, S11, S14  in-process ChaosNode (tests/chaos/chaos_node.hpp): real
 //                           arbiter / gap recovery / pipeline / OMS / risk / journal under faults
 //   S08, S15                SHM rings across real processes (torn write, slow consumer)
@@ -8,6 +8,9 @@
 //   S12, S13                watchdogs (software dead-man + Phase 5 HAL SwMock + Verilator RTL) and
 //                           CPU+HW quota exhaustion (tests/phase5_quota_harness.hpp)
 //   S16-S21                 kill -9 / SIGSTOP against the real llts_node supervisor tree
+//   S04N S05N S10N S14N     Group C decision 8: S04 / S05 / S10 / S14 ported to the real
+//                           llts_node (session drop + COD, reject storm + breaker, journal disk
+//                           full, operator emergency stop through the ctl CLI)
 //
 // Usage:  llts_chaos [--list] [--only S01,S04] [--json out.json] [--md out.md]
 // Exit code 0 iff every selected scenario passed.
@@ -727,9 +730,29 @@ struct NodeFixture {
     ipc::ShmRegion ctl;
     sup::NodeControl* nc{nullptr};
     std::string run_dir;
+    std::string tag;
     bool booted{false};
     bool tried{false};
     Result* last{nullptr};
+    // SHM tag family (high nibble of the 24-bit tag) and extra supervisor arguments; the shared
+    // kill -9 node is family 0x2, each Group C decision 8 scenario with its own node another one.
+    unsigned family{0x2};
+    std::vector<std::string> extra;
+    int replay_rc{-1};  // >= 0: after shutdown, `llts_node replay` of the capture must exit with it
+
+    NodeFixture() = default;
+    NodeFixture(unsigned fam, std::vector<std::string> args, int rc) : family(fam), extra(std::move(args)), replay_rc(rc) {}
+    NodeFixture(const NodeFixture&) = delete;
+    NodeFixture& operator=(const NodeFixture&) = delete;
+
+    // `llts_node ctl <tag> args...` (Group C decision 7 operator CLI); returns its exit code.
+    int cli(std::vector<std::string> args) const {
+        args.insert(args.begin(), {"ctl", tag});
+        args.insert(args.end(), {"--timeout-ms", "15000"});  // sanitizer builds on loaded runners
+        const pid_t p = test::spawn_exe(LLTS_NODE_PATH, args);
+        return p > 0 ? test::wait_exit(p) : -1;
+    }
+    uint64_t venue_live() const { return nc->venue_live_client_orders[0].load() + nc->venue_live_client_orders[1].load(); }
 
     uint64_t st(std::size_t slot, std::size_t idx) const { return nc->procs[slot].stat[idx].load(); }
     bool ready(std::size_t slot) const {
@@ -745,13 +768,16 @@ struct NodeFixture {
             return booted;
         }
         tried = true;
-        // SHM tag namespace: family 0x2 + pid (disjoint from the other llts_node tests).
-        const unsigned tag = 0x200000U | (static_cast<unsigned>(::getpid()) & 0xFFFFFU);
+        // SHM tag namespace: family + pid (disjoint from the other llts_node tests).
+        const unsigned t = ((family & 0xFU) << 20U) | (static_cast<unsigned>(::getpid()) & 0xFFFFFU);
         char tag_hex[16];
-        std::snprintf(tag_hex, sizeof(tag_hex), "%06x", tag);
+        std::snprintf(tag_hex, sizeof(tag_hex), "%06x", t);
+        tag = tag_hex;
         run_dir = std::string("/tmp/llts-chaos-node-") + tag_hex;
         (void)std::system(("rm -rf " + run_dir).c_str());
-        sup = test::spawn_exe(LLTS_NODE_PATH, {"supervisor", "--tag", tag_hex, "--run-dir", run_dir});
+        std::vector<std::string> args{"supervisor", "--tag", tag_hex, "--run-dir", run_dir};
+        args.insert(args.end(), extra.begin(), extra.end());
+        sup = test::spawn_exe(LLTS_NODE_PATH, args);
         if (sup <= 0) {
             return false;
         }
@@ -816,7 +842,15 @@ struct NodeFixture {
             check(*last, "node: 0 duplicate orders over the whole kill sequence", dups() == 0);
         }
         nc->shutdown.store(1);
-        (void)test::wait_exit(sup);
+        const int rc = test::wait_exit(sup);
+        sup = -1;
+        if (replay_rc >= 0 && last != nullptr) {
+            const pid_t rp = test::spawn_exe(LLTS_NODE_PATH, {"replay", run_dir + "/capture-1"});
+            const int rrc = rp > 0 ? test::wait_exit(rp) : -1;
+            check(*last, "node: supervisor exit 0", rc == 0, fmt("%d", rc));
+            check(*last, "node: offline replay of the capture", rrc == replay_rc,
+                  fmt("exit %d (expected %d)", rrc, replay_rc));
+        }
         (void)std::system(("rm -rf " + run_dir).c_str());
     }
 };
@@ -931,6 +965,154 @@ void s21(Result& r) {
 }
 
 // ------------------------------------------------------------------------------------------
+// Group C decision 8: S04 / S05 / S10 / S14 against the real llts_node
+// ------------------------------------------------------------------------------------------
+void sleep_ms(unsigned ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+// S04 on the node: venue 0's OUCH session drops for 30 ms. The venue cancels on disconnect,
+// whatever the gateway wrote just before is lost on the dead link, the gateway sends nothing
+// while down, re-logs on and core reconciles the venue before trusting it again.
+void s04n(Result& r) {
+    if (!node_ready(r)) {
+        return;
+    }
+    auto& n = g_node;
+    const uint64_t drops = n.nc->session_drops[0].load();
+    const uint64_t cod0 = n.nc->venue_cod_canceled[0].load();
+    const uint64_t recons = n.nc->core_session_recons.load();
+    const uint64_t logons = n.st(sup::kSlotOrdGw0, sup::stat::kGwLogons);
+    const uint64_t dup0 = n.dups();
+    check(r, "client orders resting at venue 0 before the drop",
+          wait_for(10'000, [&] { return n.nc->venue_live_client_orders[0].load() > 0; }));
+    n.nc->fault_session_drop_ms[0].store(30);
+    check(r, "session dropped", wait_for(5'000, [&] { return n.nc->session_drops[0].load() > drops; }));
+    check(r, "cancel-on-disconnect fired at the venue", wait_for(5'000, [&] { return n.nc->venue_cod_canceled[0].load() > cod0; }),
+          fmt("%llu", static_cast<U>(n.nc->venue_cod_canceled[0].load() - cod0)));
+    check(r, "re-logon, session active again", wait_for(10'000, [&] {
+              return n.st(sup::kSlotOrdGw0, sup::stat::kGwLogons) > logons && n.nc->session_active[0].load() != 0;
+          }));
+    check(r, "core reconciled the venue after the re-logon, 0 unknown orders", wait_for(20'000, [&] {
+              return n.nc->core_session_recons.load() > recons && n.nc->core_unknown_orders.load() == 0;
+          }));
+    check(r, "0 messages reached the venue while the session was down", n.nc->gw_sent_while_down[0].load() == 0);
+    check(r, "0 duplicate orders", n.dups() == dup0);
+    check(r, "trading resumed", n.trading_resumes(20));
+    r.metrics = fmt("cod=%llu lost_in_flight=%llu ghosts=%llu", static_cast<U>(n.nc->venue_cod_canceled[0].load() - cod0),
+                    static_cast<U>(n.nc->venue_lost_in_flight[0].load()),
+                    static_cast<U>(n.st(sup::kSlotCore, sup::stat::kCoreReconGhosts)));
+    // Not ported: the in-process S04 re-logon with a stale sequence number. The node's OUCH
+    // session runs on an SHM pipe without session sequence numbers; FIX sequence continuity
+    // across a gateway restart is S18.
+}
+
+// S05 on the node: venue 0 rejects every NEW for 200 ms; core's per-strategy consecutive-reject
+// breaker (--reject-breaker 20, a recorded UPDATE_PARAM) kills the strategies that keep hitting
+// it; the operator re-arms them through the CLI; the capture replays.
+void s05n(Result& r) {
+    static NodeFixture node(0xB, {"--reject-breaker", "20"}, 0);
+    auto& n = node;
+    n.last = &r;
+    const bool ok = n.boot();
+    check(r, "llts_node (--reject-breaker 20) booted to Stage 5 ARMED", ok);
+    if (!ok) {
+        n.teardown();
+        return;
+    }
+    n.nc->fault_sim_reject_ms[0].store(200);
+    check(r, "venue rejected NEWs", wait_for(5'000, [&] { return n.nc->sim_rejects_injected[0].load() > 0; }));
+    check(r, "consecutive-reject breaker tripped STRATEGY_KILL",
+          wait_for(5'000, [&] { return n.nc->core_reject_breaker_trips.load() >= 1; }));
+    sleep_ms(60);  // in-flight orders of the killed strategies settle; counters publish
+    const uint32_t killed = n.nc->core_strategy_killed_mask.load();
+    uint64_t acc_at_kill[sup::kCoreStrategySlots]{};
+    for (std::size_t s = 0; s < sup::kCoreStrategySlots; ++s) {
+        acc_at_kill[s] = n.nc->core_strategy_accepted[s].load();
+    }
+    sleep_ms(400);  // storm over
+    bool none_after_kill = killed != 0;
+    for (std::size_t s = 0; s < sup::kCoreStrategySlots; ++s) {
+        if ((killed & (1U << s)) != 0 && n.nc->core_strategy_accepted[s].load() != acc_at_kill[s]) {
+            none_after_kill = false;
+        }
+    }
+    check(r, "0 orders accepted for a killed strategy after its kill", none_after_kill, fmt("killed mask=0x%x", killed));
+    const uint64_t trips = n.nc->core_reject_breaker_trips.load();
+    const uint64_t rejects = n.nc->sim_rejects_injected[0].load();
+    // Each strategy reaches the breaker at most once per run of consecutive rejects; strategies
+    // also trading on venue 1 reset their count with every ack there.
+    check(r, "orders into the storm bounded (<= 2 x breaker per strategy slot)",
+          rejects <= 2 * 20 * sup::kCoreStrategySlots,
+          fmt("%llu rejects, %llu trips", static_cast<U>(rejects), static_cast<U>(trips)));
+    for (unsigned s = 0; s < sup::kNumStrategies; ++s) {
+        (void)n.cli({"arm", "--strategy", std::to_string(s)});
+    }
+    check(r, "operator re-armed the strategies (ctl arm --strategy), trading resumed", n.trading_resumes(20));
+    check(r, "0 duplicate orders", n.dups() == 0);
+    r.metrics = fmt("venue rejects=%llu breaker trips=%llu", static_cast<U>(rejects), static_cast<U>(trips));
+    n.teardown();
+}
+
+// S10 on the node: journald's disk fills (RLIMIT_FSIZE): the next WAL segment cannot be
+// allocated; the journal fault latches, core fails closed, nothing new reaches a venue, the node
+// never re-arms by itself, and the capture replays as an incomplete (never wrong) history.
+void s10n(Result& r) {
+    static NodeFixture node(0xC, {}, 4);
+    auto& n = node;
+    n.last = &r;
+    const bool ok = n.boot();
+    check(r, "llts_node booted to Stage 5 ARMED", ok);
+    if (!ok) {
+        n.teardown();
+        return;
+    }
+    n.nc->fault_journal_fsize.store(1);
+    check(r, "segment allocation failed (disk full) and latched the journal fault", wait_for(60'000, [&] {
+              return n.nc->journal_disk_full.load() >= 1 && n.nc->journal_fault.load() != 0;
+          }));
+    check(r, "fail-closed: trading left ARMED", wait_for(5'000, [&] { return !n.armed(); }));
+    sleep_ms(100);  // gateways publish their counters every 10 ms
+    const uint64_t sent = n.sent();
+    const uint64_t nal = n.new_after_lock();
+    sleep_ms(500);
+    check(r, "0 NEW orders after the fault",
+          n.sent() == sent && n.new_after_lock() == nal && n.nc->journal_new_while_locked.load() == 0,
+          fmt("sent %llu -> %llu", static_cast<U>(sent), static_cast<U>(n.sent())));
+    check(r, "never re-armed with a latched fault", !n.armed());
+    check(r, "0 duplicate orders", n.dups() == 0);
+    r.metrics = fmt("wal durable=%llu", static_cast<U>(n.st(sup::kSlotJournald, sup::stat::kJrnRecords)));
+    n.teardown();
+}
+
+// S14 on the node: operator emergency stop (`llts_node ctl estop`: OOB kill + CANCEL_ALL through
+// ctrl) while orders are live and in flight: nothing new reaches a venue after the stop and
+// every order is canceled at both venues; the operator then resets and re-arms.
+void s14n(Result& r) {
+    if (!node_ready(r)) {
+        return;
+    }
+    auto& n = g_node;
+    check(r, "orders live at the venues before the stop", wait_for(10'000, [&] { return n.venue_live() > 0; }));
+    const uint64_t live = n.venue_live();
+    const uint64_t nal = n.new_after_lock();
+    const int rc = n.cli({"estop"});
+    check(r, "ctl estop applied (OOB kill + CANCEL_ALL)", rc == 0, fmt("exit %d", rc));
+    check(r, "every order canceled at both venues (0 live, core flat)", wait_for(10'000, [&] {
+              return n.venue_live() == 0 && n.st(sup::kSlotCore, sup::stat::kCoreLiveOrders) == 0;
+          }));
+    const uint64_t acks = n.nc->venue_acks[0].load() + n.nc->venue_acks[1].load();
+    sleep_ms(300);
+    check(r, "0 new orders after the stop", n.new_after_lock() == nal &&
+                                                n.nc->venue_acks[0].load() + n.nc->venue_acks[1].load() == acks);
+    // core may refuse an ARM transiently (md gap); the operator asks again, as the supervisor does.
+    check(r, "operator reset (oob-reset) and re-arm (arm)", n.cli({"oob-reset"}) == 0 && wait_for(30'000, [&] {
+              return n.cli({"arm"}) == 0 && n.armed();
+          }));
+    check(r, "trading resumed", n.trading_resumes(20));
+    check(r, "0 duplicate orders", n.dups() == 0);
+    r.metrics = fmt("live at stop=%llu", static_cast<U>(live));
+}
+
+// ------------------------------------------------------------------------------------------
 // registry
 // ------------------------------------------------------------------------------------------
 struct Scenario {
@@ -957,6 +1139,14 @@ const Scenario kScenarios[] = {
     {"S13", "Quota exhaustion, CPU+HW firing", "Phase 5 cross stress, max_pos 40, posted-write delay", "0 over-limit; 0 double signal; 0 dup", s13},
     {"S14", "Emergency stop with in-flight orders", "operator stop while NEWs are on a 400 us link", "0 new after stop; 0 live at venue; common", s14},
     {"S15", "Slow consumer backpressure", "1 of 3 SHM readers sleeps; SPSC filled", "producer never blocks; overrun detected; never overwrite", s15},
+    {"S04N", "Order session drop on llts_node", "OUCH session down 30 ms; venue COD; in-flight bytes lost",
+     "0 sent while down; re-logon; reconcile, 0 unknown; trading resumes", s04n},
+    {"S05N", "Reject storm on llts_node", "venue 0 rejects every NEW for 200 ms (--reject-breaker 20)",
+     "breaker -> STRATEGY_KILL; bounded rejects; CLI re-arm; replay OK", s05n},
+    {"S10N", "Journal disk full on llts_node", "journald RLIMIT_FSIZE -> next WAL segment allocation fails",
+     "fault latched; fail-closed; 0 new orders; never re-arms; replay INCOMPLETE", s10n},
+    {"S14N", "Emergency stop on llts_node", "ctl estop (OOB kill + CANCEL_ALL) with live orders",
+     "0 new after stop; 0 live at both venues; CLI reset + re-arm", s14n},
     {"S16", "kill -9 core", "SIGKILL trading core", "replay+reconcile; sessions kept; 0 new while LOCKED", s16},
     {"S17", "kill -9 strategy", "SIGKILL strategy0", "mass cancel only its orders; others trade", s17},
     {"S18", "kill -9 ord-gw (FIX)", "SIGKILL FIX order gateway", "re-logon, seq continues; 0 dup", s18},
