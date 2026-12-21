@@ -243,10 +243,16 @@ LLTS_TEST(StrategyMappingCannotWriteGateWords) {
             LLTS_EXPECT_EQ(err, EFAULT);
         }
     }
-    // 2) A real store must fault (child process). Not under TSan: its fault path SIGKILLs the
-    //    child opaquely and stalled the whole test past the CI timeout. Elsewhere the child
-    //    catches the fault itself, bypassing sanitizer report / symbolizer / ReportCrash.
-#if !(defined(__SANITIZE_THREAD__) || (defined(__has_feature) && __has_feature(thread_sanitizer)))
+    // 2) A real store must fault (child process). Only without sanitizers: under TSan/ASan the
+    //    runtime keeps SIGSEGV, and its report + abort -> macOS ReportCrash of a process with
+    //    terabytes of shadow mappings stalled the test and starved the CI runner. Here the
+    //    child catches the fault itself.
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+#define LLTS_TEST_SANITIZED 1
+#endif
+#endif
+#if !defined(LLTS_TEST_SANITIZED) && !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
     static constexpr int kFaulted = 77;
     auto expect_fault = [&](int which) {
         const pid_t pid = ::fork();

@@ -70,8 +70,18 @@ jobs:
           cmake --build build-${{ matrix.build_type }} -j "$(sysctl -n hw.ncpu)"
 
       - name: Run CTest (${{ matrix.build_type }})
+        # step limit < job limit: a hang fails this step and the steps below still upload logs
+        timeout-minutes: 50
         env:
           TSAN_OPTIONS: halt_on_error=1
         run: |
           ctest --test-dir build-${{ matrix.build_type }} --output-on-failure \
             -j "$(sysctl -n hw.ncpu)"
+
+      - name: Upload CTest log (${{ matrix.build_type }})
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-log-${{ matrix.build_type }}
+          path: build-${{ matrix.build_type }}/Testing/Temporary/LastTest*.log
+          if-no-files-found: ignore
