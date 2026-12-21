@@ -165,7 +165,7 @@ session 斷線若剛好沒有在途訊息，情境就沒測到「在途單遺失
 
 ---
 
-## 五、混沌測試套件（21 個情境）
+## 五、混沌測試套件（21 個情境 + 4 個節點移植）
 
 一鍵執行：`scripts/chaos/run_chaos.sh`（或 `ctest -R chaos`），輸出 `chaos_summary.md` / `chaos_summary.json`。in-process 情境用的是**真正的元件**：`AbFeedArbiter`、`GapRecoveryManager`、`TradingPipeline`（MM 策略 + OMS + 前置風控）、`InlinePreTradeRisk` 出口閘門、`IntradayRiskMonitor`、`MmapSegmentedJournal(StrictWal)`、`ExchangeSimulator`（含 COD 與 drop copy）。故障只從線路、時鐘、磁碟、交易所端注入。
 
@@ -201,6 +201,25 @@ session 斷線若剛好沒有在途訊息，情境就沒測到「在途單遺失
 | S21 | 策略卡死 | SIGSTOP 策略 1 | 看門狗偵測 + 重啟 + 批撤；最後 quiesce：core 部位 = 交易所淨成交、全程 0 重複單 | ✅ |
 
 **結果**：Release / Debug(ASan+UBSan) / TSan 三種建置皆 **21/21 通過**（見第六節）。
+
+### 移植至真實 `llts_node`（組 C 決策 8）
+
+S04、S05、S10、S14 原本只在 in-process `ChaosNode` 驗證。組 C 決策 8 另以同一支 `llts_chaos` 對真實多程序 `llts_node` 執行這四個情境（原 in-process 版本保留），套件共 **25 個情境**。節點側的故障注入全部經 `NodeControl` 觸發，正常執行時預設關閉，黃金雜湊不變。
+
+| # | 情境 | 注入（節點） | 預期不變量 | 結果 |
+| :--- | :--- | :--- | :--- | :---: |
+| S04N | 委託 session 斷線 | `fault_session_drop_ms[0] = 30`：venue 0 OUCH session 斷 30 ms；交易所 COD（撤單不經死 session，只走 drop copy）；斷線前剛寫出的訊息在死鏈路上遺失 | 斷線期間 0 則訊息到達交易所；重新登入後 core 自動對該場所三方對帳、0 unknown；0 重複單；交易恢復 | ✅ |
+| S05N | 拒單風暴 | `--reject-breaker 20`；交易所拒絕每筆新單，直到熔斷觸發（上限 3 s，與建置速度無關） | 連續拒單熔斷 → STRATEGY_KILL（kill 旗標 + 批撤）、被熔斷策略之後 0 筆被接受（各策略觸發前送往 venue 0 的單數取決於路由，故不限制總拒單數）；操作員以 `llts_node ctl arm --strategy N` 恢復；重播 OK | ✅ |
+| S10N | 磁碟滿 | journald 執行中把 `RLIMIT_FSIZE` 降為 1 byte 並立即配置下一個 WAL 分段（`MmapSegmentedJournal::roll`），配置失敗 | journal fault 鎖存、fail-closed（離開 `ARMED`）、之後線上 0 新單（ord-gw 出口閘門拒絕）、不自動重新武裝；重播判定 `INCOMPLETE`（不會是錯的歷史） | ✅ |
+| S14N | 急停時有在途單 | `llts_node ctl estop`（OOB kill + 經 ctrl 的 `CANCEL_ALL`） | 急停後 0 新單、兩個交易所 0 在場單、core 歸零；`oob-reset` + `arm` 後交易恢復 | ✅ |
+
+節點實作要點：
+
+- **連續拒單熔斷**是 `TradingCore` 依（策略, venue）分別計數（`max_consecutive_rejects`），同一 venue 收到 ACK 或成交即歸零；另一個健康 venue 的 ACK 不會掩蓋單一 venue 的拒單風暴。門檻以 `UPDATE_PARAM` 控制紀錄寫入 WAL，重播、快照與熱備接管看到的值與現場 core 相同。
+- **session 回來後的對帳**由 core 觸發：偵測到 `session_drops[v]` 變化且 session 已恢復時，對該場所發起 `RECONCILE_REQUEST`，COD 撤掉與遺失在途的委託由三方對帳收斂。
+- **分段配置失敗不留殘檔**：`MmapSegmentedJournal` 在 exclusive 模式下新分段 `ftruncate`／`mmap` 失敗時刪除剛建立的檔案，磁碟滿後的 capture 是較短但完整的前綴。
+- **情境順序**：S05N、S10N 各自啟動並關閉專屬節點，排在共用節點的第一個情境（S04N）之前，避免小型 CI 執行器上同時跑兩個節點（TSan 下互相拖慢、策略心跳逾時）。
+- **未移植的部分**：in-process S04 的「以舊序號（−5）重新登入」。節點的 OUCH session 走 SHM 管道、沒有 session 序號；FIX 序號在閘道重啟後接續由 S18 覆蓋。
 
 ---
 

@@ -98,11 +98,12 @@ flowchart TB
 | `arm` / `disarm` | CLI 信箱 → ctrl → `cc` → core | 全域 ARM 經 `CoreArmAuthority` 完整檢核；`arm --strategy N` 為策略層 ARM |
 | `kill` / `restore` | 同上 | `KILL_SWITCH`，`--strategy N` / `--instrument N` / 預設全域；`restore` 需授權 |
 | `reconcile VENUE` | 同上 | 對該 venue 發起三方對帳 |
+| `estop` | `oob_kill` + CLI 信箱 → ctrl → core | 急停（組 C 決策 8，混沌 S14N）：先立 OOB kill 關閉所有出口閘門，再經 ctrl 送 `CANCEL_ALL`，core 解除武裝並撤銷所有在場單；恢復需 `oob-reset` 再 `arm` |
 | `oob-kill` / `oob-reset` | 直接寫 `oob_kill` | 帶外急停不經 ctrl 與 core；重設僅在 core 不是 `ARMED` 時允許 |
 
 信箱一次只服務一個 CLI（`cli_owner` 為其 pid，持有者已死時可接手）。ctrl 回覆 `SUBMITTED`／`REFUSED` 與 `command_id`；core 對每個 ctrl 來源指令寫回 `APPLIED`、`IGNORED` 或 `REJECTED`（含 ARM 拒絕遮罩），CLI 以結束碼回報：0 已套用、4 拒絕／忽略、5 逾時。ctrl 在 push 與回覆之間崩潰時，重啟的 ctrl 會以新的 `command_id` 再送一次；所有可轉送的指令皆為冪等。
 
-操作員 `disarm` 或全域 `kill` 會設 `operator_hold`：之後 core 接管或 journal 恢復觸發的自動 `arm_request` 由 ctrl 丟棄並計入 `ctrl_auto_arm_suppressed`，直到操作員再下 `arm`。恢復流程不會推翻操作員的決定。
+操作員 `disarm`、`estop` 或全域 `kill` 會設 `operator_hold`：之後 core 接管或 journal 恢復觸發的自動 `arm_request` 由 ctrl 丟棄並計入 `ctrl_auto_arm_suppressed`，直到操作員再下 `arm`。恢復流程不會推翻操作員的決定。
 
 遙測：`llts-telemetryd` 每 200 ms 讀取 `md-gw` 與 `ord-gw` 以 HDR 直方圖寫回 `NodeControl` 的延遲統計，以 seqlock（`tel_seq` 寫入期間為奇數）發布一致的 `tel_*` 快照，並在 `telemetry.log` 追加一行。Prometheus 匯出、獨立 Probe Ring 與 T0–T5 `TraceSpan` **延後至 Linux 階段**。
 

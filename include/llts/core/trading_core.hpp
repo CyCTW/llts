@@ -127,7 +127,14 @@ struct TradingCoreConfig {
     // whose strategy id is not owned by its ring is dropped, and STRATEGY-scoped commands
     // (STRATEGY_FAULTED, ARM) addressed to a process apply to all of its ids. 0 = no binding.
     uint16_t rings{0};
+    // Group C decision 8 (chaos S05 on llts_node): consecutive venue rejects of NEW orders after
+    // which a strategy is killed (kill flag + mass cancel), as IntradayMonitor does for the
+    // pipeline. Reset by any accepted or filled order. 0 = off.
+    uint32_t max_consecutive_rejects{0};
 };
+
+// UPDATE_PARAM targets understood by TradingCore::control (value in value_ticks).
+inline constexpr uint32_t kParamRejectBreaker = 1;  // TradingCoreConfig::max_consecutive_rejects
 
 template <typename Traits>
 class TradingCore {
@@ -147,6 +154,10 @@ public:
     // GW-01 three-way reconciliation (Group C decision 3): venue drop copy fed into the core and
     // per-order differences between the core ledger and the venue's open-order snapshot.
     uint64_t dropcopy_applied{0};   // fill reached the core through the drop copy first
+    // Decision 8 reject breaker: consecutive venue rejects per (strategy, venue), index
+    // sid * kVenues + venue. Per venue, so acks from a healthy venue do not mask a storm on another.
+    std::array<uint32_t, Traits::kStrategies * Traits::kVenues> consec_rejects{};
+    uint64_t reject_breaker_trips{0};
     uint64_t dropcopy_seen{0};      // fill already applied through the gateway
     uint64_t dropcopy_deferred{0};  // order unknown / terminal / successor / other venue: gateway decides
     uint64_t recon_leaves_breaks{0};  // live in both, but leaves differ (counted; the venue's fills settle it)
@@ -269,6 +280,8 @@ public:
         ghosts = 0;
         orphans = 0;
         dropcopy_applied = 0;
+        consec_rejects = {};
+        reject_breaker_trips = 0;
         dropcopy_seen = 0;
         dropcopy_deferred = 0;
         recon_leaves_breaks = 0;
@@ -435,6 +448,23 @@ public:
         if (applied && (et == protocol::ExecType::FILL || et == protocol::ExecType::PARTIAL_FILL)) {
             (void)eng.recheck_loss(dispatcher(s));  // loss limit at the last mark, after the fill
         }
+        if (applied && cfg_.max_consecutive_rejects != 0 && owner >= 0 &&
+            static_cast<std::size_t>(owner) < Traits::kStrategies && venue < Traits::kVenues) {
+            const auto sid = static_cast<uint16_t>(owner);
+            auto& run = consec_rejects[static_cast<std::size_t>(sid) * Traits::kVenues + venue];
+            if (et == protocol::ExecType::REJECTED) {
+                if (++run >= cfg_.max_consecutive_rejects) {
+                    run = 0;
+                    if (!eng.strategy_killed(sid)) {
+                        (void)eng.kill_strategy(sid, true, dispatcher(s));
+                        ++reject_breaker_trips;
+                    }
+                }
+            } else if (et == protocol::ExecType::NEW_ACK || et == protocol::ExecType::FILL ||
+                       et == protocol::ExecType::PARTIAL_FILL) {
+                run = 0;
+            }
+        }
     }
 
     // GW-01: one fill from venue v's drop copy (exchange truth, independent of the gateway). It is
@@ -461,6 +491,8 @@ public:
         report(r, s);
         return true;
     }
+
+    [[nodiscard]] uint32_t reject_breaker() const noexcept { return cfg_.max_consecutive_rejects; }
 
     // ---- HAL-01 (Group C decision 6): hardware credit (see hw_credit.hpp) ------------------
     // Free headroom for a new hardware instance under the account limit, counting live orders
@@ -595,6 +627,12 @@ public:
             case protocol::ControlCmdType::KILL_SWITCH:
                 apply_kill_gate(c);
                 break;
+            case protocol::ControlCmdType::UPDATE_PARAM:
+                // Recorded parameters (replay and snapshots see the same value as the live core).
+                if (c.target_id == kParamRejectBreaker && c.value_ticks >= 0) {
+                    cfg_.max_consecutive_rejects = static_cast<uint32_t>(c.value_ticks);
+                }
+                break;
             default:
                 break;  // RECONCILE_REQUEST: the RECON_REQUEST record that follows carries it
         }
@@ -722,7 +760,8 @@ public:
             return false;
         }
         eng.save_state(w);
-        Engine::put_all(w, sor, local_seq, ghosts, orphans, dropcopy_applied, dropcopy_seen, dropcopy_deferred,
+        Engine::put_all(w, sor, local_seq, ghosts, orphans, dropcopy_applied, consec_rejects, reject_breaker_trips,
+                        dropcopy_seen, dropcopy_deferred,
                         recon_leaves_breaks, foreign_intents, last_quote_mid, last_quote_ns, prev_venue_healthy,
                         next_ack_scan_ns, last_ack_timeout_venues, cfg_, epoch_, hw);
         return true;
@@ -734,7 +773,8 @@ public:
             recon[v].clear();
         }
         return eng.load_state(r) &&
-               Engine::get_all(r, sor, local_seq, ghosts, orphans, dropcopy_applied, dropcopy_seen, dropcopy_deferred,
+               Engine::get_all(r, sor, local_seq, ghosts, orphans, dropcopy_applied, consec_rejects, reject_breaker_trips,
+                               dropcopy_seen, dropcopy_deferred,
                                recon_leaves_breaks, foreign_intents, last_quote_mid, last_quote_ns, prev_venue_healthy,
                                next_ack_scan_ns, last_ack_timeout_venues, cfg_, epoch_, hw);
     }

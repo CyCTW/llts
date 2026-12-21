@@ -75,11 +75,24 @@ public:
         if (role_ == HaRole::PRIMARY) {
             return false;
         }
+        // A standby only takes over from an epoch it has watched, unchanged, for a whole
+        // timeout. Without this, a second standby that loads the epoch right after another
+        // standby's CAS - but before the winner's first heartbeat store - sees the dead
+        // primary's stale heartbeat and fences the fresh primary as well. Every takeover resets
+        // the clock, so a new primary always gets one full timeout to heartbeat.
+        uint64_t cur = blk_->fencing_epoch.load(std::memory_order_acquire);
+        if (cur != watched_epoch_ || watched_since_ns_ == 0) {
+            watched_epoch_ = cur;
+            watched_since_ns_ = now_ns;
+            return false;
+        }
+        if (now_ns < watched_since_ns_ || now_ns - watched_since_ns_ < timeout_ns) {
+            return false;
+        }
         const uint64_t hb = blk_->primary_hb_ns.load(std::memory_order_acquire);
         if (now_ns < hb || now_ns - hb < timeout_ns) {
             return false;
         }
-        uint64_t cur = blk_->fencing_epoch.load(std::memory_order_acquire);
         if (blk_->fencing_epoch.compare_exchange_strong(cur, cur + 1U, std::memory_order_acq_rel)) {
             blk_->failovers.fetch_add(1, std::memory_order_relaxed);
             blk_->last_takeover_ns.store(now_ns, std::memory_order_relaxed);
@@ -137,6 +150,8 @@ private:
     HaRole role_{HaRole::STANDBY};
     uint64_t my_epoch_{0};
     uint64_t demotions_{0};
+    uint64_t watched_epoch_{0};     // standby: epoch value observed since watched_since_ns_
+    uint64_t watched_since_ns_{0};
 };
 
 // Gateway-side fence. admit() is the last check before bytes go on the wire.

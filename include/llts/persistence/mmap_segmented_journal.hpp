@@ -635,6 +635,19 @@ public:
         return res;
     }
 
+    // Seal the current segment and allocate the next one now, exactly as append() does when a
+    // record no longer fits (fault injection: "the disk is full from here on"). On failure the
+    // journal has no open segment and every later append fails.
+    bool roll(uint64_t ts_ns) {
+        if (mapped_ == nullptr) {
+            return false;
+        }
+        if (cfg_.sync_on_roll ? !flush_sync() : !flush_async()) {
+            return false;
+        }
+        return open_new_segment(current_seg_id_ + 1U, next_seq_, ts_ns);
+    }
+
 private:
     // Background flusher entry point. It never touches the writer-owned `write_offset_`; it
     // reads the release-published `bg_offset_` and holds `seg_mu_` so a concurrent segment roll
@@ -671,18 +684,25 @@ private:
         if (fd_ < 0) {
             return false;
         }
-        if (::ftruncate(fd_, static_cast<off_t>(cfg_.segment_size_bytes)) != 0) {
+        // A segment that cannot be allocated (disk full, file-size limit) or mapped is removed
+        // again when this call created it (exclusive mode), so a failed rollover never leaves
+        // an empty segment that a reader would take for a damaged one.
+        const auto fail_new_segment = [&] {
             ::close(fd_);
             fd_ = -1;
+            if (cfg_.exclusive) {
+                (void)::unlink(path);
+            }
             return false;
+        };
+        if (::ftruncate(fd_, static_cast<off_t>(cfg_.segment_size_bytes)) != 0) {
+            return fail_new_segment();
         }
 
         void* ptr = ::mmap(nullptr, cfg_.segment_size_bytes, PROT_READ | PROT_WRITE, MAP_SHARED,
                            fd_, 0);
         if (ptr == MAP_FAILED) {
-            ::close(fd_);
-            fd_ = -1;
-            return false;
+            return fail_new_segment();
         }
 
         mapped_ = static_cast<uint8_t*>(ptr);

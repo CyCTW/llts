@@ -49,6 +49,7 @@
 
 #include <spawn.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -566,6 +567,9 @@ int run_exchange_sim(WorkerCtx& w) {
     uint64_t next_sched = sched.next();
     uint64_t max_lag = 0, late_steps = 0;
     uint64_t next_idle_hb = 0;
+    uint64_t reject_until = 0, cod_seen = 0, lost_in_flight = 0;  // Group C decision 8 chaos faults
+    std::size_t len = 0;
+    uint32_t tag = 0;
     std::vector<uint8_t> snapbuf;
     // One extra pass after shutdown so the final ledger is published (summary / tests).
     for (bool last_pass = false; !last_pass;) {
@@ -599,19 +603,43 @@ int run_exchange_sim(WorkerCtx& w) {
             work = true;
         }
         const bool frozen = w.nc->sim_pause.load(std::memory_order_acquire) != 0;
+        // Group C decision 8 (chaos S05): reject storm on venue 0.
+        if (const uint32_t ms = w.nc->fault_sim_reject_ms[0].exchange(0, std::memory_order_acq_rel); ms != 0) {
+            reject_until = now + ms * 1'000'000ULL;
+        }
+        v0->set_reject_new(now < reject_until);
+        // Chaos S04: ord-gw 0 dropped its session. Venue side: cancel-on-disconnect of every
+        // resting client order (the cancels never reach the dead session; the drop copy and
+        // reconciliation carry them), and whatever the gateway wrote just before the drop is
+        // lost on the dead link.
+        if (const uint64_t d = w.nc->session_drops[0].load(std::memory_order_acquire); d != cod_seen) {
+            cod_seen = d;
+            for (const uint8_t* p = vi[0].peek(len, tag); p != nullptr; p = vi[0].peek(len, tag)) {
+                vi[0].consume(len);
+                ++lost_in_flight;
+            }
+            w.nc->venue_cod_canceled[0].fetch_add(v0->trigger_cancel_on_disconnect(now, false),
+                                                  std::memory_order_relaxed);
+            w.nc->venue_lost_in_flight[0].store(lost_in_flight, std::memory_order_relaxed);
+            work = true;
+        }
         if (frozen && now >= next_idle_hb) {
             // Drain: MoldUDP64 idle heartbeat (next sequence number) on both lines, so md-gw can
             // see - and declare - a loss of the last packets before the feed went quiet.
             v0->emit_md_heartbeat();
             next_idle_hb = now + 1'000'000;
         }
-        std::size_t len = 0;
-        uint32_t tag = 0;
         for (unsigned v = 0; v < 2 && !frozen; ++v) {
             for (int k = 0; k < 64; ++k) {
                 const uint8_t* p = vi[v].peek(len, tag);
                 if (p == nullptr) {
                     break;
+                }
+                if (v == 0 && w.nc->session_down[0].load(std::memory_order_acquire) != 0) {
+                    if (w.nc->session_drops[0].load(std::memory_order_acquire) != cod_seen) {
+                        break;  // a fresh drop: the next pass runs the disconnect (bytes lost) first
+                    }
+                    w.nc->gw_sent_while_down[0].fetch_add(1, std::memory_order_relaxed);  // must stay 0
                 }
                 if (v == 0) {
                     (void)v0->on_client_wire_bytes(p, len, now);
@@ -731,6 +759,7 @@ int run_exchange_sim(WorkerCtx& w) {
             w.nc->sim_pipe_full.store(pipe_full, std::memory_order_relaxed);
             w.nc->sim_max_lag_ns.store(max_lag, std::memory_order_relaxed);
             w.nc->sim_late_steps.store(late_steps, std::memory_order_relaxed);
+            w.nc->sim_rejects_injected[0].store(v0->injected_rejects(), std::memory_order_relaxed);
             for (unsigned v = 0; v < 2; ++v) {
                 w.nc->venue_net_fill[v].store(truth[v].net, std::memory_order_relaxed);
                 w.nc->venue_acks[v].store(truth[v].acks, std::memory_order_relaxed);
@@ -1337,7 +1366,9 @@ int run_core(WorkerCtx& w) {
             const uint64_t hb = w.nc->ha.primary_hb_ns.load(std::memory_order_acquire);
             const int32_t bound = w.nc->ha_primary_pid.load(std::memory_order_acquire);
             const int32_t holder = bound > 0 ? bound : w.nc->ha.primary_pid.load(std::memory_order_acquire);
-            if (hb != 0 && now > hb && now - hb > takeover_ns && ha_node->maybe_take_over(now, takeover_ns)) {
+            // maybe_take_over is called every pass: it watches the epoch from the start, so a
+            // dead primary is replaced one timeout after its last heartbeat.
+            if (hb != 0 && ha_node->maybe_take_over(now, takeover_ns)) {
                 takeover_hb_ns = hb;
                 old_pid = holder;
                 promoted = true;
@@ -1588,12 +1619,23 @@ int run_core(WorkerCtx& w) {
         push_blocking(orq[v], c, w);
     };
     // Core-originated commands go through the same record -> apply path as external ones.
+    uint64_t session_drops_seen[sup::kNumVenues] = {w.nc->session_drops[0].load(), w.nc->session_drops[1].load()};
     auto internal_cmd = [&](protocol::ControlCmdType t, uint64_t now) {
         auto c = make_cmd(t, 0, static_cast<uint8_t>(protocol::ControlScope::GLOBAL), cmd_id++);
         c.header.src_id = 2;  // internal, distinct from supervisor (0) and ctrl (1)
         (void)wal.put(Kind::CONTROL_APPLIED, c, now);
         decisions->control(c, sink);
     };
+    // Group C decision 8: the consecutive-reject breaker is a recorded parameter (UPDATE_PARAM),
+    // so replay, snapshots and a takeover core apply exactly what the live core did.
+    if (const uint32_t rb = w.nc->core_reject_breaker; rb != decisions->reject_breaker()) {
+        auto c = make_cmd(protocol::ControlCmdType::UPDATE_PARAM, core::kParamRejectBreaker,
+                          static_cast<uint8_t>(protocol::ControlScope::GLOBAL), cmd_id++);
+        c.header.src_id = 2;
+        c.value_ticks = rb;
+        (void)wal.put(Kind::CONTROL_APPLIED, c, xproc_now_ns());
+        decisions->control(c, sink);
+    }
 
     // Wait for both gateways' sessions (Stage 3), then reconcile (Stage 4).
     while (!w.stop()) {
@@ -1760,6 +1802,8 @@ int run_core(WorkerCtx& w) {
                     }
                 } else if (t == protocol::ControlCmdType::RECONCILE_REQUEST && c.target_id < sup::kNumVenues) {
                     apply = true;
+                } else if (t == protocol::ControlCmdType::CANCEL_ALL) {
+                    apply = true;  // Group C decision 8 (S14): operator emergency stop, always applied
                 }
                 if (!apply) {
                     (void)wal.put(Kind::CONTROL_IGNORED, scrubbed, now);
@@ -1793,6 +1837,10 @@ int run_core(WorkerCtx& w) {
                                               std::memory_order_release);
                 } else if (t == protocol::ControlCmdType::RECONCILE_REQUEST) {
                     start_recon(c.target_id, now);
+                } else if (t == protocol::ControlCmdType::CANCEL_ALL) {
+                    w.nc->trading_state.store(static_cast<uint32_t>(pressure ? sup::TradingState::CANCEL_ONLY
+                                                                              : sup::TradingState::LOCKED),
+                                              std::memory_order_release);
                 }
                 answer_ctrl(sup::CtrlResult::APPLIED);  // after trading_state reflects it
             }
@@ -1861,6 +1909,19 @@ int run_core(WorkerCtx& w) {
                 if ((timed_out & (1U << v)) != 0 && reconciled && !decisions->recon[v].active && up) {
                     start_recon(v, now);
                 }
+            }
+        }
+        // Group C decision 8 (chaos S04): a venue session that dropped and came back is
+        // reconciled (cancel-on-disconnect and messages lost on the dead link are resolved
+        // against the venue's open orders) before anything else is assumed about it.
+        for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+            const uint64_t d = w.nc->session_drops[v].load(std::memory_order_acquire);
+            if (d != session_drops_seen[v] && reconciled && !decisions->recon[v].active &&
+                w.nc->session_down[v].load(std::memory_order_acquire) == 0 &&
+                w.nc->session_active[v].load(std::memory_order_acquire) != 0) {
+                session_drops_seen[v] = d;
+                start_recon(v, now);
+                w.nc->core_session_recons.fetch_add(1, std::memory_order_relaxed);
             }
         }
         if (reconciled) {
@@ -1978,6 +2039,7 @@ int run_core(WorkerCtx& w) {
 
         if (now >= next_pub || last_pass) {
             uint64_t acc = 0, rej = 0, stp = 0, mc = 0, stale_rej = 0, collar_rej = 0, kill_rej = 0;
+            uint32_t killed = 0;
             for (uint16_t s = 0; s < sup::kCoreStrategySlots; ++s) {
                 const auto& st = eng->stats(s);
                 stale_rej += st.rejected_stale_md;
@@ -1990,7 +2052,9 @@ int run_core(WorkerCtx& w) {
                 w.nc->core_strategy_position[s].store(eng->strategy_position(s, sup::kInstrument), std::memory_order_relaxed);
                 w.nc->core_strategy_live[s].store(eng->open_orders(s), std::memory_order_relaxed);
                 w.nc->core_strategy_accepted[s].store(st.accepted, std::memory_order_relaxed);
+                killed |= eng->strategy_killed(static_cast<uint16_t>(s)) ? (1U << s) : 0U;
             }
+            w.nc->core_strategy_killed_mask.store(killed, std::memory_order_relaxed);
             w.stat(sup::stat::kCoreAccepted, acc);
             w.stat(sup::stat::kCoreRejected, rej);
             w.stat(sup::stat::kCoreStpRejects, stp);
@@ -1999,6 +2063,7 @@ int run_core(WorkerCtx& w) {
             w.stat(sup::stat::kCoreReconGhosts, decisions->ghosts);
             w.stat(sup::stat::kCoreReconOrphans, decisions->orphans);
             w.nc->core_dropcopy_applied.store(decisions->dropcopy_applied, std::memory_order_relaxed);
+            w.nc->core_reject_breaker_trips.store(decisions->reject_breaker_trips, std::memory_order_relaxed);
             w.nc->core_dropcopy_seen.store(decisions->dropcopy_seen, std::memory_order_relaxed);
             w.nc->core_dropcopy_deferred.store(decisions->dropcopy_deferred, std::memory_order_relaxed);
             w.nc->core_recon_leaves_breaks.store(decisions->recon_leaves_breaks, std::memory_order_relaxed);
@@ -2339,12 +2404,33 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
         return w.nc->core_done.load(std::memory_order_acquire) != 0 && orq.peek() == nullptr && !recon.active;
     };
     HotAllocGuard alloc_guard;
+    uint64_t session_down_until = 0;
     while (!w.stop()) {
         alloc_guard.arm_if_node_armed(w);
         bool work = false;
         const uint64_t now = xproc_now_ns();
         w.heartbeat();
         ex.heartbeat(now);
+        // Group C decision 8 (chaos S04): the venue session drops for N ms. Nothing is sent or
+        // read while it is down (the venue keeps what it wrote for the re-logon); the venue
+        // cancels on disconnect and core reconciles once the session is back.
+        if (!rx) {
+            if (const uint32_t ms = w.nc->fault_session_drop_ms[v].exchange(0, std::memory_order_acq_rel); ms != 0) {
+                session_down_until = now + ms * 1'000'000ULL;
+                w.nc->session_down[v].store(1, std::memory_order_release);
+                w.nc->session_active[v].store(0, std::memory_order_release);
+                w.nc->session_drops[v].fetch_add(1, std::memory_order_acq_rel);
+            }
+            if (session_down_until != 0) {
+                if (now < session_down_until) {
+                    sleep_us(50);
+                    continue;
+                }
+                session_down_until = 0;
+                w.nc->session_down[v].store(0, std::memory_order_release);
+                w.slot->stat[sup::stat::kGwLogons].fetch_add(1, std::memory_order_relaxed);  // re-logon
+            }
+        }
         // Phase 4 kill-switch drill: stamp the first observation of every gate transition.
         // RSK-06: the gate is core's ARMED word AND the independent OOB kill word.
         const uint32_t gate = static_cast<uint32_t>(sup::exit_gate_open(*w.nc) ? sup::TradingState::ARMED
@@ -2781,6 +2867,8 @@ int run_journald(WorkerCtx& w) {
     w.drain_budget_ns = 3'000'000'000ULL;
     w.drain_done = [&] { return w.nc->core_done.load(std::memory_order_acquire) != 0; };
     uint64_t next_pub = 0, stop_seen = 0;
+    bool fsize_capped = false;
+    bool roll_failed = false;
     for (;;) {
         const uint64_t now = xproc_now_ns();
         w.heartbeat();
@@ -2795,8 +2883,24 @@ int run_journald(WorkerCtx& w) {
             }
         }
         const uint32_t delay = w.nc->journal_delay_us.load(std::memory_order_relaxed);
-        const int n = c->step(now, delay != 0 ? 64 : 512);
+        if (w.nc->fault_journal_fsize.exchange(0, std::memory_order_acq_rel) != 0) {
+            // Group C decision 8 (chaos S10): disk full. The file-size limit drops to 1 byte, so
+            // the current (preallocated, mapped) segment keeps working and the next segment
+            // allocation fails - as on a full disk.
+            (void)std::signal(SIGXFSZ, SIG_IGN);
+            struct rlimit rl {};
+            (void)::getrlimit(RLIMIT_FSIZE, &rl);
+            rl.rlim_cur = 1;
+            fsize_capped = ::setrlimit(RLIMIT_FSIZE, &rl) == 0;
+            // The disk is full from now on: allocate the next segment immediately instead of
+            // waiting for the current one to fill (minutes on a slow sanitizer build).
+            roll_failed = fsize_capped && !c->roll(now);
+        }
+        const int n = roll_failed ? -1 : c->step(now, delay != 0 ? 64 : 512);
         if (n < 0) {
+            if (fsize_capped) {
+                w.nc->journal_disk_full.fetch_add(1, std::memory_order_relaxed);
+            }
             std::fprintf(stderr, "[journald] append / commit failed -> journal fault (cancel-only)\n");
             while (!w.stop()) {
                 w.heartbeat();
@@ -2918,7 +3022,8 @@ int run_ctrl(WorkerCtx& w) {
     uint64_t id = (static_cast<uint64_t>(w.slot->generation.load()) << 32) | 1U;
     // Group C decision 7: CLI requests newer than the last ack are forwarded. A ctrl crash
     // between push and ack makes its replacement forward that request again under a new
-    // command id; every forwarded type (ARM / DISARM / KILL_SWITCH / RECONCILE) is idempotent.
+    // command id; every forwarded type (ARM / DISARM / KILL_SWITCH / CANCEL_ALL / RECONCILE) is
+    // idempotent.
     while (!w.stop()) {
         w.heartbeat();
         if (w.nc->arm_request.exchange(0, std::memory_order_acq_rel) != 0) {
@@ -2942,12 +3047,12 @@ int run_ctrl(WorkerCtx& w) {
             const bool global = scope == protocol::ControlScope::GLOBAL;
             const bool supported =
                 t == protocol::ControlCmdType::ARM_TRADING || t == protocol::ControlCmdType::DISARM_TRADING ||
-                t == protocol::ControlCmdType::KILL_SWITCH ||
+                t == protocol::ControlCmdType::KILL_SWITCH || t == protocol::ControlCmdType::CANCEL_ALL ||
                 (t == protocol::ControlCmdType::RECONCILE_REQUEST && scope == protocol::ControlScope::GATEWAY);
             sup::CliAck ack = sup::CliAck::REFUSED;
             uint64_t cmd_id = 0;
             if (supported) {
-                if (t == protocol::ControlCmdType::DISARM_TRADING ||
+                if (t == protocol::ControlCmdType::DISARM_TRADING || t == protocol::ControlCmdType::CANCEL_ALL ||
                     (t == protocol::ControlCmdType::KILL_SWITCH && global && value == 0)) {
                     w.nc->operator_hold.store(1, std::memory_order_release);  // before core sees it
                 }
@@ -3095,6 +3200,7 @@ struct Supervisor {
     ipc::ShmSpscRing hwa;            // HAL-01: device audit ring
     sup::NodeControl::HwRuleConfig hw_rule{};
     uint32_t hw_wd_us{5'000};
+    uint32_t reject_breaker{0};  // Group C decision 8: --reject-breaker N (0 = off)
     uint64_t cmd_id{1};
     uint64_t t0{0};
     uint64_t arm_token{0};  // RSK-06: per-boot random token, handed to core + ctrl only
@@ -3155,6 +3261,7 @@ struct Supervisor {
         nc->snapshot_every = snapshot_every;
         nc->hw_rule = hw_rule;
         nc->hw_wd_timeout_us = hw_wd_us;
+        nc->core_reject_breaker = reject_breaker;
         nc->strat_quote_interval_ns = quote_interval_us * 1'000ULL;
         for (unsigned s = 0; s < sup::kNumStrategies; ++s) {
             std::snprintf(nc->strategy_name[s], sizeof(nc->strategy_name[s]), "%s",
@@ -4023,6 +4130,8 @@ int supervisor_main(int argc, char** argv) {
             s.hw_rule.price_offset = static_cast<int32_t>(off);
         } else if (a == "--hw-wd-us" && i + 1 < argc) {
             s.hw_wd_us = static_cast<uint32_t>(std::max<unsigned long long>(10, std::strtoull(argv[++i], nullptr, 10)));
+        } else if (a == "--reject-breaker" && i + 1 < argc) {
+            s.reject_breaker = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (a == "--replay") {
             s.replay_after = true;
         } else if (a == "--strategy" && i + 1 < argc) {
@@ -4209,7 +4318,7 @@ int ctl_submit(NodeControl& nc, protocol::ControlCmdType t, protocol::ControlSco
 int ctl_main(int argc, char** argv) {
     if (argc < 4) {
         std::fprintf(stderr,
-                     "usage: %s ctl <tag> status|stats|arm|disarm|kill|restore|reconcile VENUE|oob-kill|oob-reset\n"
+                     "usage: %s ctl <tag> status|stats|arm|disarm|kill|restore|reconcile VENUE|estop|oob-kill|oob-reset\n"
                      "       [--strategy N | --instrument N] [--operator N] [--timeout-ms N]\n",
                      argv[0]);
         return 1;
@@ -4282,6 +4391,14 @@ int ctl_main(int argc, char** argv) {
     if (verb == "reconcile") {
         return ctl_submit(nc, T::RECONCILE_REQUEST, scope, target, 0, op, timeout_ms);
     }
+    if (verb == "estop") {
+        // Group C decision 8 (S14): emergency stop. The OOB kill closes every exit gate at once
+        // (no NEW reaches a venue from here on); CANCEL_ALL through ctrl then has core disarm and
+        // cancel every live order. Recovery: oob-reset, then arm.
+        nc.oob_kill.store(1, std::memory_order_release);
+        std::printf("oob_kill=1\n");
+        return ctl_submit(nc, T::CANCEL_ALL, protocol::ControlScope::GLOBAL, 0, 0, op, timeout_ms);
+    }
     if (verb == "oob-kill") {
         // RSK-06 out-of-band path: bypasses ctrl and core and closes every ord-gw exit gate.
         nc.oob_kill.store(1, std::memory_order_release);
@@ -4349,12 +4466,13 @@ int main(int argc, char** argv) {
                  "              [--md-min-messages N] [--md-min-samples N]\n"
                  "              [--strategy-kill-drill K] [--strategy-leash-ms MS]\n"
                  "              [--jtp-slots N] [--journal-delay-us N] [--journal-stall-ms N]\n"
-                 "              [--journal-stall-at-ms T] [--journal-flood N] [--snapshot-every N] [--hw-rule SPEC] [--hw-wd-us N] [--replay]\n"
+                 "              [--journal-stall-at-ms T] [--journal-flood N] [--snapshot-every N] [--hw-rule SPEC] [--hw-wd-us N]\n"
+                 "              [--reject-breaker N] [--replay]\n"
                  "              [--strategy SID=NAME]...\n"
                  "  %s strategies\n"
                  "  %s replay <run-dir>/capture-<boot-epoch>\n"
                  "  %s hw-sim <shm-prefix>\n"
-                 "  %s ctl <tag> status|stats|arm|disarm|kill|restore|reconcile VENUE|oob-kill|oob-reset [opts]\n",
+                 "  %s ctl <tag> status|stats|arm|disarm|kill|restore|reconcile VENUE|estop|oob-kill|oob-reset [opts]\n",
                  argv[0], argv[0], argv[0], argv[0], argv[0]);
     return 1;
 }

@@ -4,7 +4,7 @@
   <span class="llts-badge">Phase 0–6 全部完成 ✅</span>
   <span class="llts-badge">Apple M3 單機驗證</span>
   <span class="llts-badge">Debug(ASan+UBSan) / TSan / Release 全綠、0 warning</span>
-  <span class="llts-badge">21 個混沌情境自動通過</span>
+  <span class="llts-badge">25 個混沌情境自動通過</span>
 </div>
 
 這一頁把七個階段收成一張圖：系統長什麼樣子、每一階段在 Apple M3 上量到什麼、還有哪些事情**沒有做或做不到**，以及換到 Linux 實體機與真實硬體時應該先做什麼。每個數字的細節與量測條件都在對應的階段報告裡。
@@ -55,7 +55,7 @@ flowchart LR
 | 多程序與 HA（Phase 3） | `llts_node` supervisor + 11 個工作程序（含熱備 core）、SHM 匯流排（`producer_epoch`）、A/B 仲裁、多策略、FIX 4.4 + OUCH 雙市場 SOR、節點內熱備 core（fencing epoch、journald 複寫、core 快照） | 逐角色崩潰隔離、獨立 sticky OOB Kill Gate、策略唯讀 `NodeControl`、worker 偵測 supervisor 死亡自鎖；HA fencing 100 次切換 0 雙主（harness）；節點內主 core `SIGKILL` / `SIGSTOP` 後熱備約 500 ms 取得新 epoch 接手、重播一致（組 C 決議 5） |
 | OS 與傳輸（Phase 4） | 開迴路壓測（CO 修正）、Sparse Burst + `dry_run`、單變量 A/B、零拷貝傳輸契約 + ef_vi/DPDK/AF_XDP mock | 先有尺規再最佳化；不過門檻就回退；Linux `SystemHealthChecker` / `Lwire` 尚未實作 |
 | 軟硬體協同（Phase 5） | HAL 四通道（128 B BAR0）、Rule Compiler、額度防雙花協定（雙單調水位）、SwMock / ShmDevice / Verilator RTL | 三個後端與軟體黃金參考逐位元相同；RTL 看門狗與緊急 Kill 獨立於 `op_ready`；HAL 已接入 `llts_node`（core 額度/心跳、稽核入 WAL、supervisor 管理 hw-sim，RTL 選配） |
-| 回測與混沌（Phase 6） | 佇列位置回測、延遲模型、markout、21 個混沌情境、一鍵回歸 | 回測與 S01–S15 執行於單程序 `TradingPipeline` / `ChaosNode`；S16–S21 執行於真實多程序 `llts_node`（BLD-01） |
+| 回測與混沌（Phase 6） | 佇列位置回測、延遲模型、markout、21 + 4（節點移植）個混沌情境、一鍵回歸 | 回測與 S01–S15 執行於單程序 `TradingPipeline` / `ChaosNode`；S16–S21 與 S04N/S05N/S10N/S14N 執行於真實多程序 `llts_node`（BLD-01，組 C 決策 8） |
 
 ---
 
@@ -87,12 +87,12 @@ flowchart LR
 | 平台 | `SystemHealthChecker`、`perf` / `perf c2c` / `osnoise`、LTO/PGO **未做** | Phase 4 |
 | 量測 | 所有延遲都是軟體時戳的 `Lapp`；沒有 NIC 硬體時戳、沒有 `Lwire`；M3 計數器 41.67 ns 量化使 < 100 ns 的分位數只能批次計時 | Phase 0–6 |
 | 量測 | Sparse Burst P99.9/P50 < 2.5–3× **未達成**（最佳 11.8×，持續熱參考也是 12.9×） | Phase 4 |
-| 測試 | **混沌套件受測組裝分工（BLD-01）**：S01–S15 執行於 in-process `ChaosNode`（`TradingPipeline` + `InlinePreTradeRisk` + `StrictWal`），僅 S16–S21 執行於真實多程序 `llts_node`（是否移植 S04/S05/S10/S14 至 `llts_node` 待組 C 拍板）。此外 S15 要求快讀者全數收齊訊息，CTest 保留 `RUN_SERIAL`。 | Phase 6 |
+| 測試 | **混沌套件受測組裝分工（BLD-01）**：S01–S15 執行於 in-process `ChaosNode`（`TradingPipeline` + `InlinePreTradeRisk` + `StrictWal`），S16–S21 執行於真實多程序 `llts_node`；組 C 決策 8 另將 S04/S05/S10/S14 移植為 S04N/S05N/S10N/S14N 對真實 `llts_node` 執行（S04 的舊序號重新登入未移植：節點 OUCH session 無序號，FIX 序號接續見 S18）。此外 S15 要求快讀者全數收齊訊息，CTest 保留 `RUN_SERIAL`。 | Phase 6 |
 | 網路 | **Kernel bypass 只有 mock 後端**（ef_vi / DPDK / AF_XDP 只實作契約與一致性測試）；`AF_XDP` 降 60%、`ef_vi` < 2 µs wire-to-wire 未驗證 | Phase 4 |
 | 網路 | 行情 A/B 是兩條 SHM 位元組管道、ord-gw 與交易所之間是 SHM pipe，不是真正的 UDP Multicast / TCP；**SBE 尚未實作**，COD 僅為模擬交易所選項（GW-05）；HA 主備在同一台主機、共用 SHM，STONITH 為同主機 `SIGKILL`、複寫為 SHM ring，沒有跨機 fencing 與網路複寫（SUP-04） | Phase 3 |
 | 耐久 | **`StrictWal` 不保證斷電耐久**：macOS `msync(MS_SYNC)`/`fsync` 只交給磁碟控制器，需 `F_FULLFSYNC`（毫秒級）；`kill -9` 模型（OS 存活）下不遺失 | Phase 2 |
 | 耐久 | 磁碟滿以 `RLIMIT_FSIZE` 模擬，未測真實檔案系統滿載 / EIO | Phase 6 |
-| 控制 / 觀測 | **最小控制面與遙測（組 C 決策 7）**：本地 CLI `llts_node ctl`（status / stats / arm / disarm / kill / restore / reconcile / oob-kill / oob-reset）經 `llts-ctrl` 簽署後送入 core 並回報結果，操作員 DISARM 會擋下自動重新武裝；`llts-telemetryd` 讀取行情延遲與 T2T 統計並發布快照。**Prometheus 匯出、T0–T5 `TraceSpan`／Probe Ring、RBAC 與 gRPC 遠端介面延後至 Linux 階段**；存取控制僅靠 SHM 檔案權限 | Linux 階段 |
+| 控制 / 觀測 | **最小控制面與遙測（組 C 決策 7）**：本地 CLI `llts_node ctl`（status / stats / arm / disarm / kill / restore / reconcile / estop / oob-kill / oob-reset）經 `llts-ctrl` 簽署後送入 core 並回報結果，操作員 DISARM 會擋下自動重新武裝；`llts-telemetryd` 讀取行情延遲與 T2T 統計並發布快照。**Prometheus 匯出、T0–T5 `TraceSpan`／Probe Ring、RBAC 與 gRPC 遠端介面延後至 Linux 階段**；存取控制僅靠 SHM 檔案權限 | Linux 階段 |
 | 協定 | FIX Session 只實作本系統需要的子集（無加密、Reject / Logout 邊界情況不完整） | Phase 3 |
 | 硬體 | **RTL 未合成、未做時序收斂**，250 / 322.26 MHz 是假設；TX 假設 MAC 永遠 ready；cut-through 觸發前不檢查 FCS；一包最多一單；沒有實體 FPGA；節點內硬體快路徑僅支援單一一次性規則，且與軟體單共用模擬 venue 0 OUCH 會話 | Phase 5 |
 | 硬體 / CI | GitHub Actions CI（`.github/workflows/ci.yml`）會跑 schema `--check`、文件建置與 macOS Debug/TSan/Release 全部非 RTL CTest，但**不跑 Verilator**；本機安裝 Verilator 後才完整執行 RTL lint 與共模擬 | Phase 5 / BLD-02 |
@@ -119,7 +119,7 @@ flowchart LR
 
 ```bash
 scripts/regression.sh            # Debug(ASan+UBSan) + TSan + Release：建置、0 warning、全部 CTest、重播比對、混沌
-scripts/chaos/run_chaos.sh       # 只跑 21 個混沌情境並輸出摘要表
+scripts/chaos/run_chaos.sh       # 只跑 25 個混沌情境並輸出摘要表
 ./build-release/bench_phase6     # 回測吞吐、markout 成本、混沌套件時間
 ./build-release/llts_backtest study --steps 1000000 --out-dir /tmp/p6 \
   && python3 tools/markout/markout_report.py --fills /tmp/p6/fills.csv --out-dir /tmp/p6

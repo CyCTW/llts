@@ -507,6 +507,9 @@ public:
     [[nodiscard]] int64_t total_volume() const noexcept { return total_volume_; }
     [[nodiscard]] uint64_t stp_triggers() const noexcept { return stp_triggers_; }
     [[nodiscard]] uint64_t wrong_instrument_rejects() const noexcept { return wrong_instrument_rejects_; }
+    // Chaos S05 (reject storm): while set, every client ENTER_ORDER is rejected (THROTTLED).
+    void set_reject_new(bool on) noexcept { reject_new_ = on; }
+    [[nodiscard]] uint64_t injected_rejects() const noexcept { return injected_rejects_; }
     [[nodiscard]] uint64_t next_itch_seq() const noexcept { return next_itch_seq_; }
 
     // Inspect FIFO queue order at a price level (for testing Replace time-priority semantics).
@@ -623,6 +626,12 @@ private:
                 emit_ouch_rejected(now_ns, req.client_order_id, protocol::RejectReason::INVALID_QTY,
                                    static_cast<uint8_t>(exec::OuchInboundType::ENTER_ORDER));
             }
+            return;
+        }
+        if (is_client && reject_new_) {
+            ++injected_rejects_;
+            emit_ouch_rejected(now_ns, req.client_order_id, protocol::RejectReason::THROTTLED,
+                               static_cast<uint8_t>(exec::OuchInboundType::ENTER_ORDER));
             return;
         }
         if (req.client_order_id != 0 && clord_to_ref_.find(req.client_order_id) != clord_to_ref_.end()) {
@@ -1413,6 +1422,8 @@ private:
     int64_t total_volume_{0};
     uint64_t stp_triggers_{0};
     uint64_t wrong_instrument_rejects_{0};
+    bool reject_new_{false};          // fault injection: reject every client NEW (reject storm)
+    uint64_t injected_rejects_{0};
     int64_t last_trade_price_{0};
     int64_t last_trade_qty_{0};
 
