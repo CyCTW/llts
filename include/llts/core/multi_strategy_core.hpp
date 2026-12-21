@@ -1083,6 +1083,8 @@ public:
     [[nodiscard]] uint32_t open_orders(uint16_t sid) const noexcept { return strat_[sid].open_orders; }
     [[nodiscard]] const StrategyStats& stats(uint16_t sid) const noexcept { return strat_[sid].stats; }
     [[nodiscard]] uint64_t duplicate_execs() const noexcept { return duplicate_execs_; }
+    // GW-01: a fill id already applied (from the gateway or from the venue drop copy).
+    [[nodiscard]] bool seen_exec(uint64_t exec_id) const noexcept { return exec_id != 0 && dedup_contains(exec_id); }
     [[nodiscard]] uint64_t unknown_reports() const noexcept { return unknown_reports_; }
     [[nodiscard]] uint64_t live_orders() const noexcept { return live_orders_; }
 
@@ -1504,6 +1506,20 @@ private:
             }
             j = (j + 1U) & (kHashCap - 1U);
         }
+    }
+
+    [[nodiscard]] bool dedup_contains(uint64_t exec_id) const noexcept {
+        std::size_t h = hash(exec_id) & (kDedupCap - 1U);
+        for (std::size_t n = 0; n < 64; ++n) {
+            if (dedup_[h] == exec_id) {
+                return true;
+            }
+            if (dedup_[h] == 0) {
+                return false;
+            }
+            h = (h + 1U) & (kDedupCap - 1U);
+        }
+        return dedup_[hash(exec_id) & (kDedupCap - 1U)] == exec_id;
     }
 
     bool dedup_insert(uint64_t exec_id) noexcept {

@@ -8,6 +8,8 @@
 //   GW-02   ord-gw rejects (never sends) an order its full SHM view cannot track
 //   ARC-04  hot roles (md-gw, strategy, core, ord-gw) arm AllocationGuard after ARM (0 new)
 //   SUP-01  workers detect supervisor death (PID/heartbeat), self-LOCK, and exit cleanly
+//   GW-01   three-way reconciliation (core <-> ord-gw view <-> venue open orders) and the venue
+//           drop copy fed into core (Group C decision 3)
 // Later spec-alignment items add their node-level regressions here as well.
 
 #include <fcntl.h>
@@ -578,12 +580,69 @@ LLTS_TEST(NodeWorkersSelfLockAndExitWhenSupervisorDies) {
     }
     for (unsigned i = 0; i < 2; ++i) {
         for (const char* s : {sup::kShmVenueIn, sup::kShmVenueOut, sup::kShmOrder, sup::kShmExec, sup::kShmIntent,
-                              sup::kShmFill}) {
+                              sup::kShmFill, sup::kShmVenueQuery, sup::kShmVenueQueryResp, sup::kShmDropCopy}) {
             sn.make_idx(buf, sizeof(buf), s, i);
             ipc::ShmRegion::unlink(buf);
         }
     }
     (void)std::system(("rm -rf " + n.run_dir).c_str());
+}
+
+// ---------------------------------------------------------------------------------------------
+// GW-01 (Group C decision 3): three-way reconciliation against the venue's open orders.
+//   * 3 NEWs recorded in ord-gw's view but never sent (crash between view write and wire): the
+//     old two-way check trusted the view and kept them live; the venue does not know them, so
+//     core now closes them as ghosts.
+//   * 2 resting orders entered at the venue outside every gateway session: not in the view, so
+//     the old check never saw them; core now adopts and cancels them (orphans).
+//   * The drop copy reaches core alongside the gateway; every fill is applied exactly once.
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(NodeThreeWayReconciliationUsesVenueOpenOrders) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0xBU));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 50; }));
+    const uint64_t ghosts0 = n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreReconGhosts].load();
+    const uint64_t orphans0 = n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreReconOrphans].load();
+    n.nc->fault_gw_unsent_news[0].store(3);
+    n.nc->fault_sim_foreign_orders[0].store(2);
+    LLTS_REQUIRE(wait_for(20'000, [&] {
+        return n.nc->fault_gw_unsent_news[0].load() == 0 && n.nc->fault_sim_foreign_orders[0].load() == 0;
+    }));
+    // Reconcile venue 0: restart its gateway (session re-established -> core reconciles venue 0).
+    const uint32_t restarts = n.nc->procs[sup::kSlotOrdGw0].restarts.load();
+    ::kill(n.nc->procs[sup::kSlotOrdGw0].pid.load(), SIGKILL);
+    LLTS_REQUIRE(wait_for(30'000, [&] {
+        return n.nc->procs[sup::kSlotOrdGw0].restarts.load() > restarts && n.nc->gw_recon_view_only[0].load() >= 3 &&
+               n.nc->gw_recon_venue_only[0].load() >= 2;
+    }));
+    LLTS_EXPECT_TRUE(wait_for(10'000, [&] {
+        return n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreReconGhosts].load() >= ghosts0 + 3 &&
+               n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreReconOrphans].load() >= orphans0 + 2;
+    }));
+    // Trading resumes after the reconciliation.
+    LLTS_EXPECT_TRUE(wait_for(30'000, [&] { return n.armed(); }));
+    const uint64_t sent = n.sent();
+    LLTS_EXPECT_TRUE(wait_for(20'000, [&] { return n.sent() > sent + 10; }));
+    std::printf("  three-way: queries=%llu venue rows=%llu view-only=%llu venue-only=%llu ghosts=%llu orphans=%llu | "
+                "drop copy published=%llu applied-first=%llu already-seen=%llu deferred=%llu overflow=%llu | "
+                "leaves breaks=%llu\n",
+                static_cast<unsigned long long>(n.nc->gw_recon_queries[0].load() + n.nc->gw_recon_queries[1].load()),
+                static_cast<unsigned long long>(n.nc->gw_recon_venue_rows[0].load()),
+                static_cast<unsigned long long>(n.nc->gw_recon_view_only[0].load()),
+                static_cast<unsigned long long>(n.nc->gw_recon_venue_only[0].load()),
+                static_cast<unsigned long long>(n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreReconGhosts].load()),
+                static_cast<unsigned long long>(n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreReconOrphans].load()),
+                static_cast<unsigned long long>(n.nc->sim_dropcopy_published[0].load() + n.nc->sim_dropcopy_published[1].load()),
+                static_cast<unsigned long long>(n.nc->core_dropcopy_applied.load()),
+                static_cast<unsigned long long>(n.nc->core_dropcopy_seen.load()),
+                static_cast<unsigned long long>(n.nc->core_dropcopy_deferred.load()),
+                static_cast<unsigned long long>(n.nc->sim_dropcopy_overflow[0].load() + n.nc->sim_dropcopy_overflow[1].load()),
+                static_cast<unsigned long long>(n.nc->core_recon_leaves_breaks.load()));
+    LLTS_EXPECT_GT(n.nc->sim_dropcopy_published[0].load() + n.nc->sim_dropcopy_published[1].load(), 0ULL);
+    LLTS_EXPECT_GT(n.nc->core_dropcopy_applied.load() + n.nc->core_dropcopy_seen.load(), 0ULL);
+    LLTS_EXPECT_EQ(n.nc->core_recon_leaves_breaks.load(), 0ULL);
+    LLTS_EXPECT_EQ(n.nc->core_unknown_orders.load(), 0ULL);
+    LLTS_EXPECT_EQ(n.stop(), 0);
 }
 
 LLTS_TEST_MAIN()

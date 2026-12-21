@@ -721,6 +721,9 @@ public:
         return (kRecordHeader + len + 7U) & ~static_cast<std::size_t>(7U);
     }
     [[nodiscard]] uint64_t read_pos() const noexcept { return ctrl_->read_idx.load(std::memory_order_relaxed); }
+    // Absolute write cursor (bytes ever written). The writer uses it as a stream position: a reader
+    // whose read_pos() reached it has consumed every record written before that point.
+    [[nodiscard]] uint64_t write_pos() const noexcept { return ctrl_->write_idx.load(std::memory_order_acquire); }
 
     // Zero-copy read of the record at absolute position `pos` (read_pos() <= pos). Lets a consumer
     // hold several records at once; nothing is freed until release_to().

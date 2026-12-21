@@ -59,7 +59,7 @@ flowchart TB
 | `llts-telemetryd` | 1 | Stage 1 | 每 200 ms 讀取 `NodeControl` 計數器寫入 `telemetry.log`；尚無 Probe Ring、T0–T5 `TraceSpan` 與 Prometheus 匯出（待組 C 拍板） |
 | `llts-ctrl` | 1 | Stage 1 | 監看 `arm_request` 並帶 per-boot 授權 token 透過 `cc` ring 送出 `ARM_TRADING`；尚無 gRPC/CLI、RBAC、RCU 與 HAL 規則編譯接入（待組 C 拍板） |
 | `exchange-sim` | 1 | Stage 1 | 測試用模擬交易所（OUCH + FIX 雙場與 A/B 行情產生器），隨 Stage 1 一併啟動 |
-| `llts-core` | 1 | Stage 2 | 單一帳戶風控域（`MultiStrategyCore` + `InlinePreTradeRisk` Tier 1 閘門 + SOR + 閘道視圖對帳） |
+| `llts-core` | 1 | Stage 2 | 單一帳戶風控域（`MultiStrategyCore` + `InlinePreTradeRisk` Tier 1 閘門 + SOR + 三方對帳與 drop copy） |
 | `llts-md-gw` | 1 | Stage 3 | A/B 仲裁、Gap 補包、L3 建簿、發布 256B `MarketBook5Snapshot`；補包／無效簿期間主動發出 `FLAG_STALE` |
 | `llts-ord-gw` | 2（OUCH / FIX） | Stage 3 | 維護持久化 SHM `GwOrderView`（表滿拒單絕不送出未追蹤委託）與獨立 `exit_gate_open() = ARMED && !oob_kill` 出口閘門 |
 | `llts-strategy` | 2 | Stage 5 | 以 `PROT_READ` 映射 `NodeControl`（僅自身 16 KiB `ProcSlot` 頁可寫，防錯寫安全閘門）；OS 層沙盒列為 Linux 階段待辦 |
@@ -75,7 +75,7 @@ flowchart TB
 | **`llts-ctrl`** | 1 / 節點 | Control Path | 現況負責將 `arm_request` 轉為帶 per-boot 授權 token 與遞增 `command_id` 的 `ARM_TRADING` 指令送入 `cc` ring；完整 gRPC/CLI、鑑權與 `ControlPlane`/RCU 接入規劃中（待組 C 拍板） | 持有 per-boot ARM token；所有指令皆須通過 `core` 的 `CoreArmAuthority` 驗證與去重 |
 | **`llts-md-gw`** | × M（現況 1） | SW Hot Path | 接收 A/B 行情（單機以 SHM BytePipe 模擬）、A/B 仲裁、Gap 補包、L3 建簿、自行記錄原始輸入至 `capture-<epoch>/market/` 並發布 256B `MarketBook5Snapshot`；無效簿期間定期發布 `FLAG_STALE` 快照 | 無下單憑證與下單連線能力；ARM 後開啟 `AllocationGuard`（0 動態配置） |
 | **`llts-ord-gw`** | × K（現況 2：OUCH + FIX） | SW Hot Path | 維護 OUCH/FIX Session 與 SHM `GwOrderView`；表滿時拒絕新單不送線（GW-02）；出口閘門同時驗證 `ARMED && !oob_kill && !journal_cancel_only && !journal_fault`（RSK-06） | 唯一持有交易所連線的程序；ARM 後開啟 `AllocationGuard`（0 動態配置） |
-| **`llts-core`** | × 帳戶風控域（現況 1） | SW Hot Path | 執行 Tier 1 同步風控（`InlinePreTradeRisk` 含 collar、行情時效、多層 kill、`hw_reserved`）＋策略預算與跨策略 STP、OMS（含 `UNKNOWN` 狀態）、跨場 SOR、閘道視圖對帳、有界 WAL 記錄與 `CANCEL_ONLY` 反壓降級 | 無直接外網連線；ARM 經 `CoreArmAuthority` 授權與版本去重；無法清除獨立 sticky `oob_kill`；ARM 後開啟 `AllocationGuard`（0 動態配置） |
+| **`llts-core`** | × 帳戶風控域（現況 1） | SW Hot Path | 執行 Tier 1 同步風控（`InlinePreTradeRisk` 含 collar、行情時效、多層 kill、`hw_reserved`）＋策略預算與跨策略 STP、OMS（含 `UNKNOWN` 狀態）、跨場 SOR、三方對帳（core × 閘道視圖 × 交易所 Open Orders，並消費交易所 drop copy）、有界 WAL 記錄與 `CANCEL_ONLY` 反壓降級 | 無直接外網連線；ARM 經 `CoreArmAuthority` 授權與版本去重；無法清除獨立 sticky `oob_kill`；ARM 後開啟 `AllocationGuard`（0 動態配置） |
 | **`llts-strategy`** | × N（現況 2） | SW Hot Path | 讀取 SPMC 行情快照、產生報價與撤單並寫入專屬 SPSC Intent Ring | 以 `PROT_READ` 映射 `NodeControl`（僅自身 16 KiB `ProcSlot` 頁可寫），寫入 `trading_state`/`oob_kill`/`arm_request` 會立即觸發記憶體保護錯誤；零對外連線；ARM 後開啟 `AllocationGuard`（OS 層 seccomp/sandbox 列 Linux 待辦） |
 | **`exchange-sim`** *(輔助)* | 測試用（Stage 1 啟動） | Test Harness | 獨立程序 FIFO 撮合引擎，提供模擬 A/B ITCH 行情與 OUCH/FIX 雙場撮合 | 僅存在於開發、CI 與壓測環境 |
 | **`llts-hw-sim`** *(輔助)* | Phase 5+（獨立執行） | HW Sim Plane | 實作 HAL `ShmDevice` 跨程序硬體模擬裝置（`llts_node hw-sim`）；尚未接入 `llts_node` supervisor 樹（待組 C 拍板） | 透過 HAL 4 通道 SHM 介面與測試主機銜接 |
@@ -93,7 +93,7 @@ flowchart TB
 | **定位** | 機器級保底守護（只管 `llts-supervisor` 本身活著、設 ulimit / CPU affinity 初始權限、開機自啟） | 交易域編排者（懂 SHM、懂啟動閘門、懂崩潰撤單、懂 `TRADING = LOCKED/ARMED` 語意） |
 | **共享記憶體生命週期** | 不了解 SHM 內部 Ring 結構，無法避免殘留舊檔或舊程序誤寫 | 啟動時原子遞增全域 **`boot_epoch`**，建立帶有 `boot_epoch` 標頭的全新 SHM Segment，杜絕跨重啟的殭屍映射 |
 | **心跳偵測開銷** | `sd_notify` / socket ping 涉及 `syscall` 與核心排程，嚴禁出現在 SW Hot Path | **零 syscall SHM 心跳看門狗**：各工作程序每輪更新 `heartbeat_ns.store(now, relaxed)`；`supervisor` 於主迴圈 `reap_and_watch()` 輪詢，超時立即以 `SIGKILL` 強制收屍並觸發隔離與 Ring 恢復 |
-| **就緒閘門（Readiness Gate）** | 只能判斷「行程啟動成功」或「Port 監聽中」 | 嚴格控制 **Stage 0 → Stage 5** 狀態轉移：未完成 Journal 排空與重播、交易所連線登入與閘道視圖對帳清零真實 `core_unknown_orders` 前，**硬性鎖死所有下單出口** |
+| **就緒閘門（Readiness Gate）** | 只能判斷「行程啟動成功」或「Port 監聽中」 | 嚴格控制 **Stage 0 → Stage 5** 狀態轉移：未完成 Journal 排空與重播、交易所連線登入與三方對帳清零真實 `core_unknown_orders` 前，**硬性鎖死所有下單出口** |
 | **跨程序保護動作** | 某程序崩潰只會單純重啟它，不會通知 `core` 撤單 | 偵測到 `llts-strategy` 崩潰或心跳超時，**立即通知 `llts-core` 批撤該策略全數在途委託**；若 `supervisor` 本身死亡或停止心跳，所有工作程序會自動偵測、立鎖 `oob_kill` 並安全退出 |
 
 ::: tip 零 syscall 看門狗參數與設計取捨（SUP-02）
@@ -113,7 +113,7 @@ stateDiagram-v2
     Stage1: "Stage 1: 基礎設施就緒 (journald / telemetryd / ctrl)"
     Stage2: "Stage 2: 帳務核心冷重播 (llts-core Journal + Snapshot)"
     Stage3: "Stage 3: 外部閘道連線 (md-gw 補包 + ord-gw 登入)"
-    Stage4: "Stage 4: 閘道視圖對帳閘門 (core ↔ ord-gw，三方對帳待組 C)"
+    Stage4: "Stage 4: 三方對帳閘門 (core × ord-gw 視圖 × 交易所 Open Orders)"
     Stage5: "Stage 5: 策略上線 & 授權 ARM_TRADING"
 
     Stage0 --> Stage1: "boot_epoch 遞增 & SHM 預觸碰完成"
@@ -132,7 +132,7 @@ stateDiagram-v2
 | **Stage 1**<br>基礎設施就緒 | `llts-journald`<br>`llts-telemetryd`<br>`llts-ctrl`<br>*(測試含 `exchange-sim`)* | `LOCKED` | 落盤服務開啟最新分段檔並檢查尾端 CRC（重啟時逐位元比對已附加未釋放重疊區）；遙測開啟計數器日誌；控制面綁定指令 Ring。測試環境同步於 Stage 1 啟動模擬交易所 `exchange-sim`。 | 基礎設施程序皆回報 `STATE_READY` 且開始更新 `heartbeat_ns`。 |
 | **Stage 2**<br>核心重播恢復 | `llts-core` | `LOCKED` | 每次冷啟動建立新 capture；`core` 崩潰後的替換實例以「已持久化的 WAL 前綴 + `jtp` ring 中尚未持久化的 frame」還原委託、回報、對帳修正與策略狀態（不重送意圖），前綴不完整或含 `GAP` 則以空狀態啟動並鎖存 `journal_fault`（Snapshot 與跨 boot 承接待組 C）。凡還原後未達終態之在途單一律標記為 **`UNKNOWN`**（保留曝險不釋放）。 | 前綴序號連續且每筆可解碼，設定 `core_replayed = 1` 並回報真實 `core_unknown_orders`；若 `journald` 停擺則由反壓鎖在 `CANCEL_ONLY` 不得上膛。 |
 | **Stage 3**<br>閘道上線與建簿 | `llts-md-gw`<br>`llts-ord-gw ×2` | `LOCKED` *(出口為 cancel-only)* | `md-gw` 完成 A/B 仲裁與 Snapshot + Incremental 補包（無效簿期間發出 `FLAG_STALE`）；`ord-gw` 建立 OUCH/FIX Session（FIX 序號持久化於 SHM）。 | `md_synced == 1` 且兩場 `session_active == 1`；出口閘門（`ARMED && !oob_kill && !journal_cancel_only && !journal_fault`）維持鎖定（僅放行撤單）。 |
-| **Stage 4**<br>閘道視圖對帳清零 | `llts-core` + `ord-gw` | `LOCKED` *(僅允許對帳撤單)* | `core` 向各 `ord-gw` 送出 `RECONCILE_REQUEST`，以 `ord-gw` 持久化於 SHM 的 `GwOrderView` 執行比對：確認仍在掛單的 `UNKNOWN` 單解除不確定標記；ghost 單以 `REJECTED` 結案；orphan 單收養並撤單。<br>*現況限制（GW-01，待組 C 拍板）*：目前為 `core ↔ ord-gw` 視圖兩方對帳，尚未從交易所查詢 Open Orders 或接入獨立 Drop Copy，因此無法偵測「寫入視圖但未送達交易所」或「視圖外的交易所殘單」。Phase 2 `ThreeWayReconciler` 已在單程序測試驗證。 | `core_reconciled == 1` 且真實 **`core_unknown_orders == 0`**。 |
+| **Stage 4**<br>三方對帳清零 | `llts-core` + `ord-gw` + `exchange-sim` | `LOCKED` *(僅允許對帳撤單)* | `core` 向各 `ord-gw` 送出 `RECONCILE_REQUEST`。`ord-gw` 向交易所查詢 Open Orders（帶出站串流位置 `out_pos`），處理回報到 `out_pos` 後進行三方比對：交易所列送給 core；只在視圖的活單以 `REJECTED` 結案；只在交易所的單加入視圖。core 據此解除 `UNKNOWN`、以 `REJECTED` 結案 ghost 單、收養並撤掉 orphan 單。交易所 drop copy 另經 `dc<v>` ring 直接進 core（GW-01，組 C 決議 3，見[核心子系統規格](/specs/core-modules)）。 | `core_reconciled == 1` 且真實 **`core_unknown_orders == 0`**。 |
 | **Stage 5**<br>策略就緒與授權解鎖 | `llts-strategy ×2`<br>`llts-ctrl` | `LOCKED` → **`ARMED`** | 啟動策略程序並等待收滿預熱快照；`ctrl` 送出帶 per-boot 授權 token、操作員 ID 與單調遞增 `command_id` 的 `ARM_TRADING`。`core` 經 `CoreArmAuthority`（`MultiLayerKillSwitch::try_unlock`）確認 token、非重放、已對帳、`unknown == 0`、`md_synced`、WAL 健康且無 fault、**`oob_kill == 0`** 後才寫入 `ARMED`，各熱路徑隨即開啟 `AllocationGuard`。 | 所有策略 `STATE_READY` 且授權 `ARM_TRADING` 通過全數閘門並寫入 `CONTROL_APPLIED`；HAL 硬體看門狗尚未接入節點（待組 C 拍板）。 |
 
 ---

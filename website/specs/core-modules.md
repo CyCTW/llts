@@ -209,9 +209,23 @@ stateDiagram-v2
 - **預分配 `mmap` 滾動分段（預設模式）**：順序寫入分段檔，提供 `kill -9` 安全（資料已進入 OS page cache）；機器瞬間斷電可能遺失尚未 `msync` 之尾端，開機以對帳補齊。背景 `msync` flusher 類別已實作於 `MmapSegmentedJournal`（於 Phase 2 測試驗證）。
 - **嚴格 WAL 模式（`StrictWal`，對照實驗模式）**：強制每筆 `OrderIntent` 完成 `fdatasync` 才放行送單——**此模式本質上會對快路徑產生磁碟反壓（刻意作為對照實驗以量化持久化與尾延遲取捨）**，僅用於 Phase 2 基準與 `ChaosNode`（S10），不作為多程序節點熱路徑預設。
 
-### 三方對帳 vs 節點閘道視圖對帳（GW-01，待組 C 拍板）
+### 三方對帳：core 帳本 × ord-gw 視圖 × 交易所 Open Orders + Drop Copy（GW-01，組 C 決議 3）
 - **Phase 2 單程序 / `ThreeWayReconciler`**：已完整實作並以 1,000 次 `kill -9` 驗證 **Local vs Venue Open Orders vs Drop Copy** 三方對帳（Missing Fill 補帳、Orphan 撤單、Ghost 結案）。
-- **Phase 3+ 多程序節點現況**：`llts_node` Stage 4 目前執行 **`core ↔ ord-gw` 閘道視圖對帳**（比對 `ord-gw` 持久化於 SHM 的 `GwOrderView`，且 `ord-gw` 已修補表滿拒單以防未追蹤委託），尚未從交易所查詢 Open Orders 或接入獨立 Drop Copy（是否接入節點**待組 C 拍板**）。
+- **多程序節點（`llts_node`）**：每次 `RECONCILE_REQUEST`（Stage 4、閘道重連、ack 逾時、反壓恢復）時：
+  1. `ord-gw` 暫停處理後續委託，經查詢管道（`vq<v>` → `vr<v>`）向交易所查詢 **Open Orders**。exchange-sim 先處理完該閘道已寫入的所有委託，再回傳快照與快照當下的**出站串流位置 `out_pos`**。
+  2. `ord-gw` 繼續處理回報，直到讀取位置到達 `out_pos`。此時交易所在快照前送出的每一筆回報都已排在 core 的 `ex` ring 中，接下來送出的快照列與 core 帳本描述的是**同一時刻**（不會把「快照前已成交、回報尚未到」的單誤判為 ghost）。
+  3. 三方比對：
+     - **交易所列**送給 core：core 收養並撤掉自己沒有的單（orphan）。
+     - **只在視圖、交易所不認得**的活單（寫入視圖但未上線）：`ord-gw` 在視圖中以 `REJECTED` 結案且不回報，core 將其當成 ghost 結案。
+     - **只在交易所、不在視圖**的單（例如其他 session 留下的殘單）：加入視圖，讓 core 的撤單可以送出。
+     - core 活單的剩餘量若**多於**交易所，代表漏收成交，計入 `core_recon_leaves_breaks`。
+  4. 查詢 1 秒未回應就重送（fail closed：core 維持對帳中，不會上膛）。
+- **Drop Copy 進 core**：exchange-sim 把每筆客戶成交以 canonical `ExecutionReport` 寫入每個 venue 一條的 `dc<v>` ring（與閘道回報同一個 venue 命名空間的 `exec_id`）。core 寫入 WAL（`DROP_COPY`），再依同一套規則套用：訂單是該 venue 的活單、且 `exec_id` 尚未出現過時，直接套用並通知策略；之後閘道送來同一筆時以 `exec_id` 去重，**不會第二次通知策略**。未知 / 已終結 / 尚未確認的改單後繼單 / 其他 venue 的單則交給閘道路徑與對帳處理。重播（`llts_node replay`）與 core 崩潰恢復都會重新套用 `DROP_COPY` 紀錄。
+- **觀測**：`gw_recon_queries / venue_rows / view_only / venue_only[v]`、`core_dropcopy_applied / seen / deferred`、`core_recon_leaves_breaks`、`sim_dropcopy_published / overflow[v]`。
+- **限制**：
+  - Open Orders 查詢是 exchange-sim 的帶外查詢 API（SHM 管道），不是 FIX `OrderMassStatusRequest (35=AF)` 或 OUCH 的會話內訊息。
+  - Drop copy 是 SHM ring，不是獨立的 FIX drop-copy session；ring 滿時丟棄該筆並計數，閘道路徑與對帳仍會帶到該成交。
+  - FIX venue 的視圖外殘單撤單依賴 FIX adapter 能否以未知 `ClOrdID` 送出撤單。
 
 ### Hot Standby HA 與 Fencing（SUP-04，待組 C 拍板）
 - **已驗證範圍**：`ha::HaNode`、`ha::FencingGate` 與 `tests/ha_failover_harness.hpp` 已完成 100 次雙主故障注入（50 `SIGKILL` + 50 `SIGSTOP`），達成 0 重複、0 遺失、0 epoch 倒退。

@@ -82,6 +82,7 @@ flowchart LR
 | 類別 | 限制 | 出處 |
 | :--- | :--- | :--- |
 | 架構 | **單一交易核心（ARC-01 / ARC-02，組 C 決議 1 已收斂）**：`TradingPipeline` 由節點自身階段（feed → 策略宿主 → `TradingCore` → 出口）以 `FifoChannel` 組成；剩餘差異只在階段通道（程序內 FIFO vs SHM ring）。core 拒單對策略改為非同步回報、`kOmsKeySoA` 不再有作用 | 組 C |
+| 對帳 | **三方對帳已接入節點（GW-01，組 C 決議 3）**：`ord-gw` 以帶出站串流位置的 Open Orders 查詢與 core 帳本、閘道視圖三方比對，交易所 drop copy 經 `dc<v>` ring 直接進 core（`exec_id` 去重，只通知策略一次）。限制：查詢是 exchange-sim 的帶外 SHM API（不是 FIX `35=AF`）；drop copy 是 SHM ring，不是獨立 FIX drop-copy session | 組 C |
 | 平台 | **macOS 無法綁核 / 隔離核心**（Apple Silicon 忽略 affinity tag），沒有 `isolcpus` / `nohz_full` / C-states / NUMA / HugePages；`--spin` 模式尾延遲受排程影響（急停 P99 1.53 ms、殺策略他策略 P99 +84%） | Phase 3、4 |
 | 平台 | `SystemHealthChecker`、`perf` / `perf c2c` / `osnoise`、LTO/PGO **未做** | Phase 4 |
 | 量測 | 所有延遲都是軟體時戳的 `Lapp`；沒有 NIC 硬體時戳、沒有 `Lwire`；M3 計數器 41.67 ns 量化使 < 100 ns 的分位數只能批次計時 | Phase 0–6 |

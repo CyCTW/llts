@@ -143,6 +143,12 @@ public:
     exec::SmartOrderRouter<2> sor;
     uint64_t local_seq{0};
     uint64_t ghosts{0}, orphans{0};
+    // GW-01 three-way reconciliation (Group C decision 3): venue drop copy fed into the core and
+    // per-order differences between the core ledger and the venue's open-order snapshot.
+    uint64_t dropcopy_applied{0};   // fill reached the core through the drop copy first
+    uint64_t dropcopy_seen{0};      // fill already applied through the gateway
+    uint64_t dropcopy_deferred{0};  // order unknown / terminal / successor / other venue: gateway decides
+    uint64_t recon_leaves_breaks{0};  // live in both, but leaves differ (counted; the venue's fills settle it)
     uint64_t foreign_intents{0};
     int64_t last_quote_mid{0};
     uint64_t last_quote_ns{0};
@@ -207,20 +213,21 @@ public:
                 i = (i + 1U) & kReconMask;
             }
         }
-        [[nodiscard]] bool has_gw(uint64_t clord) const noexcept {
+        [[nodiscard]] const protocol::ExecutionReport* gw_report(uint64_t clord) const noexcept {
             std::size_t i = hash_key(clord);
             for (std::size_t n = 0; n < kReconGwCap; ++n) {
                 const GwSlot& s = gw_slots[i];
                 if (s.gen != gen) {
-                    return false;
+                    return nullptr;
                 }
                 if (s.clord == clord) {
-                    return true;
+                    return &s.report;
                 }
                 i = (i + 1U) & kReconMask;
             }
-            return false;
+            return nullptr;
         }
+        [[nodiscard]] bool has_gw(uint64_t clord) const noexcept { return gw_report(clord) != nullptr; }
     };
     std::unique_ptr<Recon[]> recon;
 
@@ -258,6 +265,10 @@ public:
         local_seq = 0;
         ghosts = 0;
         orphans = 0;
+        dropcopy_applied = 0;
+        dropcopy_seen = 0;
+        dropcopy_deferred = 0;
+        recon_leaves_breaks = 0;
         foreign_intents = 0;
         last_quote_mid = 0;
         last_quote_ns = 0;
@@ -401,8 +412,13 @@ public:
         const auto owner = eng.owner_of(r.client_order_id);
         const bool terminal = o && is_terminal(o->state);
         const uint8_t venue = o ? o->venue : 0;
+        const auto et0 = static_cast<protocol::ExecType>(r.exec_type);
+        // A fill id applied before (gateway redelivery, or the drop copy got there first) is never
+        // passed to the strategy a second time.
+        const bool dup_fill = (et0 == protocol::ExecType::FILL || et0 == protocol::ExecType::PARTIAL_FILL) &&
+                              eng.seen_exec(r.exec_id);
         const bool applied = eng.on_exec(r, dispatcher(s));
-        if (applied || !terminal) {
+        if (!dup_fill && (applied || !terminal)) {
             notify(s, r, owner);
         }
         if (applied && o && !terminal && is_terminal(o->state) && o->state != CoreOrderState::REPLACED) {
@@ -415,6 +431,31 @@ public:
         if (applied && (et == protocol::ExecType::FILL || et == protocol::ExecType::PARTIAL_FILL)) {
             (void)eng.recheck_loss(dispatcher(s));  // loss limit at the last mark, after the fill
         }
+    }
+
+    // GW-01: one fill from venue v's drop copy (exchange truth, independent of the gateway). It is
+    // applied exactly like a gateway report when the order is a live order of that venue and the
+    // fill id is new; the gateway's copy then de-duplicates. Anything the core cannot attribute
+    // safely (unknown / terminal order, a replace successor not yet confirmed, another venue) is
+    // left to the gateway path and to reconciliation.
+    template <class Sink>
+    bool drop_copy(unsigned v, const protocol::ExecutionReport& r, Sink& s) {
+        const auto et = static_cast<protocol::ExecType>(r.exec_type);
+        if (et != protocol::ExecType::FILL && et != protocol::ExecType::PARTIAL_FILL) {
+            return false;
+        }
+        if (eng.seen_exec(r.exec_id)) {
+            ++dropcopy_seen;
+            return false;
+        }
+        const CoreOrder* o = eng.order(r.client_order_id);
+        if (o == nullptr || is_terminal(o->state) || o->state == CoreOrderState::PENDING_SUCCESSOR || o->venue != v) {
+            ++dropcopy_deferred;
+            return false;
+        }
+        ++dropcopy_applied;
+        report(r, s);
+        return true;
     }
 
     // Only for commands the live core recorded as CONTROL_APPLIED. Whether a command applies
@@ -513,7 +554,13 @@ public:
             if (const uint64_t succ = eng.pending_replacement(clord); succ != 0 && !rc.has_gw(succ)) {
                 (void)eng.revert_unsent_replace(clord, dispatcher(s));
             }
-            if (rc.has_gw(clord)) {
+            if (const auto* row = rc.gw_report(clord); row != nullptr) {
+                // As of the snapshot the core has applied every report the venue sent before it, so
+                // more leaves here than at the venue means a fill the core never saw. (Fewer is
+                // normal: the drop copy may already have delivered fills after the snapshot.)
+                if (lo->state != CoreOrderState::UNKNOWN && lo->leaves > row->leaves_qty) {
+                    ++recon_leaves_breaks;
+                }
                 continue;  // live at the venue
             }
             // Ghost: journaled but the gateway never received it.
@@ -623,6 +670,14 @@ public:
                 report(r, null);
                 restoring_ = false;
                 return true;
+            case Kind::DROP_COPY:
+                if (!decode_record(p, n, row) || row.venue >= kVenues) {
+                    return false;
+                }
+                restoring_ = true;
+                (void)drop_copy(row.venue, row.ev, null);
+                restoring_ = false;
+                return true;
             case Kind::RECONCILE_CORRECTION:
                 return decode_record(p, n, r) && close_ghost(r.client_order_id);
             case Kind::CONTROL_APPLIED:
@@ -717,6 +772,10 @@ public:
         }
         mix(ghosts);
         mix(orphans);
+        mix(dropcopy_applied);
+        mix(dropcopy_seen);
+        mix(dropcopy_deferred);
+        mix(recon_leaves_breaks);
         eng.for_each_live([&](const auto& o) {
             mix(o.clord);
             mix(o.price);

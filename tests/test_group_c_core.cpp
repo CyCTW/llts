@@ -6,6 +6,8 @@
 //   * GroupHost: static dispatch, report routing, per-callback watchdog faults one member.
 //   * TradingPipeline<StrategyGroup>: members trade as separate core strategies.
 //   * ord-gw gw_admit_replace: successor recorded in the SHM order view before sending.
+//   * TradingCore drop copy (GW-01, decision 3): a venue fill reaches the strategy exactly once,
+//     whichever of drop copy / gateway delivers it first.
 
 #include "tests/test_framework.hpp"
 
@@ -414,6 +416,52 @@ LLTS_TEST(ord_gw_admits_replace_into_the_order_view) {
                                            true) == sup::GwAdmit::REJECT_UNKNOWN);
     LLTS_EXPECT_TRUE(sup::gw_admit_new(*view, intent(protocol::OrderAction::NEW, 2, 0, Side::BUY, 100, 1), true) ==
                      sup::GwAdmit::REJECT_DUPLICATE);
+}
+
+LLTS_TEST(trading_core_drop_copy_applies_each_fill_once) {
+    core::TradingCoreConfig cfg{};
+    cfg.strategy_slots = 4;
+    cfg.rings = 2;
+    cfg.strategy_limits = loose_limits();
+    cfg.ack_timeout_ns = 0;
+    auto tc = std::make_unique<core::TradingCore<core::NodeCoreTraits>>(cfg);
+    tc->eng.set_trading_armed(true);
+    RecSink s;
+    tc->intent(core::CoreInput{intent(protocol::OrderAction::NEW, 21, 0, Side::BUY, 100, 10, 0), 1U, 0, 1U}, 1, s);
+    LLTS_REQUIRE(s.orders.size() == 1U);
+    const unsigned v = tc->eng.order(21)->venue;
+    tc->report(rep(21, ExecType::NEW_ACK, 100, 0, 10), s);
+    const std::size_t n0 = s.notes.size();
+
+    // drop copy first: applied and passed to the strategy
+    auto fill = [&](uint64_t exec_id, int32_t qty, int32_t leaves) {
+        auto r = rep(21, leaves == 0 ? ExecType::FILL : ExecType::PARTIAL_FILL, 100, qty, leaves, exec_id);
+        r.side = static_cast<uint8_t>(Side::BUY);
+        return r;
+    };
+    LLTS_EXPECT_TRUE(tc->drop_copy(v, fill(0x501, 4, 6), s));
+    LLTS_EXPECT_EQ(s.notes.size(), n0 + 1U);
+    LLTS_EXPECT_EQ(tc->eng.order(21)->leaves, 6);
+    // the gateway's copy of the same fill: de-duplicated and NOT passed on again
+    tc->report(fill(0x501, 4, 6), s);
+    LLTS_EXPECT_EQ(s.notes.size(), n0 + 1U);
+    LLTS_EXPECT_EQ(tc->eng.order(21)->leaves, 6);
+    LLTS_EXPECT_EQ(tc->eng.duplicate_execs(), 1U);
+    // gateway first, drop copy second
+    tc->report(fill(0x502, 2, 4), s);
+    LLTS_EXPECT_EQ(s.notes.size(), n0 + 2U);
+    LLTS_EXPECT_FALSE(tc->drop_copy(v, fill(0x502, 2, 4), s));
+    LLTS_EXPECT_EQ(tc->dropcopy_seen, 1U);
+    LLTS_EXPECT_EQ(s.notes.size(), n0 + 2U);
+    // not attributable: unknown order, another venue, a non-fill -> left to the gateway
+    auto stranger = fill(0x503, 1, 0);
+    stranger.client_order_id = 999;
+    LLTS_EXPECT_FALSE(tc->drop_copy(v, stranger, s));
+    LLTS_EXPECT_FALSE(tc->drop_copy(v ^ 1U, fill(0x504, 1, 3), s));
+    LLTS_EXPECT_EQ(tc->dropcopy_deferred, 2U);
+    LLTS_EXPECT_FALSE(tc->drop_copy(v, rep(21, ExecType::CANCELED, 0, 0, 0), s));
+    LLTS_EXPECT_EQ(tc->dropcopy_applied, 1U);
+    LLTS_EXPECT_EQ(tc->eng.order(21)->leaves, 4);
 }
 
 LLTS_TEST_MAIN()

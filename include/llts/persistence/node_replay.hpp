@@ -59,6 +59,7 @@ struct ReplayReport {
     uint64_t verified_through{0};  // last core WAL seq whose effects were verified
     uint64_t md_generations{0}, md_publications{0}, md_ignored{0};
     uint64_t core_starts{0}, market_reads{0}, market_consumed{0}, intents{0}, reports{0}, controls{0}, recons{0};
+    uint64_t drop_copies{0};  // GW-01 venue drop-copy fills re-applied
     uint64_t outputs_verified{0}, orders_verified{0};
     uint64_t gap_first{0}, gap_count{0};
     bool state_verified{false};
@@ -338,6 +339,13 @@ inline ReplayReport replay_capture(const std::string& dir) {
                 ok = decode(p, n, row);
                 if (ok) {
                     d->recon_row(row.venue, row.ev);
+                }
+                break;
+            case Kind::DROP_COPY:
+                ok = decode(p, n, row);
+                if (ok) {
+                    (void)d->drop_copy(row.venue, row.ev, sink);
+                    ++rep.drop_copies;
                 }
                 break;
             case Kind::RECON_END:
