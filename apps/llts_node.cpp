@@ -61,6 +61,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <random>
 #include <string>
@@ -163,6 +164,11 @@ struct WorkerCtx {
     mutable uint64_t next_sup_probe_ns{0};
     uint32_t idle_loops{0};
     uint64_t arm_token{0};  // RSK-06: per-boot ARM auth token (core + ctrl only, via environment)
+    // Group C decision 4 (orphan shutdown): once the supervisor is gone a role with a drain
+    // condition keeps running until it holds (or its budget expires); the others exit at once.
+    std::function<bool()> drain_done;
+    uint64_t drain_budget_ns{0};
+    mutable uint64_t orphan_since_ns{0};
 
     void heartbeat() noexcept { slot->heartbeat_ns.store(xproc_now_ns(), std::memory_order_relaxed); }
     void set_ready() noexcept {
@@ -171,8 +177,18 @@ struct WorkerCtx {
     }
     // SUP-01(1): zero-syscall hot path while supervisor heartbeat is fresh (< 50 ms);
     // if supervisor stops heartbeating (SIGKILL or SIGSTOP > leash), workers self-LOCK and exit.
+    [[nodiscard]] bool orphan_may_exit() const noexcept {
+        const bool done = !drain_done || drain_done() || xproc_now_ns() - orphan_since_ns > drain_budget_ns;
+        if (done) {
+            slot->state.store(static_cast<uint32_t>(ProcState::DOWN), std::memory_order_release);
+        }
+        return done;
+    }
     [[nodiscard]] bool stop() const noexcept {
-        if (sup_lost || nc->shutdown.load(std::memory_order_acquire) != 0) {
+        if (sup_lost) {
+            return orphan_may_exit();
+        }
+        if (nc->shutdown.load(std::memory_order_acquire) != 0) {
             return true;
         }
         const uint64_t hb = nc->supervisor_heartbeat_ns.load(std::memory_order_relaxed);
@@ -193,13 +209,19 @@ struct WorkerCtx {
         }
         if (dead) {
             sup_lost = true;
+            orphan_since_ns = now;
             if (writable_nc) {
+                // Fail safe first: both exit gates closed (NEW refused, cancels still pass), then
+                // quiesce so core cancels everything it holds. No reattach: the node winds down.
                 nc->oob_kill.store(1U, std::memory_order_release);
                 nc->trading_state.store(static_cast<uint32_t>(sup::TradingState::LOCKED), std::memory_order_release);
+                nc->quiesce.store(1U, std::memory_order_release);
+                if (nc->orphan_shutdown.exchange(1U, std::memory_order_acq_rel) == 0) {
+                    nc->orphan_shutdown_ns.store(now, std::memory_order_relaxed);
+                }
                 nc->supervisor_dead_detected.fetch_add(1, std::memory_order_relaxed);
             }
-            slot->state.store(static_cast<uint32_t>(ProcState::DOWN), std::memory_order_release);
-            return true;
+            return orphan_may_exit();
         }
         return false;
     }
@@ -503,6 +525,13 @@ int run_exchange_sim(WorkerCtx& w) {
     flow1.seed_initial_book(v1->engine(), now);
 
     w.set_ready();
+    // Orphan shutdown: the simulator stands in for the external venue, so it outlives both
+    // gateways (their cancels must still be executed and answered).
+    w.drain_budget_ns = 4'000'000'000ULL;
+    w.drain_done = [&] {
+        return w.nc->orphan_role_exited[sup::kSlotOrdGw0].load(std::memory_order_acquire) != 0 &&
+               w.nc->orphan_role_exited[sup::kSlotOrdGw1].load(std::memory_order_acquire) != 0;
+    };
     uint64_t next_flow = xproc_now_ns();
     uint64_t next_pub = 0, next_fix_timer = 0, flow_steps = 0;
     // Phase 4 open-loop schedule (--md-rate): fixed-rate, never reset, ITCH time = scheduled time.
@@ -1278,6 +1307,10 @@ int run_core(WorkerCtx& w) {
     w.set_ready();
     uint64_t next_pub = 0;
 
+    // Orphan shutdown: the quiesce latch makes core cancel everything; stay until nothing is
+    // live (venue answers arrive through ord-gw / the drop copy) or 2 s have passed.
+    w.drain_budget_ns = 2'000'000'000ULL;
+    w.drain_done = [&] { return eng->live_orders() == 0 && !decisions->reconciling(); };
     // One extra pass after shutdown so the final ledger is published (summary / tests).
     HotAllocGuard alloc_guard;
     for (bool last_pass = false; !last_pass;) {
@@ -1607,6 +1640,12 @@ int run_core(WorkerCtx& w) {
         w.idle(work);
     }
     alloc_guard.disarm(w);
+    if (w.sup_lost) {
+        w.nc->orphan_core_live_at_exit.store(eng->live_orders(), std::memory_order_relaxed);
+        w.nc->orphan_core_flat.store(eng->live_orders() == 0 ? 1U : 0U, std::memory_order_release);
+        std::fprintf(stderr, "[core] supervisor gone: orphan shutdown, %zu live order(s) at exit\n",
+                     static_cast<std::size_t>(eng->live_orders()));
+    }
     // Final state for the offline replay's end-to-end comparison.
     (void)wal.put(Kind::CORE_STATE, decisions->state(), xproc_now_ns());
     wal.check(xproc_now_ns());
@@ -1918,6 +1957,11 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
     ad.logon(xproc_now_ns());
     bool ready = false;
     uint64_t next_pub = 0, next_timer = 0;
+    // Orphan shutdown: carry core's cancels to the venue and the answers back until core left.
+    w.drain_budget_ns = 3'000'000'000ULL;
+    w.drain_done = [&] {
+        return w.nc->core_done.load(std::memory_order_acquire) != 0 && orq.peek() == nullptr && !recon.active;
+    };
     HotAllocGuard alloc_guard;
     while (!w.stop()) {
         alloc_guard.arm_if_node_armed(w);
@@ -2184,6 +2228,9 @@ int run_journald(WorkerCtx& w) {
         return 4;
     }
     w.set_ready();
+    // Orphan shutdown: keep appending until core wrote its final record (then drain as usual).
+    w.drain_budget_ns = 3'000'000'000ULL;
+    w.drain_done = [&] { return w.nc->core_done.load(std::memory_order_acquire) != 0; };
     uint64_t next_pub = 0, stop_seen = 0;
     for (;;) {
         const uint64_t now = xproc_now_ns();
@@ -2274,6 +2321,8 @@ int run_ctrl(WorkerCtx& w) {
     return 0;
 }
 
+int run_role(WorkerCtx& w, const sup::SlotSpec& spec);
+
 int worker_main(std::size_t slot_idx, const char* tag, const char* run_dir) {
     WorkerCtx w{};
     w.slot_idx = slot_idx;
@@ -2307,6 +2356,14 @@ int worker_main(std::size_t slot_idx, const char* tag, const char* run_dir) {
         w.spin = true;
     }
     w.heartbeat();
+    const int rc = run_role(w, spec);
+    if (w.sup_lost && w.writable_nc) {
+        w.nc->orphan_role_exited[slot_idx].store(1U, std::memory_order_release);
+    }
+    return rc;
+}
+
+int run_role(WorkerCtx& w, const sup::SlotSpec& spec) {
     switch (spec.role) {
         case Role::JOURNALD:
             return run_journald(w);

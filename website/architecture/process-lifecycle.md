@@ -54,7 +54,7 @@ flowchart TB
 
 | 角色 | 參考實作數量 | 啟動階段 | 現況說明 |
 | :--- | :---: | :---: | :--- |
-| `llts-supervisor` | 1 | Stage 0 | 主程序，管理 SHM、Stage 0–5 與心跳看門狗；目前無 OS `launchd`/`systemd` 層與 Attach 接管模式（待組 C 拍板） |
+| `llts-supervisor` | 1 | Stage 0 | 主程序，管理 SHM、Stage 0–5 與心跳看門狗；supervisor 崩潰時整個節點依序安全停機（組 C 決議 4，**不做 Attach 接管**）；OS `launchd`/`systemd` 單元列為 Linux 階段 |
 | `llts-journald` | 1 | Stage 1 | 消費 `core` 私有 WAL ring（`jtp`），group commit 後才釋放槽位；行情由 `md-gw` 自行記錄至 `capture-<epoch>/market/`（詳見[核心 WAL 反壓與混合 Journaling](/specs/journal-backpressure)） |
 | `llts-telemetryd` | 1 | Stage 1 | 每 200 ms 讀取 `NodeControl` 計數器寫入 `telemetry.log`；尚無 Probe Ring、T0–T5 `TraceSpan` 與 Prometheus 匯出（待組 C 拍板） |
 | `llts-ctrl` | 1 | Stage 1 | 監看 `arm_request` 並帶 per-boot 授權 token 透過 `cc` ring 送出 `ARM_TRADING`；尚無 gRPC/CLI、RBAC、RCU 與 HAL 規則編譯接入（待組 C 拍板） |
@@ -150,7 +150,7 @@ stateDiagram-v2
 | **5. `llts-journald` 崩潰 / 停止 / 變慢** | **現況**：core 對 WAL ring 只嘗試一次、絕不自旋；`journal_lag` ≥ 50 % 告警，≥ 75 % 或 journald 心跳停止 ≥ 500 ms（且有待寫紀錄）時由 **core 自己**鎖存 `CANCEL_ONLY`：記錄並執行 `CANCEL_ALL`、停止讀行情、拒絕 NEW，撤單與回報照常；ord-gw 出口閘門同時檢查此鎖存。ring 真的滿了則寫入 `GAP` 並鎖存 fault | 降級期間只有撤單與回報；耗盡時有明確缺口標記，不覆寫、不靜默丟棄 | 心跳停止 2 s 由看門狗 `SIGKILL` 並重啟；新 journald 修補尾端、逐位元組比對「已附加未釋放」的重疊紀錄後續寫。lag 歸零後 core 重新對帳，確認雙方無在途單且部位一致才接受**屏障之後**的授權 `ARM_TRADING`；`GAP` 不在程序內恢復。詳見[核心 WAL 反壓與混合 Journaling](/specs/journal-backpressure) |
 | **6. `llts-telemetryd` 崩潰** | `supervisor` 偵測退出並無狀態重啟；熱路徑僅寫 SHM 計數器，完全不依賴 `telemetryd` 存活 | **對交易快路徑 100% 零影響** | 直接無狀態重啟 `telemetryd` 繼續讀取 `NodeControl` 計數器 |
 | **7. `llts-ctrl` 崩潰** | 既有運行狀態不受影響；`supervisor` 與 OOB 路徑仍可直接寫入獨立 sticky `oob_kill` 鎖死 `ord-gw` 出口閘門 | **對交易快路徑 100% 零影響**；僅暫時無法透過 `ctrl` 下發新的 `ARM_TRADING` | `supervisor` 重設 `cc` Ring `producer_epoch` 並無狀態重啟 `llts-ctrl`（以新 `generation` 確保 `command_id` 單調遞增） |
-| **8. `llts-supervisor` 崩潰** | 各工作程序監看 `supervisor_heartbeat_ns`（正常操作零 syscall；靜默逾 50 ms 才檢查 `getppid()` / `kill(sup_pid, 0)`，或逾 2 秒 leash 判定失聯）：可寫 `NodeControl` 的程序立即**自鎖 `oob_kill = 1` 與 `TRADING = LOCKED`**，全體工作程序（含唯讀策略）隨即安全退出，避免成為無監管的孤兒節點（SUP-01(1)） | 整個節點快速安全鎖單並停機，絕不在無監管下繼續下單 | 需由外部操作或上層守護重新啟動節點；**OS 層 `launchd`/`systemd` 單元與 Attach 接管模式尚未實作（待組 C 拍板）** |
+| **8. `llts-supervisor` 崩潰 / 卡死** | 各工作程序監看 `supervisor_heartbeat_ns`（正常操作零 syscall；靜默逾 50 ms 才檢查 `getppid()` / `kill(sup_pid, 0)`，或逾 2 秒 leash 判定失聯）。第一個偵測到的可寫程序立即**鎖存 `oob_kill = 1`、`TRADING = LOCKED`、`quiesce = 1` 與 `orphan_shutdown`**（SUP-01(1)），之後**依序安全停機**（組 C 決議 4）：<br>① 策略、md-gw（寫入 `MD_END`）、telemetryd、ctrl 立即退出；<br>② core 因 `quiesce` 記錄並執行 `CANCEL_ALL`，等到沒有活單（最多 2 s），寫入 `CORE_STATE` 後退出（`orphan_core_flat`）；<br>③ ord-gw 持續送出撤單並把回報帶回，直到 core 退出且委託 ring 清空（最多 3 s）；<br>④ journald 持續落盤到 core 的最後一筆紀錄並 `fsync`（`journal_done`）；<br>⑤ exchange-sim（代表外部交易所）在兩個 ord-gw 都退出後才結束（最多 4 s） | 整個節點鎖單、撤光、落盤後停機，絕不在無監管下繼續下單；capture 可完整離線重播 | **不做 Attach 接管**：需由操作員或上層守護重新冷啟動節點（新 capture）。`tests/test_node_safety.cpp` 的 `NodeWorkersSelfLockAndExitWhenSupervisorDies` 驗證：venue 在場單 0、core 部位 = venue 成交淨額、`journal_done = 1`、`llts_node replay` 判定 OK |
 
 ---
 
