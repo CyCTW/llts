@@ -1942,6 +1942,10 @@ struct Supervisor {
     uint64_t t0{0};
     uint64_t arm_token{0};  // RSK-06: per-boot random token, handed to core + ctrl only
     bool pending_core_rearm{false};
+    // Post-core-crash ARM is retried (fresh command id) until core accepts it, like Stage 5:
+    // a single refusal (e.g. md_synced briefly 0 or WAL not yet admitting after replay) must
+    // not leave the node LOCKED forever. 0 = not retrying.
+    uint64_t core_rearm_next_ns{0}, core_rearm_deadline_ns{0}, core_rearm_rejects0{0};
     bool pending_strategy_rearm[sup::kNumStrategies]{};
     uint64_t strategy_cancel_baseline[sup::kNumStrategies]{};
     bool pending_gw_recon[sup::kNumVenues]{};
@@ -2114,6 +2118,9 @@ struct Supervisor {
         const auto c = t == protocol::ControlCmdType::ARM_TRADING
                            ? make_authorized_cmd(t, target, static_cast<uint8_t>(scope), cmd_id++, arm_token, 1)
                            : make_cmd(t, target, static_cast<uint8_t>(scope), cmd_id++);
+        if (t == protocol::ControlCmdType::DISARM_TRADING) {
+            core_rearm_next_ns = 0;  // an explicit DISARM always wins over the crash re-arm retry
+        }
         for (int i = 0; i < 100000 && !sc.try_push(c); ++i) {
             sleep_us(10);
         }
@@ -2236,6 +2243,33 @@ struct Supervisor {
             }
             nc->arm_request.store(1, std::memory_order_release);
             log("core replayed + reconciled -> ARM_TRADING requested via ctrl");
+            core_rearm_next_ns = now + 200'000'000ULL;
+            core_rearm_deadline_ns = now + 60'000'000'000ULL;
+            core_rearm_rejects0 = nc->arm_rejects.load(std::memory_order_relaxed);
+        }
+        if (core_rearm_next_ns != 0) {
+            if (nc->trading_state.load() == static_cast<uint32_t>(sup::TradingState::ARMED) || pending_core_rearm ||
+                nc->oob_kill.load() != 0 || nc->shutdown.load() != 0 || nc->quiesce.load() != 0 ||
+                nc->journal_fault.load() != 0 || nc->journal_recovery_ready.load() != 0) {
+                core_rearm_next_ns = 0;  // armed, superseded, or a stronger lock reason now applies
+            } else if (now > core_rearm_deadline_ns) {
+                core_rearm_next_ns = 0;
+                log("core re-arm gave up after 60 s (arm_rejects=%llu last_reject_mask=0x%x); TRADING stays LOCKED",
+                    static_cast<unsigned long long>(nc->arm_rejects.load()), nc->last_arm_reject_mask.load());
+            } else if (now > core_rearm_next_ns) {
+                // Resend only once core has refused the previous ARM (or after 1 s without an
+                // answer), so an ARM still in flight is never duplicated.
+                const uint64_t rej = nc->arm_rejects.load(std::memory_order_relaxed);
+                if (rej != core_rearm_rejects0 || now > core_rearm_next_ns + 800'000'000ULL) {
+                    if (rej != core_rearm_rejects0) {
+                        log("  core refused re-arm (reject_mask=0x%x) -> retrying ARM_TRADING",
+                            nc->last_arm_reject_mask.load());
+                    }
+                    core_rearm_rejects0 = rej;
+                    core_rearm_next_ns = now + 200'000'000ULL;
+                    nc->arm_request.store(1, std::memory_order_release);
+                }
+            }
         }
         watch_journal();
         for (unsigned v = 0; v < sup::kNumVenues; ++v) {
