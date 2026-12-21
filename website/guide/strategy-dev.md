@@ -90,18 +90,63 @@ static_assert(llts::strategy::StrategyConcept<MyStrategy>);
 
 ## 四、風控設定
 
-`PipelineConfig::risk`（`exec::PreTradeRiskConfig`）是 `TradingPipeline` 內 OMS 的同步前置風控：
+回測與實盤共用**同一套前置風控**（R2-3）：設定型別是 `risk::RiskLimits`（`include/llts/risk/pretrade_engine.hpp`），檢查由 `risk::PreTradeRiskEngine` 執行。`TradingPipeline` 的 OMS 持有一個引擎（`PipelineConfig::risk`）；`llts_node` 的 core（`MultiStrategyCore`）每個策略槽位持有一個引擎（`StrategyBudget` 就是 `risk::RiskLimits` 的別名）。兩邊跑的是同一份程式碼、同樣的檢查順序，同一筆委託得到同一個拒絕原因。`exec::PreTradeRiskConfig` 保留為 `risk::RiskLimits` 的別名，舊程式不必改型別名。
 
-| 欄位 | 意義 |
-| :--- | :--- |
-| `max_long_pos` / `max_short_pos` | 最壞在途曝險：買單 `pos + pending_buy + qty <= max_long_pos`；賣單 `pos - pending_sell - qty >= max_short_pos`（**`max_short_pos` 是負數**） |
-| `max_order_qty`、`max_notional_ticks` | 單筆數量與名目上限 |
-| `price_collar_bps` | 限價偏離參考價（BBO 中價）上限，0 = 關閉 |
-| `trading_armed`、`kill_flag` | 關閉時拒絕新單與改單；撤單永遠放行 |
+| 欄位 | 意義 | 預設 |
+| :--- | :--- | :--- |
+| `max_long_pos` / `max_short_pos` | 最壞在途曝險：買單 `pos + pending_buy + qty <= max_long_pos`；賣單 `pos - pending_sell - qty >= -max_short_pos`。**兩者都是正數上限**（見下方「空方上限的正負號」） | 1000 / 1000 |
+| `max_order_qty`、`max_notional_ticks` | 單筆數量與名目（`price * qty`）上限 | 500 / 1e11 |
+| `price_collar_bps` | 限價偏離參考價（BBO 中價）上限，0 = 關閉；尚無中價時略過 | 500 |
+| `max_open_orders` | 在場委託筆數上限（只檢查新單），0 = 不限 | 0 |
+| `max_msgs_per_sec`、`burst` | 新單、改單的整數 token bucket；超過回傳 `THROTTLED`，**撤單不受限**，0 = 關閉 | 0 |
+| `max_loss_ticks` | 以 BBO 中價計算已實現 + 未實現損益，`<= -max_loss_ticks` 即急停並全撤，0 = 關閉 | 0 |
+| `self_trade_prevention` | 新單、市價單或改單會碰到自己反方向在場委託（含撤單在途者）時拒絕（`SELF_TRADE`），不送出 | `false` |
+| `trading_armed`、`kill_flag` | 未武裝或急停時拒絕新單與改單；撤單永遠放行 | `false`（RSK-07）/ `false` |
 
-`trading_armed` 預設為 `false`（RSK-07 fail-safe：未明確解鎖前一律拒單）。`phase6_pipeline_config()` 已設為 `true`；自行建構 `PipelineConfig{}` 或 `PreTradeRiskConfig{}` 時須手動設定 `risk.trading_armed = true`，否則新單與改單都會以 `TRADING_LOCKED` 被拒（`on_decision_rejected` 會收到）。
+`trading_armed` 預設為 `false`（RSK-07 fail-safe：未明確解鎖前一律拒單）。`phase6_pipeline_config()` 已設為 `true`；自行建構 `PipelineConfig{}` 或 `risk::RiskLimits{}` 時須手動設定 `risk.trading_armed = true`，否則新單與改單都會以 `TRADING_LOCKED` 被拒（`on_decision_rejected` 會收到）。節點 core 的各槽位引擎不看這個欄位，而是跟隨 core 的 `ARM_TRADING` / `DISARM_TRADING`。
 
-`TradingPipeline` 另有選用的 `PipelineRiskGuard`（`PipelineConfig::guard`），補上規格「7 項檢查」中的當日虧損、訊息頻率與本地 STP，詳見[第六節](#六、急停、全撤與營運事件)。
+檢查順序（第一個失敗者為拒絕原因，管線與 core 相同）：
+
+| # | 原因 | 檢查 |
+| :--- | :--- | :--- |
+| 1 | `KILL_SWITCH` | kill flag（人工或虧損上限觸發） |
+| 2 | `TRADING_LOCKED` | 未武裝 |
+| 3 | `DUPLICATE_ORDER` | client order id 已使用 |
+| 4 | `INVALID_PRICE` | 價格 `<= 0` |
+| 5 | `INVALID_QTY` | 數量 `<= 0`、超過 `max_order_qty`、方向不是 BUY / SELL |
+| 6 | `INVALID_PRICE` | 超出價格護欄 |
+| 7 | `RISK_LIMIT` | 名目超限 |
+| 8 | `RISK_LIMIT` | 在場委託數已滿（只檢查新單） |
+| 9 | `RISK_LIMIT` | 最壞部位超限（core 另加帳戶上限 `risk::AccountLimits`） |
+| 10 | `THROTTLED` | 訊息頻率 |
+| 11 | `SELF_TRADE` | 自成交（只在 `self_trade_prevention` 開啟時檢查） |
+
+管線與 core 只在帳本不同：OMS 用自己的委託表與部位，core 用策略槽位與帳戶的帳本；STP 在管線檢查本策略的在場單，在 core 檢查整個帳戶（跨策略）的在場單，並可用 `StpPolicy::CANCEL_RESTING` 改成「撤掉被穿的舊單、放行新單」。`InlinePreTradeRisk`（Tier 1 / 硬體鏡像）的護欄、名目、最壞部位與 STP 判斷也改用同一組 `risk::rules` 函式。`llts_node` 的 core 在上述 11 項通過後，另外執行 Tier 1 閘門（RSK-01/02：全域／帳戶／策略／商品多層 kill、漲跌停帶、行情過期、含 `hw_reserved` 的最壞曝險），這些是節點獨有、回測沒有對應的檢查。
+
+回測與節點要用同一份設定時，直接把同一個物件給兩邊：
+
+```cpp
+core::PipelineConfig pc = phase6_pipeline_config(1);
+pc.risk.max_open_orders = 4;
+pc.risk.self_trade_prevention = true;
+backtest::NodeLockstepConfig nc{};
+nc.budget = pc.risk;   // 節點 core 用同一份 risk::RiskLimits
+```
+
+### 空方上限的正負號（R2-6）與遷移 {#short-limit-sign}
+
+LLTS 所有空方上限現在都是**正數大小**：`max_short_pos = 150` 允許最壞部位到 `-150`。適用 `risk::RiskLimits`（`PipelineConfig::risk`、`StrategyBudget`）、`risk::AccountLimits`、`InstrumentRiskConfig`（`InlinePreTradeRisk`）與 Phase 0 的 `core::RiskConfig`。
+
+| 舊寫法 | 新寫法 | 說明 |
+| :--- | :--- | :--- |
+| `pcfg.risk.max_short_pos = -150;` | `pcfg.risk.max_short_pos = 150;` | 舊的負數寫法仍被接受，視為同一個上限（`-150 == 150`），既有設定不會改變行為；新程式請寫正數 |
+| `core::StrategyBudget b{200, 200, 10, ...}`（依位置初始化） | `risk::RiskLimits{.max_long_pos = 200, .max_short_pos = 200, .max_order_qty = 10, ...}` | 欄位順序改變，請改用指定初始化 |
+| `b.max_long` / `b.max_short` | `b.max_long_pos` / `b.max_short_pos` | `StrategyBudget`、`AccountLimits` 的欄位改名 |
+| `PipelineConfig::guard.max_loss_ticks` 等 | `PipelineConfig::risk.max_loss_ticks` 等 | `PipelineRiskGuard` 已移除，欄位併入 `risk::RiskLimits`；`local_stp` 改名 `self_trade_prevention` |
+| `pipe.update_guard(g)` | `pipe.update_risk_config(limits)` | 動態開啟 `self_trade_prevention` 時仍會自動重建在場單索引 |
+| core 的 `price <= 0` 回 `INVALID_QTY` | 回 `INVALID_PRICE` | 與 OMS 一致 |
+
+以前在 `PipelineConfig` 填 `+150` 會讓所有賣單被拒；現在 `+150` 與 `-150` 意義相同。
 
 ## 五、跑回測
 
@@ -134,15 +179,9 @@ bt->run();
 | `clear_kill_switch()` | 解除 OMS kill flag 並重新武裝虧損保護（建議優先於直接呼叫 `oms().clear_kill_flag()`） |
 | `cancel_all_open()` | 只全撤，不鎖新單 |
 | `submit_decisions(batch)` | 不等行情、直接送一批決策（計時器、跨腿對沖） |
-| `update_guard(guard)` / `update_risk_config(risk)` | 不重置簿與持倉，線上熱更新 `PipelineRiskGuard` 與 OMS 風控上限（動態開啟 `local_stp` 時會自動重建在場單索引） |
+| `update_risk_config(limits)` | 不重置簿與持倉，線上熱更新 `risk::RiskLimits`；保留生效中的 kill flag，頻率參數不變時保留 token；動態開啟 `self_trade_prevention` 時自動重建在場單索引 |
 
-`PipelineRiskGuard`（預設全部關閉，不影響既有黃金 hash）：
-
-| 欄位 | 行為 |
-| :--- | :--- |
-| `max_loss_ticks` | 以 BBO 中價計算已實現 + 未實現損益；虧損達上限即自動 `trip_kill_switch()`（含全撤）；解除急停後重新生效 |
-| `max_msgs_per_sec`、`burst` | 新單、改單的整數 token bucket；超過回傳 `THROTTLED`，**撤單不受限** |
-| `local_stp` | 新單、市價單或改單會碰到自己反方向在場委託時拒絕（`SELF_TRADE`），不送出；改單會自動依 OMS 查詢原單方向，不必重複填 `dec.side` |
+虧損上限、訊息頻率與自成交防範都是 `risk::RiskLimits` 的欄位（見[第四節](#四、風控設定)），預設關閉，不影響既有黃金 hash。管線的虧損上限觸發後會 `trip_kill_switch()`（含全撤），`clear_kill_switch()` 後重新生效；節點 core 的虧損上限只急停該策略、只撤該策略的委託，策略範圍的 `ARM_TRADING` 解除。
 
 接外部回呼型 SDK 時請用 `CallbackTransport`（詳見[訂單閘道的送單與回報執行緒](/architecture/gateway-callbacks)）：連線封鎖後剩餘批次決策會收到 `on_decision_rejected(..., TRADING_LOCKED)`；送單回傳失敗但 OMS 保留在途曝險時仍會呼叫 `on_order_submitted`，確保 `OwnOrderTracker` 不會漏掉已入列的早到成交。注意 `drained()` 僅在連線已封鎖（`close()` / `on_disconnect()`）且收件佇列清空後才為 `true`，連線開啟期間請以 `poll_once() != 0` 排空。
 

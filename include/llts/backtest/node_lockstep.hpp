@@ -46,9 +46,11 @@ struct NodeLockstepConfig {
     exec::OrderIdGenerator ids{1, 1, 1, 1};
     exec::OuchTif default_tif{exec::OuchTif::DAY};
     int64_t market_protection_ticks{0};
-    // Core budgets for the slot / account (the node default is 200 / 200 / 10 lots per order).
-    core::StrategyBudget budget{1'000, 1'000, 500, 1'000'000'000'000LL, 4096, 0, 0};
-    core::AccountLimits account{1'000, 1'000};
+    // Core limits for every slot: the unified risk::RiskLimits (R2-3), so a backtest and its
+    // node run can share one object (`cfg.budget = pipeline_cfg.risk`). The default equals
+    // PipelineConfig{}.risk; the live node's own default is capture::Decisions::kStrategyLimits.
+    risk::RiskLimits budget{};
+    risk::AccountLimits account{.max_long_pos = 1'000'000, .max_short_pos = 1'000'000};
 };
 
 template <typename StrategyT>
@@ -186,7 +188,7 @@ template <typename StrategyT>
                 (void)market->apply(capture::Kind::MD_A, now, m.bytes.data(), m.bytes.size(),
                                     [&](const protocol::MarketBook5Snapshot& snap) {
                                         ++res.md_snapshots;
-                                        decisions->quote(snap, now);
+                                        decisions->quote(snap, now, core_sink);
                                         (void)host->on_snapshot(snap, intent_sink);
                                     });
             }

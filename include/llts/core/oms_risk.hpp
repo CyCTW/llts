@@ -9,12 +9,15 @@
 #include "llts/common/platform.hpp"
 #include "llts/core/book_view.hpp"
 #include "llts/protocol/canonical_events.hpp"
+#include "llts/risk/pretrade_engine.hpp"
 
 namespace llts::core {
 
+// Phase 0 reference risk manager (DeterministicRuntime). Short limit is a magnitude, like every
+// short limit in LLTS (R2-6): 1000 allows -1000; a negative value is the legacy spelling of the same.
 struct RiskConfig {
     int64_t max_long_pos{1000};
-    int64_t max_short_pos{-1000};
+    int64_t max_short_pos{1000};
     int64_t max_order_qty{500};
     int64_t max_notional_ticks{100'000'000'000LL};
     bool trading_armed{false};  // RSK-07: Fail-Safe Default (TRADING=LOCKED until explicitly armed)
@@ -23,7 +26,7 @@ struct RiskConfig {
 // Worst-case in-flight exposure reservation pre-trade risk manager.
 // Invariants:
 //   - net_position + pending_buy_qty <= max_long_pos
-//   - net_position - pending_sell_qty >= max_short_pos
+//   - net_position - pending_sell_qty >= -|max_short_pos|
 //   - PendingCancel NEVER releases reserved exposure; exposure is released ONLY on
 //     confirmed Fill / PartialFill / Canceled / Rejected / Expired reports.
 class WorstCaseRiskManager {
@@ -78,7 +81,7 @@ public:
             const __int128 worst_short = static_cast<__int128>(net_position_) -
                                          static_cast<__int128>(pending_sell_qty_) -
                                          static_cast<__int128>(qty);
-            if (worst_short < cfg_.max_short_pos) {
+            if (worst_short < -static_cast<__int128>(risk::short_limit(cfg_.max_short_pos))) {
                 return protocol::RejectReason::RISK_LIMIT;
             }
             pending_sell_qty_ += qty;

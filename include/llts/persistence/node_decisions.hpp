@@ -171,11 +171,26 @@ struct Decisions {
     };
     Recon recon[kVenues];
 
+    // Per-strategy limits of the node core: the unified risk::RiskLimits (R2-3), the same type a
+    // TradingPipeline backtest takes as PipelineConfig::risk. Short limits are magnitudes (R2-6).
+    static constexpr risk::RiskLimits kStrategyLimits{.max_long_pos = 200,
+                                                      .max_short_pos = 200,
+                                                      .max_order_qty = 10,
+                                                      .max_notional_ticks = 1'000'000'000'000LL,
+                                                      .price_collar_bps = 500,
+                                                      .max_open_orders = 16,
+                                                      .max_msgs_per_sec = 0,
+                                                      .burst = 0,
+                                                      .max_loss_ticks = 0,
+                                                      .self_trade_prevention = true,
+                                                      .trading_armed = false,  // follows ARM_TRADING (RSK-07)
+                                                      .kill_flag = false};
+
     Decisions() {
         for (uint16_t s = 0; s < sup::kNumStrategies; ++s) {
-            eng.configure_strategy(s, core::StrategyBudget{200, 200, 10, 1'000'000'000'000LL, 16, 0, 0});
+            eng.configure_strategy(s, kStrategyLimits);
         }
-        eng.set_account_limits(core::AccountLimits{300, 300});
+        eng.set_account_limits(risk::AccountLimits{.max_long_pos = 300, .max_short_pos = 300});
         eng.set_stp_policy(core::StpPolicy::REJECT_INCOMING);
         // RSK-01/02: Tier 1 gate in front of every NEW (kill layers, collar, md staleness, hw_reserved).
         eng.enable_inline_risk(true);
@@ -199,7 +214,11 @@ struct Decisions {
         sor.venue(1).latency_ns = 20'000;
     }
 
-    void quote(const protocol::MarketBook5Snapshot& ms, uint64_t now) {
+    // One market snapshot the core read: SOR quote, collar reference (BBO mid), Tier 1 market
+    // data health and the loss limit mark (a strategy over its max_loss_ticks is killed and its
+    // orders canceled via `s`).
+    template <class Sink>
+    void quote(const protocol::MarketBook5Snapshot& ms, uint64_t now, Sink& s) {
         const bool stale = (ms.header.flags & protocol::FLAG_STALE) != 0;
         if (ms.bid_levels && ms.ask_levels) {
             const int64_t mid = (ms.bids[0].price_ticks + ms.asks[0].price_ticks) / 2;
@@ -207,6 +226,8 @@ struct Decisions {
                 sor.update_quote(0, ms.bids[0].price_ticks, ms.bids[0].qty, ms.asks[0].price_ticks, ms.asks[0].qty, now);
                 last_quote_mid = mid;
                 last_quote_ns = now;
+                eng.set_reference_price(sup::kInstrument, mid);
+                (void)eng.mark_to_market(sup::kInstrument, mid, dispatcher(s));
             }
             eng.on_market_data(sup::kInstrument, mid, now, stale);
         } else if (stale) {
@@ -320,6 +341,7 @@ struct Decisions {
             case protocol::ControlCmdType::ARM_TRADING:
                 if (strategy && c.target_id < sup::kNumStrategies) {
                     eng.set_strategy_state(static_cast<uint16_t>(c.target_id), core::StrategyState::ACTIVE);
+                    eng.clear_strategy_kill(static_cast<uint16_t>(c.target_id));  // operator re-arm after a loss kill
                 } else if (!strategy) {
                     eng.set_trading_armed(true);
                 }
@@ -482,6 +504,7 @@ struct Decisions {
                             eng.set_strategy_state(static_cast<uint16_t>(c.target_id), core::StrategyState::FAULTED);
                         } else if (t == protocol::ControlCmdType::ARM_TRADING) {
                             eng.set_strategy_state(static_cast<uint16_t>(c.target_id), core::StrategyState::ACTIVE);
+                            eng.clear_strategy_kill(static_cast<uint16_t>(c.target_id));
                         }
                     }
                     if (t == protocol::ControlCmdType::KILL_SWITCH) {

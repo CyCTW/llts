@@ -143,7 +143,7 @@ private:
                                            ? (tob.ask_price + cfg_.aggressive_slippage_ticks)
                                            : (tob.bid_price - cfg_.aggressive_slippage_ticks);
                 if (agg_px > 0) {
-                    // Omit .side intentionally: OMS and PipelineRiskGuard::local_stp must resolve
+                    // Omit .side intentionally: the OMS and its self-trade check must resolve
                     // the order's side from orig_clord_id.
                     out.push({.action = strategy::QuoteActionKind::REPLACE_ORDER,
                               .orig_clord_id = live->clord_id,

@@ -66,7 +66,7 @@ struct SplitMix64 {
 LLTS_TEST(GoldenCancelRaceScenarioAndEveryBoundaryCrashRecovery) {
     llts::core::RiskConfig cfg{
         .max_long_pos = 100,
-        .max_short_pos = -100,
+        .max_short_pos = 100,
         .max_order_qty = 50,
         .max_notional_ticks = 100'000'000LL,
         .trading_armed = true,
@@ -240,7 +240,7 @@ LLTS_TEST(OneMillionEventsReplayTenTimesBitIdentical) {
 
     const llts::core::RiskConfig cfg{
         .max_long_pos = 100'000,
-        .max_short_pos = -100'000,
+        .max_short_pos = 100'000,
         .max_order_qty = 100,
         .max_notional_ticks = 100'000'000'000LL,
         .trading_armed = true,

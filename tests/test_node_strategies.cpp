@@ -296,8 +296,7 @@ LLTS_TEST(node_lockstep_equals_closed_loop_backtest) {
     const auto rec = record_synthetic_market(phase6_recording(60'000, 0xD5'0001ULL));
     const auto pc = phase6_pipeline_config(1);
     NodeLockstepConfig nc{};
-    nc.budget.max_long = 150;  // same position limits as the pipeline's PreTradeRiskConfig
-    nc.budget.max_short = 150;
+    nc.budget = pc.risk;  // R2-3: one risk::RiskLimits for the backtest pipeline and the node core
     auto check = [&](const char* name, const auto& proto, const core::PipelineConfig& p, const NodeLockstepConfig& n,
                      uint64_t min_fills) {
         const auto cl = run_closed_loop_reference(rec, p, proto);
@@ -320,6 +319,44 @@ LLTS_TEST(node_lockstep_equals_closed_loop_backtest) {
     auto nci = nc;
     nci.default_tif = exec::OuchTif::IOC;
     check("imbalance_taker", strategy::ImbalanceTaker{phase6_taker_config()}, pci, nci, 100);
+}
+
+// R2-3: one risk::RiskLimits object, tight enough that every class of check fires, given to the
+// backtest pipeline and to the node core: the core refuses exactly what the backtest refused,
+// so fills stay identical.
+LLTS_TEST(node_lockstep_tight_shared_limits_identical) {
+    const auto rec = record_synthetic_market(phase6_recording(60'000, 0xD5'0001ULL));
+    auto pc = phase6_pipeline_config(1);
+    pc.risk = risk::RiskLimits{.max_long_pos = 20,
+                               .max_short_pos = 20,
+                               .max_order_qty = 10,
+                               .max_notional_ticks = 1'000'000'000LL,
+                               .price_collar_bps = 300,
+                               .max_open_orders = 2,
+                               .max_msgs_per_sec = 200,
+                               .burst = 2,
+                               .max_loss_ticks = 0,
+                               .self_trade_prevention = true,
+                               .trading_armed = true,
+                               .kill_flag = false};
+    NodeLockstepConfig nc{};
+    nc.budget = pc.risk;
+    auto check = [&](const char* name, const auto& proto) {
+        const auto cl = run_closed_loop_reference(rec, pc, proto);
+        const auto nl = run_node_lockstep(rec, proto, nc);
+        LLTS_EXPECT_TRUE(same_fills(cl.fills, nl.fills));
+        LLTS_EXPECT_EQ(nl.core_position, cl.digest.position);
+        LLTS_EXPECT_EQ(nl.host_position, cl.digest.position);
+        LLTS_EXPECT_GT(nl.core_rejects, 0U);
+        LLTS_EXPECT_LE(cl.digest.position < 0 ? -cl.digest.position : cl.digest.position, 20);
+        LLTS_EXPECT_GT(cl.fills.size(), 0U);
+        std::printf("  %-16s tight limits: backtest fills=%zu pos=%lld | node fills=%zu pos=%lld core rejects=%llu\n",
+                    name, cl.fills.size(), static_cast<long long>(cl.digest.position), nl.fills.size(),
+                    static_cast<long long>(nl.core_position), static_cast<unsigned long long>(nl.core_rejects));
+    };
+    check("ema_momentum", examples::EmaMomentumTaker{});
+    check("depth_imbalance", examples::DepthImbalanceTaker{});
+    check("twap", examples::TwapSlicer{});
 }
 
 // Replace-heavy market making: the node emulates REPLACE as cancel-then-new, so fills differ

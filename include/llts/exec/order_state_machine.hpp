@@ -15,19 +15,14 @@
 #include "llts/exec/order_id_codec.hpp"
 #include "llts/exec/ouch_codec.hpp"
 #include "llts/protocol/canonical_events.hpp"
+#include "llts/risk/pretrade_engine.hpp"
 
 namespace llts::exec {
 
-// Extended pre-trade risk configuration including Price Collar & Kill Flag.
-struct PreTradeRiskConfig {
-    int64_t max_long_pos{1000};
-    int64_t max_short_pos{-1000};
-    int64_t max_order_qty{500};
-    int64_t max_notional_ticks{100'000'000'000LL};
-    int64_t price_collar_bps{500};  // 500 bps = 5.00% max deviation from ref_price (0 = disabled)
-    bool trading_armed{false};      // RSK-07: Fail-Safe Default (TRADING=LOCKED until explicitly armed)
-    bool kill_flag{false};
-};
+// The OMS's pre-trade limits are the unified risk::RiskLimits (R2-3); this alias keeps the
+// historical name. Short limits are magnitudes (R2-6): max_short_pos = 150 allows -150, and the
+// legacy negative spelling (-150) means the same.
+using PreTradeRiskConfig = risk::RiskLimits;
 
 enum class OrderState : uint8_t {
     EMPTY = 0,
@@ -168,7 +163,7 @@ public:
     explicit OrderStateMachine(PreTradeRiskConfig cfg = {}) noexcept { reset(cfg); }
 
     void reset(PreTradeRiskConfig cfg = {}) noexcept {
-        cfg_ = cfg;
+        risk_.configure(cfg);
         active_orders_.fill(ManagedOrder{});
         if constexpr (KeySoA) {
             keys_.fill(0);
@@ -194,41 +189,54 @@ public:
         out_of_order_events_ = 0;
     }
 
-    void trip_kill_flag() noexcept { cfg_.kill_flag = true; }
-    void clear_kill_flag() noexcept { cfg_.kill_flag = false; }
-    void set_trading_armed(bool armed) noexcept { cfg_.trading_armed = armed; }
+    void trip_kill_flag() noexcept { risk_.trip_kill(); }
+    void clear_kill_flag() noexcept { risk_.clear_kill(); }
+    void set_trading_armed(bool armed) noexcept { risk_.set_armed(armed); }
     // Live control-plane risk parameter update (e.g. RCU hot-reload) without clearing orders or
     // positions. Preserves the active kill_flag unless the caller explicitly clears it.
-    void update_risk_config(const PreTradeRiskConfig& next) noexcept {
-        const bool keep_kill = cfg_.kill_flag;
-        cfg_ = next;
-        cfg_.kill_flag = keep_kill || next.kill_flag;
-    }
+    void update_risk_config(const PreTradeRiskConfig& next) noexcept { risk_.update(next); }
 
     // Pure (const) pre-trade evaluation: same checks, same priority as submit_new, no mutation.
-    // Used by submit_new itself and by the dry_run cache-warming path.
+    // Used by submit_new itself and by the dry_run cache-warming path. The checks and their
+    // order are risk::PreTradeRiskEngine's (shared with the node core); `now_ns` feeds the
+    // message-rate bucket, `crosses()` answers "would this trade with one of our own resting
+    // orders" (only asked when self_trade_prevention is on).
+    template <typename CrossesFn = risk::NoSelfCross>
     [[nodiscard]] protocol::RejectReason evaluate_new(uint32_t /*instrument_id*/, uint64_t clord_id,
                                                       protocol::Side side, int64_t price_ticks,
-                                                      int64_t qty,
-                                                      int64_t ref_price_ticks = 0) const noexcept {
-        if constexpr (BranchlessRisk) {
-            return evaluate_new_branchless(clord_id, side, price_ticks, qty, ref_price_ticks);
-        } else {
-            return evaluate_new_branchy(clord_id, side, price_ticks, qty, ref_price_ticks);
+                                                      int64_t qty, int64_t ref_price_ticks = 0,
+                                                      uint64_t now_ns = 0,
+                                                      CrossesFn&& crosses = CrossesFn{}) const noexcept {
+        const protocol::RejectReason gate = risk_.check_gates();
+        if (gate != protocol::RejectReason::NONE) {
+            return gate;
         }
+        const risk::OrderCheck c{.side = side,
+                                 .price_ticks = price_ticks,
+                                 .qty = qty,
+                                 .reserve = qty,
+                                 .ref_price_ticks = ref_price_ticks,
+                                 .open_orders = active_order_count_,
+                                 .count_open = true,
+                                 .duplicate = clord_id == 0 || find_order(clord_id) != nullptr,
+                                 .parent_fits = true};
+        return risk_.template check_order<BranchlessRisk>(c, exposure(), now_ns, crosses);
     }
 
     // Pre-trade Risk Gate + register new order in PENDING_NEW.
     // `ref_price_ticks` (optional BBO mid): when > 0 and price_collar_bps > 0, enforces Price Collar.
+    template <typename CrossesFn = risk::NoSelfCross>
     [[nodiscard]] protocol::RejectReason submit_new(
         uint64_t clord_id, uint32_t instrument_id, protocol::Side side,
-        int64_t price_ticks, int64_t qty, int64_t ref_price_ticks = 0) noexcept {
+        int64_t price_ticks, int64_t qty, int64_t ref_price_ticks = 0, uint64_t now_ns = 0,
+        CrossesFn&& crosses = CrossesFn{}) noexcept {
         const protocol::RejectReason rej =
-            evaluate_new(instrument_id, clord_id, side, price_ticks, qty, ref_price_ticks);
+            evaluate_new(instrument_id, clord_id, side, price_ticks, qty, ref_price_ticks, now_ns, crosses);
         if (rej != protocol::RejectReason::NONE) {
             ++total_orders_rejected_;
             return rej;
         }
+        risk_.on_accepted(now_ns);
         // evaluate_new proved the worst-case exposure fits: reserve it.
         force_add_exposure(side, qty);
 
@@ -291,14 +299,14 @@ public:
     // Request Replace (Cancel/Replace):
     // Reserves additional worst-case exposure if new_qty > orig_qty (or worst-case old/new overlap).
     // THROTTLED = a cancel/replace for this order is already in flight (see change_in_flight).
+    template <typename CrossesFn = risk::NoSelfCross>
     [[nodiscard]] protocol::RejectReason request_replace(
         uint64_t orig_clord_id, uint64_t new_clord_id, int64_t new_price_ticks,
-        int64_t new_qty, int64_t ref_price_ticks = 0) noexcept {
-        if (cfg_.kill_flag) {
-            return protocol::RejectReason::KILL_SWITCH;
-        }
-        if (!cfg_.trading_armed) {
-            return protocol::RejectReason::TRADING_LOCKED;
+        int64_t new_qty, int64_t ref_price_ticks = 0, uint64_t now_ns = 0,
+        CrossesFn&& crosses = CrossesFn{}) noexcept {
+        const protocol::RejectReason gate = risk_.check_gates();
+        if (gate != protocol::RejectReason::NONE) {
+            return gate;
         }
         ManagedOrder* ord = find_order(orig_clord_id);
         if (ord == nullptr || ord->is_terminal()) {
@@ -311,29 +319,6 @@ public:
         if (new_clord_id == 0 || find_order(new_clord_id) != nullptr) {
             return protocol::RejectReason::DUPLICATE_ORDER;
         }
-        if (new_price_ticks <= 0) {
-            return protocol::RejectReason::INVALID_PRICE;
-        }
-        if (new_qty <= 0 || new_qty > cfg_.max_order_qty) {
-            return protocol::RejectReason::INVALID_QTY;
-        }
-        if (ref_price_ticks > 0 && cfg_.price_collar_bps > 0) {
-            const int64_t diff = (new_price_ticks > ref_price_ticks)
-                                     ? (new_price_ticks - ref_price_ticks)
-                                     : (ref_price_ticks - new_price_ticks);
-            const __int128 max_dev = (static_cast<__int128>(ref_price_ticks) *
-                                      static_cast<__int128>(cfg_.price_collar_bps)) /
-                                     10'000;
-            if (static_cast<__int128>(diff) > max_dev) {
-                return protocol::RejectReason::INVALID_PRICE;
-            }
-        }
-        const auto notional =
-            common::FixedPointPrice::from_ticks(new_price_ticks).checked_notional_ticks(new_qty);
-        if (!notional.has_value() || *notional > cfg_.max_notional_ticks) {
-            return protocol::RejectReason::RISK_LIMIT;
-        }
-
         // Worst-case exposure during Replace transition:
         // Target remaining qty if replace succeeds is max(0, new_qty - cum_qty);
         // Worst-case exposure must cover max(current_reserved, target_remaining).
@@ -341,12 +326,24 @@ public:
         const int64_t worst_case_need =
             (target_leaves > ord->reserved_qty) ? target_leaves : ord->reserved_qty;
         const int64_t extra_reserve = worst_case_need - ord->reserved_qty;
+        const risk::OrderCheck c{.side = ord->side,
+                                 .price_ticks = new_price_ticks,
+                                 .qty = new_qty,
+                                 .reserve = extra_reserve,
+                                 .ref_price_ticks = ref_price_ticks,
+                                 .open_orders = 0,
+                                 .count_open = false,
+                                 .duplicate = false,
+                                 .parent_fits = true};
+        const protocol::RejectReason rej = risk_.check_order(c, exposure(), now_ns, crosses);
+        if (rej != protocol::RejectReason::NONE) {
+            return rej;
+        }
         if (extra_reserve > 0) {
-            if (!try_reserve_exposure(ord->side, extra_reserve)) {
-                return protocol::RejectReason::RISK_LIMIT;
-            }
+            force_add_exposure(ord->side, extra_reserve);
             ord->reserved_qty += extra_reserve;
         }
+        risk_.on_accepted(now_ns);
 
         ord->pending_replace_clord_id = new_clord_id;
         ord->pending_replace_price_ticks = new_price_ticks;
@@ -751,7 +748,11 @@ public:
     // REPLACED applied implicitly because a report on the replacement id arrived first
     [[nodiscard]] uint64_t implicit_replaces() const noexcept { return implicit_replaces_; }
     [[nodiscard]] uint64_t out_of_order_events() const noexcept { return out_of_order_events_; }
-    [[nodiscard]] const PreTradeRiskConfig& config() const noexcept { return cfg_; }
+    [[nodiscard]] const PreTradeRiskConfig& config() const noexcept { return risk_.limits(); }
+    [[nodiscard]] const risk::PreTradeRiskEngine& risk_engine() const noexcept { return risk_; }
+    [[nodiscard]] risk::Exposure exposure() const noexcept {
+        return risk::Exposure{net_position_, pending_buy_qty_, pending_sell_qty_};
+    }
 
     // Visit every non-terminal order (operational paths such as mass cancel; linear scan of the
     // MaxOrders slots, never on the per-event hot path).
@@ -813,27 +814,6 @@ private:
     [[nodiscard]] static constexpr TransitionAction table_action(OrderState st,
                                                                  OmsEventKind ev) noexcept {
         return kOmsTransitionTable[static_cast<std::size_t>(st)][static_cast<std::size_t>(ev)];
-    }
-
-    [[nodiscard]] bool try_reserve_exposure(protocol::Side side, int64_t qty) noexcept {
-        if (side == protocol::Side::BUY) {
-            const __int128 worst_long = static_cast<__int128>(net_position_) +
-                                        static_cast<__int128>(pending_buy_qty_) +
-                                        static_cast<__int128>(qty);
-            if (worst_long > cfg_.max_long_pos) {
-                return false;
-            }
-            pending_buy_qty_ += qty;
-            return true;
-        }
-        const __int128 worst_short = static_cast<__int128>(net_position_) -
-                                     static_cast<__int128>(pending_sell_qty_) -
-                                     static_cast<__int128>(qty);
-        if (worst_short < cfg_.max_short_pos) {
-            return false;
-        }
-        pending_sell_qty_ += qty;
-        return true;
     }
 
     void force_add_exposure(protocol::Side side, int64_t qty) noexcept {
@@ -899,106 +879,6 @@ private:
         }
     }
 
-    [[nodiscard]] protocol::RejectReason evaluate_new_branchy(uint64_t clord_id, protocol::Side side,
-                                                              int64_t price_ticks, int64_t qty,
-                                                              int64_t ref_price_ticks) const noexcept {
-        if (cfg_.kill_flag) {
-            return protocol::RejectReason::KILL_SWITCH;
-        }
-        if (!cfg_.trading_armed) {
-            return protocol::RejectReason::TRADING_LOCKED;
-        }
-        if (clord_id == 0 || find_order(clord_id) != nullptr) {
-            return protocol::RejectReason::DUPLICATE_ORDER;
-        }
-        if (price_ticks <= 0) {
-            return protocol::RejectReason::INVALID_PRICE;
-        }
-        if (qty <= 0 || qty > cfg_.max_order_qty ||
-            (side != protocol::Side::BUY && side != protocol::Side::SELL)) {
-            return protocol::RejectReason::INVALID_QTY;
-        }
-        // Price Collar check (pure integer arithmetic, zero float!)
-        if (ref_price_ticks > 0 && cfg_.price_collar_bps > 0) {
-            const int64_t diff = (price_ticks > ref_price_ticks)
-                                     ? (price_ticks - ref_price_ticks)
-                                     : (ref_price_ticks - price_ticks);
-            const __int128 max_dev = (static_cast<__int128>(ref_price_ticks) *
-                                      static_cast<__int128>(cfg_.price_collar_bps)) /
-                                     10'000;
-            if (static_cast<__int128>(diff) > max_dev) {
-                return protocol::RejectReason::INVALID_PRICE;
-            }
-        }
-        // Notional check (__int128 overflow-safe)
-        const auto notional =
-            common::FixedPointPrice::from_ticks(price_ticks).checked_notional_ticks(qty);
-        if (!notional.has_value() || *notional > cfg_.max_notional_ticks) {
-            return protocol::RejectReason::RISK_LIMIT;
-        }
-        // Worst-case position limit (checked, not reserved)
-        if (!exposure_fits(side, qty)) {
-            return protocol::RejectReason::RISK_LIMIT;
-        }
-        return protocol::RejectReason::NONE;
-    }
-
-    // Every check is computed unconditionally (the only loop left is the duplicate probe);
-    // failures become bits ordered by priority, the first one wins via countr_zero.
-    [[nodiscard]] protocol::RejectReason evaluate_new_branchless(uint64_t clord_id, protocol::Side side,
-                                                                 int64_t price_ticks, int64_t qty,
-                                                                 int64_t ref_price_ticks) const noexcept {
-        const bool is_buy = side == protocol::Side::BUY;
-        const bool is_sell = side == protocol::Side::SELL;
-        const __int128 px = price_ticks;
-        const __int128 q = qty;
-        const __int128 ref = ref_price_ticks;
-        const __int128 diff = px > ref ? px - ref : ref - px;
-        const __int128 max_dev = (ref * static_cast<__int128>(cfg_.price_collar_bps)) / 10'000;
-        const __int128 notional = px * q;
-        const __int128 worst_long = static_cast<__int128>(net_position_) +
-                                    static_cast<__int128>(pending_buy_qty_) + q;
-        const __int128 worst_short = static_cast<__int128>(net_position_) -
-                                     static_cast<__int128>(pending_sell_qty_) - q;
-        const bool dup = (clord_id == 0) | (find_order(clord_id) != nullptr);
-        const bool collar = (ref_price_ticks > 0) & (cfg_.price_collar_bps > 0) & (diff > max_dev);
-        const bool notional_bad = (notional > static_cast<__int128>(cfg_.max_notional_ticks)) |
-                                  (notional < static_cast<__int128>(INT64_MIN));
-        const bool exposure_bad = (is_buy & (worst_long > cfg_.max_long_pos)) |
-                                  (!is_buy & (worst_short < cfg_.max_short_pos));
-        const uint32_t mask =
-            (static_cast<uint32_t>(cfg_.kill_flag) << 0U) |
-            (static_cast<uint32_t>(!cfg_.trading_armed) << 1U) |
-            (static_cast<uint32_t>(dup) << 2U) |
-            (static_cast<uint32_t>(price_ticks <= 0) << 3U) |
-            (static_cast<uint32_t>((qty <= 0) | (qty > cfg_.max_order_qty) | !(is_buy | is_sell)) << 4U) |
-            (static_cast<uint32_t>(collar) << 5U) |
-            (static_cast<uint32_t>(notional_bad) << 6U) |
-            (static_cast<uint32_t>(exposure_bad) << 7U) |
-            (1U << 8U);  // sentinel -> NONE
-        static constexpr protocol::RejectReason kByBit[9] = {
-            protocol::RejectReason::KILL_SWITCH,     protocol::RejectReason::TRADING_LOCKED,
-            protocol::RejectReason::DUPLICATE_ORDER, protocol::RejectReason::INVALID_PRICE,
-            protocol::RejectReason::INVALID_QTY,     protocol::RejectReason::INVALID_PRICE,
-            protocol::RejectReason::RISK_LIMIT,      protocol::RejectReason::RISK_LIMIT,
-            protocol::RejectReason::NONE,
-        };
-        return kByBit[static_cast<std::size_t>(std::countr_zero(mask))];
-    }
-
-    [[nodiscard]] bool exposure_fits(protocol::Side side, int64_t qty) const noexcept {
-        if (side == protocol::Side::BUY) {
-            const __int128 worst_long = static_cast<__int128>(net_position_) +
-                                        static_cast<__int128>(pending_buy_qty_) +
-                                        static_cast<__int128>(qty);
-            return worst_long <= cfg_.max_long_pos;
-        }
-        const __int128 worst_short = static_cast<__int128>(net_position_) -
-                                     static_cast<__int128>(pending_sell_qty_) -
-                                     static_cast<__int128>(qty);
-        return worst_short >= cfg_.max_short_pos;
-    }
-
     ManagedOrder* allocate_slot(uint64_t clord_id) noexcept {
         std::size_t idx = OrderIdCodec::slot_index<MaxOrders>(clord_id);
         for (std::size_t probe = 0; probe < MaxOrders; ++probe) {
@@ -1049,7 +929,7 @@ private:
         }
     }
 
-    PreTradeRiskConfig cfg_{};
+    risk::PreTradeRiskEngine risk_{};
     std::array<ManagedOrder, MaxOrders> active_orders_{};
     struct Empty {};
     // KeySoA: dense probe keys (0 = empty slot). Zero bytes when the switch is off.

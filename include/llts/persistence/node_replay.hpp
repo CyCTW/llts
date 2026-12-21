@@ -298,7 +298,7 @@ inline ReplayReport replay_capture(const std::string& dir) {
                                                             ": publication order not monotonic");
                 }
                 last_read = rd.seq;
-                d->quote(it->second, r.ts);
+                d->quote(it->second, r.ts, sink);
                 ++rep.market_reads;
                 rep.market_consumed += rd.consumed;
                 break;

@@ -602,11 +602,11 @@ LLTS_TEST(rd_r2_mass_cancel_chases_inflight_replace_successor) {
     LLTS_EXPECT_TRUE(r.strat.rejected.back().second == protocol::RejectReason::KILL_SWITCH);
 }
 
-// PipelineRiskGuard::local_stp: a NEW / REPLACE that would trade with our own opposite order is
+// RiskLimits::self_trade_prevention (pipeline): a NEW / REPLACE that would trade with our own opposite order is
 // refused locally (SELF_TRADE); an order with a replace in flight counts at both prices.
 LLTS_TEST(rd_r2_local_stp_guard) {
     core::PipelineConfig pc = armed_pipeline();
-    pc.guard.local_stp = true;
+    pc.risk.self_trade_prevention = true;
     PipeRig r(pc);
     r.strat.next.push({.action = strategy::QuoteActionKind::NEW_ORDER, .side = protocol::Side::SELL, .orig_clord_id = 0,
                        .price_ticks = 100, .qty = 5});
@@ -640,7 +640,7 @@ LLTS_TEST(rd_r2_local_stp_guard) {
     LLTS_EXPECT_EQ(r.pipe->stp_rejects(), 3U);
 }
 
-// PipelineRiskGuard::max_loss_ticks trips the kill switch and leaves no open order;
+// RiskLimits::max_loss_ticks (pipeline) trips the kill switch and leaves no open order;
 // max_msgs_per_sec caps NEW + REPLACE traffic.
 LLTS_TEST(rd_r2_loss_and_rate_guards_in_backtest) {
     const auto rec = record_synthetic_market(phase6_recording(120'000, 0xD5'0004ULL));
@@ -648,7 +648,7 @@ LLTS_TEST(rd_r2_loss_and_rate_guards_in_backtest) {
     {
         BacktestConfig cfg{};
         cfg.pipeline = phase6_pipeline_config(1);
-        cfg.pipeline.guard.max_loss_ticks = 1'500;
+        cfg.pipeline.risk.max_loss_ticks = 1'500;
         cfg.latency = lat.cfg;
         auto bt = std::make_unique<Backtester<examples::EmaMomentumTaker, QueueVenue>>();
         bt->reset(rec, cfg, QueueVenueConfig{}, examples::EmaMomentumTaker{});
@@ -667,8 +667,8 @@ LLTS_TEST(rd_r2_loss_and_rate_guards_in_backtest) {
     {
         BacktestConfig cfg{};
         cfg.pipeline = phase6_pipeline_config(1);
-        cfg.pipeline.guard.max_msgs_per_sec = 2'000;
-        cfg.pipeline.guard.burst = 20;
+        cfg.pipeline.risk.max_msgs_per_sec = 2'000;
+        cfg.pipeline.risk.burst = 20;
         cfg.latency = lat.cfg;
         auto bt = std::make_unique<Backtester<examples::JoinTouchMarketMaker, QueueVenue>>();
         bt->reset(rec, cfg, QueueVenueConfig{}, examples::JoinTouchMarketMaker{});
@@ -727,9 +727,9 @@ LLTS_TEST(rd_r2_risk_guarded_strategy_halts_and_caps) {
 LLTS_TEST(rd_r2_socket_paper_trading_equals_closed_loop) {
     const auto rec = record_synthetic_market(phase6_recording(20'000, 0xD5'0006ULL));
     auto pc = phase6_pipeline_config(1);
-    pc.guard.local_stp = true;
-    pc.guard.max_msgs_per_sec = 50'000;
-    pc.guard.burst = 50;
+    pc.risk.self_trade_prevention = true;
+    pc.risk.max_msgs_per_sec = 50'000;
+    pc.risk.burst = 50;
     auto check = [&](const char* name, const auto& proto) {
         const auto cl = run_closed_loop_reference(rec, pc, proto);
         const auto so = run_socket_lockstep(rec, pc, proto);
@@ -901,7 +901,7 @@ LLTS_TEST(rd_r4_sweep_seeds_venues_invariants) {
     for (const uint64_t seed : {0xA1ULL, 0xB2ULL, 0xC3ULL}) {
         const auto rec = record_synthetic_market(phase6_recording(50'000, seed));
         auto pc = phase6_pipeline_config(1);
-        pc.guard.local_stp = true;
+        pc.risk.self_trade_prevention = true;
         auto check = [&](const auto& proto, int64_t pos_bound) {
             using S = std::decay_t<decltype(proto)>;
             const RunSummary rs[] = {run_bt<S, QueueVenue>(rec, proto, pc, QueueVenueConfig{}, lat),
@@ -1090,8 +1090,8 @@ LLTS_TEST(rd_r5_replace_ioc_and_fok_parity_both_venues) {
 }
 
 // R5-1 & R5-5: local_stp resolves REPLACE side from OMS (even if StrategyDecision::side is NONE),
-// catches MARKET orders against opposite resting orders, rebuilds index on live update_guard(),
-// and loss guard re-arms after clear_kill_switch() + update_guard().
+// catches MARKET orders against opposite resting orders, rebuilds index on live update_risk_config(),
+// and loss guard re-arms after clear_kill_switch() + update_risk_config().
 LLTS_TEST(rd_r5_local_stp_replace_side_and_loss_guard_rearm) {
     struct ManualStrat {
         strategy::OwnOrderTracker<> tracker{};
@@ -1123,7 +1123,7 @@ LLTS_TEST(rd_r5_local_stp_replace_side_and_loss_guard_rearm) {
     ManualStrat strat;
     NullTransport tr;
     core::PipelineConfig pcfg = phase6_pipeline_config(1);
-    pcfg.guard.local_stp = false;  // start disabled, then enable dynamically via update_guard
+    pcfg.risk.self_trade_prevention = false;  // start disabled, then enable dynamically via update_risk_config
     auto pipe = std::make_unique<core::TradingPipeline<common::SimulatedClock, ManualStrat, NullTransport>>(
         clock, strat, tr, pcfg);
     // Seed a two-sided book (100 / 106) so mid = 103
@@ -1139,10 +1139,10 @@ LLTS_TEST(rd_r5_local_stp_replace_side_and_loss_guard_rearm) {
     const uint64_t sell_id = strat.tracker.working(protocol::Side::SELL)->clord_id;
 
     // Enable local_stp live (without reset): index must pick up existing open orders.
-    core::PipelineRiskGuard g = pcfg.guard;
-    g.local_stp = true;
+    risk::RiskLimits g = pcfg.risk;
+    g.self_trade_prevention = true;
     g.max_loss_ticks = 20;
-    pipe->update_guard(g);
+    pipe->update_risk_config(g);
 
     // Replace BUY @ 100 -> 102 WITHOUT setting .side (defaults to Side::NONE): must NOT false-STP!
     strategy::DecisionBatch ok_rep{};
@@ -1184,7 +1184,7 @@ LLTS_TEST(rd_r5_local_stp_replace_side_and_loss_guard_rearm) {
     // Operator widens max_loss_ticks to 100 and clears kill switch -> trading resumes, AND a further
     // drop to mid = 95 (loss = -150 <= -100) trips the loss guard a SECOND time!
     g.max_loss_ticks = 100;
-    pipe->update_guard(g);
+    pipe->update_risk_config(g);
     pipe->clear_kill_switch();
     LLTS_EXPECT_FALSE(pipe->kill_switch_tripped());
 
@@ -1339,7 +1339,7 @@ LLTS_TEST(rd_r5_callback_transport_disconnect_oms_and_tracker_parity) {
 LLTS_TEST(rd_r5_twap_slicer_passive_to_ioc_to_market_and_timer_consistency) {
     const auto rec = record_synthetic_market(phase6_recording(40'000, 501));
     auto pcfg = phase6_pipeline_config(1);
-    pcfg.guard.local_stp = true;  // verifies IOC replace without .side does not false-STP
+    pcfg.risk.self_trade_prevention = true;  // verifies IOC replace without .side does not false-STP
     const examples::TwapSlicerConfig tcfg{
         .side = protocol::Side::BUY,
         .target_qty = 60,
@@ -1430,7 +1430,7 @@ LLTS_TEST(rd_r5_twap_slicer_passive_to_ioc_to_market_and_timer_consistency) {
 LLTS_TEST(rd_r5_depth_imbalance_taker_top5_hook_and_dry_run_purity) {
     const auto rec = record_synthetic_market(phase6_recording(30'000, 503));
     auto pcfg = phase6_pipeline_config(1);
-    pcfg.guard.local_stp = true;
+    pcfg.risk.self_trade_prevention = true;
     const examples::DepthImbalanceTaker proto{};
     const auto lat = latency_measured();
 
@@ -1531,7 +1531,7 @@ LLTS_TEST(rd_r6_risk_guarded_depth_and_twap_composition) {
 
     const auto rec = record_synthetic_market(phase6_recording(30'000, 601));
     auto pc = phase6_pipeline_config(1);
-    pc.guard.local_stp = true;
+    pc.risk.self_trade_prevention = true;
     const auto lat = latency_measured();
 
     // RiskGuarded<DepthImbalanceTaker> receives Top-5 callbacks and enforces position cap.
@@ -1637,7 +1637,7 @@ LLTS_TEST(rd_r6_full_sweep_new_strategies_seeds_venues) {
     for (const uint64_t seed : {0xD4ULL, 0xE5ULL, 0xF6ULL}) {
         const auto rec = record_synthetic_market(phase6_recording(30'000, seed));
         auto pc = phase6_pipeline_config(1);
-        pc.guard.local_stp = true;
+        pc.risk.self_trade_prevention = true;
 
         auto sweep = [&](const auto& proto, int64_t pos_bound) {
             using S = std::decay_t<decltype(proto)>;

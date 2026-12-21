@@ -11,7 +11,7 @@
 //   * self-trade     : a NEW / REPLACE priced through one of our own working orders on the other
 //                      side is dropped (the venue's STP would otherwise cancel it - or self-trade).
 //
-// The framework-level counterparts (pipeline kill switch + mass cancel, PipelineRiskGuard loss /
+// The framework-level counterparts (pipeline kill switch + mass cancel, risk::RiskLimits loss /
 // rate / local STP) act below the strategy; this wrapper shows what a strategy can enforce itself.
 
 #include <cstdint>

@@ -471,22 +471,11 @@ using DefaultTuning = BaselineTuning;
 //   -> Pre-built OUCH/SoupBinTCP Template Patch -> TransportConcept TX!
 //
 // Strictly ZERO heap allocations after construction (AllocationGuard verified).
-// Optional pipeline-level guards that complete the spec's 7 pre-trade checks for a single-strategy
-// TradingPipeline (the OMS covers kill / armed, collar, size / notional and worst-case position).
-// Everything defaults to OFF so existing runs (and their golden digests) are unchanged.
-struct PipelineRiskGuard {
-    // Check 5: realised + mark-to-market loss at the BBO mid. When cash + pos * mid <= -max_loss_ticks
-    // the pipeline trips its kill switch and mass-cancels every open order (0 = off).
-    int64_t max_loss_ticks{0};
-    // Check 6: integer token bucket over NEW + REPLACE messages (cancels are never throttled).
-    // Over the limit the decision is refused with THROTTLED and nothing is sent (0 = off).
-    uint64_t max_msgs_per_sec{0};
-    uint64_t burst{0};
-    // Check 7: local self-trade prevention. A NEW / REPLACE whose price would trade against one of
-    // our own open orders on the other side is refused with SELF_TRADE before it leaves.
-    bool local_stp{false};
-};
-
+// Pre-trade risk (R2-3): PipelineConfig::risk is the unified risk::RiskLimits, enforced by the
+// OMS's risk::PreTradeRiskEngine - the same engine, checks and priority the node core runs per
+// strategy. The spec's loss limit (max_loss_ticks), NEW / REPLACE message rate
+// (max_msgs_per_sec + burst) and local self-trade prevention (self_trade_prevention) live there
+// too; they default to OFF so existing runs (and their golden digests) are unchanged.
 struct PipelineConfig {
     uint32_t instrument_id{1};
     int64_t tick_size{1};
@@ -497,8 +486,7 @@ struct PipelineConfig {
     uint64_t account_id{1001};
     exec::OuchTif default_tif{exec::OuchTif::DAY};
     exec::StpMode stp_mode{exec::StpMode::CANCEL_NEWEST};
-    exec::PreTradeRiskConfig risk{};
-    PipelineRiskGuard guard{};
+    risk::RiskLimits risk{};
 };
 
 template <common::ClockConcept ClockT,
@@ -542,7 +530,6 @@ public:
         risk_rejects_ = 0;
         dry_runs_ = 0;
         dry_run_sink_ = 0;
-        rate_.configure(cfg_.guard.max_msgs_per_sec, cfg_.guard.burst);
         loss_tripped_ = false;
         own_overflow_ = false;
         n_deferred_ = 0;
@@ -598,15 +585,14 @@ public:
         loss_tripped_ = false;
     }
 
-    // Live control-plane update of PipelineRiskGuard without resetting the book or OMS.
-    void update_guard(PipelineRiskGuard next) noexcept {
-        const bool enable_stp = next.local_stp && !cfg_.guard.local_stp;
-        const bool rate_changed = next.max_msgs_per_sec != cfg_.guard.max_msgs_per_sec ||
-                                  next.burst != cfg_.guard.burst;
-        cfg_.guard = next;
-        if (rate_changed) {
-            rate_.configure(cfg_.guard.max_msgs_per_sec, cfg_.guard.burst);
-        }
+    // Live control-plane update of the pre-trade limits (e.g. RCU hot-reload) without clearing
+    // the book, orders or positions. Preserves an active kill flag until clear_kill_switch(); keeps
+    // the rate bucket unless the rate changes; turning self_trade_prevention on rebuilds the
+    // own-order index from the OMS.
+    void update_risk_config(const risk::RiskLimits& next) noexcept {
+        const bool enable_stp = next.self_trade_prevention && !cfg_.risk.self_trade_prevention;
+        cfg_.risk = next;
+        oms_.update_risk_config(next);
         if (enable_stp) {
             n_own_ = 0;
             own_overflow_ = false;
@@ -618,13 +604,6 @@ public:
                 }
             });
         }
-    }
-
-    // Live control-plane update of OMS pre-trade risk limits (e.g. RCU hot-reload) without
-    // clearing orders or positions. Preserves an active kill flag until clear_kill_switch().
-    void update_risk_config(const exec::PreTradeRiskConfig& next) noexcept {
-        cfg_.risk = next;
-        oms_.update_risk_config(next);
     }
 
     [[nodiscard]] bool kill_switch_tripped() const noexcept { return oms_.config().kill_flag; }
@@ -918,7 +897,7 @@ private:
     [[nodiscard]] std::size_t run_strategy_and_dispatch(uint64_t now_ns) noexcept {
         if constexpr (strategy::HasBookDepthHook<StrategyT>) {
             const auto depth = book_.template top_depth<5>();
-            if (cfg_.guard.max_loss_ticks > 0) {
+            if (cfg_.risk.max_loss_ticks > 0) {
                 check_loss_guard(depth.tob);
             }
             strategy::DecisionBatch batch{};
@@ -926,7 +905,7 @@ private:
             return dispatch_decisions(batch, depth.tob.mid_price_ticks());
         } else {
             const md::TopOfBook tob = book_.top_of_book();
-            if (cfg_.guard.max_loss_ticks > 0) {
+            if (cfg_.risk.max_loss_ticks > 0) {
                 check_loss_guard(tob);
             }
             strategy::DecisionBatch batch{};
@@ -959,29 +938,19 @@ private:
             const auto& dec = batch.items[i];
             const bool tif_override = dec.tif != strategy::kDefaultTif;
             const exec::OuchTif tif = tif_override ? dec.tif : cfg_.default_tif;
-            if (dec.action != strategy::QuoteActionKind::CANCEL_ORDER &&
-                dec.action != strategy::QuoteActionKind::NONE) {
-                if (cfg_.guard.local_stp && crosses_own_order(dec)) {
-                    ++risk_rejects_;
-                    ++stp_rejects_;
-                    notify_decision_rejected(dec, protocol::RejectReason::SELF_TRADE);
-                    continue;
-                }
-                if (cfg_.guard.max_msgs_per_sec != 0 && !rate_.can_consume(clock_.now_ns())) {
-                    ++rate_throttled_;
-                    notify_decision_rejected(dec, protocol::RejectReason::THROTTLED);
-                    continue;
-                }
-            }
+            // Rate (THROTTLED) and self-trade (SELF_TRADE) are checks 10 and 11 of the OMS's
+            // risk engine; `crosses` is only asked when self_trade_prevention is on.
+            auto crosses = [this, &dec]() noexcept { return crosses_own_order(dec); };
+            const uint64_t risk_now = cfg_.risk.max_msgs_per_sec != 0 ? clock_.now_ns() : 0;  // clock read only if rated
             if (dec.action == strategy::QuoteActionKind::NEW_ORDER) {
                 const bool is_market = dec.order_type == exec::OuchOrderType::MARKET;
                 const int64_t eval_px = (is_market && dec.price_ticks <= 0) ? ref_px : dec.price_ticks;
                 const uint64_t clord_id = id_gen_.next();
                 const auto rej = oms_.submit_new(clord_id, cfg_.instrument_id, dec.side,
                                                  eval_px, static_cast<int64_t>(dec.qty),
-                                                 ref_px);
+                                                 ref_px, risk_now, crosses);
                 if (rej != protocol::RejectReason::NONE) {
-                    ++risk_rejects_;
+                    count_risk_reject(rej);
                     notify_decision_rejected(dec, rej);
                     continue;
                 }
@@ -1012,14 +981,17 @@ private:
                 }
             } else if (dec.action == strategy::QuoteActionKind::REPLACE_ORDER) {
                 const uint64_t new_clord = id_gen_.next();
+                const exec::ManagedOrder* orig = oms_.find_order(dec.orig_clord_id);
+                const bool in_flight = orig != nullptr && OmsT::change_in_flight(orig->state);
                 const auto rej = oms_.request_replace(dec.orig_clord_id, new_clord, dec.price_ticks,
-                                                      static_cast<int64_t>(dec.qty), ref_px);
-                if (rej == protocol::RejectReason::THROTTLED) {
+                                                      static_cast<int64_t>(dec.qty), ref_px, risk_now,
+                                                      crosses);
+                if (rej == protocol::RejectReason::THROTTLED && in_flight) {
                     notify_decision_rejected(dec, rej);
                     continue;  // a change is still in flight: re-decided on a later tick (new id)
                 }
                 if (rej != protocol::RejectReason::NONE) {
-                    ++risk_rejects_;
+                    count_risk_reject(rej);
                     notify_decision_rejected(dec, rej);
                     continue;
                 }
@@ -1081,11 +1053,24 @@ private:
 
     // ---- guards / mass cancel bookkeeping (all no-ops unless enabled or a mass cancel ran) ----
 
-    void check_loss_guard(const md::TopOfBook& tob) noexcept {
-        if (oms_.config().kill_flag || !tob.has_both()) {
+    // Rate refusals keep their own counter (they are not limit breaches); STP refusals count as
+    // risk rejects and as STP rejects, as before the unification.
+    void count_risk_reject(protocol::RejectReason rej) noexcept {
+        if (rej == protocol::RejectReason::THROTTLED) {
+            ++rate_throttled_;
             return;
         }
-        if (oms_.mark_to_market_pnl_ticks(tob.mid_price_ticks()) <= -cfg_.guard.max_loss_ticks) {
+        ++risk_rejects_;
+        if (rej == protocol::RejectReason::SELF_TRADE) {
+            ++stp_rejects_;
+        }
+    }
+
+    void check_loss_guard(const md::TopOfBook& tob) noexcept {
+        if (oms_.risk_engine().killed() || !tob.has_both()) {
+            return;
+        }
+        if (oms_.risk_engine().loss_breached(oms_.mark_to_market_pnl_ticks(tob.mid_price_ticks()))) {
             loss_tripped_ = true;
             ++guard_kill_trips_;
             (void)trip_kill_switch(true);
@@ -1093,10 +1078,7 @@ private:
     }
 
     void after_order_sent(uint64_t clord_id) noexcept {
-        if (cfg_.guard.max_msgs_per_sec != 0) {
-            rate_.consume(clock_.now_ns());
-        }
-        if (cfg_.guard.local_stp) {
+        if (cfg_.risk.self_trade_prevention) {
             if (n_own_ < own_ids_.size()) {
                 own_ids_[n_own_++] = clord_id;
             } else {
@@ -1106,13 +1088,13 @@ private:
     }
 
     void after_exec_report(const exec::OuchOutboundDecoded& rpt) noexcept {
-        if (cfg_.guard.max_loss_ticks > 0 && rpt.type == exec::OuchOutboundType::EXECUTED) {
+        if (cfg_.risk.max_loss_ticks > 0 && rpt.type == exec::OuchOutboundType::EXECUTED) {
             check_loss_guard(book_.top_of_book());
         }
         if (n_deferred_ != 0) {
             service_deferred_cancels();
         }
-        if (cfg_.guard.local_stp && n_own_ != 0) {
+        if (cfg_.risk.self_trade_prevention && n_own_ != 0) {
             compact_own_index();
         }
     }
@@ -1298,7 +1280,6 @@ private:
         uint64_t id;
         uint64_t successor;  // pending replacement id (0 = none)
     };
-    risk::IntegerTokenBucket rate_{};
     bool loss_tripped_{false};
     bool own_overflow_{false};
     std::array<DeferredCancel, 64> deferred_{};

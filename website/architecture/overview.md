@@ -99,7 +99,7 @@ flowchart TB
 ### 鐵律 4：同步風控與交易安全不變量優先
 - Tier 1 Pre-trade 風控必須位於送單前的**同步路徑（Inline）**，且以最壞情況（Worst-Case In-Flight Exposure）計算曝險：
   - 最大多頭曝險：`Position + PendingBuyQty + HwReservedBuyQty <= MaxLong`
-  - 最大空頭曝險：`Position - PendingSellQty - HwReservedSellQty >= MaxShort`
+  - 最大空頭曝險：`Position - PendingSellQty - HwReservedSellQty >= -MaxShort`（`MaxShort` 一律為正數大小，見 R2-6）
 - **禁止樂觀釋放額度**：送出 `CancelRequest` 進入 `PendingCancel` 期間，交易所仍可能成交（撤單競態）；在收到確定的 `Canceled` / `Rejected` / `Filled` 終態前，絕不可提前扣減 `PendingQty`。
 - **多層獨立 Kill Switch**：至少具備策略級、帳戶/核心級、閘道出口級、硬體 BAR0 閘門與交易所 Cancel-on-Disconnect（COD）多層獨立熔斷，任一層軟體死鎖都仍能由外層獨立截斷。
 
@@ -155,6 +155,7 @@ flowchart LR
 | **共用的部分（現況）** | 領域模組：L3 book、A/B 仲裁、gap 補包、`InlinePreTradeRisk`、SOR、OUCH/FIX codec；64 B / 256 B POD 訊息格式 | 同左（`MultiStrategyCore` 已串接 Tier 1 `InlinePreTradeRisk`） |
 | **不同的部分（現況）** | 組裝碼（事件迴圈、`OrderStateMachine`）各自一份 | 組裝碼各自一份；多程序版另有 supervisor、SHM fence、WAL 反壓與線上閘道對帳 |
 | **策略（現況）** | 任何 `StrategyConcept` 型別，以樣板參數內聯 | 同一批 `StrategyConcept` 型別經編譯期註冊表與 `StrategyHost<S>` 放上策略程序（`--strategy <sid>=<name>`），見[節點策略程序與意圖環格式](/architecture/node-strategies) |
+| **前置風控（現況）** | `TradingPipeline` 的 OMS 持有一個 `risk::PreTradeRiskEngine`（`PipelineConfig::risk`） | core（`MultiStrategyCore`）每個策略槽位一個同樣的 `risk::PreTradeRiskEngine`，加帳戶上限與跨策略 STP；兩邊同一個 `risk::RiskLimits` 型別、同一檢查順序，見[策略開發指南第四節](/guide/strategy-dev#四、風控設定) |
 | **確定性重播（現況）** | `DeterministicReplayRunner` / 回測器在程序內重跑 `TradingPipeline` | live core 與 `llts_node replay` 共用 `capture::Decisions` 與 `capture::Market`，以注入的 Sink 區分「寫 WAL + ring」與「比對 WAL」，**不經 `ChannelConcept`** |
 
 ::: warning 規劃，尚未實作（待組 C 拍板）

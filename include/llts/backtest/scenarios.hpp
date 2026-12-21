@@ -35,7 +35,7 @@ namespace llts::backtest {
     p.strategy_id = strategy_id;
     p.default_tif = tif;
     p.risk.max_long_pos = 150;
-    p.risk.max_short_pos = -150;
+    p.risk.max_short_pos = 150;
     p.risk.trading_armed = true;  // backtest harness explicitly arms trading
     return p;
 }
