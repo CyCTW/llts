@@ -32,6 +32,8 @@
 //   --journal-stall-ms N   fault injection: SIGSTOP journald for N ms, --journal-stall-at-ms T after ARM.
 //   --journal-flood N      fault injection: N DISARM commands while journald is stopped (forces a GAP).
 //   --snapshot-every N     hot-standby core writes a state snapshot every N WAL records (default 200000).
+//   --hw-rule SPEC         HAL-01: core arms one one-shot hardware rule SIDE:le|ge:TRIGGER:QUOTA:QTY[:OFFSET]
+//   --hw-wd-us N           HAL-01: hardware watchdog timeout in microseconds (default 5000).
 //   --replay               replay this boot's capture offline after shutdown and print the verdict.
 //
 // The supervisor creates every SHM segment (Stage 0), starts the workers in Stage 1..5 order,
@@ -411,6 +413,13 @@ int run_exchange_sim(WorkerCtx& w) {
     }
     ipc::ShmBytePipe vq[2], vr[2];
     ipc::ShmSpscRing dc[2];
+    // HAL-01: a mirrored market port into the hardware device, and the device's order frames
+    // arriving on the venue 0 wire.
+    ipc::ShmBytePipe hwm, hwt;
+    if (!attach_ring(hwm, w.names.get(sup::kShmHwMd)) || !attach_ring(hwt, w.names.get(sup::kShmHwTx))) {
+        return 2;
+    }
+    hwm.writer_resync();
     for (unsigned v = 0; v < 2; ++v) {
         if (!attach_ring(vi[v], w.names.get(sup::kShmVenueIn, v)) || !attach_ring(vo[v], w.names.get(sup::kShmVenueOut, v)) ||
             !attach_ring(vq[v], w.names.get(sup::kShmVenueQuery, v)) ||
@@ -434,6 +443,7 @@ int run_exchange_sim(WorkerCtx& w) {
     v0->set_sinks(
         [&](const uint8_t* d, std::size_t n) {
             ++md_packets;
+            (void)hwm.write(d, n);  // hardware port: a full buffer drops the packet (UDP)
             const uint16_t cnt = n >= 20 ? common::load_be16(d + 18) : 0;
             const uint64_t msgs = (cnt == 0xFFFFU) ? 0U : cnt;
             sim_msgs += msgs;
@@ -611,6 +621,20 @@ int run_exchange_sim(WorkerCtx& w) {
                 vi[v].consume(len);
                 work = true;
             }
+        }
+        // HAL-01: orders the hardware put on the venue 0 wire (Eth/IPv4/TCP + SoupBinTCP/OUCH).
+        // The simulator books them in the venue 0 session; their reports reach the core through
+        // ord-gw and the drop copy like any other order of that session.
+        for (int k = 0; k < 64 && !frozen; ++k) {
+            const uint8_t* p = hwt.peek(len, tag);
+            if (p == nullptr) {
+                break;
+            }
+            if (len > hal::kOrderPayloadOff) {
+                (void)v0->on_client_wire_bytes(p + hal::kOrderPayloadOff, len - hal::kOrderPayloadOff, now);
+            }
+            hwt.consume(len);
+            work = true;
         }
         // GW-01: open-order queries. Client bytes already written before the query are processed
         // first (the gateway wrote them earlier), so the snapshot covers every order it sent.
@@ -1404,6 +1428,156 @@ int run_core(WorkerCtx& w) {
     sup::CoreArmAuthority arm(w.arm_token);
     CoreSink sink{wal, orq, fl, w};
 
+    // ---------------- HAL-01 (Group C decision 6): the core owns the hardware fast path --------
+    // Posted MMIO to hw-sim (heartbeat, arm / kill following the exit gate, template, rule banks),
+    // audit ring drained into the WAL and the credit ledger (core::HwCreditLedger).
+    ipc::ShmBytePipe hwc;
+    ipc::ShmSpscRing hwa;
+    if (!attach_ring(hwc, w.names.get(sup::kShmHwCmd)) || !attach_ring(hwa, w.names.get(sup::kShmHwAudit))) {
+        return 2;
+    }
+    hwc.writer_resync();
+    hwa.consumer_bind(pid);
+    enum class HwSync : uint8_t { IDLE, QUIESCING, PROGRAMMED };
+    HwSync hw_sync = HwSync::IDLE;
+    uint64_t hw_gen = 0, hw_quiesce_ns = 0, hw_next_hb = 0, hw_hb_seq = 0, hw_next_publish = 0, hw_next_rearm = 0;
+    int hw_kill_written = -1;
+    auto hw_mmio = [&](uint32_t addr, uint64_t v) {
+        const hal::ShmMmioRecord m{addr, 0, v};
+        while (!hwc.write(&m, sizeof(m), static_cast<uint32_t>(hal::HalOpKind::MMIO_WRITE))) {
+            if (w.stop() || w.nc->hw_device_ready.load(std::memory_order_acquire) == 0) {
+                return;  // the device is gone: its posted writes go with it (re-synchronised later)
+            }
+            w.heartbeat();
+            sleep_us(20);
+        }
+    };
+    // Every audit is journaled before it is applied (replay sees the same ledger).
+    auto hw_drain = [&](uint64_t now) {
+        protocol::HwAuditEvent e{};
+        while (hwa.try_pop(e)) {
+            (void)wal.put(Kind::HW_AUDIT, e, now);
+            decisions->hw_audit(e);
+            w.nc->hw_audits_journaled.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+    // One bank flip: the whole inactive bank is written (slot p.slot holds the rule when armed),
+    // then the flip. Recorded first: a crash after the record re-synchronises the device.
+    auto hw_publish = [&](bool arm, uint8_t bank, uint64_t now) {
+        const sup::NodeControl::HwRuleConfig& rc = w.nc->hw_rule;
+        core::HwPublish p{};
+        p.version = decisions->hw.bank_version + 1;
+        p.bank = bank;
+        p.arm = arm ? 1 : 0;
+        if (arm) {
+            p.side = rc.side;
+            p.compare_op = rc.compare_op;
+            p.watch_side = rc.watch_side;
+            p.strategy_id = rc.strategy_id;
+            p.instrument_id = sup::kInstrument;
+            p.quota = rc.quota;
+            p.order_qty = rc.order_qty;
+            p.price_offset = rc.price_offset;
+            p.min_trigger_qty = rc.min_trigger_qty;
+            p.trigger_px = rc.trigger_px;
+            p.base_clord = exec::OrderIdCodec::encode(static_cast<uint8_t>(w.nc->boot_epoch & 0x3FU), rc.strategy_id,
+                                                      core::kHwGatewayId, static_cast<uint64_t>(p.version) << 12);
+        }
+        (void)wal.put(Kind::HW_PUBLISH, p, now);
+        if (!decisions->hw_publish(p)) {
+            return;
+        }
+        for (uint32_t slot = 0; slot < hal::kRulesPerBank; ++slot) {
+            const hal::HalTriggerRule r = (arm && slot == p.slot) ? core::hw_rule_image(p) : hal::HalTriggerRule{};
+            for (uint32_t q = 0; q < 8; ++q) {
+                hw_mmio(hal::rule_addr(p.bank, slot, q), hal::qword_of(r, q));
+            }
+        }
+        hw_mmio(hal::kHalAddrBankSelect, (static_cast<uint64_t>(p.version) << 32) | p.bank);
+        (arm ? w.nc->hw_rules_armed : w.nc->hw_resyncs).fetch_add(1, std::memory_order_relaxed);
+    };
+    auto hw_write_arm_kill = [&](bool arm, bool kill) {
+        hw_mmio(hal::kHalAddrArmKill, (static_cast<uint64_t>(kill ? 1U : 0U) << 32) | (arm ? 1U : 0U));
+    };
+    // Called every loop once reconciled. `gate`: the exit gate is open and the core trades.
+    auto hw_step = [&](uint64_t now, bool gate) {
+        hw_drain(now);
+        const uint64_t gen = w.nc->hw_device_gen.load(std::memory_order_acquire);
+        if (w.nc->hw_device_ready.load(std::memory_order_acquire) == 0) {
+            hw_sync = HwSync::IDLE;
+            return;
+        }
+        if (gen != hw_gen || hw_sync == HwSync::IDLE) {
+            // New core incarnation or new device: disarm + kill, let every posted write (ours and a
+            // dead predecessor's) reach the device, then publish an empty bank on its inactive
+            // bank. That flip's BANK_COMMIT reclaims every instance the ledger still holds.
+            hw_gen = gen;
+            hw_write_arm_kill(false, true);
+            hw_kill_written = 1;
+            hw_sync = HwSync::QUIESCING;
+            hw_quiesce_ns = now;
+            return;
+        }
+        if (hw_sync == HwSync::QUIESCING) {
+            if (hwc.used_bytes() != 0 || now < hw_quiesce_ns + 3'000'000ULL) {
+                return;  // device status is published every 1 ms
+            }
+            hw_drain(now);
+            hw_publish(false, static_cast<uint8_t>(w.nc->hw_active_bank.load(std::memory_order_acquire) ^ 1U), now);
+            hw_mmio(hal::kHalAddrWdTimeout, w.nc->hw_wd_timeout_us);
+            hw_mmio(hal::kHalAddrUdpPort, hal::kIngUdpPortDefault);
+            hal::OrderTemplateSpec ts{};
+            ts.template_id = 0;
+            ts.instrument_id = sup::kInstrument;
+            ts.side = static_cast<protocol::Side>(w.nc->hw_rule.side);
+            const hal::HalOrderTemplate t = hal::make_order_template(ts);
+            for (uint32_t q = 0; q < sizeof(hal::HalOrderTemplate) / 8U; ++q) {
+                hw_mmio(hal::template_addr(0, q), hal::qword_of(t, q));
+            }
+            hw_mmio(hal::kHalAddrHeartbeat, ++hw_hb_seq);
+            hw_sync = HwSync::PROGRAMMED;
+            hw_next_hb = now;
+            return;
+        }
+        // Heartbeat (the device watchdog locks the gate when it stops: core crash / hang / fault).
+        if (now >= hw_next_hb && w.nc->fault_hw_skip_heartbeat.load(std::memory_order_relaxed) == 0) {
+            hw_mmio(hal::kHalAddrHeartbeat, ++hw_hb_seq);
+            w.nc->hw_heartbeats.fetch_add(1, std::memory_order_relaxed);
+            hw_next_hb = now + 1'000'000ULL;
+        }
+        // Kill follows the exit gate; a watchdog trip is cleared by an arm 0 -> 1 transition once
+        // heartbeats flow again.
+        const int kill = gate ? 0 : 1;
+        const bool tripped = (w.nc->hw_status_flags.load(std::memory_order_relaxed) & hal::kHalStatusWdTripped) != 0;
+        if (kill != hw_kill_written) {
+            hw_write_arm_kill(true, kill != 0);
+            hw_kill_written = kill;
+        } else if (tripped && now >= hw_next_rearm && w.nc->fault_hw_skip_heartbeat.load(std::memory_order_relaxed) == 0) {
+            hw_write_arm_kill(false, kill != 0);
+            hw_write_arm_kill(true, kill != 0);
+            w.nc->hw_rearms.fetch_add(1, std::memory_order_relaxed);
+            hw_next_rearm = now + 50'000'000ULL;
+        }
+        w.nc->hw_kill.store(static_cast<uint32_t>(kill), std::memory_order_relaxed);
+        // Credit: one live one-shot instance at a time, only with its whole quota free under the
+        // account limit; disarmed (empty bank) as soon as the gate closes.
+        const sup::NodeControl::HwRuleConfig& rc = w.nc->hw_rule;
+        const auto& led = decisions->hw;
+        // A tripped watchdog also withdraws the rule (a locked device would only report every
+        // matching signal as RISK_BLOCKED).
+        if (gate && !tripped && rc.enabled != 0 && !led.any_live() && led.has_free() && now >= hw_next_publish &&
+            decisions->hw_headroom(static_cast<protocol::Side>(rc.side)) >= rc.quota) {
+            hw_publish(true, static_cast<uint8_t>(led.active_bank ^ 1U), now);
+            hw_next_publish = now + 200'000'000ULL;
+        } else if ((!gate || tripped) && led.any_live()) {
+            hw_publish(false, static_cast<uint8_t>(led.active_bank ^ 1U), now);
+        }
+        w.nc->hw_reserved.store(led.reserved_buy + led.reserved_sell, std::memory_order_relaxed);
+        w.nc->hw_orders_adopted.store(led.fired_orders, std::memory_order_relaxed);
+        w.nc->hw_rules_reclaimed.store(led.reclaims, std::memory_order_relaxed);
+        w.nc->hw_wd_trips.store(led.watchdog_trips, std::memory_order_relaxed);
+    };
+
     // ---------------- Stage 4: reconcile with every ord-gw ----------------
     uint64_t cmd_id = (epoch << 48) | ((generation & 0xFFFFULL) << 32) | 1;
     auto start_recon = [&](unsigned v, uint64_t now) {
@@ -1634,6 +1808,9 @@ int run_core(WorkerCtx& w) {
                         (void)wal.put(Kind::RECON_ROW, capture::OnVenue<protocol::ExecutionReport>{r, v, 0}, now);
                         decisions->recon_row(v, r);
                     } else {
+                        if (core::is_hw_clord(r.client_order_id) && eng->order(r.client_order_id) == nullptr) {
+                            hw_drain(now);  // the device wrote its RULE_FIRED audit before the order left
+                        }
                         (void)wal.put(Kind::ORDER_EXEC_APPLIED, r, now);
                         decisions->report(r, sink);
                     }
@@ -1653,6 +1830,9 @@ int run_core(WorkerCtx& w) {
                 if (h->type == static_cast<uint16_t>(protocol::EventType::EXECUTION_REPORT)) {
                     protocol::ExecutionReport r{};
                     std::memcpy(&r, h, sizeof(r));
+                    if (core::is_hw_clord(r.client_order_id) && eng->order(r.client_order_id) == nullptr) {
+                        hw_drain(now);
+                    }
                     (void)wal.put(Kind::DROP_COPY, capture::OnVenue<protocol::ExecutionReport>{r, v, 0}, now);
                     (void)decisions->drop_copy(v, r, sink);
                 }
@@ -1669,6 +1849,9 @@ int run_core(WorkerCtx& w) {
                     start_recon(v, now);
                 }
             }
+        }
+        if (reconciled) {
+            hw_step(now, sup::exit_gate_open(*w.nc) && !pressure && !quiesced && !decisions->reconciling());
         }
         w.nc->core_unknown_orders.store(eng->unknown_orders(), std::memory_order_relaxed);
         if (!reconciled && !decisions->reconciling()) {
@@ -2404,6 +2587,151 @@ int run_ord_gw(WorkerCtx& w, unsigned v) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// hw-sim (HAL-01, Group C decision 6): the hardware fast path as a supervised node process.
+//   hwm  exchange-sim -> device  every A-line MoldUDP64 datagram (a mirrored market port); the
+//        device front end presents each message as its own Eth/IPv4/UDP/MoldUDP64 frame
+//   hwc  core -> device          posted MMIO writes (heartbeat, arm / kill, rules, templates)
+//   hwa  device -> core          HwAuditEvent ring (channel 4)
+//   hwt  device -> exchange-sim  order frames the device put on the venue 0 wire
+// The device model is hal::HalDeviceModel - the executable spec that the Phase 5 tests prove
+// bit-identical to the Verilator RTL. Time base: one tick per elapsed microsecond. A device
+// power-on (process start) begins disarmed with every rule cleared.
+// ---------------------------------------------------------------------------------------------
+int run_hw_sim(WorkerCtx& w) {
+    ipc::ShmBytePipe cmd, md, tx;
+    ipc::ShmSpscRing audit;
+    if (!attach_ring(cmd, w.names.get(sup::kShmHwCmd)) || !attach_ring(md, w.names.get(sup::kShmHwMd)) ||
+        !attach_ring(tx, w.names.get(sup::kShmHwTx)) || !attach_ring(audit, w.names.get(sup::kShmHwAudit))) {
+        return 2;
+    }
+    tx.writer_resync();
+    if (!audit.producer_bind(static_cast<int32_t>(::getpid()))) {
+        return 3;
+    }
+    // Every audit is in the ring before the TX frame it describes reaches the wire: a fire that
+    // left the device is always visible to the core (the DMA ring back-pressures the device).
+    struct Out final : hal::HalOutputSink {
+        std::vector<std::vector<uint8_t>> frames;
+        std::vector<protocol::HwAuditEvent> audits;
+        void on_tx_frame(const uint8_t* d, std::size_t n) noexcept override { frames.emplace_back(d, d + n); }
+        void on_audit(const protocol::HwAuditEvent& e) noexcept override { audits.push_back(e); }
+    };
+    auto dev = std::make_unique<hal::HalDeviceModel>();
+    Out out;
+    out.frames.reserve(64);
+    out.audits.reserve(64);
+    dev->set_sink(&out);
+    uint64_t rx_frames = 0, tx_frames = 0;
+    auto flush = [&] {
+        for (const auto& e : out.audits) {
+            while (!audit.try_push(e)) {
+                if (w.stop()) {
+                    return;
+                }
+                w.heartbeat();
+                sleep_us(50);
+            }
+        }
+        out.audits.clear();
+        for (const auto& f : out.frames) {
+            while (!tx.write(f.data(), f.size())) {
+                if (w.stop()) {
+                    return;
+                }
+                w.heartbeat();
+                sleep_us(50);
+            }
+            ++tx_frames;
+        }
+        out.frames.clear();
+    };
+    w.nc->hw_active_bank.store(0, std::memory_order_relaxed);  // power-on: bank 0, everything disabled
+    w.nc->hw_bank_version.store(0, std::memory_order_relaxed);
+    w.nc->hw_status_flags.store(0, std::memory_order_relaxed);
+    w.nc->hw_device_gen.fetch_add(1, std::memory_order_acq_rel);
+    w.nc->hw_device_ready.store(1, std::memory_order_release);
+    w.set_ready();
+    uint64_t last_tick = xproc_now_ns(), next_pub = 0;
+    std::array<uint8_t, hal::kMaxRxFrame> frame{};
+    while (!w.stop()) {
+        const uint64_t now = xproc_now_ns();
+        w.heartbeat();
+        bool work = false;
+        // time base first: a core that stopped heartbeating trips the watchdog before any
+        // later frame can fire
+        if (now > last_tick + hal::kHalTickNs) {
+            const uint64_t n = (now - last_tick) / hal::kHalTickNs;
+            dev->tick(static_cast<uint32_t>(std::min<uint64_t>(n, 1'000'000)));
+            last_tick += n * hal::kHalTickNs;
+            flush();
+        }
+        std::size_t len = 0;
+        uint32_t tag = 0;
+        for (int k = 0; k < 256; ++k) {
+            const uint8_t* p = cmd.peek(len, tag);
+            if (p == nullptr) {
+                break;
+            }
+            if (static_cast<hal::HalOpKind>(tag) == hal::HalOpKind::MMIO_WRITE && len >= sizeof(hal::ShmMmioRecord)) {
+                hal::ShmMmioRecord m{};
+                std::memcpy(&m, p, sizeof(m));
+                dev->mmio_write(m.addr, m.value);
+            }
+            cmd.consume(len);
+            flush();
+            work = true;
+        }
+        for (int k = 0; k < 64; ++k) {
+            const uint8_t* p = md.peek(len, tag);
+            if (p == nullptr) {
+                break;
+            }
+            // MoldUDP64: session[10] seq[8] count[2] then {len[2] message}...
+            if (len >= 20) {
+                hal::IngressHeader ih{};
+                std::memcpy(ih.mold_session.data(), p, 10);
+                const uint64_t seq = common::load_be64(p + 10);
+                const uint16_t cnt = common::load_be16(p + 18);
+                std::size_t off = 20;
+                for (uint16_t i = 0; cnt != 0xFFFFU && i < cnt && off + 2 <= len; ++i) {
+                    const uint16_t ml = common::load_be16(p + off);
+                    if (off + 2 + ml > len) {
+                        break;
+                    }
+                    ih.mold_seq = seq + i;
+                    ih.mold_count = 1;
+                    const std::size_t fl = hal::build_ingress_frame(ih, p + off + 2, ml, frame.data(), frame.size());
+                    if (fl != 0) {
+                        dev->rx_frame(frame.data(), fl);
+                        ++rx_frames;
+                        flush();
+                    }
+                    off += 2U + ml;
+                }
+            }
+            md.consume(len);
+            work = true;
+        }
+        if (now >= next_pub) {
+            const hal::HalControlRegisters r = dev->status();
+            w.nc->hw_status_flags.store(r.hw_status_flags, std::memory_order_relaxed);
+            w.nc->hw_active_bank.store(r.active_bank_select, std::memory_order_relaxed);
+            w.nc->hw_bank_version.store(r.active_bank_version, std::memory_order_relaxed);
+            w.nc->hw_fired.store(r.hw_fired_count, std::memory_order_relaxed);
+            w.nc->hw_blocked.store(r.hw_blocked_count, std::memory_order_relaxed);
+            w.nc->hw_rx_frames.store(rx_frames, std::memory_order_relaxed);
+            w.nc->hw_tx_frames.store(tx_frames, std::memory_order_relaxed);
+            next_pub = now + 1'000'000;
+        }
+        if (!work) {
+            sleep_us(50);
+        }
+    }
+    w.nc->hw_device_ready.store(0, std::memory_order_release);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------
 // journald / telemetryd / ctrl
 // ---------------------------------------------------------------------------------------------
 int run_journald(WorkerCtx& w) {
@@ -2589,6 +2917,8 @@ int run_role(WorkerCtx& w, const sup::SlotSpec& spec) {
             return run_core(w);
         case Role::STRATEGY:
             return run_strategy_slot(w, spec.instance);
+        case Role::HW_SIM:
+            return run_hw_sim(w);
     }
     return 1;
 }
@@ -2648,6 +2978,10 @@ struct Supervisor {
     ipc::ShmBytePipe md_a, md_b, snq, sns, vi[2], vo[2], vq[2], vr[2];
     ipc::ShmSpmcRing mkt;
     ipc::ShmSpscRing in[sup::kNumStrategies], fl[sup::kNumStrategies], orq[sup::kNumVenues], ex[sup::kNumVenues], dc[sup::kNumVenues], jtp, rpl[2], sc, cc;
+    ipc::ShmBytePipe hwc, hwm, hwt;  // HAL-01: core -> hw-sim, market tap, device TX
+    ipc::ShmSpscRing hwa;            // HAL-01: device audit ring
+    sup::NodeControl::HwRuleConfig hw_rule{};
+    uint32_t hw_wd_us{5'000};
     uint64_t cmd_id{1};
     uint64_t t0{0};
     uint64_t arm_token{0};  // RSK-06: per-boot random token, handed to core + ctrl only
@@ -2706,6 +3040,8 @@ struct Supervisor {
         nc->split_gateway_rx = split_gateway_rx ? 1U : 0U;
         nc->md_rate_steps_per_sec = md_rate;
         nc->snapshot_every = snapshot_every;
+        nc->hw_rule = hw_rule;
+        nc->hw_wd_timeout_us = hw_wd_us;
         nc->strat_quote_interval_ns = quote_interval_us * 1'000ULL;
         for (unsigned s = 0; s < sup::kNumStrategies; ++s) {
             std::snprintf(nc->strategy_name[s], sizeof(nc->strategy_name[s]), "%s",
@@ -2736,7 +3072,11 @@ struct Supervisor {
                   jtp.create(names.get(sup::kShmJournalTap), jtp_slots, epoch) &&
                   rpl[0].create(names.get(sup::kShmReplica, 0), jtp_slots, epoch) &&
                   rpl[1].create(names.get(sup::kShmReplica, 1), jtp_slots, epoch) &&
-                  sc.create(names.get(sup::kShmSupCmd), kCmdSlots, epoch) && cc.create(names.get(sup::kShmCtrlCmd), kCmdSlots, epoch);
+                  sc.create(names.get(sup::kShmSupCmd), kCmdSlots, epoch) && cc.create(names.get(sup::kShmCtrlCmd), kCmdSlots, epoch) &&
+                  hwc.create(names.get(sup::kShmHwCmd), hal::kShmCmdBytes, epoch) &&
+                  hwm.create(names.get(sup::kShmHwMd), kMdPipeBytes, epoch) &&
+                  hwt.create(names.get(sup::kShmHwTx), hal::kShmTxBytes, epoch) &&
+                  hwa.create(names.get(sup::kShmHwAudit), hal::kShmAuditSlots, epoch);
         for (unsigned v = 0; v < sup::kNumVenues && ok; ++v) {
             ok = vi[v].create(names.get(sup::kShmVenueIn, v), kVenuePipeBytes, epoch) &&
                  vo[v].create(names.get(sup::kShmVenueOut, v), kVenuePipeBytes, epoch) &&
@@ -2764,7 +3104,8 @@ struct Supervisor {
 
     void unlink_all() {
         const char* fixed[] = {sup::kShmControl, sup::kShmMdLineA, sup::kShmMdLineB, sup::kShmSnapReq, sup::kShmSnapResp,
-                               sup::kShmMarket, sup::kShmJournalTap, sup::kShmSupCmd, sup::kShmCtrlCmd};
+                               sup::kShmMarket, sup::kShmJournalTap, sup::kShmSupCmd, sup::kShmCtrlCmd,
+                               sup::kShmHwCmd, sup::kShmHwMd, sup::kShmHwTx, sup::kShmHwAudit};
         for (const char* s : fixed) {
             ipc::ShmRegion::unlink(names.get(s));
         }
@@ -2921,6 +3262,13 @@ struct Supervisor {
             case Role::CTRL:
                 (void)cc.recover_after_producer_crash();
                 break;
+            case Role::HW_SIM:
+                // HAL-01: the device lost power. Audits already in the ring stay (the core drains
+                // them); the restarted device comes up disarmed and the core re-synchronises it.
+                nc->hw_device_ready.store(0, std::memory_order_release);
+                (void)hwa.recover_after_producer_crash();
+                log("  hw-sim down: device disarmed (power-on state); core re-synchronises the restarted device");
+                break;
             case Role::JOURNALD:
                 for (auto& r : rpl) {
                     (void)r.recover_after_producer_crash();
@@ -3054,17 +3402,17 @@ struct Supervisor {
             return 1;
         }
         // Stage 1: infrastructure (+ the simulated exchange, which is "outside" the node)
-        for (std::size_t s : {sup::kSlotJournald, sup::kSlotTelemetryd, sup::kSlotCtrl, sup::kSlotExchangeSim}) {
+        for (std::size_t s : {sup::kSlotJournald, sup::kSlotTelemetryd, sup::kSlotCtrl, sup::kSlotExchangeSim, sup::kSlotHwSim}) {
             (void)spawn(s);
         }
         if (!wait_until(20'000, [&] {
                 return slot_ready(sup::kSlotJournald) && slot_ready(sup::kSlotTelemetryd) && slot_ready(sup::kSlotCtrl) &&
-                       slot_ready(sup::kSlotExchangeSim);
+                       slot_ready(sup::kSlotExchangeSim) && slot_ready(sup::kSlotHwSim);
             })) {
             return fail("Stage 1 timeout");
         }
         mark_stage(1);
-        log("Stage 1: journald / telemetryd / ctrl READY (exchange-sim up)");
+        log("Stage 1: journald / telemetryd / ctrl READY (exchange-sim + hw-sim up)");
         // Stage 2: core replays the journal (still LOCKED)
         (void)spawn(sup::kSlotCore);
         if (!wait_until(20'000, [&] { return nc->core_replayed.load() != 0; })) {
@@ -3432,6 +3780,17 @@ struct Supervisor {
         const ProcSlot& gw1 = nc->procs[sup::kSlotOrdGw1];
         const ProcSlot& md = nc->procs[sup::kSlotMdGw];
         const ProcSlot& sim = nc->procs[sup::kSlotExchangeSim];
+        log("summary: hw device_gen=%llu rx=%llu tx=%llu fired=%llu blocked=%llu wd_trips=%llu heartbeats=%llu "
+            "audits_journaled=%llu rules_armed=%llu resyncs=%llu reclaimed=%llu adopted=%llu reserved=%lld status=0x%x",
+            static_cast<unsigned long long>(nc->hw_device_gen.load()), static_cast<unsigned long long>(nc->hw_rx_frames.load()),
+            static_cast<unsigned long long>(nc->hw_tx_frames.load()), static_cast<unsigned long long>(nc->hw_fired.load()),
+            static_cast<unsigned long long>(nc->hw_blocked.load()), static_cast<unsigned long long>(nc->hw_wd_trips.load()),
+            static_cast<unsigned long long>(nc->hw_heartbeats.load()),
+            static_cast<unsigned long long>(nc->hw_audits_journaled.load()),
+            static_cast<unsigned long long>(nc->hw_rules_armed.load()), static_cast<unsigned long long>(nc->hw_resyncs.load()),
+            static_cast<unsigned long long>(nc->hw_rules_reclaimed.load()),
+            static_cast<unsigned long long>(nc->hw_orders_adopted.load()), static_cast<long long>(nc->hw_reserved.load()),
+            nc->hw_status_flags.load());
         log("summary: arm_rejects=%llu last_arm_reject_mask=0x%x oob_kill=%u",
             static_cast<unsigned long long>(nc->arm_rejects.load()), nc->last_arm_reject_mask.load(), nc->oob_kill.load());
         log("summary: crashes=%llu hangs=%llu arms=%llu core_pos=%lld venue_net=%lld (not quiesced: fills in flight at "
@@ -3530,6 +3889,27 @@ int supervisor_main(int argc, char** argv) {
             s.journal_flood = std::strtoull(argv[++i], nullptr, 10);
         } else if (a == "--snapshot-every" && i + 1 < argc) {
             s.snapshot_every = std::max<uint64_t>(1, std::strtoull(argv[++i], nullptr, 10));
+        } else if (a == "--hw-rule" && i + 1 < argc) {
+            // SIDE:OP:TRIGGER:QUOTA:QTY[:OFFSET]  e.g. buy:le:49990:20:5  (OP le watches asks, ge bids)
+            char side[8]{}, op[4]{};
+            long long trig = 0, off = 0;
+            int quota = 0, qty = 0;
+            const int n = std::sscanf(argv[++i], "%7[a-z]:%3[a-z]:%lld:%d:%d:%lld", side, op, &trig, &quota, &qty, &off);
+            if (n < 5 || quota <= 0 || qty <= 0 || qty > quota || (std::strcmp(op, "le") != 0 && std::strcmp(op, "ge") != 0)) {
+                std::fprintf(stderr, "bad --hw-rule %s (want SIDE:le|ge:TRIGGER:QUOTA:QTY[:OFFSET])\n", argv[i]);
+                return 2;
+            }
+            const bool le = std::strcmp(op, "le") == 0;
+            s.hw_rule.enabled = 1;
+            s.hw_rule.side = static_cast<uint8_t>(std::strcmp(side, "sell") == 0 ? protocol::Side::SELL : protocol::Side::BUY);
+            s.hw_rule.compare_op = static_cast<uint8_t>(le ? hal::CompareOp::LE : hal::CompareOp::GE);
+            s.hw_rule.watch_side = static_cast<uint8_t>(le ? hal::WatchSide::ASK : hal::WatchSide::BID);
+            s.hw_rule.trigger_px = trig;
+            s.hw_rule.quota = quota;
+            s.hw_rule.order_qty = qty;
+            s.hw_rule.price_offset = static_cast<int32_t>(off);
+        } else if (a == "--hw-wd-us" && i + 1 < argc) {
+            s.hw_wd_us = static_cast<uint32_t>(std::max<unsigned long long>(10, std::strtoull(argv[++i], nullptr, 10)));
         } else if (a == "--replay") {
             s.replay_after = true;
         } else if (a == "--strategy" && i + 1 < argc) {
@@ -3598,7 +3978,7 @@ int main(int argc, char** argv) {
                  "              [--md-min-messages N] [--md-min-samples N]\n"
                  "              [--strategy-kill-drill K] [--strategy-leash-ms MS]\n"
                  "              [--jtp-slots N] [--journal-delay-us N] [--journal-stall-ms N]\n"
-                 "              [--journal-stall-at-ms T] [--journal-flood N] [--snapshot-every N] [--replay]\n"
+                 "              [--journal-stall-at-ms T] [--journal-flood N] [--snapshot-every N] [--hw-rule SPEC] [--hw-wd-us N] [--replay]\n"
                  "              [--strategy SID=NAME]...\n"
                  "  %s strategies\n"
                  "  %s replay <run-dir>/capture-<boot-epoch>\n"

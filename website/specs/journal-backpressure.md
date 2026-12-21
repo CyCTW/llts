@@ -152,6 +152,8 @@ supervisor 看到 `journal_recovery_ready` 後每 100 ms 最多請求一次 ARM�
 | `CONTROL_APPLIED` / `CONTROL_IGNORED` | core | 控制指令（含來源 0=supervisor 1=ctrl 2=core 內部） | 是否套用取決於即時狀態，因此把「決定」記下來 |
 | `RECON_REQUEST` / `RECON_ROW` / `RECON_END` | core | 對帳請求、ord-gw 轉送的交易所 Open Orders 列（含 venue；三方比對後）、結束標記 | 幽靈單 / 孤兒單判定可重播 |
 | `DROP_COPY` | core | core 消費的交易所 drop-copy 成交（含 venue） | 重播與 core 崩潰恢復以同一規則重新套用（GW-01，組 C 決議 3） |
+| `HW_PUBLISH` | core | core 發布或撤下的硬體規則（`HwPublish`：bank、版本、額度、觸發價、基底 clord；arm=0 表示重新同步） | 重播時重建 `HwCreditLedger` 的預留額度與實例（組 C 決策 6） |
+| `HW_AUDIT` | core | core 從 `hwa` 稽核 Ring 消費的 64 B `HwAuditEvent`（`RULE_FIRED`/`RISK_BLOCKED`/`WATCHDOG_TRIP`/`BANK_COMMIT`/`KILL_ASSERTED`） | 重播時重新收編硬體單（`restore_order`）並套用額度轉移與收回（組 C 決策 6） |
 | `ORDER_INTENT_WAL`、`STRATEGY_OUTPUT`、`RECONCILE_CORRECTION`、`ADOPT_ORDER` | core | 輸出 | replay 重新產生並逐位元組比對 |
 | `GAP` | core | first / count / kinds | 明確缺口 |
 | `CORE_STATE` | core（正常關機） | 部位、在途、動作數、重複 / 未知回報數、整體 OMS + SOR 狀態 CRC | replay 終點比對 |

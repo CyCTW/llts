@@ -60,6 +60,7 @@ struct ReplayReport {
     uint64_t md_generations{0}, md_publications{0}, md_ignored{0};
     uint64_t core_starts{0}, market_reads{0}, market_consumed{0}, intents{0}, reports{0}, controls{0}, recons{0};
     uint64_t drop_copies{0};  // GW-01 venue drop-copy fills re-applied
+    uint64_t hw_records{0};   // HAL-01 hardware publish / audit records re-applied
     uint64_t outputs_verified{0}, orders_verified{0};
     uint64_t gap_first{0}, gap_count{0};
     bool state_verified{false};
@@ -349,6 +350,14 @@ inline ReplayReport replay_capture(const std::string& dir) {
                 if (ok) {
                     (void)d->drop_copy(row.venue, row.ev, sink);
                     ++rep.drop_copies;
+                }
+                break;
+            case Kind::HW_PUBLISH:
+            case Kind::HW_AUDIT:
+                // HAL-01: hardware credit decisions are ledger updates (no output).
+                ok = d->restore(r.kind, p, n, man.capture_id);
+                if (ok) {
+                    ++rep.hw_records;
                 }
                 break;
             case Kind::RECON_END:

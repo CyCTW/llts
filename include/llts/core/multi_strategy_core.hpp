@@ -260,6 +260,7 @@ public:
     }
 
     void set_account_limits(const AccountLimits& l) noexcept { acct_limits_ = l; }
+    [[nodiscard]] const AccountLimits& account_limits() const noexcept { return acct_limits_; }
     void set_stp_policy(StpPolicy p) noexcept { stp_policy_ = p; }
     void set_trading_armed(bool armed) noexcept {
         armed_ = armed;

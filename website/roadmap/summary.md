@@ -54,7 +54,7 @@ flowchart LR
 | 風控與耐久（Phase 2） | 7 項同步風控、多層 Kill Switch、RCU 熱調參、mmap Journal（`AsyncMmap` / `StrictWal`）、三方對帳 | 預設 `trading_armed = false`、無硬編碼解鎖 token；未收到終態前不釋放額度；斷線 / 逾時 = `UNKNOWN`，不猜測重送 |
 | 多程序與 HA（Phase 3） | `llts_node` supervisor + 11 個工作程序（含熱備 core）、SHM 匯流排（`producer_epoch`）、A/B 仲裁、多策略、FIX 4.4 + OUCH 雙市場 SOR、節點內熱備 core（fencing epoch、journald 複寫、core 快照） | 逐角色崩潰隔離、獨立 sticky OOB Kill Gate、策略唯讀 `NodeControl`、worker 偵測 supervisor 死亡自鎖；HA fencing 100 次切換 0 雙主（harness）；節點內主 core `SIGKILL` / `SIGSTOP` 後熱備約 500 ms 取得新 epoch 接手、重播一致（組 C 決議 5） |
 | OS 與傳輸（Phase 4） | 開迴路壓測（CO 修正）、Sparse Burst + `dry_run`、單變量 A/B、零拷貝傳輸契約 + ef_vi/DPDK/AF_XDP mock | 先有尺規再最佳化；不過門檻就回退；Linux `SystemHealthChecker` / `Lwire` 尚未實作 |
-| 軟硬體協同（Phase 5） | HAL 四通道（128 B BAR0）、Rule Compiler、額度防雙花協定（雙單調水位）、SwMock / ShmDevice / Verilator RTL | 三個後端與軟體黃金參考逐位元相同；RTL 看門狗與緊急 Kill 獨立於 `op_ready`（HAL 尚未接入 `llts_node`，待組 C 拍板） |
+| 軟硬體協同（Phase 5） | HAL 四通道（128 B BAR0）、Rule Compiler、額度防雙花協定（雙單調水位）、SwMock / ShmDevice / Verilator RTL | 三個後端與軟體黃金參考逐位元相同；RTL 看門狗與緊急 Kill 獨立於 `op_ready`；HAL 已接入 `llts_node`（core 額度/心跳、稽核入 WAL、supervisor 管理 hw-sim，RTL 選配） |
 | 回測與混沌（Phase 6） | 佇列位置回測、延遲模型、markout、21 個混沌情境、一鍵回歸 | 回測與 S01–S15 執行於單程序 `TradingPipeline` / `ChaosNode`；S16–S21 執行於真實多程序 `llts_node`（BLD-01） |
 
 ---
@@ -93,7 +93,7 @@ flowchart LR
 | 耐久 | **`StrictWal` 不保證斷電耐久**：macOS `msync(MS_SYNC)`/`fsync` 只交給磁碟控制器，需 `F_FULLFSYNC`（毫秒級）；`kill -9` 模型（OS 存活）下不遺失 | Phase 2 |
 | 耐久 | 磁碟滿以 `RLIMIT_FSIZE` 模擬，未測真實檔案系統滿載 / EIO | Phase 6 |
 | 協定 | FIX Session 只實作本系統需要的子集（無加密、Reject / Logout 邊界情況不完整） | Phase 3 |
-| 硬體 | **RTL 未合成、未做時序收斂**，250 / 322.26 MHz 是假設；TX 假設 MAC 永遠 ready；cut-through 觸發前不檢查 FCS；一包最多一單；沒有實體 FPGA；HAL 尚未接入 `llts_node`（HAL-01，待組 C 拍板） | Phase 5 |
+| 硬體 | **RTL 未合成、未做時序收斂**，250 / 322.26 MHz 是假設；TX 假設 MAC 永遠 ready；cut-through 觸發前不檢查 FCS；一包最多一單；沒有實體 FPGA；節點內硬體快路徑僅支援單一一次性規則，且與軟體單共用模擬 venue 0 OUCH 會話 | Phase 5 |
 | 硬體 / CI | GitHub Actions CI（`.github/workflows/ci.yml`）會跑 schema `--check`、文件建置與 macOS Debug/TSan/Release 全部非 RTL CTest，但**不跑 Verilator**；本機安裝 Verilator 後才完整執行 RTL lint 與共模擬 | Phase 5 / BLD-02 |
 | 回測 | 行情為合成資料；佇列回測沒有市場衝擊；交易所內部處理時間假設為 0；延遲分佈來自 M3 `Lapp` | Phase 6 |
 | 時鐘 | 時鐘跳動只靠牆鐘 vs 單調鐘偵測，沒有 PTP / 交易所時戳交叉檢查 | Phase 6 |

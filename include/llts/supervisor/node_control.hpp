@@ -51,6 +51,7 @@ enum class Role : uint8_t {
     ORD_GW = 5,
     CORE = 6,
     STRATEGY = 7,
+    HW_SIM = 8,  // HAL-01 (Group C decision 6): the hardware fast path device (HalDeviceModel)
 };
 
 [[nodiscard]] inline const char* role_name(Role r) noexcept {
@@ -71,6 +72,8 @@ enum class Role : uint8_t {
             return "core";
         case Role::STRATEGY:
             return "strategy";
+        case Role::HW_SIM:
+            return "hw-sim";
     }
     return "?";
 }
@@ -111,7 +114,9 @@ inline constexpr std::size_t kSlotStrategy0 = 8;
 // SUP-04 (Group C decision 5): the hot-standby core. Either core slot may hold the primary
 // (NodeControl::ha_primary_slot); core statistics are always published on kSlotCore's page.
 inline constexpr std::size_t kSlotCoreStandby = kSlotStrategy0 + kNumStrategies;
-inline constexpr std::size_t kNumSlots = kSlotCoreStandby + 1;
+// HAL-01 (Group C decision 6): the hardware fast path (hw-sim) under the supervisor.
+inline constexpr std::size_t kSlotHwSim = kSlotCoreStandby + 1;
+inline constexpr std::size_t kNumSlots = kSlotHwSim + 1;
 
 struct SlotSpec {
     Role role;
@@ -121,7 +126,7 @@ struct SlotSpec {
 inline constexpr SlotSpec kSlotSpecs[kNumSlots] = {
     {Role::JOURNALD, 0}, {Role::TELEMETRYD, 0}, {Role::CTRL, 0},  {Role::EXCHANGE_SIM, 0}, {Role::MD_GW, 0},
     {Role::ORD_GW, 0},   {Role::ORD_GW, 1},     {Role::CORE, 0},  {Role::STRATEGY, 0},     {Role::STRATEGY, 1},
-    {Role::CORE, 1},
+    {Role::CORE, 1},     {Role::HW_SIM, 0},
 };
 
 // Role-specific counters exported through ProcSlot::stat[]
@@ -375,7 +380,44 @@ struct NodeControl {
     uint64_t snapshot_every{200'000};                // standby writes a snapshot every N WAL records
     std::atomic<uint64_t> snapshots_written{0};
     std::atomic<uint64_t> snapshot_last_seq{0};
-    std::atomic<uint64_t> snapshot_loaded_seq{0};    // last core start: snapshot it began from       // per slot: 1 once the worker returned
+    std::atomic<uint64_t> snapshot_loaded_seq{0};    // last core start: snapshot it began from
+
+    // HAL-01 (Group C decision 6): hardware fast path in the node. hw-sim runs the device model;
+    // core owns the device (heartbeat, kill, rule programming) and the hardware credit.
+    struct HwRuleConfig {
+        uint32_t enabled{0};
+        uint8_t side{1};           // protocol::Side of the hardware order
+        uint8_t compare_op{0};     // hal::CompareOp: market price LE / GE trigger
+        uint8_t watch_side{1};     // hal::WatchSide: ITCH 'B' (0) / 'S' (1) add orders
+        uint8_t strategy_id{0};    // core strategy the hardware order belongs to
+        int64_t trigger_px{0};
+        int32_t quota{0};          // hard partition: reserved in core risk while the rule is live
+        int32_t order_qty{0};
+        int32_t price_offset{0};
+        int32_t min_trigger_qty{1};
+    };
+    HwRuleConfig hw_rule{};                           // supervisor (--hw-rule), read by core
+    uint32_t hw_wd_timeout_us{5'000};                // device watchdog (1 tick = 1 us)
+    std::atomic<uint64_t> hw_device_gen{0};          // hw-sim: incremented on every device power-on
+    std::atomic<uint32_t> hw_device_ready{0};
+    std::atomic<uint32_t> hw_status_flags{0};        // hal kHalStatus* (published by hw-sim)
+    std::atomic<uint32_t> hw_active_bank{0};         // device active bank / version (published by hw-sim)
+    std::atomic<uint32_t> hw_bank_version{0};
+    std::atomic<uint64_t> hw_rx_frames{0};           // ingress frames presented to the device
+    std::atomic<uint64_t> hw_tx_frames{0};           // orders the device put on the wire
+    std::atomic<uint64_t> hw_fired{0};
+    std::atomic<uint64_t> hw_blocked{0};
+    std::atomic<uint64_t> hw_wd_trips{0};
+    std::atomic<uint64_t> hw_heartbeats{0};          // core -> device heartbeat writes
+    std::atomic<uint64_t> hw_audits_journaled{0};    // core: HW_AUDIT records written to the WAL
+    std::atomic<uint64_t> hw_rules_armed{0};         // core: rule instances published
+    std::atomic<uint64_t> hw_rules_reclaimed{0};
+    std::atomic<uint64_t> hw_resyncs{0};             // core: disarm + empty bank (new core / new device)
+    std::atomic<uint64_t> hw_rearms{0};              // core: arm 0 -> 1 after a watchdog trip
+    std::atomic<int64_t> hw_reserved{0};             // core: quota currently reserved for hardware
+    std::atomic<uint64_t> hw_orders_adopted{0};      // core: RULE_FIRED orders now in the OMS
+    std::atomic<uint32_t> hw_kill{1};                // core's last kill write (exit gate closed)
+    std::atomic<uint32_t> fault_hw_skip_heartbeat{0};  // fault injection: core stops heartbeats
 
     std::atomic<uint32_t> stage{0};
     // Written by core only (ARM / DISARM after authorization), plus by the supervisor while core
@@ -633,6 +675,10 @@ inline constexpr const char* kShmCtrlCmd = "cc";    // ctrl -> core
 inline constexpr const char* kShmVenueQuery = "vq";  // + venue: ord-gw -> exchange (open-order query)
 inline constexpr const char* kShmVenueQueryResp = "vr";  // + venue: exchange -> ord-gw (query answer)
 inline constexpr const char* kShmDropCopy = "dc";    // + venue: exchange drop copy -> core
+inline constexpr const char* kShmHwCmd = "hwc";     // core -> hw-sim posted MMIO ops
+inline constexpr const char* kShmHwMd = "hwm";      // exchange-sim -> hw-sim market tap (UDP payloads)
+inline constexpr const char* kShmHwTx = "hwt";      // hw-sim -> exchange-sim order frames (venue 0 wire)
+inline constexpr const char* kShmHwAudit = "hwa";   // hw-sim -> core HwAuditEvent ring (channel 4)
 inline constexpr const char* kShmReplica = "rpl";    // journald -> core slot i (0 kSlotCore, 1 kSlotCoreStandby) while it is a standby
 
 }  // namespace llts::sup

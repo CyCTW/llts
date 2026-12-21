@@ -49,8 +49,14 @@ flowchart LR
     CH4 -->|"Poll & Reconcile"| OMS
 ```
 
-::: info 節點整合現況（HAL-01，待組 C 拍板）
-目前 HAL 四通道契約、Rule Compiler、防雙花額度協定（`HwQuotaCoordinator`）與三套後端（`SwMockDevice`、`ShmDevice`、`VerilatorDevice`）皆已完成獨立與聯合驗證，但**尚未接入多程序節點 `llts_node`**（`llts-core` 目前無 HAL 心跳餵狗、稽核入帳或 `llts-journald` 硬體事件落盤；`llts_node hw-sim` 目前以獨立裝置程序供 `ShmDevice` 測試啟動）。是否將硬體快路徑組入 `llts_node` **待組 C 拍板**。
+::: info 節點整合現況（HAL-01，組 C 決策 6 已拍板並實作）
+硬體快路徑已組入多程序節點 `llts_node`：
+- **`hw-sim` 成為 supervisor 受管槽位 11**（`Role::HW_SIM`），於 Stage 1 啟動並受心跳看門狗監控；裝置本體為 `hal::HalDeviceModel`（Phase 5 已證明與 Verilator RTL 逐位元相同）。**RTL 為選配**：`llts_node` 不連結 Verilator，RTL 仍由 Phase 5 聯合模擬測試獨立驗證。
+- **`llts-core` 管理硬體額度與心跳**：`TradingCore` 內建 `HwCreditLedger`，以 `set_hw_reserved` 將額度硬分割給硬體；透過 `hwc` SHM 管線寫 MMIO（規則發布到非作用中 bank、`BANK_COMMIT`、看門狗逾時、UDP 埠、TX 模板、心跳餵狗、緊急 Kill）。Kill 跟隨節點出口閘門（`exit_gate_open && !pressure && !quiesced && !reconciling`）。
+- **稽核 Ring 入帳並落 WAL**：裝置先阻塞式推入 `hwa` 稽核事件、才寫出對應 TX 框；core 將 `RULE_FIRED` 的訂單以 `restore_order` 收編（venue 0、`kHwGatewayId = 62` clord），額度由 reserved 轉 pending、一次性規則剩餘額度釋回；`BANK_COMMIT` 收回已凍結版本的實例。發布與稽核分別以 `HW_PUBLISH` / `HW_AUDIT` 記錄寫入 journald，重播時重新套用。
+- **行情與下單接線**：`exchange-sim` 將 MoldUDP64 行情鏡射到 `hwm`（`hw-sim` 拆成單訊息 ingress 框），硬體 TX 框經 `hwt` 回送 `exchange-sim` 的 venue 0 OUCH 會話。
+- **重新同步**：core 新化身（含熱備接管）或新裝置世代時，先 arm=0 + Kill、等待 `hwc` 清空與 3 ms，再於非作用中 bank 發布空規則庫並重設看門狗與心跳。看門狗觸發後撤下規則並以 0→1 重新武裝（最快每 50 ms 一次）。
+- **限制**：僅支援一次性（one-shot）規則、單一規則（`--hw-rule SIDE:le|ge:TRIGGER:QUOTA:QTY[:OFFSET]`）、同時最多一個存活實例、重新發布至少間隔 200 ms 且需 `hw_headroom >= quota`；行情 tap 為逐訊息拆分前端；硬體單與軟體單共用模擬 venue 0 的 OUCH 會話。
 :::
 
 ### 通道 1：`HalControlRegisters`（128 Bytes MMIO BAR0 控制與狀態暫存器，HAL-02）
@@ -136,7 +142,7 @@ static_assert(sizeof(HalOrderTemplate) == 256);
 
 ### 通道 4：`HalAuditEvent`（硬體 → 軟體 DMA 單向稽核 Ring）
 
-直接沿用[內部二進位協定](/specs/canonical-protocol)中定義的 64B `HwAuditEvent`（`src_id = 0x4857`），涵蓋 `RULE_FIRED`、`RISK_BLOCKED`、`WATCHDOG_TRIP`、`BANK_COMMIT` 與 `KILL_ASSERTED`。在獨立 HAL 驗證環境中由 `HwQuotaCoordinator` 消費並對帳；整合進 `llts-core` / `llts-journald` 列待組 C 拍板（HAL-01）。
+直接沿用[內部二進位協定](/specs/canonical-protocol)中定義的 64B `HwAuditEvent`（`src_id = 0x4857`），涵蓋 `RULE_FIRED`、`RISK_BLOCKED`、`WATCHDOG_TRIP`、`BANK_COMMIT` 與 `KILL_ASSERTED`。在獨立 HAL 驗證環境中由 `HwQuotaCoordinator` 消費並對帳；在 `llts_node` 中由 `llts-core` 的 `HwCreditLedger` 消費入帳，並以 `HW_AUDIT` 記錄落入 `llts-journald`（組 C 決策 6）。
 
 ---
 
