@@ -45,7 +45,7 @@ jobs:
   macos-ctest:
     name: macOS (${{ matrix.build_type }})
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 75  # > slowest per-test TIMEOUT, so a hang is reported by ctest instead of cancelling the job (no logs)
     strategy:
       fail-fast: false
       matrix:
