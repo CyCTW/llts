@@ -247,7 +247,13 @@ struct ScriptedStrategy {
         out = next;
         next.count = 0;
     }
-    void on_exec_report(const exec::OuchOutboundDecoded&) noexcept {}
+    // Core refusals (Group C: asynchronous, as OuchRejected) - (client order id, reason).
+    std::vector<std::pair<uint64_t, protocol::RejectReason>> core_rejected;
+    void on_exec_report(const exec::OuchOutboundDecoded& r) noexcept {
+        if (r.type == exec::OuchOutboundType::REJECTED) {
+            core_rejected.emplace_back(r.rejected.client_order_id, r.rejected.reason);
+        }
+    }
     void on_order_submitted(protocol::Side, uint64_t id, int64_t, uint32_t) noexcept { submitted.push_back(id); }
     void on_decision_rejected(const strategy::StrategyDecision& d, protocol::RejectReason why) noexcept {
         rejected.emplace_back(d, why);
@@ -303,38 +309,42 @@ LLTS_TEST(rd_r1_per_order_tif_override) {
     LLTS_EXPECT_TRUE(r.frame(2).replace.tif == exec::OuchTif::POST_ONLY);
 }
 
-// Every decision that never reaches the wire is reported through on_decision_rejected.
+// Every decision that never reaches the wire is reported to the strategy: host-local refusals
+// (change in flight, unknown order) synchronously through on_decision_rejected, core refusals
+// (risk, kill switch) asynchronously as OuchRejected - the same contract as on llts_node.
 LLTS_TEST(rd_r1_local_rejects_reach_the_strategy) {
     core::PipelineConfig pc = armed_pipeline();
     pc.risk.max_long_pos = 10;
     PipeRig r(pc);
-    // 1) position limit: 11 > max_long 10
+    // 1) position limit: 11 > max_long 10 (core)
     r.strat.next.push({.action = strategy::QuoteActionKind::NEW_ORDER, .side = protocol::Side::BUY, .orig_clord_id = 0,
                        .price_ticks = 99, .qty = 11});
     // 2) accepted
     r.strat.next.push({.action = strategy::QuoteActionKind::NEW_ORDER, .side = protocol::Side::BUY, .orig_clord_id = 0,
                        .price_ticks = 98, .qty = 5});
     r.tick();
-    LLTS_REQUIRE(r.strat.rejected.size() == 1U);
-    LLTS_EXPECT_TRUE(r.strat.rejected[0].second == protocol::RejectReason::RISK_LIMIT);
-    LLTS_REQUIRE(r.strat.submitted.size() == 1U);
-    const uint64_t id = r.strat.submitted[0];
-    // 3) replace sent, 4) second change while the first is in flight -> THROTTLED (not sent)
+    LLTS_REQUIRE(r.strat.submitted.size() == 2U);
+    LLTS_REQUIRE(r.strat.core_rejected.size() == 1U);
+    LLTS_EXPECT_EQ(r.strat.core_rejected[0].first, r.strat.submitted[0]);
+    LLTS_EXPECT_TRUE(r.strat.core_rejected[0].second == protocol::RejectReason::RISK_LIMIT);
+    LLTS_EXPECT_TRUE(r.strat.rejected.empty());
+    const uint64_t id = r.strat.submitted[1];
+    // 3) replace sent, 4) second change while the first is in flight -> THROTTLED (host, not sent)
     r.strat.next.push({.action = strategy::QuoteActionKind::REPLACE_ORDER, .side = protocol::Side::BUY,
                        .orig_clord_id = id, .price_ticks = 97, .qty = 5});
     r.strat.next.push({.action = strategy::QuoteActionKind::CANCEL_ORDER, .side = protocol::Side::BUY,
                        .orig_clord_id = id, .price_ticks = 0, .qty = 0});
     r.tick();
-    LLTS_REQUIRE(r.strat.rejected.size() == 2U);
-    LLTS_EXPECT_TRUE(r.strat.rejected[1].second == protocol::RejectReason::THROTTLED);
-    LLTS_EXPECT_TRUE(r.strat.rejected[1].first.action == strategy::QuoteActionKind::CANCEL_ORDER);
-    // 5) kill switch
-    r.pipe->oms().trip_kill_flag();
+    LLTS_REQUIRE(r.strat.rejected.size() == 1U);
+    LLTS_EXPECT_TRUE(r.strat.rejected[0].second == protocol::RejectReason::THROTTLED);
+    LLTS_EXPECT_TRUE(r.strat.rejected[0].first.action == strategy::QuoteActionKind::CANCEL_ORDER);
+    // 5) kill switch (core)
+    (void)r.pipe->trip_kill_switch(false);
     r.strat.next.push({.action = strategy::QuoteActionKind::NEW_ORDER, .side = protocol::Side::SELL, .orig_clord_id = 0,
                        .price_ticks = 105, .qty = 1});
     r.tick();
-    LLTS_REQUIRE(r.strat.rejected.size() == 3U);
-    LLTS_EXPECT_TRUE(r.strat.rejected[2].second == protocol::RejectReason::KILL_SWITCH);
+    LLTS_REQUIRE(r.strat.core_rejected.size() == 2U);
+    LLTS_EXPECT_TRUE(r.strat.core_rejected[1].second == protocol::RejectReason::KILL_SWITCH);
     LLTS_EXPECT_EQ(r.out.size(), 2U);  // only the accepted NEW and the first REPLACE hit the wire
 }
 
@@ -599,11 +609,12 @@ LLTS_TEST(rd_r2_mass_cancel_chases_inflight_replace_successor) {
     r.strat.next.push({.action = strategy::QuoteActionKind::NEW_ORDER, .side = protocol::Side::SELL, .orig_clord_id = 0,
                        .price_ticks = 105, .qty = 1});
     r.tick();
-    LLTS_EXPECT_TRUE(r.strat.rejected.back().second == protocol::RejectReason::KILL_SWITCH);
+    LLTS_REQUIRE(!r.strat.core_rejected.empty());
+    LLTS_EXPECT_TRUE(r.strat.core_rejected.back().second == protocol::RejectReason::KILL_SWITCH);
 }
 
-// RiskLimits::self_trade_prevention (pipeline): a NEW / REPLACE that would trade with our own opposite order is
-// refused locally (SELF_TRADE); an order with a replace in flight counts at both prices.
+// RiskLimits::self_trade_prevention (pipeline core): a NEW / REPLACE that would trade with our own opposite
+// order is refused (SELF_TRADE, as OuchRejected); an order with a replace in flight counts at both prices.
 LLTS_TEST(rd_r2_local_stp_guard) {
     core::PipelineConfig pc = armed_pipeline();
     pc.risk.self_trade_prevention = true;
@@ -613,9 +624,10 @@ LLTS_TEST(rd_r2_local_stp_guard) {
     r.strat.next.push({.action = strategy::QuoteActionKind::NEW_ORDER, .side = protocol::Side::BUY, .orig_clord_id = 0,
                        .price_ticks = 100, .qty = 5});
     r.tick();
-    LLTS_REQUIRE(r.strat.submitted.size() == 1U);
-    LLTS_REQUIRE(r.strat.rejected.size() == 1U);
-    LLTS_EXPECT_TRUE(r.strat.rejected[0].second == protocol::RejectReason::SELF_TRADE);
+    LLTS_REQUIRE(r.strat.submitted.size() == 2U);
+    LLTS_REQUIRE(r.strat.core_rejected.size() == 1U);
+    LLTS_EXPECT_EQ(r.strat.core_rejected[0].first, r.strat.submitted[1]);
+    LLTS_EXPECT_TRUE(r.strat.core_rejected[0].second == protocol::RejectReason::SELF_TRADE);
     const uint64_t ask = r.strat.submitted[0];
     feed(*r.pipe, accepted(ask, protocol::Side::SELL, 100, 5));
     // move the ask up to 103 (in flight), then a bid at 101 still crosses the old price 100
@@ -624,8 +636,8 @@ LLTS_TEST(rd_r2_local_stp_guard) {
     r.strat.next.push({.action = strategy::QuoteActionKind::NEW_ORDER, .side = protocol::Side::BUY, .orig_clord_id = 0,
                        .price_ticks = 101, .qty = 5});
     r.tick();
-    LLTS_REQUIRE(r.strat.rejected.size() == 2U);
-    LLTS_EXPECT_TRUE(r.strat.rejected[1].second == protocol::RejectReason::SELF_TRADE);
+    LLTS_REQUIRE(r.strat.core_rejected.size() == 2U);
+    LLTS_EXPECT_TRUE(r.strat.core_rejected[1].second == protocol::RejectReason::SELF_TRADE);
     const uint64_t ask2 = r.frame(1).replace.new_client_order_id;
     feed(*r.pipe, replaced(ask, ask2, 103, 5));
     // replace landed: 101 is now fine, 103 is not
@@ -634,9 +646,10 @@ LLTS_TEST(rd_r2_local_stp_guard) {
     r.strat.next.push({.action = strategy::QuoteActionKind::NEW_ORDER, .side = protocol::Side::BUY, .orig_clord_id = 0,
                        .price_ticks = 103, .qty = 5});
     r.tick();
-    LLTS_EXPECT_EQ(r.strat.submitted.size(), 2U);
-    LLTS_REQUIRE(r.strat.rejected.size() == 3U);
-    LLTS_EXPECT_TRUE(r.strat.rejected[2].second == protocol::RejectReason::SELF_TRADE);
+    LLTS_EXPECT_EQ(r.strat.submitted.size(), 5U);
+    LLTS_REQUIRE(r.strat.core_rejected.size() == 3U);
+    LLTS_EXPECT_TRUE(r.strat.core_rejected[2].second == protocol::RejectReason::SELF_TRADE);
+    LLTS_EXPECT_TRUE(r.strat.rejected.empty());
     LLTS_EXPECT_EQ(r.pipe->stp_rejects(), 3U);
 }
 
@@ -662,7 +675,7 @@ LLTS_TEST(rd_r2_loss_and_rate_guards_in_backtest) {
         LLTS_EXPECT_EQ(p.guard_kill_trips(), 1U);
         LLTS_EXPECT_TRUE(p.kill_switch_tripped());
         LLTS_EXPECT_EQ(p.oms().active_order_count(), 0U);
-        LLTS_EXPECT_GT(bt->strategy().stats().local_rejects, 0U);
+        LLTS_EXPECT_GT(p.risk_rejects(), 0U);  // NEW after the kill: KILL_SWITCH from the core
     }
     {
         BacktestConfig cfg{};
@@ -675,8 +688,8 @@ LLTS_TEST(rd_r2_loss_and_rate_guards_in_backtest) {
         bt->run();
         const auto& p = bt->pipeline();
         const double secs = static_cast<double>(rec.last_ts() - rec.first_ts()) / 1e9;
-        const auto& st = bt->strategy().stats();
-        const double sent_new_replace = static_cast<double>(st.new_orders + st.replaces - st.local_rejects);
+        // NEW + REPLACE the core let through (core `accepted` counts both; rate refusals are THROTTLED)
+        const double sent_new_replace = static_cast<double>(p.oms().total_orders_submitted());
         std::printf("  rate guard: %.2f s of market, NEW+REPLACE sent <= %.0f (limit %.0f + burst), throttled=%llu\n",
                     secs, sent_new_replace, 2'000.0 * secs, static_cast<unsigned long long>(p.rate_throttled()));
         LLTS_EXPECT_GT(p.rate_throttled(), 0U);
@@ -1101,7 +1114,12 @@ LLTS_TEST(rd_r5_local_stp_replace_side_and_loss_guard_rearm) {
         void on_order_submitted(protocol::Side s, uint64_t id, int64_t px, uint32_t q) noexcept {
             tracker.add(s, id, px, q);
         }
-        void on_exec_report(const exec::OuchOutboundDecoded& rpt) noexcept { (void)tracker.on_exec_report(rpt); }
+        void on_exec_report(const exec::OuchOutboundDecoded& rpt) noexcept {
+            if (rpt.type == exec::OuchOutboundType::REJECTED) {
+                rejects.push_back(rpt.rejected.reason);  // core refusals arrive as OuchRejected
+            }
+            (void)tracker.on_exec_report(rpt);
+        }
         void on_decision_rejected(const strategy::StrategyDecision& d, protocol::RejectReason why) noexcept {
             if (d.action != strategy::QuoteActionKind::NEW_ORDER) {
                 tracker.on_local_reject(d.orig_clord_id);
@@ -1129,6 +1147,7 @@ LLTS_TEST(rd_r5_local_stp_replace_side_and_loss_guard_rearm) {
     // Seed a two-sided book (100 / 106) so mid = 103
     (void)pipe->book().add_order(1, protocol::Side::BUY, 100, 50);
     (void)pipe->book().add_order(2, protocol::Side::SELL, 106, 50);
+    pipe->refresh_quote();
 
     // Submit BUY @ 100 and SELL @ 105 while local_stp is off.
     strategy::DecisionBatch b{};
@@ -1217,8 +1236,8 @@ LLTS_TEST(rd_r5_local_stp_replace_side_and_loss_guard_rearm) {
 // R5-2: CallbackTransport integration with TradingPipeline:
 //   (a) ambiguous send failure with an early ACCEPTED + EXECUTED callback still notifies
 //       on_order_submitted so OwnOrderTracker attributes the fill with 0 untracked reports;
-//   (b) remaining batch decisions after disconnect notify on_decision_rejected(TRADING_LOCKED);
-//   (c) trip_kill_switch / cancel_all_open when !can_send() does NOT corrupt OMS to PENDING_CANCEL.
+//   (b) remaining batch decisions after disconnect are refused (OuchRejected TRADING_LOCKED);
+//   (c) trip_kill_switch / cancel_all_open when !can_send() does NOT move LIVE orders to PENDING_CANCEL.
 LLTS_TEST(rd_r5_callback_transport_disconnect_oms_and_tracker_parity) {
     struct SyncSdk {
         std::optional<exec::GatewayInbox<exec::GatewayFrame, 8>::Callback> cb{};
@@ -1264,13 +1283,16 @@ LLTS_TEST(rd_r5_callback_transport_disconnect_oms_and_tracker_parity) {
             tracker.add(s, id, px, q);
         }
         void on_exec_report(const exec::OuchOutboundDecoded& rpt) noexcept {
+            if (rpt.type == exec::OuchOutboundType::REJECTED) {
+                rejects.push_back(rpt.rejected.reason);
+            }
             strategy::OwnFill f{};
             if (tracker.on_exec_report(rpt, &f)) {
                 pos += f.side == protocol::Side::BUY ? f.qty : -f.qty;
             }
         }
         void on_decision_rejected(const strategy::StrategyDecision&, protocol::RejectReason why) noexcept {
-            rejects.push_back(why);
+            rejects.push_back(why);  // host-local refusals (none expected here)
         }
     };
 
@@ -1324,13 +1346,13 @@ LLTS_TEST(rd_r5_callback_transport_disconnect_oms_and_tracker_parity) {
         while (pipe->poll_once() != 0) {
         }
         const uint64_t id = strat.tracker.working(protocol::Side::BUY)->clord_id;
-        LLTS_EXPECT_EQ(pipe->oms().find_order(id)->state, exec::OrderState::WORKING);
+        LLTS_EXPECT_EQ(pipe->oms().find_order(id)->state, core::CoreOrderState::LIVE);
 
         // Connection drops, then operator calls trip_kill_switch(true): must send 0 and keep WORKING!
         wire.callback().on_disconnect();
         LLTS_EXPECT_EQ(pipe->trip_kill_switch(true), 0U);
         LLTS_EXPECT_TRUE(pipe->kill_switch_tripped());
-        LLTS_EXPECT_EQ(pipe->oms().find_order(id)->state, exec::OrderState::WORKING);
+        LLTS_EXPECT_EQ(pipe->oms().find_order(id)->state, core::CoreOrderState::LIVE);
     }
 }
 

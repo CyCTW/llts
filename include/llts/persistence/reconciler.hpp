@@ -331,6 +331,8 @@ public:
         }
 
         switch (etype) {
+            case protocol::ExecType::REPLACED:
+                return false;  // the pipeline journal never records native replaces of this OMS
             case protocol::ExecType::NEW_ACK:
                 ord->ack_received = true;
                 if (rec.exchange_order_ref != 0) {

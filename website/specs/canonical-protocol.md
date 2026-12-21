@@ -263,11 +263,11 @@ LLTS 採用 **Magic Ring Buffer（Virtual Memory Mirrored Ring）**：將同一�
 - **跨程序（Cross-Process）SHM 實作**（`include/llts/ipc/shm_region.hpp`）：以 `shm_open` 建立具名共享記憶體物件，再透過兩次 `mmap(..., MAP_SHARED | MAP_FIXED, ...)` 映射到相鄰虛擬位址（macOS 與 Linux 皆適用）。HugePages（`MAP_HUGETLB`）尚未實作，列為 Linux 階段待辦（IPC-06）。
 - **效果**：無論 256B `MarketBook5Snapshot` 落在 Ring 任何偏移位置，生產者與消費者都能直接取得單一連續指標，**完全零拷貝、零尾端折返分支**！
 
-### `BookView` 與策略介面現況（IPC-07，待組 C 拍板）
+### `BookView` 與策略介面（IPC-07，組 C 決議 1 已統一）
 
-- `include/llts/core/book_view.hpp` 目前為具體類別 `BookView`（用於 Phase 0 的 `DeterministicRuntime`），並未定義 `BookViewConcept`。
-- 單程序管線（`TradingPipeline`）的 `StrategyConcept` 直接接收 `md::TopOfBook` 與 OUCH 解碼結構 `exec::OuchOutboundDecoded`（Phase 1 為縮短路徑的取捨），而多程序節點的策略直接消費 256B `MarketBook5Snapshot` 與 canonical `ExecutionReport`。
-- 是否將策略介面統一為 `BookViewConcept` + canonical `ExecutionReport` 以實現單程序與多程序共用策略程式碼，將與雙拓撲收斂一併**待組 C 拍板**。
+- 策略只需實作一個 `StrategyConcept`（接收 `md::TopOfBook`、OUCH 解碼回報），由 `StrategyHost` / `GroupHost` 轉接：單程序管線餵入精確 L3 深度（`on_book(depth, …)`），多程序節點餵入 256B `MarketBook5Snapshot`（`on_snapshot`），回報則由 canonical `ExecutionReport` 轉為策略看得懂的事件。**同一份策略程式碼在兩種拓撲完全相同**，`node_vs_backtest` 驗證逐位元一致。
+- 原生 REPLACE 的 canonical 語意：`ExecType::REPLACED` 以原始 `clord` 為鍵、`exec_id` 為後繼 `clord`、`qty` 為新總量；改單被拒以原始單的 `CANCEL_REJECTED` 回報；後繼單在 `REPLACED` 之前到達的回報由宿主先補成 `OuchReplaced`（`adopt_successor`）。
+- `include/llts/core/book_view.hpp` 仍為 Phase 0 `DeterministicRuntime` 使用的具體類別；未另外定義 `BookViewConcept`，因為宿主轉接已讓策略介面一致。
 
 ---
 

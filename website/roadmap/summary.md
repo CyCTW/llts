@@ -50,7 +50,7 @@ flowchart LR
 | 層 | 主要元件 | 設計重點 |
 | :--- | :--- | :--- |
 | 地基（Phase 0） | `HardwareClock`（`cntvct_el0`）、128 B 對齊 SPSC/SPMC、16 KB Magic Ring、Slab pool、YAML → C++/Python/SV 單一來源 schema | 快路徑 0 配置；ARM64 弱序 + TSan 提早抓記憶體序錯誤 |
-| 交易閉環（Phase 1） | ITCH/OUCH/SoupBinTCP 零拷貝編解碼、O(1) L3 簿、FIFO 交易所模擬器、表驅動 OMS、做市 MVP | 時鐘與傳輸層依賴注入 → 單程序 `TradingPipeline` 在 Live / Replay / Backtest 共用同一份程式碼（多程序 `llts_node` 使用 `MultiStrategyCore` + 內嵌 `InlinePreTradeRisk`，兩套組裝是否收斂待組 C 拍板） |
+| 交易閉環（Phase 1） | ITCH/OUCH/SoupBinTCP 零拷貝編解碼、O(1) L3 簿、FIFO 交易所模擬器、表驅動 OMS、做市 MVP | 時鐘與傳輸層依賴注入 → 單程序 `TradingPipeline` 在 Live / Replay / Backtest 共用同一份程式碼（組 C 後單程序與多程序 `llts_node` 共用同一個 `core::TradingCore`） |
 | 風控與耐久（Phase 2） | 7 項同步風控、多層 Kill Switch、RCU 熱調參、mmap Journal（`AsyncMmap` / `StrictWal`）、三方對帳 | 預設 `trading_armed = false`、無硬編碼解鎖 token；未收到終態前不釋放額度；斷線 / 逾時 = `UNKNOWN`，不猜測重送 |
 | 多程序與 HA（Phase 3） | `llts_node` supervisor + 10 個工作程序、SHM 匯流排（`producer_epoch`）、A/B 仲裁、多策略、FIX 4.4 + OUCH 雙市場 SOR、Primary/Standby fencing（獨立 harness） | 逐角色崩潰隔離、獨立 sticky OOB Kill Gate、策略唯讀 `NodeControl`、worker 偵測 supervisor 死亡自鎖；HA fencing 100 次切換 0 雙主（尚未接進 `llts_node`，待組 C 拍板） |
 | OS 與傳輸（Phase 4） | 開迴路壓測（CO 修正）、Sparse Burst + `dry_run`、單變量 A/B、零拷貝傳輸契約 + ef_vi/DPDK/AF_XDP mock | 先有尺規再最佳化；不過門檻就回退；Linux `SystemHealthChecker` / `Lwire` 尚未實作 |
@@ -81,7 +81,7 @@ flowchart LR
 
 | 類別 | 限制 | 出處 |
 | :--- | :--- | :--- |
-| 架構 | **兩套組裝並存（ARC-01 / ARC-02）**：單程序 `TradingPipeline`（Live/Replay/Backtest 與混沌 S01–S15）與多程序 `llts_node`（`MultiStrategyCore` + 內嵌 `InlinePreTradeRisk`）並存；是否收斂成單一核心待組 C 拍板 | 規格對齊審查 |
+| 架構 | **單一交易核心（ARC-01 / ARC-02，組 C 決議 1 已收斂）**：`TradingPipeline` 由節點自身階段（feed → 策略宿主 → `TradingCore` → 出口）以 `FifoChannel` 組成；剩餘差異只在階段通道（程序內 FIFO vs SHM ring）。core 拒單對策略改為非同步回報、`kOmsKeySoA` 不再有作用 | 組 C |
 | 平台 | **macOS 無法綁核 / 隔離核心**（Apple Silicon 忽略 affinity tag），沒有 `isolcpus` / `nohz_full` / C-states / NUMA / HugePages；`--spin` 模式尾延遲受排程影響（急停 P99 1.53 ms、殺策略他策略 P99 +84%） | Phase 3、4 |
 | 平台 | `SystemHealthChecker`、`perf` / `perf c2c` / `osnoise`、LTO/PGO **未做** | Phase 4 |
 | 量測 | 所有延遲都是軟體時戳的 `Lapp`；沒有 NIC 硬體時戳、沒有 `Lwire`；M3 計數器 41.67 ns 量化使 < 100 ns 的分位數只能批次計時 | Phase 0–6 |

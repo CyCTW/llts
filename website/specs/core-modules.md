@@ -87,10 +87,12 @@ LLTS 的委託簿核心同時支援全逐筆 L3（Order-by-Order）與聚合價�
 
 ---
 
-## 模組 5：多策略管理與執行 Watchdog 現況（RSK-08，待組 C 拍板）
+## 模組 5：多策略容器與單次回呼計時 Watchdog（RSK-08，組 C 決議 2）
 
-- **單程序管線（`TradingPipeline`）**：目前以單一模板參數 `StrategyT` 零虛擬派發執行，尚未實作 `std::tuple<StratA, StratB, ...>` 多策略容器與單次回呼計時 Watchdog（待組 C 拍板）。
-- **多程序節點（`llts_node`）**：採「一策略一獨立程序」搭配 `MultiStrategyCore` 內的每策略獨立子帳本與赤字輪詢排程（`FairIntentScheduler`），由 `supervisor` 執行程序級心跳看門狗（預設 250 ms），並於策略故障或卡死時自動觸發 `STRATEGY_FAULTED` 與批撤。
+- **`StrategyGroup<S...>` 多策略容器**（`include/llts/strategy/strategy_group.hpp`）：以 `std::tuple` 持有多個 `StrategyConcept` 策略，由 `GroupHost` 以 fold expression **靜態派發**（零虛擬呼叫）。每個成員有自己的 `StrategyHost`、自己的 `strategy_id` 與獨立的 OMS 子帳本、限額與 STP 身分；回報依 `OrderIdCodec::strategy_id(clord)` 路由回所屬成員。
+- **單次回呼計時 Watchdog**：`GroupHost` 以注入的時鐘量測每個成員每次回呼（`on_book` / `on_report` / `on_timer`）的耗時。`WatchdogConfig{budget_ns, max_overruns}`（預設 `budget_ns = 0` 關閉）；連續超時達上限時該成員被**靜音**並對其所有在途單送出撤單（`cancel_all`），其餘成員照常運作。統計見 `member_stats()` / `faults()`。
+- **單程序管線**：`TradingPipeline<StrategyGroup<A, B>>` 直接可用，成員 i 的 `sid = cfg.strategy_id + i`；`PipelineConfig::watchdog` 設定預算。
+- **多程序節點**：一個策略程序可承載一個群組（`hosted_group<G>`，註冊表名稱如 `momentum_pair`），節點採 `kNodeGroupWatchdog{5 ms, 5}`。程序槽位 p 的成員 i 使用 `sid = p + i·kNumStrategies`（每程序最多 `kMaxGroupMembers = 2` 成員，core 共 `kCoreStrategySlots = 4` 個策略槽位）；core 以 `sid % rings` 綁定意圖 ring，跨 ring 冒用的意圖被丟棄並計入 `foreign_intents`。程序崩潰或卡死時 supervisor 的 `STRATEGY_FAULTED` 會**展開到該程序所有成員 sid** 一併批撤。程序級心跳看門狗（預設 250 ms）維持不變。
 
 ---
 
@@ -140,7 +142,7 @@ LLTS 將急停體系區分為**執行位置（L1–L6）**與**嚴重度分級�
 
 ### 顯式狀態轉移表（11 狀態，對應 `include/llts/exec/order_state_machine.hpp`）
 
-`OrderStateMachine` 定義 11 個狀態（`EMPTY`、`PENDING_NEW`、`WORKING`、`PARTIALLY_FILLED`、`PENDING_CANCEL`、`PENDING_REPLACE`、`FILLED`、`CANCELED`、`REJECTED`、`REPLACED`、`UNKNOWN`），每筆委託同時間只允許一次在途改單或撤單（`PENDING_CANCEL`/`PENDING_REPLACE` 期間再改撤會在本地回傳 `THROTTLED`）。多程序節點 `MultiStrategyCore` 目前支援 `NEW` 與 `CANCEL`（尚未支援 `REPLACE`，待組 C 拍板），且兩套 OMS 皆已實作 `LINK_DOWN` / `ACK_TIMEOUT` → **`UNKNOWN`**（保留曝險不釋放）：
+`OrderStateMachine` 定義 11 個狀態（`EMPTY`、`PENDING_NEW`、`WORKING`、`PARTIALLY_FILLED`、`PENDING_CANCEL`、`PENDING_REPLACE`、`FILLED`、`CANCELED`、`REJECTED`、`REPLACED`、`UNKNOWN`），每筆委託同時間只允許一次在途改單或撤單（`PENDING_CANCEL`/`PENDING_REPLACE` 期間再改撤會在本地回傳 `THROTTLED`）。單程序管線與多程序節點現在共用同一個 `core::TradingCore`（`MultiStrategyCore`），皆支援原生 `NEW` / `CANCEL` / `REPLACE`（組 C 決議 1、2；改單預扣預設非原子，最壞同時預扣舊單與新單剩餘量，見 RSK-10），且皆已實作 `LINK_DOWN` / `ACK_TIMEOUT` → **`UNKNOWN`**（保留曝險不釋放）：
 
 ```mermaid
 stateDiagram-v2

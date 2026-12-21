@@ -30,25 +30,38 @@ LLTS_TEST(ReorderedReplaceDoesNotResurrectQuote) {
     InMemoryWireTransport<64> wire;
     wire.reset();
     using Pipe = TradingPipeline<llts::common::SimulatedClock, InventorySkewedMarketMaker, InMemoryWireTransport<64>>;
-    auto pipe = std::make_unique<Pipe>(clock, mm, wire);
-    pipe->oms().set_trading_armed(true);
-    LLTS_EXPECT_EQ(pipe->oms().submit_new(1, 1, Side::BUY, 100'000, 10), RejectReason::NONE);
-    mm.on_order_submitted(Side::BUY, 1, 100'000, 10);
-    LLTS_EXPECT_EQ(pipe->oms().request_replace(1, 2, 100'001, 10), RejectReason::NONE);
+    PipelineConfig pcfg{};
+    pcfg.risk.trading_armed = true;  // RSK-07: a PipelineConfig{} starts LOCKED
+    auto pipe = std::make_unique<Pipe>(clock, mm, wire, pcfg);
+    OrderIdGenerator ids(1, 1, 1, 1);  // PipelineConfig{} defaults
+    DecisionBatch nb{};
+    nb.push({.action = QuoteActionKind::NEW_ORDER, .side = Side::BUY, .price_ticks = 100'000, .qty = 10});
+    LLTS_EXPECT_EQ(pipe->submit_decisions(nb), 1U);
+    const uint64_t a = ids.next();
+    LLTS_EXPECT_EQ(mm.active_bid_id(), a);
+    DecisionBatch rb{};
+    rb.push({.action = QuoteActionKind::REPLACE_ORDER, .side = Side::BUY, .orig_clord_id = a, .price_ticks = 100'001,
+             .qty = 10});
+    LLTS_EXPECT_EQ(pipe->submit_decisions(rb), 1U);
+    const uint64_t b = ids.next();
     uint8_t payload[128], frame[160];
     auto send = [&](std::size_t len) {
         const auto n = OuchCodec::frame_outbound(payload, len, frame, sizeof(frame));
         LLTS_EXPECT_EQ(pipe->on_exec_wire_bytes(frame, n), 1U);
     };
-    // A stale reply must not move the strategy away from the pending link.
-    send(OuchCodec::encode_replaced({1, 1, 3, 501, 10, 100'002, 10}, payload, sizeof(payload)));
-    LLTS_EXPECT_EQ(mm.active_bid_id(), 1ULL);
-    send(OuchCodec::encode_executed({3, 2, 7001, 10, 100'001, 0, 1}, payload, sizeof(payload)));
-    send(OuchCodec::encode_replaced({2, 1, 2, 502, 10, 100'001, 10}, payload, sizeof(payload)));
+    // A stale reply (wrong successor) must not move the strategy away from the pending link.
+    send(OuchCodec::encode_replaced({1, a, b + 7, 501, 10, 100'002, 10}, payload, sizeof(payload)));
+    LLTS_EXPECT_EQ(mm.active_bid_id(), a);
+    // The successor's fill overtakes REPLACED: the strategy sees REPLACED a -> b, then the fill,
+    // and the late REPLACED does not resurrect the completed quote.
+    send(OuchCodec::encode_executed({3, b, 7001, 10, 100'001, 0, 1}, payload, sizeof(payload)));
+    send(OuchCodec::encode_replaced({2, a, b, 502, 10, 100'001, 10}, payload, sizeof(payload)));
     LLTS_EXPECT_EQ(mm.active_bid_id(), 0ULL);
     LLTS_EXPECT_EQ(pipe->oms().active_order_count(), 0ULL);
     LLTS_EXPECT_EQ(pipe->oms().net_position(), 10LL);
-    LLTS_EXPECT_EQ(pipe->oms().find_order(2)->exchange_order_ref, 502ULL);
+    LLTS_EXPECT_EQ(pipe->host().net_position(), 10LL);
+    LLTS_EXPECT_EQ(pipe->host().stats().replaces_done, 1U);
+    LLTS_EXPECT_EQ(pipe->host().live_orders(), 0U);
 }
 
 LLTS_TEST(InMemoryClosedLoopZeroAllocHotPath) {
@@ -361,12 +374,14 @@ LLTS_TEST(TenMillionEventDeterministicReplayTenRuns) {
             baseline_pos = pipe->oms().net_position();
             // This journal contains only market data. With no REPLACED/REJECTED replies
             // we can send exactly two NEWs and the first REPLACE on each side. All further
-            // quote changes stay local until the venue establishes which ids are live.
+            // quote changes stay local (StrategyHost: THROTTLED, change in flight) until the
+            // venue establishes which ids are live.
             LLTS_EXPECT_EQ(baseline_orders, 4ULL);
-            LLTS_EXPECT_EQ(pipe->oms().changes_deferred(), 993'246ULL);
+            LLTS_EXPECT_EQ(pipe->host().stats().changes_throttled, 993'246ULL);
             LLTS_EXPECT_EQ(pipe->oms().active_order_count(), 2ULL);
-            LLTS_EXPECT_EQ(pipe->oms().pending_buy_qty(), 10LL);
-            LLTS_EXPECT_EQ(pipe->oms().pending_sell_qty(), 10LL);
+            // RSK-10 non-atomic replace reserve: old leaves 10 + new leaves 10 per side in flight
+            LLTS_EXPECT_EQ(pipe->oms().pending_buy_qty(), 20LL);
+            LLTS_EXPECT_EQ(pipe->oms().pending_sell_qty(), 20LL);
             LLTS_EXPECT_EQ(pipe->risk_rejects(), 0ULL);
         } else {
             LLTS_EXPECT_TRUE(digest == baseline_digest);

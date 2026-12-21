@@ -156,7 +156,7 @@ LLTS_TEST(node_host_new_report_translation_and_position) {
     LLTS_EXPECT_EQ(host.stats().untracked_reports, 0U);
 }
 
-LLTS_TEST(node_host_emulated_replace_cancel_then_new) {
+LLTS_TEST(node_host_native_replace) {
     Scripted s;
     strategy::StrategyHost<Scripted> host(s, strategy::HostConfig{.instrument_id = 1, .strategy_id = 0}, {1, 0, 0, 1});
     exec::OrderIdGenerator ref(1, 0, 0, 1);
@@ -166,51 +166,64 @@ LLTS_TEST(node_host_emulated_replace_cancel_then_new) {
     const uint64_t a = ref.next();
     host.on_report(report(a, protocol::ExecType::NEW_ACK, 100, 0, 5), sink);
 
-    // REPLACE -> CANCEL(orig) on the ring; a second change while in flight is THROTTLED locally
+    // REPLACE -> one REPLACE intent (orig a -> new b); a second change while in flight is THROTTLED
     s.next.push({.action = Kind::REPLACE_ORDER, .orig_clord_id = a, .price_ticks = 101, .qty = 6});
     s.next.push({.action = Kind::REPLACE_ORDER, .orig_clord_id = a, .price_ticks = 99, .qty = 6});
     (void)host.on_snapshot(snap(2, 101, 103), sink);
     const uint64_t b = ref.next();
     (void)ref.next();  // the THROTTLED replace consumed an id too, as in TradingPipeline
     LLTS_REQUIRE(sink.out.size() == 2U);
-    LLTS_EXPECT_EQ(sink.out[1].action, static_cast<uint8_t>(protocol::OrderAction::CANCEL));
+    LLTS_EXPECT_EQ(sink.out[1].action, static_cast<uint8_t>(protocol::OrderAction::REPLACE));
     LLTS_EXPECT_EQ(sink.out[1].orig_client_order_id, a);
+    LLTS_EXPECT_EQ(sink.out[1].client_order_id, b);
+    LLTS_EXPECT_EQ(sink.out[1].price_ticks, 101);
+    LLTS_EXPECT_EQ(sink.out[1].qty, 6);
+    LLTS_EXPECT_EQ(sink.out[1].side, static_cast<uint8_t>(protocol::Side::BUY));
     LLTS_REQUIRE(s.refused.size() == 1U);
     LLTS_EXPECT_TRUE(s.refused[0] == protocol::RejectReason::THROTTLED);
 
-    // cancel confirmed -> NEW(b) goes out, the strategy sees REPLACED a -> b (no CANCELED)
+    // REPLACED (keyed by the original, exec_id = successor) -> OuchReplaced a -> b
     const std::size_t before = s.reports.size();
-    host.on_report(report(a, protocol::ExecType::CANCELED, 0, 5, 0), sink);
-    LLTS_REQUIRE(sink.out.size() == 3U);
-    LLTS_EXPECT_EQ(sink.out[2].action, static_cast<uint8_t>(protocol::OrderAction::NEW));
-    LLTS_EXPECT_EQ(sink.out[2].client_order_id, b);
-    LLTS_EXPECT_EQ(sink.out[2].price_ticks, 101);
-    LLTS_EXPECT_EQ(sink.out[2].qty, 6);
-    LLTS_EXPECT_EQ(sink.out[2].side, static_cast<uint8_t>(protocol::Side::BUY));
+    auto rep = report(a, protocol::ExecType::REPLACED, 101, 6, 6);
+    rep.exec_id = b;
+    host.on_report(rep, sink);
+    LLTS_EXPECT_EQ(sink.out.size(), 2U);  // nothing new is sent
     LLTS_REQUIRE(s.reports.size() == before + 1U);
     LLTS_EXPECT_TRUE(s.reports.back().type == exec::OuchOutboundType::REPLACED);
     LLTS_EXPECT_EQ(s.reports.back().replaced.orig_client_order_id, a);
     LLTS_EXPECT_EQ(s.reports.back().replaced.new_client_order_id, b);
     LLTS_EXPECT_EQ(s.reports.back().replaced.leaves_qty, 6U);
-    host.on_report(report(b, protocol::ExecType::NEW_ACK, 101, 0, 6), sink);
-    LLTS_EXPECT_EQ(s.reports.size(), before + 1U);  // the replacement's ACCEPTED is not forwarded
-    LLTS_EXPECT_EQ(host.stats().replaces_emulated, 1U);
+    LLTS_EXPECT_EQ(host.stats().replaces_sent, 1U);
+    LLTS_EXPECT_EQ(host.stats().replaces_done, 1U);
+    LLTS_EXPECT_EQ(host.live_orders(), 1U);
+
+    // a refused replace (CANCEL_REJECTED on the original): REJECTED 'U', the order keeps working
+    s.next.push({.action = Kind::REPLACE_ORDER, .orig_clord_id = b, .price_ticks = 105, .qty = 6});
+    (void)host.on_snapshot(snap(3, 101, 103), sink);
+    (void)ref.next();
+    host.on_report(report(b, protocol::ExecType::CANCEL_REJECTED, 0, 0, 0, protocol::RejectReason::RISK_LIMIT), sink);
+    LLTS_EXPECT_TRUE(s.reports.back().type == exec::OuchOutboundType::REJECTED);
+    LLTS_EXPECT_EQ(s.reports.back().rejected.orig_msg_type, static_cast<uint8_t>(exec::OuchInboundType::REPLACE_ORDER));
+    LLTS_EXPECT_TRUE(s.reports.back().rejected.reason == protocol::RejectReason::RISK_LIMIT);
+    LLTS_EXPECT_EQ(host.stats().replaces_refused, 1U);
+    LLTS_EXPECT_EQ(host.live_orders(), 1U);
+    const std::size_t before2 = s.reports.size();
 
     // REPLACE racing a complete fill: EXECUTED, then REJECTED 'U' (a refused native replace)
     s.next.push({.action = Kind::REPLACE_ORDER, .orig_clord_id = b, .price_ticks = 102, .qty = 6});
-    (void)host.on_snapshot(snap(3, 102, 104), sink);
+    (void)host.on_snapshot(snap(4, 102, 104), sink);
     (void)ref.next();
     host.on_report(report(b, protocol::ExecType::FILL, 101, 6, 0), sink);
-    LLTS_REQUIRE(s.reports.size() == before + 3U);
-    LLTS_EXPECT_TRUE(s.reports[before + 1].type == exec::OuchOutboundType::EXECUTED);
-    LLTS_EXPECT_TRUE(s.reports[before + 2].type == exec::OuchOutboundType::REJECTED);
-    LLTS_EXPECT_EQ(s.reports[before + 2].rejected.orig_msg_type,
+    LLTS_REQUIRE(s.reports.size() == before2 + 2U);
+    LLTS_EXPECT_TRUE(s.reports[before2].type == exec::OuchOutboundType::EXECUTED);
+    LLTS_EXPECT_TRUE(s.reports[before2 + 1].type == exec::OuchOutboundType::REJECTED);
+    LLTS_EXPECT_EQ(s.reports[before2 + 1].rejected.orig_msg_type,
                    static_cast<uint8_t>(exec::OuchInboundType::REPLACE_ORDER));
     LLTS_EXPECT_EQ(host.net_position(), 6);
     LLTS_EXPECT_EQ(host.live_orders(), 0U);
     // the venue's refusal of the now pointless cancel is swallowed
     host.on_report(report(b, protocol::ExecType::CANCEL_REJECTED), sink);
-    LLTS_EXPECT_EQ(s.reports.size(), before + 3U);
+    LLTS_EXPECT_EQ(s.reports.size(), before2 + 2U);
 
     // CANCEL of an unknown order: UNKNOWN_ORDER, nothing sent
     const std::size_t sent = sink.out.size();
@@ -359,29 +372,31 @@ LLTS_TEST(node_lockstep_tight_shared_limits_identical) {
     check("twap", examples::TwapSlicer{});
 }
 
-// Replace-heavy market making: the node emulates REPLACE as cancel-then-new, so fills differ
-// from the backtest (queue position is lost), but the ledgers must agree everywhere.
-LLTS_TEST(node_lockstep_replace_strategy_ledgers_agree) {
+// Replace-heavy market making (Group C): the backtest and the node run the same native replace
+// path (StrategyHost -> TradingCore -> OUCH 'U'), so the fill logs must now be identical too.
+LLTS_TEST(node_lockstep_replace_strategy_identical) {
     const auto rec = record_synthetic_market(phase6_recording(40'000, 0xD5'0007ULL));
     const auto pc = phase6_pipeline_config(1);
     NodeLockstepConfig nc{};
+    nc.budget = pc.risk;
     const auto cl = run_closed_loop_reference(rec, pc, examples::JoinTouchMarketMaker{});
     const auto nl = run_node_lockstep(rec, examples::JoinTouchMarketMaker{}, nc);
     int64_t fill_pos = 0;
     for (const auto& f : nl.fills) {
         fill_pos += f.side == protocol::Side::BUY ? f.qty : -static_cast<int64_t>(f.qty);
     }
-    LLTS_EXPECT_GT(nl.host.replaces_emulated, 100U);
+    LLTS_EXPECT_GT(nl.host.replaces_done, 100U);
+    LLTS_EXPECT_TRUE(same_fills(cl.fills, nl.fills));
+    LLTS_EXPECT_EQ(nl.core_position, cl.digest.position);
     LLTS_EXPECT_EQ(nl.host_position, fill_pos);
     LLTS_EXPECT_EQ(nl.core_position, fill_pos);
     LLTS_EXPECT_EQ(nl.host.untracked_reports, 0U);
     LLTS_EXPECT_EQ(nl.strategy.tracker().untracked_reports(), 0U);
     LLTS_EXPECT_LE(nl.strategy.tracker().live_count(), 2U);
     LLTS_EXPECT_LE(fill_pos < 0 ? -fill_pos : fill_pos, 60 + 10);  // the strategy's hard cap still holds
-    LLTS_EXPECT_GT(nl.fills.size(), cl.fills.size() / 2);
-    std::printf("  join_touch_mm    backtest fills=%zu pos=%lld | node fills=%zu pos=%lld replaces emulated=%llu\n",
+    std::printf("  join_touch_mm    backtest fills=%zu pos=%lld | node fills=%zu pos=%lld replaces=%llu\n",
                 cl.fills.size(), static_cast<long long>(cl.digest.position), nl.fills.size(),
-                static_cast<long long>(nl.host_position), static_cast<unsigned long long>(nl.host.replaces_emulated));
+                static_cast<long long>(nl.host_position), static_cast<unsigned long long>(nl.host.replaces_done));
 }
 
 LLTS_TEST(node_registry_is_compile_time_and_lists_examples) {
@@ -456,6 +471,71 @@ LLTS_TEST(node_runs_registry_strategies_end_to_end) {
             LLTS_EXPECT_EQ(nc->procs[s].alloc_guard_armed.load(std::memory_order_acquire), 1U);
             LLTS_EXPECT_EQ(nc->procs[s].hot_allocs.load(std::memory_order_relaxed), 0ULL);
         }
+        nc->shutdown.store(1);
+    }
+    LLTS_EXPECT_EQ(test::wait_exit(pid), 0);
+    const pid_t rp = test::spawn_exe(LLTS_NODE_PATH, {"replay", std::string(dir) + "/capture-1"});
+    LLTS_REQUIRE(rp > 0);
+    LLTS_EXPECT_EQ(test::wait_exit(rp), 0);
+    std::filesystem::remove_all(dir);
+}
+
+// Group C (RSK-08): a StrategyGroup in one strategy process. Both members trade as separate core
+// strategy ids (process 0 -> ids 0 and 2), reports come back on the one fill ring, the node
+// flattens on quiesce and the capture replays.
+LLTS_TEST(node_runs_a_strategy_group_in_one_process) {
+    char dir[] = "/tmp/llts-node-group-XXXXXX";
+    LLTS_REQUIRE(::mkdtemp(dir) != nullptr);
+    sup::ShmNames names;
+    names.set(static_cast<uint32_t>(::getpid()) ^ 0x6C0000U);
+    const pid_t pid =
+        test::spawn_exe(LLTS_NODE_PATH, {"supervisor", "--run-dir", dir, "--tag", names.tag, "--duration-ms", "60000",
+                                         "--strategy", "0=momentum_pair", "--strategy", "1=join_touch_mm"});
+    LLTS_REQUIRE(pid > 0);
+    using namespace std::chrono_literals;
+    auto wait_until = [](auto pred) {
+        const auto deadline = std::chrono::steady_clock::now() + 45s;
+        while (!pred()) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                return false;
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+        return true;
+    };
+    char name[32];
+    names.make(name, sizeof(name), sup::kShmControl);
+    ipc::ShmRegion ctl;
+    const bool attached = wait_until([&] {
+        if (!ctl.valid() && !ctl.attach(name, sizeof(sup::NodeControl), false)) {
+            return false;
+        }
+        return reinterpret_cast<sup::NodeControl*>(ctl.header())->magic.load() == sup::kNodeMagic;
+    });
+    LLTS_EXPECT_TRUE(attached);
+    if (attached) {
+        auto* nc = reinterpret_cast<sup::NodeControl*>(ctl.header());
+        // member 0 (ema_momentum) = id 0, member 1 (depth_imbalance) = id 2, both in process 0
+        LLTS_EXPECT_TRUE(wait_until([&] {
+            return nc->core_strategy_accepted[0].load() >= 5 && nc->core_strategy_accepted[2].load() >= 5 &&
+                   nc->core_strategy_accepted[1].load() >= 5;
+        }));
+        LLTS_EXPECT_EQ(nc->core_strategy_accepted[3].load(), 0U);  // process 1 hosts a single strategy
+        nc->trading_state.store(static_cast<uint32_t>(sup::TradingState::LOCKED));
+        nc->quiesce.store(1);
+        LLTS_EXPECT_TRUE(wait_until([&] {
+            return nc->procs[sup::kSlotCore].stat[sup::stat::kCoreLiveOrders].load() == 0 &&
+                   nc->venue_live_client_orders[0].load() == 0 && nc->venue_live_client_orders[1].load() == 0 &&
+                   nc->core_position.load() == nc->venue_net_fill[0].load() + nc->venue_net_fill[1].load();
+        }));
+        // the account ledger is the sum of every strategy id's ledger
+        int64_t sum = 0;
+        for (std::size_t s = 0; s < sup::kCoreStrategySlots; ++s) {
+            sum += nc->core_strategy_position[s].load();
+        }
+        LLTS_EXPECT_EQ(sum, nc->core_position.load());
+        LLTS_EXPECT_EQ(nc->crashes_handled.load(), 0U);
+        LLTS_EXPECT_EQ(nc->procs[sup::kSlotStrategy0].hot_allocs.load(std::memory_order_relaxed), 0ULL);
         nc->shutdown.store(1);
     }
     LLTS_EXPECT_EQ(test::wait_exit(pid), 0);

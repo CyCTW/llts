@@ -28,7 +28,7 @@ Phase 0–2 全部跑在單一程序內。Phase 3 把系統拆成 **10 個真實
 | **FIX 交易所模擬** | `include/llts/sim/fix_venue_simulator.hpp` | 在 Phase 1 撮合引擎前面加一個 FIX acceptor session，把 OUCH 回報轉成 35=8 / 35=9。 |
 | **HA Fencing** | `include/llts/ha/ha_fencing.hpp` | `HaControlBlock`（`fencing_epoch` CAS、`primary_owner = epoch<<32 \| pid`、`primary_hb_ns`、`gate_fenced`）；`HaNode` 選主 / 接手 / 降級；閘道端 `FencingGate::admit(epoch)`。委託 `seq = epoch<<40 \| local_seq`。 |
 
-Schema 新增 `RejectReason::{SELF_TRADE, THROTTLED, STRATEGY_FAULTED, FENCED, NO_ROUTE}` 與 `ControlCmdType::{STRATEGY_FAULTED, MASS_CANCEL_STRATEGY, RECONCILE_REQUEST, CORE_FAILOVER}`，由 `schema/canonical_events.yaml` 重新產生 C++ / Python，`SCHEMA_HASH = 0x9EE341A8130E9FAB`。
+Schema 新增 `RejectReason::{SELF_TRADE, THROTTLED, STRATEGY_FAULTED, FENCED, NO_ROUTE}` 與 `ControlCmdType::{STRATEGY_FAULTED, MASS_CANCEL_STRATEGY, RECONCILE_REQUEST, CORE_FAILOVER}`，由 `schema/canonical_events.yaml` 重新產生 C++ / Python，`SCHEMA_HASH = 0x9EE341A8130E9FAB`（組 C 原生 REPLACE 後為 `0xDD8FB5DC034BDAFD`）。
 
 ---
 

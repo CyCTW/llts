@@ -18,8 +18,10 @@
 // timestamp, then drain every message FIFO; orders produced while handling a message reach
 // the matching engine right after it). So for a strategy that only uses NEW / CANCEL with
 // LIMIT orders, the fill log (time, client order id, price, qty, side, aggressor flag) and
-// the final position must equal the backtest's bit for bit. Strategies that REPLACE or send
-// MARKET orders differ only by the documented node translations (StrategyHost header).
+// the final position must equal the backtest's bit for bit - since Group C also for strategies
+// that REPLACE or send MARKET orders, because TradingPipeline runs the same StrategyHost,
+// TradingCore and OuchVenueAdapter stages (only the core's configuration differs: node limits,
+// Tier 1, two venues with venue 1 marked down here).
 //
 // Setup / test code: allocates (std::deque / std::vector).
 
@@ -81,9 +83,16 @@ struct LockstepCoreSink {
     std::deque<protocol::ExecutionReport>* fills;
     uint64_t* now;
     uint64_t* frames;
-    bool order(const protocol::OrderIntent& o, bool is_new) {
+    bool order(const protocol::OrderIntent& o, bool /*opening*/) {
         ++*frames;
-        return is_new ? ad->send_new(o, *now) : ad->send_cancel(o.client_order_id, o.instrument_id, *now);
+        switch (static_cast<protocol::OrderAction>(o.action)) {
+            case protocol::OrderAction::NEW:
+                return ad->send_new(o, *now);
+            case protocol::OrderAction::REPLACE:
+                return ad->send_replace(o, *now);
+            default:
+                return ad->send_cancel(o.client_order_id, o.instrument_id, *now);
+        }
     }
     void notify(const protocol::ExecutionReport& r, int32_t) { fills->push_back(r); }
     template <class T>

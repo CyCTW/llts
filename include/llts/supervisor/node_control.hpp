@@ -88,7 +88,11 @@ enum class TradingState : uint32_t {
 };
 
 inline constexpr std::size_t kMaxProcs = 16;
-inline constexpr std::size_t kNumStrategies = 2;
+inline constexpr std::size_t kNumStrategies = 2;  // strategy processes (intent / fill ring pairs)
+// Group C (RSK-08): one strategy process may host a StrategyGroup of up to kMaxGroupMembers
+// strategies; member i of process p trades as core strategy id p + i * kNumStrategies.
+inline constexpr std::size_t kMaxGroupMembers = 2;
+inline constexpr std::size_t kCoreStrategySlots = kNumStrategies * kMaxGroupMembers;
 inline constexpr std::size_t kNumVenues = 2;
 inline constexpr uint32_t kInstrument = 1;
 inline constexpr std::size_t kStrategyNameLen = 32;
@@ -190,6 +194,7 @@ struct GwOrderEntry {
     uint8_t status{0};  // protocol::OrderStatus
     uint8_t strategy{0};
     uint8_t used{0};
+    uint64_t repl{0};  // RSK-10: successor id of a replace in flight (0 = none)
 };
 
 inline constexpr std::size_t kGwOrderCap = 1U << 15;
@@ -271,6 +276,7 @@ enum class GwAdmit : uint8_t {
     REJECT_DUPLICATE = 1,  // ClOrdID already in the view
     REJECT_LOCKED = 2,     // exit gate closed (cancel-only)
     REJECT_CAPACITY = 3,   // view full: cannot be tracked -> not sent
+    REJECT_UNKNOWN = 4,    // REPLACE of an order the view does not hold live (or already changing)
 };
 
 [[nodiscard]] inline GwAdmit gw_admit_new(GwOrderView& view, const protocol::OrderIntent& o, bool gate_open) noexcept {
@@ -290,6 +296,36 @@ enum class GwAdmit : uint8_t {
     }
     *e = GwOrderEntry{o.client_order_id, o.price_ticks, o.qty, o.qty, o.instrument_id, o.side,
                       static_cast<uint8_t>(protocol::OrderStatus::PENDING_NEW), o.strategy_id, 1};
+    return GwAdmit::SEND;
+}
+
+// ord-gw admission of one REPLACE (orig -> successor). The successor is recorded in the view
+// (status PENDING_REPLACE, leaves 0) before anything is sent, so duplicate detection and
+// reconciliation see it; the original remembers it in `repl`. A refusal is answered with
+// CANCEL_REJECTED on the original (the canonical refused replace).
+[[nodiscard]] inline GwAdmit gw_admit_replace(GwOrderView& view, const protocol::OrderIntent& o, bool gate_open) noexcept {
+    GwOrderEntry* orig = view.find(o.orig_client_order_id);
+    const auto st = orig != nullptr ? static_cast<protocol::OrderStatus>(orig->status) : protocol::OrderStatus::NONE;
+    if (orig == nullptr || orig->repl != 0 || st == protocol::OrderStatus::FILLED ||
+        st == protocol::OrderStatus::CANCELED || st == protocol::OrderStatus::REJECTED) {
+        return GwAdmit::REJECT_UNKNOWN;
+    }
+    if (!gate_open) {
+        return GwAdmit::REJECT_LOCKED;
+    }
+    if (view.find(o.client_order_id) != nullptr) {
+        return GwAdmit::REJECT_DUPLICATE;
+    }
+    const GwOrderEntry base = *orig;  // insert may not move entries, but copy before writing
+    GwOrderEntry* e = view.insert(o.client_order_id);
+    if (e == nullptr) {
+        return GwAdmit::REJECT_CAPACITY;
+    }
+    *e = GwOrderEntry{o.client_order_id, o.price_ticks, o.qty, 0, base.instrument, base.side,
+                      static_cast<uint8_t>(protocol::OrderStatus::PENDING_REPLACE), base.strategy, 1, 0};
+    if (GwOrderEntry* again = view.find(o.orig_client_order_id); again != nullptr) {
+        again->repl = o.client_order_id;
+    }
     return GwAdmit::SEND;
 }
 
@@ -366,9 +402,10 @@ struct NodeControl {
     std::atomic<int64_t> core_position{0};
     std::atomic<int64_t> core_pending_buy{0};
     std::atomic<int64_t> core_pending_sell{0};
-    std::atomic<int64_t> core_strategy_position[kNumStrategies]{};
-    std::atomic<uint64_t> core_strategy_live[kNumStrategies]{};
-    std::atomic<uint64_t> core_strategy_accepted[kNumStrategies]{};
+    // Per core strategy id (index = sid; ids >= kNumStrategies are group members).
+    std::atomic<int64_t> core_strategy_position[kCoreStrategySlots]{};
+    std::atomic<uint64_t> core_strategy_live[kCoreStrategySlots]{};
+    std::atomic<uint64_t> core_strategy_accepted[kCoreStrategySlots]{};
     // Incremented by core when a FAULTED strategy has 0 live orders left (mass cancel done).
     std::atomic<uint64_t> strategy_cancel_done[kNumStrategies]{};
     std::atomic<uint64_t> strategy_cancel_done_ns[kNumStrategies]{};
@@ -433,6 +470,7 @@ struct NodeControl {
     std::atomic<uint32_t> fault_window{0};
     std::atomic<uint64_t> s1_lat[kNumVenues][2][4]{};  // [venue][window][count,p50,p99,p999]
     std::atomic<uint64_t> gw_view_erased[kNumVenues]{};
+    std::atomic<uint64_t> gw_replaces_sent[kNumVenues]{};  // RSK-10 native REPLACE frames per venue
     std::atomic<uint64_t> gw_view_full_rejects[kNumVenues]{};  // GW-02: NEW refused, view full
 
     ProcSlot procs[kMaxProcs]{};

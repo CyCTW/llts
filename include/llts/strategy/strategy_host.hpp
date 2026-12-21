@@ -20,18 +20,17 @@
 //   * CANCEL / REPLACE of an order whose change is still in flight -> THROTTLED; of an unknown
 //     order -> UNKNOWN_ORDER; both are local, nothing is sent.
 //
-// Node specific translations (documented in website/architecture/intent-ring.md):
-//   * REPLACE_ORDER is emulated as cancel-then-new: CANCEL(orig) goes out; when the venue
-//     confirms the cancel the host sends NEW(new id, price, qty) and reports
-//     OuchReplaced{orig -> new} to the strategy (the CANCELED of orig and the ACCEPTED of the
-//     replacement are not forwarded). If orig fills completely or the cancel is refused first,
-//     the strategy gets OuchRejected{orig, 'U'} - exactly what a refused native replace looks
-//     like. Queue priority is lost (it is on most venues for a price change anyway).
+// Translations (the same in the node and in TradingPipeline / backtests, which run this host):
+//   * REPLACE_ORDER is a native replace (Group C, RSK-10): OrderIntent{REPLACE, orig -> new id,
+//     price, qty = new TOTAL quantity}. The core answers REPLACED (forwarded as
+//     OuchReplaced{orig -> new}) or CANCEL_REJECTED (forwarded as OuchRejected{orig, reason,
+//     orig type 'U'}). If orig fills completely first, the strategy gets the fill and then
+//     OuchRejected{orig, 'U'} - what a refused native replace looks like.
 //   * OuchOrderType::MARKET becomes a marketable limit with protection: IOC (or FOK) at the
 //     worst visible opposite level of the last snapshot +/- market_protection_ticks. With no
 //     opposite level it is refused locally with INVALID_PRICE.
-//   * Pre-trade risk is enforced by the core process; its refusals arrive asynchronously as
-//     OuchRejected{clord, 'O'} exec reports instead of a synchronous on_decision_rejected.
+//   * Pre-trade risk is enforced by the core (TradingCore); its refusals arrive asynchronously
+//     as OuchRejected{clord, reason} exec reports instead of a synchronous on_decision_rejected.
 
 #include <array>
 #include <concepts>
@@ -77,11 +76,14 @@ struct HostStats {
     uint64_t reports{0};
     uint64_t local_rejects{0};
     uint64_t ring_full{0};
-    uint64_t replaces_emulated{0};
+    uint64_t replaces_sent{0};       // native REPLACE intents
+    uint64_t replaces_done{0};       // REPLACED confirmed
     uint64_t replaces_refused{0};
     uint64_t markets_converted{0};
     uint64_t untracked_reports{0};
     uint64_t timer_calls{0};
+    uint64_t changes_throttled{0};   // CANCEL / REPLACE refused locally: a change still in flight
+    uint64_t out_of_order{0};        // fill / cancel before the ACK, late ACK, successor before REPLACED
 };
 
 [[nodiscard]] inline md::BookDepth<5> book_depth_from_snapshot(const protocol::MarketBook5Snapshot& s) noexcept {
@@ -128,6 +130,23 @@ public:
         return dispatch(batch, snap.header, sink);
     }
 
+    // In-process feed stage (TradingPipeline): the L3 book's own depth, which also carries the
+    // order counts a MarketBook5Snapshot does not. Otherwise identical to on_snapshot.
+    template <IntentSink Sink>
+    std::size_t on_book(const md::BookDepth<5>& depth, const protocol::EventHeader& trig, Sink& sink) noexcept {
+        depth_ = depth;
+        trigger_ = trig;
+        have_book_ = true;
+        ++stats_.snapshots;
+        DecisionBatch batch{};
+        if constexpr (HasBookDepthHook<S>) {
+            strat_.on_book_depth(depth_, position_, trig.ts_ns, batch);
+        } else {
+            strat_.on_book_update(depth_.tob, position_, trig.ts_ns, batch);
+        }
+        return dispatch(batch, trig, sink);
+    }
+
     // Remember the book without asking the strategy (trading locked / stale feed).
     void observe(const protocol::MarketBook5Snapshot& snap) noexcept {
         depth_ = book_depth_from_snapshot(snap);
@@ -160,13 +179,19 @@ public:
         return dispatch(batch, trig, sink);
     }
 
-    // One report from the fill ring. May push intents (the NEW of an emulated replace).
+    // One report from the fill ring (`sink` kept for interface stability: reports never push).
     template <IntentSink Sink>
-    void on_report(const protocol::ExecutionReport& r, Sink& sink) noexcept {
+    void on_report(const protocol::ExecutionReport& r, Sink& /*sink*/) noexcept {
         ++stats_.reports;
         const auto et = static_cast<protocol::ExecType>(r.exec_type);
         Slot* o = find(r.client_order_id);
+        if (o == nullptr && et != protocol::ExecType::REPLACED) {
+            o = adopt_successor(r);  // a successor's report that overtook the REPLACED
+        }
         if (o == nullptr) {
+            if (et == protocol::ExecType::REPLACED) {
+                return;  // already completed by an overtaking successor report (or long gone)
+            }
             ++stats_.untracked_reports;
             if (et == protocol::ExecType::CANCEL_REJECTED) {
                 return;  // a cancel that raced the order's last fill: nothing left to tell
@@ -176,8 +201,11 @@ public:
         }
         switch (et) {
             case protocol::ExecType::NEW_ACK:
+                if (o->acked) {
+                    ++stats_.out_of_order;  // late ACK after a fill already established the order
+                }
                 o->acked = true;
-                if (!o->replacement) {
+                {
                     exec::OuchOutboundDecoded d{};
                     d.type = exec::OuchOutboundType::ACCEPTED;
                     d.accepted = exec::OuchAccepted{.timestamp_ns = r.header.ts_ns,
@@ -189,11 +217,14 @@ public:
                                                     .price_ticks = o->price,
                                                     .tif = o->tif,
                                                     .order_state = 1};
-                    strat_.on_exec_report(d);
+                    deliver(d);
                 }
                 return;
             case protocol::ExecType::PARTIAL_FILL:
             case protocol::ExecType::FILL: {
+                if (!o->acked) {
+                    ++stats_.out_of_order;  // fill before the ACK
+                }
                 const int64_t q = r.last_qty;
                 position_ += o->side == protocol::Side::BUY ? q : -q;
                 o->leaves = r.leaves_qty;
@@ -213,7 +244,7 @@ public:
                 if (done) {
                     release(*o);
                 }
-                strat_.on_exec_report(d);
+                deliver(d);
                 if (refused_replace) {
                     ++stats_.replaces_refused;
                     deliver_rejected(orig, protocol::RejectReason::UNKNOWN_ORDER, exec::OuchInboundType::REPLACE_ORDER,
@@ -223,10 +254,8 @@ public:
             }
             case protocol::ExecType::CANCELED:
             case protocol::ExecType::EXPIRED: {
-                if (o->replace_pending) {
-                    complete_replace(*o, r, sink);
-                    return;
-                }
+                const bool refused_replace = o->replace_pending;
+                const uint64_t orig = o->clord;
                 exec::OuchOutboundDecoded d{};
                 d.type = exec::OuchOutboundType::CANCELED;
                 d.canceled = exec::OuchCanceled{.timestamp_ns = r.header.ts_ns,
@@ -236,7 +265,40 @@ public:
                                                 .reason = 0,
                                                 .instrument_id = r.instrument_id};
                 release(*o);
-                strat_.on_exec_report(d);
+                deliver(d);
+                if (refused_replace) {
+                    ++stats_.replaces_refused;
+                    deliver_rejected(orig, protocol::RejectReason::UNKNOWN_ORDER, exec::OuchInboundType::REPLACE_ORDER,
+                                     r);
+                }
+                return;
+            }
+            case protocol::ExecType::REPLACED: {
+                if (!o->replace_pending || (r.exec_id != 0 && r.exec_id != o->repl_clord)) {
+                    ++stats_.untracked_reports;
+                    return;
+                }
+                const uint64_t orig = o->clord;
+                ++stats_.replaces_done;
+                o->clord = o->repl_clord;
+                o->price = r.last_price_ticks > 0 ? r.last_price_ticks : o->repl_price;
+                o->leaves = r.leaves_qty;
+                o->tif = o->repl_tif;
+                o->replace_pending = false;
+                o->acked = true;
+                exec::OuchOutboundDecoded d{};
+                d.type = exec::OuchOutboundType::REPLACED;
+                d.replaced = exec::OuchReplaced{.timestamp_ns = r.header.ts_ns,
+                                                .orig_client_order_id = orig,
+                                                .new_client_order_id = o->clord,
+                                                .exchange_order_ref = 0,
+                                                .qty = o->repl_qty,
+                                                .price_ticks = o->price,
+                                                .leaves_qty = static_cast<uint32_t>(r.leaves_qty < 0 ? 0 : r.leaves_qty)};
+                if (o->leaves <= 0) {
+                    release(*o);
+                }
+                deliver(d);
                 return;
             }
             case protocol::ExecType::REJECTED: {
@@ -265,6 +327,30 @@ public:
     // A restarted strategy process inherits the position the core holds for it.
     void set_position(int64_t pos) noexcept { position_ = pos; }
 
+    // Group C watchdog (RSK-08): a muted host keeps tracking its orders from the reports but
+    // never calls the strategy again (it overran its callback budget).
+    void set_muted(bool m) noexcept { muted_ = m; }
+    [[nodiscard]] bool muted() const noexcept { return muted_; }
+
+    // Cancel every live order without asking the strategy (watchdog isolation). Orders with a
+    // change in flight are skipped: the core defers / resolves those. Returns intents pushed.
+    template <IntentSink Sink>
+    std::size_t cancel_all(uint64_t now_ns, Sink& sink) noexcept {
+        protocol::EventHeader trig = trigger_;
+        trig.ts_ns = now_ns;
+        std::size_t n = 0;
+        for (auto& o : slots_) {
+            if (!o.used || o.cancel_pending || o.replace_pending) {
+                continue;
+            }
+            if (push(sink, make_intent(trig, protocol::OrderAction::CANCEL, o.clord, o.clord, o.side, o.price, 0, o.tif))) {
+                o.cancel_pending = true;
+                ++n;
+            }
+        }
+        return n;
+    }
+
     [[nodiscard]] int64_t net_position() const noexcept { return position_; }
     [[nodiscard]] std::size_t live_orders() const noexcept { return live_; }
     [[nodiscard]] const HostStats& stats() const noexcept { return stats_; }
@@ -283,7 +369,6 @@ private:
         bool acked{false};
         bool cancel_pending{false};
         bool replace_pending{false};
-        bool replacement{false};  // NEW of an emulated replace: its ACCEPTED is not forwarded
         uint64_t repl_clord{0};
         int64_t repl_price{0};
         uint32_t repl_qty{0};
@@ -318,6 +403,45 @@ private:
         return nullptr;
     }
 
+    // The venue reported on the successor of an in-flight replace before (or instead of) the
+    // REPLACED: the replace evidently happened. Switch the slot to the successor and tell the
+    // strategy OuchReplaced first, so it sees the same sequence as in order; the late REPLACED
+    // is then ignored. Leaves before this report: leaves + last for a fill, leaves otherwise.
+    Slot* adopt_successor(const protocol::ExecutionReport& r) noexcept {
+        if (r.client_order_id == 0) {
+            return nullptr;
+        }
+        for (auto& s : slots_) {
+            if (!s.used || !s.replace_pending || s.repl_clord != r.client_order_id) {
+                continue;
+            }
+            const auto et = static_cast<protocol::ExecType>(r.exec_type);
+            const bool fill = et == protocol::ExecType::FILL || et == protocol::ExecType::PARTIAL_FILL;
+            const int64_t leaves = fill ? int64_t{r.leaves_qty} + r.last_qty : int64_t{r.leaves_qty};
+            const uint64_t orig = s.clord;
+            ++stats_.replaces_done;
+            ++stats_.out_of_order;
+            s.clord = s.repl_clord;
+            s.price = s.repl_price;
+            s.leaves = leaves;
+            s.tif = s.repl_tif;
+            s.replace_pending = false;
+            s.acked = true;
+            exec::OuchOutboundDecoded d{};
+            d.type = exec::OuchOutboundType::REPLACED;
+            d.replaced = exec::OuchReplaced{.timestamp_ns = r.header.ts_ns,
+                                            .orig_client_order_id = orig,
+                                            .new_client_order_id = s.clord,
+                                            .exchange_order_ref = 0,
+                                            .qty = s.repl_qty,
+                                            .price_ticks = s.price,
+                                            .leaves_qty = static_cast<uint32_t>(leaves < 0 ? 0 : leaves)};
+            deliver(d);
+            return &s;
+        }
+        return nullptr;
+    }
+
     void release(Slot& s) noexcept {
         s = Slot{};
         if (live_ > 0) {
@@ -345,7 +469,15 @@ private:
     void refuse(const StrategyDecision& d, protocol::RejectReason why) noexcept {
         ++stats_.local_rejects;
         if constexpr (HasDecisionRejectHook<S>) {
-            strat_.on_decision_rejected(d, why);
+            if (!muted_) {
+                strat_.on_decision_rejected(d, why);
+            }
+        }
+    }
+
+    void deliver(const exec::OuchOutboundDecoded& d) noexcept {
+        if (!muted_) {
+            strat_.on_exec_report(d);
         }
     }
 
@@ -442,6 +574,7 @@ private:
             return nullptr;
         }
         if (o->cancel_pending || o->replace_pending) {
+            ++stats_.changes_throttled;
             refuse(d, protocol::RejectReason::THROTTLED);
             return nullptr;
         }
@@ -474,63 +607,19 @@ private:
             refuse(d, protocol::RejectReason::INVALID_QTY);
             return 0;
         }
-        if (!push(sink, make_intent(trig, protocol::OrderAction::CANCEL, o->clord, o->clord, o->side, o->price, 0,
-                                    o->tif))) {
+        const exec::OuchTif tif = resolve_tif(d.tif);
+        if (!push(sink, make_intent(trig, protocol::OrderAction::REPLACE, new_id, o->clord, o->side, d.price_ticks,
+                                    d.qty, tif))) {
             refuse(d, protocol::RejectReason::THROTTLED);
             return 0;
         }
-        o->cancel_pending = true;
+        ++stats_.replaces_sent;
         o->replace_pending = true;
         o->repl_clord = new_id;
         o->repl_price = d.price_ticks;
         o->repl_qty = d.qty;
-        o->repl_tif = resolve_tif(d.tif);
+        o->repl_tif = tif;
         return 1;
-    }
-
-    template <IntentSink Sink>
-    void complete_replace(Slot& o, const protocol::ExecutionReport& r, Sink& sink) noexcept {
-        const uint64_t orig = o.clord;
-        protocol::EventHeader trig = trigger_;
-        trig.ts_ns = r.header.ts_ns;
-        const auto in = make_intent(trig, protocol::OrderAction::NEW, o.repl_clord, 0, o.side, o.repl_price, o.repl_qty,
-                                    o.repl_tif);
-        if (!push(sink, in)) {
-            // Could not send the replacement: report the plain cancel (the order is gone).
-            exec::OuchOutboundDecoded d{};
-            d.type = exec::OuchOutboundType::CANCELED;
-            d.canceled = exec::OuchCanceled{.timestamp_ns = r.header.ts_ns,
-                                            .client_order_id = orig,
-                                            .canceled_qty = static_cast<uint32_t>(r.last_qty < 0 ? 0 : r.last_qty),
-                                            .leaves_qty = 0,
-                                            .reason = 0,
-                                            .instrument_id = r.instrument_id};
-            ++stats_.replaces_refused;
-            release(o);
-            strat_.on_exec_report(d);
-            return;
-        }
-        ++stats_.replaces_emulated;
-        exec::OuchOutboundDecoded d{};
-        d.type = exec::OuchOutboundType::REPLACED;
-        d.replaced = exec::OuchReplaced{.timestamp_ns = r.header.ts_ns,
-                                        .orig_client_order_id = orig,
-                                        .new_client_order_id = o.repl_clord,
-                                        .exchange_order_ref = 0,
-                                        .qty = o.repl_qty,
-                                        .price_ticks = o.repl_price,
-                                        .leaves_qty = o.repl_qty};
-        const protocol::Side side = o.side;
-        Slot repl{};
-        repl.used = true;
-        repl.clord = o.repl_clord;
-        repl.price = o.repl_price;
-        repl.leaves = o.repl_qty;
-        repl.side = side;
-        repl.tif = o.repl_tif;
-        repl.replacement = true;
-        o = repl;  // the slot now tracks the replacement (live count unchanged)
-        strat_.on_exec_report(d);
     }
 
     [[nodiscard]] static protocol::RejectReason reason_of(const protocol::ExecutionReport& r) noexcept {
@@ -547,7 +636,7 @@ private:
                                         .reason = why,
                                         .orig_msg_type = static_cast<uint8_t>(orig_msg),
                                         .instrument_id = r.instrument_id};
-        strat_.on_exec_report(d);
+        deliver(d);
     }
 
     // Reports for ids the host does not track (e.g. a core refusal of a cancel it already
@@ -565,6 +654,7 @@ private:
     md::BookDepth<5> depth_{};
     protocol::EventHeader trigger_{};
     bool have_book_{false};
+    bool muted_{false};
     int64_t position_{0};
     std::array<Slot, MaxOrders> slots_{};
     std::size_t live_{0};

@@ -368,6 +368,10 @@ public:
                 return true;
             }
 
+            case protocol::ExecType::REPLACED:
+                // Phase 0 ledger has no replace: price / qty changes are out of scope here.
+                return false;
+
             case protocol::ExecType::CANCEL_REJECTED:
                 // If order already filled or canceled, keep terminal state.
                 if (!ord->is_terminal() && ord->status == protocol::OrderStatus::PENDING_CANCEL) {

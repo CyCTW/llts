@@ -284,6 +284,24 @@ TSAN_OPTIONS=halt_on_error=1 ctest --test-dir "$d" -j8 --repeat until-fail:30 --
 
 ---
 
+## 七之一、組 C 單一核心後的黃金雜湊 {#group-c-golden}
+
+組 C 決議 1（回測與實盤共用 `core::TradingCore`）與決議 2（節點多策略容器 + 原生 REPLACE）合併後，重新跑完整回歸。**所有黃金雜湊與統一前完全相同**（舊值 = 新值）：
+
+| 黃金 | 舊值 | 新值 | 說明 |
+| :--- | :--- | :--- | :--- |
+| 回歸 L2 pro-rata 200k（Release） | `8676b92b72cd755de9caae6710579557b6ab3673ae567e79462916a5706a2549` | 不變 | `scripts/regression.sh` |
+| 回歸 L2 pro-rata 200k（Debug / TSan） | `0f43fc67b9d62b9ffa9fc1c7971a4d6bca53b74dd393b9b76138a482049f3891` | 不變 | `scripts/regression.sh` |
+| Phase 6 研究矩陣 A | `9c0fa3f815ae5d512f4f463e1bd4f82c12624edfac78c48b326e3c5a436c1034` | 不變 | `tests/test_phase6_backtest.cpp` |
+| Phase 6 研究矩陣 B | `697e1c6dd86de74cd61584f0a23f9a8220708271ba46b7262eb6bfab14555239` | 不變 | `tests/test_phase6_backtest.cpp` |
+| 管線重播 | `2d5c6180b966b8401eb608908e9fc7ca6a2eee111735149542a52db743b620da` | 不變 | `tests/test_pipeline_replay_and_sockets.cpp` |
+| Phase 4 microopt seed A / B | `e74372af…1bb4` / `6e520f50…1eba` | 不變 | `tests/test_phase4_microopt_equivalence.cpp` |
+| `SCHEMA_HASH` | `0x9EE341A8130E9FAB` | **`0xDD8FB5DC034BDAFD`** | 見下 |
+
+**`SCHEMA_HASH` 變動原因**：節點原生 REPLACE 需要新的 canonical 列舉值，`schema/canonical_events.yaml` 新增 `ExecType::REPLACED = 8`、`OrderStatus::PENDING_REPLACE = 9` 與 `RejectReason::INVALID_ACTION = 13`，重新產生 C++ / Python / SystemVerilog 綁定後雜湊改變。語意：`REPLACED` 以原始 `clord` 為鍵、`exec_id` 帶後繼 `clord`、`qty` 為新總量；改單被拒以原始單的 `CANCEL_REJECTED` 回報。所有 SHM ring 在掛載時都會比對 `SCHEMA_HASH`，因此新舊版本的程序無法混用同一組 SHM —— 這是預期行為。
+
+雜湊不變的原因：統一後的管線在既有工作負載上做出與舊 `OrderStateMachine` 完全相同的委託序列；語意差異（core 拒單改為非同步、MARKET 轉保護價 IOC）只影響錯誤路徑上的**回報時機**，不影響黃金所雜湊的線上訊框。10M 重播測試改以宿主統計 `changes_throttled == 993,246` 檢查改撤節流計數。
+
 ## 八、限制（如實列出）
 
 - **行情是合成的**：錄製來自 Phase 1 合成流量產生器，不是真實交易所資料；分佈、漂移與佇列深度都不代表任何真實市場。結論是「方法與相對比較」，不是策略績效。

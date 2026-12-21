@@ -370,15 +370,13 @@ int main() {
                     OuchOutboundDecoded c{};
                     c.type = OuchOutboundType::CANCELED;
                     c.canceled = OuchCanceled{0, bid_id, 10, 0, 1, 1};
-                    (void)pipe->oms().on_ouch_outbound(c);
-                    strat.on_exec_report(c);
+                    pipe->on_venue_report(c);  // adapter -> core -> host -> strategy
                 }
                 if (ask_id != 0) {
                     OuchOutboundDecoded c{};
                     c.type = OuchOutboundType::CANCELED;
                     c.canceled = OuchCanceled{0, ask_id, 10, 0, 1, 1};
-                    (void)pipe->oms().on_ouch_outbound(c);
-                    strat.on_exec_report(c);
+                    pipe->on_venue_report(c);  // adapter -> core -> host -> strategy
                 }
             }
             alloc_violations = strict_guard.allocs_since_enter();

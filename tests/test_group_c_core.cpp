@@ -1,0 +1,419 @@
+// Group C: one trading core for backtest and node, native REPLACE, single-process multi-strategy.
+//
+//   * MultiStrategyCore native replace lifecycle (RSK-10): reserve (non-atomic / atomic),
+//     REPLACED, refusal, deferred cancel, successor overtaking REPLACED, fill on the original.
+//   * TradingCore ring binding and STRATEGY-scope fan-out for StrategyGroup members (RSK-08).
+//   * GroupHost: static dispatch, report routing, per-callback watchdog faults one member.
+//   * TradingPipeline<StrategyGroup>: members trade as separate core strategies.
+//   * ord-gw gw_admit_replace: successor recorded in the SHM order view before sending.
+
+#include "tests/test_framework.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include "llts/common/clock.hpp"
+#include "llts/core/trading_core.hpp"
+#include "llts/core/trading_pipeline.hpp"
+#include "llts/exec/venue_adapters.hpp"
+#include "llts/strategy/strategy_group.hpp"
+#include "llts/supervisor/node_control.hpp"
+
+using namespace llts;
+using protocol::ExecType;
+using protocol::RejectReason;
+using protocol::Side;
+
+namespace {
+
+risk::RiskLimits loose_limits() {
+    risk::RiskLimits l{};
+    l.max_long_pos = 1'000;
+    l.max_short_pos = 1'000;
+    l.max_order_qty = 1'000;
+    l.max_notional_ticks = 1'000'000'000;
+    l.max_open_orders = 100;
+    l.trading_armed = true;
+    return l;
+}
+
+using Core = core::MultiStrategyCore<4, 1024, 4>;
+
+struct Actions {
+    std::vector<core::CoreAction> v;
+    void operator()(const core::CoreAction& a) { v.push_back(a); }
+};
+
+protocol::OrderIntent intent(protocol::OrderAction a, uint64_t clord, uint64_t orig, Side side, int64_t px, int64_t qty,
+                             uint8_t sid = 0) {
+    protocol::OrderIntent in{};
+    in.client_order_id = clord;
+    in.orig_client_order_id = orig;
+    in.price_ticks = px;
+    in.qty = static_cast<int32_t>(qty);
+    in.instrument_id = 1;
+    in.side = static_cast<uint8_t>(side);
+    in.action = static_cast<uint8_t>(a);
+    in.strategy_id = sid;
+    return in;
+}
+
+protocol::ExecutionReport rep(uint64_t clord, ExecType et, int64_t px = 0, int32_t last = 0, int32_t leaves = 0,
+                              uint64_t exec_id = 0) {
+    return exec::make_exec_report(clord, exec_id, et, protocol::OrderStatus::NONE, px, last, leaves, 1, 0, 1'000, 0);
+}
+
+std::unique_ptr<Core> make_core(bool atomic) {
+    auto c = std::make_unique<Core>();
+    c->configure_strategy(0, loose_limits());
+    c->set_account_limits(risk::AccountLimits{.max_long_pos = 1'000'000, .max_short_pos = 1'000'000});
+    c->set_trading_armed(true);
+    c->set_atomic_replace(atomic);
+    return c;
+}
+
+}  // namespace
+
+LLTS_TEST(core_native_replace_lifecycle_non_atomic) {
+    auto c = make_core(false);
+    Actions a;
+    LLTS_REQUIRE(c->on_intent(intent(protocol::OrderAction::NEW, 1, 0, Side::BUY, 100, 10), 1, a) == RejectReason::NONE);
+    LLTS_REQUIRE(c->on_exec(rep(1, ExecType::NEW_ACK, 100, 0, 10), a));
+    LLTS_EXPECT_EQ(c->strategy_pending_buy(0, 1), 10);
+
+    // REPLACE 1 -> 2 (new total qty 12): SEND_REPLACE, worst-case reserve = old 10 + new 12
+    LLTS_REQUIRE(c->on_intent(intent(protocol::OrderAction::REPLACE, 2, 1, Side::NONE, 101, 12), 2, a) ==
+                 RejectReason::NONE);
+    LLTS_REQUIRE(a.v.size() == 2U);
+    LLTS_EXPECT_TRUE(a.v[1].kind == core::CoreAction::Kind::SEND_REPLACE);
+    LLTS_EXPECT_EQ(a.v[1].order.side, static_cast<uint8_t>(Side::BUY));  // taken from the original
+    LLTS_EXPECT_TRUE(c->order(1)->state == core::CoreOrderState::PENDING_REPLACE);
+    LLTS_EXPECT_TRUE(c->order(2)->state == core::CoreOrderState::PENDING_SUCCESSOR);
+    LLTS_EXPECT_EQ(c->strategy_pending_buy(0, 1), 22);
+    // a second change while one is in flight: THROTTLED
+    LLTS_EXPECT_TRUE(c->on_intent(intent(protocol::OrderAction::REPLACE, 3, 1, Side::NONE, 102, 12), 3, a) ==
+                     RejectReason::THROTTLED);
+    // a cancel now is deferred until the replace resolves
+    LLTS_EXPECT_TRUE(c->request_cancel(1, 0, a) == RejectReason::NONE);
+    LLTS_EXPECT_EQ(a.v.size(), 2U);
+
+    // REPLACED (keyed by the original, successor in exec_id): successor LIVE with 12, the deferred
+    // cancel goes out for the successor
+    LLTS_REQUIRE(c->on_exec(rep(1, ExecType::REPLACED, 101, 12, 12, 2), a));
+    LLTS_EXPECT_TRUE(c->order(1)->state == core::CoreOrderState::REPLACED);
+    LLTS_EXPECT_TRUE(c->order(2)->state == core::CoreOrderState::PENDING_CANCEL);
+    LLTS_EXPECT_EQ(c->order(2)->leaves, 12);
+    LLTS_EXPECT_EQ(c->order(2)->price, 101);
+    LLTS_EXPECT_EQ(c->strategy_pending_buy(0, 1), 12);
+    LLTS_REQUIRE(a.v.size() == 3U);
+    LLTS_EXPECT_TRUE(a.v[2].kind == core::CoreAction::Kind::SEND_CANCEL);
+    LLTS_EXPECT_EQ(a.v[2].order.client_order_id, 2ULL);
+    LLTS_REQUIRE(c->on_exec(rep(2, ExecType::CANCELED, 0, 12, 0), a));
+    LLTS_EXPECT_EQ(c->strategy_pending_buy(0, 1), 0);
+    LLTS_EXPECT_EQ(c->open_orders(0), 0U);
+    LLTS_EXPECT_EQ(c->stats(0).replaces, 1U);
+    LLTS_EXPECT_EQ(c->stats(0).replaced, 1U);
+}
+
+LLTS_TEST(core_native_replace_refused_overtaken_and_atomic) {
+    {
+        // refused: CANCEL_REJECTED on the original restores it and its reserve
+        auto c = make_core(false);
+        Actions a;
+        (void)c->on_intent(intent(protocol::OrderAction::NEW, 1, 0, Side::SELL, 100, 10), 1, a);
+        (void)c->on_exec(rep(1, ExecType::NEW_ACK, 100, 0, 10), a);
+        (void)c->on_intent(intent(protocol::OrderAction::REPLACE, 2, 1, Side::NONE, 99, 5), 2, a);
+        LLTS_EXPECT_EQ(c->strategy_pending_sell(0, 1), 15);
+        LLTS_REQUIRE(c->on_exec(rep(1, ExecType::CANCEL_REJECTED), a));
+        LLTS_EXPECT_TRUE(c->order(1)->state == core::CoreOrderState::LIVE);
+        LLTS_EXPECT_EQ(c->strategy_pending_sell(0, 1), 10);
+        LLTS_EXPECT_EQ(c->stats(0).replace_refused, 1U);
+        // the successor id is free again: a report for it is unknown
+        LLTS_EXPECT_TRUE(c->order(2) == nullptr || core::is_terminal(c->order(2)->state));
+    }
+    {
+        // the successor's fill overtakes REPLACED: applied once, position and reserve exact
+        auto c = make_core(false);
+        Actions a;
+        (void)c->on_intent(intent(protocol::OrderAction::NEW, 1, 0, Side::BUY, 100, 10), 1, a);
+        (void)c->on_exec(rep(1, ExecType::NEW_ACK, 100, 0, 10), a);
+        (void)c->on_intent(intent(protocol::OrderAction::REPLACE, 2, 1, Side::NONE, 101, 10), 2, a);
+        LLTS_REQUIRE(c->on_exec(rep(2, ExecType::FILL, 101, 10, 0, 77), a));
+        LLTS_EXPECT_EQ(c->strategy_position(0, 1), 10);
+        (void)c->on_exec(rep(1, ExecType::REPLACED, 101, 10, 10, 2), a);
+        LLTS_EXPECT_EQ(c->strategy_position(0, 1), 10);
+        LLTS_EXPECT_EQ(c->strategy_pending_buy(0, 1), 0);
+        LLTS_EXPECT_EQ(c->open_orders(0), 0U);
+    }
+    {
+        // a fill on the original while the replace is in flight, then REPLACED with the rest
+        auto c = make_core(false);
+        Actions a;
+        (void)c->on_intent(intent(protocol::OrderAction::NEW, 1, 0, Side::BUY, 100, 10), 1, a);
+        (void)c->on_exec(rep(1, ExecType::NEW_ACK, 100, 0, 10), a);
+        (void)c->on_intent(intent(protocol::OrderAction::REPLACE, 2, 1, Side::NONE, 101, 10), 2, a);
+        LLTS_REQUIRE(c->on_exec(rep(1, ExecType::PARTIAL_FILL, 100, 4, 6, 55), a));
+        LLTS_EXPECT_EQ(c->strategy_position(0, 1), 4);
+        LLTS_REQUIRE(c->on_exec(rep(1, ExecType::REPLACED, 101, 10, 6, 2), a));  // new total 10, 4 done
+        LLTS_EXPECT_EQ(c->order(2)->leaves, 6);
+        LLTS_EXPECT_EQ(c->strategy_pending_buy(0, 1), 6);
+    }
+    {
+        // atomic venue: only the increase is reserved while in flight
+        auto c = make_core(true);
+        Actions a;
+        (void)c->on_intent(intent(protocol::OrderAction::NEW, 1, 0, Side::BUY, 100, 10), 1, a);
+        (void)c->on_exec(rep(1, ExecType::NEW_ACK, 100, 0, 10), a);
+        (void)c->on_intent(intent(protocol::OrderAction::REPLACE, 2, 1, Side::NONE, 101, 12), 2, a);
+        LLTS_EXPECT_EQ(c->strategy_pending_buy(0, 1), 12);
+        (void)c->on_intent(intent(protocol::OrderAction::REPLACE, 3, 2, Side::NONE, 101, 4), 3, a);  // successor not live yet
+        LLTS_EXPECT_EQ(c->strategy_pending_buy(0, 1), 12);
+    }
+}
+
+namespace {
+struct RecSink {
+    std::vector<protocol::OrderIntent> orders;
+    std::vector<std::pair<protocol::ExecutionReport, int32_t>> notes;
+    bool order(const protocol::OrderIntent& o, bool) {
+        orders.push_back(o);
+        return true;
+    }
+    void notify(const protocol::ExecutionReport& r, int32_t owner) { notes.emplace_back(r, owner); }
+    template <class T>
+    void record(core::CoreRecordKind, const T&) {}
+};
+}  // namespace
+
+LLTS_TEST(trading_core_ring_binding_and_group_fan_out) {
+    core::TradingCoreConfig cfg{};
+    cfg.strategy_slots = 4;
+    cfg.rings = 2;
+    cfg.strategy_limits = loose_limits();
+    cfg.ack_timeout_ns = 0;
+    auto tc = std::make_unique<core::TradingCore<core::NodeCoreTraits>>(cfg);
+    tc->eng.set_trading_armed(true);
+    RecSink s;
+    // process 0 hosts ids 0 and 2; process 1 hosts 1 and 3
+    tc->intent(core::CoreInput{intent(protocol::OrderAction::NEW, 11, 0, Side::BUY, 100, 1, 0), 1U, 0, 1U}, 1, s);
+    tc->intent(core::CoreInput{intent(protocol::OrderAction::NEW, 12, 0, Side::BUY, 99, 1, 2), 1U, 0, 1U}, 2, s);
+    tc->intent(core::CoreInput{intent(protocol::OrderAction::NEW, 13, 0, Side::BUY, 98, 1, 1), 1U, 0, 1U}, 3, s);
+    LLTS_EXPECT_EQ(s.orders.size(), 2U);   // id 1 from ring 0 is foreign: dropped
+    LLTS_EXPECT_EQ(tc->foreign_intents, 1U);
+    LLTS_EXPECT_TRUE(s.notes.empty());     // never answered on another process' fill ring
+    tc->intent(core::CoreInput{intent(protocol::OrderAction::NEW, 14, 0, Side::BUY, 97, 1, 3), 1U, 1, 1U}, 4, s);
+    LLTS_EXPECT_EQ(s.orders.size(), 3U);
+    for (uint64_t id : {11ULL, 12ULL, 14ULL}) {
+        tc->report(rep(id, ExecType::NEW_ACK, 100, 0, 1), s);
+    }
+    LLTS_EXPECT_EQ(s.notes.size(), 3U);
+    LLTS_EXPECT_EQ(s.notes[1].second, 2);  // owner = core strategy id (the node maps it to fill ring 2 % 2)
+    // STRATEGY_FAULTED for process 0 cancels both of its ids, not process 1's
+    protocol::ControlCommand f{};
+    f.cmd_type = static_cast<uint16_t>(protocol::ControlCmdType::STRATEGY_FAULTED);
+    f.scope = static_cast<uint8_t>(protocol::ControlScope::STRATEGY);
+    f.target_id = 0;
+    const std::size_t before = s.orders.size();
+    tc->control(f, s);
+    LLTS_REQUIRE(s.orders.size() == before + 2U);
+    LLTS_EXPECT_EQ(s.orders[before].client_order_id + s.orders[before + 1].client_order_id, 11ULL + 12ULL);
+    LLTS_EXPECT_TRUE(tc->eng.strategy_state(0) == core::StrategyState::FAULTED);
+    LLTS_EXPECT_TRUE(tc->eng.strategy_state(2) == core::StrategyState::FAULTED);
+    LLTS_EXPECT_TRUE(tc->eng.strategy_state(1) == core::StrategyState::ACTIVE);
+    LLTS_EXPECT_TRUE(tc->eng.strategy_state(3) == core::StrategyState::ACTIVE);
+    // strategy ARM for process 0 re-activates both
+    protocol::ControlCommand arm = f;
+    arm.cmd_type = static_cast<uint16_t>(protocol::ControlCmdType::ARM_TRADING);
+    tc->control(arm, s);
+    LLTS_EXPECT_TRUE(tc->eng.strategy_state(2) == core::StrategyState::ACTIVE);
+}
+
+namespace {
+// Shared fake time for the watchdog: a "slow" member advances it inside its callback.
+inline uint64_t g_fake_ns = 0;
+struct FakeClock {
+    [[nodiscard]] uint64_t now_ns() const noexcept { return g_fake_ns; }
+};
+
+template <int Tag>
+struct Quoter {
+    uint64_t calls{0};
+    uint64_t burn_ns{0};
+    uint64_t live{0};
+    std::vector<exec::OuchOutboundType> seen;
+    void reset() noexcept {}
+    void on_book_update(const md::TopOfBook&, int64_t, uint64_t, strategy::DecisionBatch& out) noexcept {
+        ++calls;
+        g_fake_ns += burn_ns;
+        if (live == 0) {
+            out.push({.action = strategy::QuoteActionKind::NEW_ORDER, .side = Side::BUY, .price_ticks = 100 - Tag,
+                      .qty = 1});
+        }
+    }
+    void on_order_submitted(Side, uint64_t id, int64_t, uint32_t) noexcept { live = id; }
+    void on_exec_report(const exec::OuchOutboundDecoded& r) noexcept { seen.push_back(r.type); }
+};
+
+struct VecSink {
+    std::vector<protocol::OrderIntent> out;
+    bool push(const protocol::OrderIntent& in) {
+        out.push_back(in);
+        return true;
+    }
+};
+
+protocol::MarketBook5Snapshot snap(uint64_t seq) {
+    protocol::MarketBook5Snapshot s{};
+    s.header = protocol::make_header<protocol::MarketBook5Snapshot>(seq, 1'000 + seq, 0, protocol::FLAG_END_OF_PACKET);
+    s.instrument_id = 1;
+    s.bid_levels = 1;
+    s.ask_levels = 1;
+    s.bids[0] = {100, 5};
+    s.asks[0] = {102, 5};
+    return s;
+}
+}  // namespace
+
+LLTS_TEST(group_host_routes_reports_and_watchdog_faults_one_member) {
+    using G = strategy::StrategyGroup<Quoter<0>, Quoter<1>>;
+    G g;
+    g.member<1>().burn_ns = 5'000'000;  // 5 ms per callback
+    std::array<exec::OrderIdGenerator, 2> ids{exec::OrderIdGenerator{1, 0, 0, 1}, exec::OrderIdGenerator{1, 2, 0, 1}};
+    strategy::GroupHost<G, FakeClock> host(g, strategy::HostConfig{.instrument_id = 1, .strategy_id = 0}, ids,
+                                           /*stride=*/2, strategy::WatchdogConfig{.budget_ns = 1'000'000, .max_overruns = 2});
+    LLTS_EXPECT_EQ(host.member_strategy_id(0), 0U);
+    LLTS_EXPECT_EQ(host.member_strategy_id(1), 2U);
+    VecSink sink;
+    (void)host.on_snapshot(snap(1), sink);
+    LLTS_REQUIRE(sink.out.size() == 2U);
+    LLTS_EXPECT_EQ(sink.out[0].strategy_id, 0U);
+    LLTS_EXPECT_EQ(sink.out[1].strategy_id, 2U);
+    const uint64_t a = sink.out[0].client_order_id;
+    const uint64_t b = sink.out[1].client_order_id;
+    LLTS_EXPECT_EQ(exec::OrderIdCodec::strategy_id(b), 2U);
+    // reports reach the owning member only
+    host.on_report(rep(a, ExecType::NEW_ACK, 100, 0, 1), sink);
+    host.on_report(rep(b, ExecType::NEW_ACK, 99, 0, 1), sink);
+    LLTS_EXPECT_EQ(g.member<0>().seen.size(), 1U);
+    LLTS_EXPECT_EQ(g.member<1>().seen.size(), 1U);
+    host.on_report(rep(exec::OrderIdGenerator{1, 1, 0, 1}.next(), ExecType::NEW_ACK), sink);  // sid 1: not ours
+    LLTS_EXPECT_EQ(host.unrouted_reports(), 1U);
+    LLTS_EXPECT_EQ(host.member_stats(1).overruns, 1U);
+    LLTS_EXPECT_FALSE(host.member_stats(1).faulted);
+
+    // second overrun -> member 1 faulted: muted, its live order canceled through the intent path
+    (void)host.on_snapshot(snap(2), sink);
+    LLTS_EXPECT_TRUE(host.member_stats(1).faulted);
+    LLTS_EXPECT_EQ(host.faults(), 1U);
+    LLTS_EXPECT_EQ(host.member_stats(1).fault_cancels, 1U);
+    LLTS_REQUIRE(!sink.out.empty());
+    LLTS_EXPECT_EQ(sink.out.back().action, static_cast<uint8_t>(protocol::OrderAction::CANCEL));
+    LLTS_EXPECT_EQ(sink.out.back().client_order_id, b);
+    LLTS_EXPECT_FALSE(host.member_stats(0).faulted);
+
+    // member 1 is never called again; member 0 keeps getting the book
+    const uint64_t calls1 = g.member<1>().calls;
+    const uint64_t calls0 = g.member<0>().calls;
+    (void)host.on_snapshot(snap(3), sink);
+    LLTS_EXPECT_EQ(g.member<1>().calls, calls1);
+    LLTS_EXPECT_EQ(g.member<0>().calls, calls0 + 1);
+    // its reports are still tracked (the cancel confirm releases the slot) but not delivered
+    const std::size_t seen1 = g.member<1>().seen.size();
+    host.on_report(rep(b, ExecType::CANCELED, 0, 1, 0), sink);
+    LLTS_EXPECT_EQ(g.member<1>().seen.size(), seen1);
+    LLTS_EXPECT_EQ(host.host<1>().live_orders(), 0U);
+}
+
+namespace {
+struct CaptureTransport {
+    std::vector<std::vector<uint8_t>> sent;
+    std::size_t poll_md(uint8_t*, std::size_t) noexcept { return 0; }
+    std::size_t poll_exec(uint8_t*, std::size_t) noexcept { return 0; }
+    bool send_order_wire(const uint8_t* d, std::size_t n) noexcept {
+        sent.emplace_back(d, d + n);
+        return true;
+    }
+};
+
+std::size_t feed_exec(auto& pipe, const exec::OuchExecuted& e) {
+    uint8_t p[exec::kOuchExecutedSize];
+    const std::size_t n = exec::OuchCodec::encode_executed(e, p, sizeof(p));
+    uint8_t f[exec::kSoupHeaderSize + exec::kOuchExecutedSize];
+    const std::size_t fl = exec::OuchCodec::frame_outbound(p, n, f, sizeof(f));
+    return pipe.on_exec_wire_bytes(f, fl);
+}
+}  // namespace
+
+LLTS_TEST(pipeline_runs_a_strategy_group_as_separate_core_strategies) {
+    using G = strategy::StrategyGroup<Quoter<0>, Quoter<1>>;
+    G g;
+    common::SimulatedClock clock(1'000);
+    CaptureTransport tr;
+    core::PipelineConfig pc{};
+    pc.risk = loose_limits();
+    pc.risk.max_long_pos = 5;  // per member
+    using Pipe = core::TradingPipeline<common::SimulatedClock, G, CaptureTransport>;
+    auto pipe = std::make_unique<Pipe>(clock, g, tr, pc);
+    LLTS_EXPECT_EQ(pipe->member_strategy_id(0), 1U);
+    LLTS_EXPECT_EQ(pipe->member_strategy_id(1), 2U);
+    (void)pipe->book().add_order(1, Side::BUY, 100, 5);
+    (void)pipe->book().add_order(2, Side::SELL, 102, 5);
+    pipe->refresh_quote();
+    strategy::DecisionBatch b0{}, b1{};
+    b0.push({.action = strategy::QuoteActionKind::NEW_ORDER, .side = Side::BUY, .price_ticks = 100, .qty = 5});
+    b1.push({.action = strategy::QuoteActionKind::NEW_ORDER, .side = Side::BUY, .price_ticks = 99, .qty = 5});
+    LLTS_EXPECT_EQ(pipe->submit_decisions<0>(b0), 1U);
+    LLTS_EXPECT_EQ(pipe->submit_decisions<1>(b1), 1U);  // its own budget: not blocked by member 0
+    LLTS_REQUIRE(tr.sent.size() == 2U);
+    exec::OuchInboundDecoded in0{}, in1{};
+    (void)exec::OuchCodec::decode_inbound(tr.sent[0].data() + exec::kSoupHeaderSize,
+                                          tr.sent[0].size() - exec::kSoupHeaderSize, in0);
+    (void)exec::OuchCodec::decode_inbound(tr.sent[1].data() + exec::kSoupHeaderSize,
+                                          tr.sent[1].size() - exec::kSoupHeaderSize, in1);
+    LLTS_EXPECT_EQ(in0.enter.strategy_id, 1U);
+    LLTS_EXPECT_EQ(in1.enter.strategy_id, 2U);
+    (void)feed_exec(*pipe, exec::OuchExecuted{.timestamp_ns = 2, .client_order_id = in0.enter.client_order_id,
+                                              .exec_id = 1, .exec_qty = 5, .exec_price_ticks = 100, .leaves_qty = 0,
+                                              .instrument_id = 1});
+    (void)feed_exec(*pipe, exec::OuchExecuted{.timestamp_ns = 3, .client_order_id = in1.enter.client_order_id,
+                                              .exec_id = 2, .exec_qty = 2, .exec_price_ticks = 99, .leaves_qty = 3,
+                                              .instrument_id = 1});
+    LLTS_EXPECT_EQ(pipe->core().eng.strategy_position(1, 1), 5);
+    LLTS_EXPECT_EQ(pipe->core().eng.strategy_position(2, 1), 2);
+    LLTS_EXPECT_EQ(pipe->oms().net_position(), 7);           // the ledger view sums the members
+    LLTS_EXPECT_EQ(pipe->host().net_position(), 7);
+    LLTS_EXPECT_EQ(pipe->host().host<1>().net_position(), 2);
+    // member 0 is at its own limit, member 1 is not
+    LLTS_EXPECT_EQ(pipe->submit_decisions<0>(b0), 0U);
+    // the kill switch covers every member
+    (void)pipe->trip_kill_switch(true);
+    LLTS_EXPECT_TRUE(pipe->core().eng.strategy_killed(1));
+    LLTS_EXPECT_TRUE(pipe->core().eng.strategy_killed(2));
+    LLTS_EXPECT_EQ(pipe->mass_cancel_frames(), 1U);  // member 1's 3 lots left
+}
+
+LLTS_TEST(ord_gw_admits_replace_into_the_order_view) {
+    auto view = std::make_unique<sup::GwOrderView>();
+    auto in = intent(protocol::OrderAction::NEW, 1, 0, Side::BUY, 100, 10, 1);
+    LLTS_REQUIRE(sup::gw_admit_new(*view, in, true) == sup::GwAdmit::SEND);
+    auto r = intent(protocol::OrderAction::REPLACE, 2, 1, Side::NONE, 101, 12, 1);
+    LLTS_EXPECT_TRUE(sup::gw_admit_replace(*view, r, false) == sup::GwAdmit::REJECT_LOCKED);  // exit gate
+    LLTS_EXPECT_TRUE(view->find(2) == nullptr);
+    LLTS_EXPECT_TRUE(sup::gw_admit_replace(*view, r, true) == sup::GwAdmit::SEND);
+    const sup::GwOrderEntry* s = view->find(2);
+    LLTS_REQUIRE(s != nullptr);
+    LLTS_EXPECT_EQ(s->status, static_cast<uint8_t>(protocol::OrderStatus::PENDING_REPLACE));
+    LLTS_EXPECT_EQ(s->side, static_cast<uint8_t>(Side::BUY));
+    LLTS_EXPECT_EQ(s->leaves, 0);
+    LLTS_EXPECT_EQ(view->find(1)->repl, 2ULL);
+    // one change at a time; the successor id cannot be reused; unknown originals are refused
+    LLTS_EXPECT_TRUE(sup::gw_admit_replace(*view, intent(protocol::OrderAction::REPLACE, 3, 1, Side::NONE, 101, 12),
+                                           true) == sup::GwAdmit::REJECT_UNKNOWN);
+    LLTS_EXPECT_TRUE(sup::gw_admit_replace(*view, intent(protocol::OrderAction::REPLACE, 4, 9, Side::NONE, 101, 12),
+                                           true) == sup::GwAdmit::REJECT_UNKNOWN);
+    LLTS_EXPECT_TRUE(sup::gw_admit_new(*view, intent(protocol::OrderAction::NEW, 2, 0, Side::BUY, 100, 1), true) ==
+                     sup::GwAdmit::REJECT_DUPLICATE);
+}
+
+LLTS_TEST_MAIN()

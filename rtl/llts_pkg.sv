@@ -6,7 +6,7 @@ package llts_pkg;
 
   localparam logic [7:0]  SCHEMA_VERSION = 8'd1;
   localparam int unsigned BLOCK_SIZE = 64;
-  localparam logic [63:0] SCHEMA_HASH = 64'h9EE341A8130E9FAB;
+  localparam logic [63:0] SCHEMA_HASH = 64'hDD8FB5DC034BDAFD;
 
   typedef enum logic [15:0] {
     EVENT_TYPE_NONE = 16'd0,
@@ -66,7 +66,8 @@ package llts_pkg;
     EXEC_TYPE_CANCELED = 8'd4,
     EXEC_TYPE_REJECTED = 8'd5,
     EXEC_TYPE_CANCEL_REJECTED = 8'd6,
-    EXEC_TYPE_EXPIRED = 8'd7
+    EXEC_TYPE_EXPIRED = 8'd7,
+    EXEC_TYPE_REPLACED = 8'd8
   } exec_type_e;
 
   typedef enum logic [7:0] {
@@ -78,7 +79,8 @@ package llts_pkg;
     ORDER_STATUS_FILLED = 8'd5,
     ORDER_STATUS_CANCELED = 8'd6,
     ORDER_STATUS_REJECTED = 8'd7,
-    ORDER_STATUS_UNKNOWN = 8'd8
+    ORDER_STATUS_UNKNOWN = 8'd8,
+    ORDER_STATUS_PENDING_REPLACE = 8'd9
   } order_status_e;
 
   typedef enum logic [7:0] {
@@ -94,7 +96,8 @@ package llts_pkg;
     REJECT_REASON_THROTTLED = 8'd9,
     REJECT_REASON_STRATEGY_FAULTED = 8'd10,
     REJECT_REASON_FENCED = 8'd11,
-    REJECT_REASON_NO_ROUTE = 8'd12
+    REJECT_REASON_NO_ROUTE = 8'd12,
+    REJECT_REASON_INVALID_ACTION = 8'd13
   } reject_reason_e;
 
   typedef enum logic [15:0] {

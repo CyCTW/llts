@@ -404,6 +404,9 @@ int run_exchange_sim(WorkerCtx& w) {
                     ++t.dups;
                 }
                 ++t.acks;
+                if (r.orig_client_order_id != 0) {
+                    t.live.erase(r.orig_client_order_id);  // RSK-10: a replace retires the original id
+                }
                 if (r.leaves_qty > 0) {
                     t.live[r.client_order_id] = r.leaves_qty;
                 }
@@ -947,9 +950,15 @@ int run_hosted(WorkerCtx& w, unsigned sid, sup::StrategyMain main) {
         const NodeControl& nc = *static_cast<Node*>(p)->w->nc;
         return sup::exit_gate_open(nc) && nc.quiesce.load(std::memory_order_relaxed) == 0;
     };
-    io.core_position = [](void* p) {
+    io.core_position = [](void* p, uint8_t member_sid) {
         const auto* n = static_cast<Node*>(p);
-        return n->w->nc->core_strategy_position[n->sid].load(std::memory_order_relaxed);
+        return member_sid < sup::kCoreStrategySlots
+                   ? n->w->nc->core_strategy_position[member_sid].load(std::memory_order_relaxed)
+                   : int64_t{0};
+    };
+    io.ids_for = [](void* p, uint8_t member_sid) {
+        const auto* n = static_cast<Node*>(p);
+        return sup::strategy_order_ids(n->w->nc->boot_epoch, n->w->slot->generation.load(), member_sid);
     };
     io.idle = [](void* p, bool did_work) { static_cast<Node*>(p)->w->idle(did_work); };
     io.stat = [](void* p, std::size_t i, uint64_t v) { static_cast<Node*>(p)->w->stat(i, v); };
@@ -988,11 +997,12 @@ struct CoreSink {
     ipc::ShmSpscRing* orq;
     ipc::ShmSpscRing* fl;
     WorkerCtx& w;
-    bool order(const protocol::OrderIntent& o, bool is_new) {
-        if (!wal.put(Kind::ORDER_INTENT_WAL, o, xproc_now_ns()) && is_new) {
+    // `opening` = NEW or REPLACE (adds exposure); a CANCEL is never refused here.
+    bool order(const protocol::OrderIntent& o, bool opening) {
+        if (!wal.put(Kind::ORDER_INTENT_WAL, o, xproc_now_ns()) && opening) {
             return false;
         }
-        if (is_new && w.nc->journal_cancel_only.load(std::memory_order_relaxed) != 0) {
+        if (opening && w.nc->journal_cancel_only.load(std::memory_order_relaxed) != 0) {
             w.nc->journal_new_while_locked.fetch_add(1, std::memory_order_relaxed);
         }
         push_blocking(orq[o.header.src_id < sup::kNumVenues ? o.header.src_id : 0U], o, w);
@@ -1000,7 +1010,8 @@ struct CoreSink {
     }
     void notify(const protocol::ExecutionReport& r, int32_t owner) {
         (void)wal.put(Kind::STRATEGY_OUTPUT, capture::Output{r, owner}, xproc_now_ns());
-        push_blocking(fl[static_cast<std::size_t>(owner)], r, w);
+        // group member sid p + i * kNumStrategies lives in strategy process p
+        push_blocking(fl[static_cast<std::size_t>(owner) % sup::kNumStrategies], r, w);
     }
     template <class T>
     void record(Kind k, const T& v) {
@@ -1398,7 +1409,11 @@ int run_core(WorkerCtx& w) {
 
         // 5. faulted strategies: report when the mass cancel has fully completed
         for (unsigned s = 0; s < sup::kNumStrategies; ++s) {
-            if (faulted_pending[s] && eng->open_orders(static_cast<uint16_t>(s)) == 0) {
+            uint32_t open = 0;
+            for (std::size_t m = s; m < sup::kCoreStrategySlots; m += sup::kNumStrategies) {
+                open += eng->open_orders(static_cast<uint16_t>(m));
+            }
+            if (faulted_pending[s] && open == 0) {
                 faulted_pending[s] = false;
                 w.nc->strategy_cancel_done_ns[s].store(xproc_now_ns(), std::memory_order_relaxed);
                 w.nc->strategy_cancel_done[s].fetch_add(1, std::memory_order_release);
@@ -1411,7 +1426,7 @@ int run_core(WorkerCtx& w) {
 
         if (now >= next_pub || last_pass) {
             uint64_t acc = 0, rej = 0, stp = 0, mc = 0, stale_rej = 0, collar_rej = 0, kill_rej = 0;
-            for (uint16_t s = 0; s < sup::kNumStrategies; ++s) {
+            for (uint16_t s = 0; s < sup::kCoreStrategySlots; ++s) {
                 const auto& st = eng->stats(s);
                 stale_rej += st.rejected_stale_md;
                 collar_rej += st.rejected_collar;
@@ -1473,7 +1488,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
     auto hist = std::make_unique<telemetry::LatencyHistogram>();
     // Phase 4: strategy-1 T2T split by the supervisor's fault window (strategy-kill drill).
     auto s1_hist = std::make_unique<std::array<telemetry::LatencyHistogram, 2>>();
-    uint64_t sent = 0, cancels = 0, locked = 0, dups = 0;
+    uint64_t sent = 0, cancels = 0, replaces = 0, locked = 0, dups = 0;
     // Phase 4: terminal orders leave the view after a 2 s duplicate-detection horizon
     // (bounded table for long soak runs). Live orders are never evicted.
     constexpr uint64_t kRetireAfterNs = 2'000'000'000ULL;
@@ -1500,10 +1515,41 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                st == protocol::OrderStatus::REJECTED;
     };
     auto push_exec = [&](const protocol::ExecutionReport& r) { push_blocking(ex, r, w); };
+    // RSK-10: the successor of a replace that will never happen leaves the view.
+    auto drop_successor = [&](sup::GwOrderEntry& orig) noexcept {
+        if (orig.repl == 0) {
+            return;
+        }
+        if (sup::GwOrderEntry* s = view.find(orig.repl); s != nullptr && !is_terminal_status(s->status)) {
+            s->status = static_cast<uint8_t>(protocol::OrderStatus::REJECTED);
+            s->leaves = 0;
+            schedule_retire(s->clord, xproc_now_ns());
+        }
+        orig.repl = 0;
+    };
     auto on_exec = [&](const protocol::ExecutionReport& r) noexcept {
         if (sup::GwOrderEntry* e = view.find(r.client_order_id); e != nullptr) {
             const bool was_terminal = is_terminal_status(e->status);
             switch (static_cast<protocol::ExecType>(r.exec_type)) {
+                case protocol::ExecType::REPLACED:
+                    // keyed by the original; exec_id = successor, which now carries the order
+                    if (sup::GwOrderEntry* s = view.find(r.exec_id); s != nullptr) {
+                        s->price = r.last_price_ticks;
+                        s->qty = r.last_qty;
+                        s->leaves = r.leaves_qty;
+                        s->status = static_cast<uint8_t>(r.leaves_qty > 0 ? protocol::OrderStatus::WORKING
+                                                                          : protocol::OrderStatus::FILLED);
+                        if (r.leaves_qty <= 0) {
+                            schedule_retire(s->clord, xproc_now_ns());
+                        }
+                    }
+                    e->repl = 0;
+                    e->leaves = 0;
+                    e->status = static_cast<uint8_t>(protocol::OrderStatus::CANCELED);
+                    break;
+                case protocol::ExecType::CANCEL_REJECTED:
+                    drop_successor(*e);  // a refused replace (or cancel): the original keeps working
+                    break;
                 case protocol::ExecType::NEW_ACK:
                     if (e->status == static_cast<uint8_t>(protocol::OrderStatus::PENDING_NEW)) {
                         e->status = static_cast<uint8_t>(protocol::OrderStatus::WORKING);
@@ -1528,6 +1574,9 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                     break;
                 default:
                     break;
+            }
+            if (is_terminal_status(e->status)) {
+                drop_successor(*e);
             }
             if (!was_terminal && is_terminal_status(e->status)) {
                 schedule_retire(r.client_order_id, xproc_now_ns());
@@ -1732,6 +1781,23 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                         }
                         push_exec(r);
                     }
+                } else if (o.action == static_cast<uint8_t>(protocol::OrderAction::REPLACE)) {
+                    const sup::GwAdmit adm = sup::gw_admit_replace(view, o, sup::exit_gate_open(*w.nc));
+                    if (adm == sup::GwAdmit::SEND) {
+                        (void)ad.send_replace(o, now);
+                        ++replaces;
+                    } else {
+                        auto r = exec::make_exec_report(o.orig_client_order_id, 0, protocol::ExecType::CANCEL_REJECTED,
+                                                        protocol::OrderStatus::NONE, 0, 0, 0, o.instrument_id, o.side,
+                                                        now, static_cast<uint16_t>(v));
+                        r.reject_reason = static_cast<uint8_t>(
+                            adm == sup::GwAdmit::REJECT_LOCKED      ? protocol::RejectReason::TRADING_LOCKED
+                            : adm == sup::GwAdmit::REJECT_DUPLICATE ? protocol::RejectReason::DUPLICATE_ORDER
+                            : adm == sup::GwAdmit::REJECT_UNKNOWN   ? protocol::RejectReason::UNKNOWN_ORDER
+                                                                    : protocol::RejectReason::NO_ROUTE);
+                        locked += adm == sup::GwAdmit::REJECT_LOCKED ? 1U : 0U;
+                        push_exec(r);
+                    }
                 } else {
                     sup::GwOrderEntry* e = view.find(o.client_order_id);
                     if (e != nullptr && !is_terminal_status(e->status)) {
@@ -1753,6 +1819,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
         if (now >= next_pub) {
             w.stat(sup::stat::kGwOrdersSent, sent);
             w.stat(sup::stat::kGwCancelsSent, cancels);
+            w.nc->gw_replaces_sent[v].store(replaces, std::memory_order_relaxed);
             w.stat(sup::stat::kGwRejectedLocked, locked);
             w.stat(sup::stat::kGwDupRejected, dups);
             w.stat(sup::stat::kGwT2tP50, hist->percentile(50.0));

@@ -116,6 +116,8 @@ enums:
         value: 6
       - name: EXPIRED
         value: 7
+      - name: REPLACED
+        value: 8
 
   - name: OrderStatus
     underlying: uint8_t
@@ -138,6 +140,8 @@ enums:
         value: 7
       - name: UNKNOWN
         value: 8
+      - name: PENDING_REPLACE
+        value: 9
 
   - name: RejectReason
     underlying: uint8_t
@@ -168,6 +172,8 @@ enums:
         value: 11
       - name: NO_ROUTE
         value: 12
+      - name: INVALID_ACTION
+        value: 13
 
   - name: ControlCmdType
     underlying: uint16_t

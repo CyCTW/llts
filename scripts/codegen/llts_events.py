@@ -13,7 +13,7 @@ from typing import Any
 
 SCHEMA_VERSION: int = 1
 BLOCK_SIZE: int = 64
-SCHEMA_HASH: int = 0x9EE341A8130E9FAB
+SCHEMA_HASH: int = 0xDD8FB5DC034BDAFD
 
 class EventType(IntEnum):
     NONE = 0
@@ -74,6 +74,7 @@ class ExecType(IntEnum):
     REJECTED = 5
     CANCEL_REJECTED = 6
     EXPIRED = 7
+    REPLACED = 8
 
 
 class OrderStatus(IntEnum):
@@ -86,6 +87,7 @@ class OrderStatus(IntEnum):
     CANCELED = 6
     REJECTED = 7
     UNKNOWN = 8
+    PENDING_REPLACE = 9
 
 
 class RejectReason(IntEnum):
@@ -102,6 +104,7 @@ class RejectReason(IntEnum):
     STRATEGY_FAULTED = 10
     FENCED = 11
     NO_ROUTE = 12
+    INVALID_ACTION = 13
 
 
 class ControlCmdType(IntEnum):

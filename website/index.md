@@ -67,7 +67,7 @@ features:
 | **目標市場與協定模型** | 純傳統集中式交易所二進位無加密模型（**ITCH / OUCH / FIX**；**SBE 規劃中、尚未實作**）+ 自建高擬真 FIFO 撮合模擬器 `exchange-sim` | 聚焦確定性微結構、低延遲二進位編解碼與雙線仲裁；macOS 驗證環境以 SHM / Loopback 模擬傳輸、COD 為模擬交易所選項（GW-05），後期可選掛 Crypto Testnet 閘道執行 Shadow Mode。 |
 | **核心程式語言** | **C++20/23**（核心引擎、模擬器、HAL）+ **Python**（Schema 程式碼產生器、控制面腳本、HDR/Markout 數據分析） | 與 Verilator C++ 聯合模擬、DPDK、`AF_XDP`、Solarflare `ef_vi` 生態無縫對接，避免初期混養兩套系統語言核心。 |
 | **開發與驗證平台** | **macOS（Apple Silicon / ARM64）** 全程開發與核心驗證 | 利用 ARM64 弱記憶體序在開發期即暴露 x86 TSO 容易掩蓋的 Acquire/Release 與 128B False Sharing 缺陷；Linux `isolcpus` / `AF_XDP` / `ef_vi` 層預留抽象介面，待需要真實網卡線速量測時於原生 Linux x86-64 實體機驗證。 |
-| **部署與通訊拓撲** | 並存 **單程序直通管線（`TradingPipeline`）** 與 **多程序 SHM 節點（`llts_node`）** 兩套組裝，共用領域模組與 POD 訊息格式 | 單程序管線用於確定性重播、微結構回測與 Phase 0–2/6 驗證；多程序節點驗證角色崩潰隔離與 SHM 匯流排（`MultiStrategyCore` 已內嵌 Tier 1 `InlinePreTradeRisk`）。`ChannelConcept` 零改動切換仍屬規劃，是否收斂為單一核心待組 C 拍板（見[總體架構](/architecture/overview#channel-concept)）。 |
+| **部署與通訊拓撲** | **單一交易核心 `core::TradingCore`**，可組成單程序管線（`TradingPipeline`，階段間為 `FifoChannel`）或多程序 SHM 節點（`llts_node`，階段間為 SHM ring） | 回測、重播與實盤跑同一份核心與策略宿主，`node_vs_backtest` 對所有內建策略逐位元一致；多程序節點另提供角色崩潰隔離（見[總體架構](/architecture/overview#channel-concept)）。 |
 | **軟硬體整合深度** | **HAL 四通道契約** + `SwEmulatedHal` → `ShmDevice` → **Verilator SystemVerilog RTL** 週期精確聯合模擬 | 零實體板卡成本即可完整實作 Cut-Through Parser、CAM Trigger、Inline Risk Gate、TX Patcher 與防腦裂額度協定；實體 PCIe FPGA（Corundum / Alveo）作為 Phase 6 選配延伸。 |
 
 ---

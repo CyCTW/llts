@@ -530,9 +530,9 @@ private:
         }
         ++rep_.md_packets_applied;
         clock_.set_ns(wall(t));
-        pipe_->oms().set_trading_armed(trading_allowed());
+        pipe_->set_trading_armed(trading_allowed());
         if (estop_ || killed_ || journal_failed_ || quiesce_) {
-            pipe_->oms().trip_kill_flag();
+            (void)pipe_->trip_kill_switch(false);
         }
         in_md_ = true;
         (void)pipe_->on_md_datagram(d, n);
@@ -644,11 +644,11 @@ private:
         }
         for (uint64_t id : sent_ids_) {
             const auto* o = pipe_->oms().find_order(id);
-            if (o == nullptr || o->is_terminal() || venue_ids_.count(id) != 0) {
+            if (o == nullptr || core::is_terminal(o->state) || venue_ids_.count(id) != 0) {
                 continue;
             }
             exec::OuchCanceled cx{.timestamp_ns = wall(t), .client_order_id = id,
-                                  .canceled_qty = static_cast<uint32_t>(o->leaves_qty), .leaves_qty = 0,
+                                  .canceled_qty = static_cast<uint32_t>(o->leaves), .leaves_qty = 0,
                                   .reason = 0, .instrument_id = 1};
             uint8_t p[exec::kOuchCanceledSize];
             std::vector<uint8_t> fr(exec::kSoupHeaderSize + exec::kOuchCanceledSize);
@@ -664,7 +664,7 @@ private:
         if (cfg_.unsafe_no_md_gate && !killed_ && !estop_ && !journal_failed_ && !clock_fault_ && node_session_up_) {
             return;
         }
-        pipe_->oms().set_trading_armed(false);
+        pipe_->set_trading_armed(false);
         if (!quotes_pulled_) {
             quotes_pulled_ = true;
             ++rep_.quote_pulls;
@@ -676,21 +676,15 @@ private:
         clock_.set_ns(wall(t));
         for (uint64_t id : sent_ids_) {
             const auto* o = pipe_->oms().find_order(id);
-            // PENDING_REPLACE: cancelling now would orphan the replacement at the venue
-            // (the OMS ignores REPLACED in PENDING_CANCEL); the periodic sweep retries later.
-            if (o == nullptr || o->is_terminal() || o->state == exec::OrderState::PENDING_CANCEL ||
-                o->state == exec::OrderState::PENDING_REPLACE) {
+            // PENDING_REPLACE: the sweep cancels the successor once the replace resolved.
+            if (o == nullptr || core::is_terminal(o->state) || o->state == core::CoreOrderState::PENDING_CANCEL ||
+                o->state == core::CoreOrderState::PENDING_REPLACE) {
                 continue;
             }
-            if (pipe_->oms().request_cancel(id) != protocol::RejectReason::NONE) {
+            // through the core and the pipeline's egress (-> egress() below, the gateway gate)
+            if (pipe_->request_cancel(id) != protocol::RejectReason::NONE) {
                 continue;
             }
-            exec::OuchCancelOrder cx{.orig_client_order_id = id, .qty = 0, .instrument_id = 1};
-            uint8_t p[exec::kOuchCancelOrderSize];
-            uint8_t fr[exec::kSoupHeaderSize + exec::kOuchCancelOrderSize];
-            const std::size_t pl = exec::OuchCodec::encode_cancel(cx, p, sizeof(p));
-            const std::size_t fl = exec::OuchCodec::frame_inbound(p, pl, fr, sizeof(fr));
-            egress(fr, fl);
             if (estop) {
                 ++rep_.estop_cancels;
             }
@@ -699,7 +693,7 @@ private:
         std::erase_if(sent_ids_, [&](uint64_t id) {
             const auto* o = pipe_->oms().find_order(id);
             if (o != nullptr) {
-                return o->is_terminal();
+                return core::is_terminal(o->state);
             }
             // replacement id not yet confirmed: keep while its original is still pending replace
             auto it = repl_orig_.find(id);
@@ -707,7 +701,7 @@ private:
                 return true;
             }
             const auto* orig = pipe_->oms().find_order(it->second);
-            const bool keep = orig != nullptr && orig->state == exec::OrderState::PENDING_REPLACE;
+            const bool keep = orig != nullptr && orig->state == core::CoreOrderState::PENDING_REPLACE;
             if (!keep) {
                 repl_orig_.erase(it);
             }
@@ -757,7 +751,7 @@ private:
             protocol::Side side = is_new ? in.enter.side : protocol::Side::NONE;
             if (!is_new) {
                 if (const auto* o = oms.find_order(in.replace.orig_client_order_id)) {
-                    side = o->side;
+                    side = static_cast<protocol::Side>(o->side);
                 }
             }
             // The OMS has already reserved this order; the gate re-checks with it excluded.
@@ -935,7 +929,7 @@ private:
         }
         if (cfg_.f.estop_at_ns != 0 && !estop_ && t >= cfg_.f.estop_at_ns) {
             estop_ = true;
-            pipe_->oms().trip_kill_flag();
+            (void)pipe_->trip_kill_switch(false);
             // order messages still on the wire towards the venue at the moment of the stop
             for (std::size_t k = to_venue_arrival_.size(); k > 0 && to_venue_arrival_[k - 1] > t; --k) {
                 ++rep_.inflight_at_estop;
@@ -973,8 +967,8 @@ private:
         rep_.venue_pos = venue_pos_;
         rep_.venue_cash = venue_cash_;
         rep_.venue_live = venue_orders_.size();
-        rep_.oms_out_of_order = oms.out_of_order_events();
-        rep_.oms_unattributed = oms.unattributed_reports() + oms.unattributed_rejects();
+        rep_.oms_out_of_order = pipe_->host().stats().out_of_order;  // as seen by the strategy stage
+        rep_.oms_unattributed = oms.unattributed_reports();
         rep_.final_book_match = gap_->is_book_valid() && gbook_->top5_hash() == truth_->top5_hash() &&
                                 pipe_->book().top5_hash() == truth_->top5_hash();
         rep_.reconciled = rep_.oms_pos == rep_.venue_pos && rep_.oms_cash == rep_.venue_cash && rep_.oms_live == 0 &&

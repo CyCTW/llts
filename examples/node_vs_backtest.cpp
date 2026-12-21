@@ -7,8 +7,8 @@
 //   node     : run_node_lockstep - md-gw Market -> StrategyHost<S> -> intent queue -> core Decisions
 //              (risk / STP / SOR / OMS) -> ord-gw OUCH adapter -> the same matching engine
 // and prints whether the fill logs (time, id, price, qty, side, aggressor) are identical.
-// Strategies that REPLACE (join_touch_mm) differ by the documented cancel-then-new emulation;
-// for them the ledger checks (strategy == core == fills) are shown instead.
+// Since Group C both sides run the same stages (StrategyHost, TradingCore, OuchVenueAdapter),
+// so every strategy - including REPLACE (join_touch_mm) and MARKET orders - must be identical.
 //
 // Then run the very same types on the real multi-process node, e.g.
 //   ./build-release/llts_node strategies
@@ -60,12 +60,12 @@ bool compare(const char* name, const MarketRecording& rec, const S& proto, const
     const bool identical = same_fills(bt->fills(), node.fills);
     const int64_t bt_pos = bt->pipeline().oms().net_position();
     const bool ledgers = node.host_position == node.core_position;
-    std::printf("%-16s backtest fills=%6zu pos=%4lld | node fills=%6zu pos=%4lld core=%4lld replace->cancel+new=%5llu "
+    std::printf("%-16s backtest fills=%6zu pos=%4lld | node fills=%6zu pos=%4lld core=%4lld replaces=%5llu "
                 "market->limit=%4llu | %s\n",
                 name, bt->fills().size(), static_cast<ll>(bt_pos), node.fills.size(),
                 static_cast<ll>(node.host_position), static_cast<ll>(node.core_position),
-                static_cast<ull>(node.host.replaces_emulated), static_cast<ull>(node.host.markets_converted),
-                identical ? "IDENTICAL fills" : (ledgers ? "differs (replace emulation), ledgers agree" : "LEDGER MISMATCH"));
+                static_cast<ull>(node.host.replaces_done), static_cast<ull>(node.host.markets_converted),
+                identical ? "IDENTICAL fills" : (ledgers ? "fills differ, ledgers agree" : "LEDGER MISMATCH"));
     return ledgers && (identical || !expect_identical);
 }
 
@@ -81,7 +81,7 @@ int main(int argc, char** argv) {
     ok = compare("ema_momentum", rec, examples::EmaMomentumTaker{}, pc, nc, true) && ok;
     ok = compare("depth_imbalance", rec, examples::DepthImbalanceTaker{}, pc, nc, true) && ok;
     ok = compare("twap", rec, examples::TwapSlicer{}, pc, nc, true) && ok;
-    ok = compare("join_touch_mm", rec, examples::JoinTouchMarketMaker{}, pc, nc, false) && ok;
+    ok = compare("join_touch_mm", rec, examples::JoinTouchMarketMaker{}, pc, nc, true) && ok;
     std::printf("%s\n", ok ? "OK: backtest and node agree" : "FAIL");
     return ok ? 0 : 1;
 }

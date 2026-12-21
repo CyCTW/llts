@@ -20,7 +20,7 @@ Phase 5 把 Phase 1 的 OUCH 樣板與 Phase 2 的前置風控「搬到網卡上
 
 | 類別 | 檔案 | 職責 |
 | :--- | :--- | :--- |
-| Schema 生成 | `schema/canonical_events.yaml`（`hal_constants:`）、`scripts/codegen/gen_schema.py` | HAL 位址、狀態位、阻擋原因位、ingress 位移等常數集中在 YAML。一次生成 `include/llts/hal/hal_constants.hpp` 與 `rtl/llts_pkg.sv`（enum、localparam、packed struct）。`SCHEMA_HASH` 不變（`0x9EE341A8130E9FAB`）。 |
+| Schema 生成 | `schema/canonical_events.yaml`（`hal_constants:`）、`scripts/codegen/gen_schema.py` | HAL 位址、狀態位、阻擋原因位、ingress 位移等常數集中在 YAML。一次生成 `include/llts/hal/hal_constants.hpp` 與 `rtl/llts_pkg.sv`（enum、localparam、packed struct）。`SCHEMA_HASH` 不變（`0x9EE341A8130E9FAB`；組 C 原生 REPLACE 後改為 `0xDD8FB5DC034BDAFD`，見 [Phase 6 黃金雜湊表](/roadmap/phase-6#group-c-golden)）。 |
 | HAL 契約 | `include/llts/hal/hal_contract.hpp` | `HalControlRegisters`（128 B）、`HalTriggerRule`（64 B）、`HalOrderTemplate`（256 B）、`HwAuditEvent`（64 B），以及抽象 `HalDevice`（`mmio_write` / `rx_frame` / `tick` / `sync` / `poll`）。 |
 | 封包 | `include/llts/hal/hal_frames.hpp` | ingress：Eth/IPv4/UDP/MoldUDP64/ITCH AddOrder，100 B。egress：Eth/IPv4/TCP/SoupBinTCP/OUCH Enter，101 B，取自 Phase 1 `OuchEnterOrderTemplate`。另有全量重算 checksum 的黃金版本，以及和硬體等價的 RFC 1624 增量版本。 |
 | 裝置規格 | `include/llts/hal/hal_device_model.hpp` | `HalDeviceModel` 是位元精確規格；`SwMockDevice` 是 Stage A 後端；`HalDriver` 負責 Double-Bank 寫入與翻轉。 |
