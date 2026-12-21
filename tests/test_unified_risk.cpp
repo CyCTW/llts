@@ -37,7 +37,13 @@ struct RecStrat {
     }
     void on_book_update(const md::TopOfBook&, int64_t, uint64_t, strategy::DecisionBatch&) noexcept {}
     void on_order_submitted(Side, uint64_t id, int64_t, uint32_t) noexcept { submitted.push_back(id); }
-    void on_exec_report(const exec::OuchOutboundDecoded&) noexcept {}
+    // Group C: the pipeline runs TradingCore, whose refusals arrive as OuchRejected (host-local
+    // ones, e.g. qty 0, through on_decision_rejected).
+    void on_exec_report(const exec::OuchOutboundDecoded& r) noexcept {
+        if (r.type == exec::OuchOutboundType::REJECTED) {
+            rejects.push_back(r.rejected.reason);
+        }
+    }
     void on_decision_rejected(const strategy::StrategyDecision&, RejectReason why) noexcept { rejects.push_back(why); }
 };
 
@@ -101,6 +107,7 @@ LLTS_TEST(unified_risk_pipeline_and_core_agree) {
     (void)pipe->book().add_order(2, Side::SELL, 106, 50);
     const int64_t mid = pipe->book().top_of_book().mid_price_ticks();
     LLTS_REQUIRE(mid == 103);
+    pipe->refresh_quote();  // what the feed stage publishes at end of packet
 
     auto core = std::make_unique<Core>();
     core->configure_strategy(1, lim);

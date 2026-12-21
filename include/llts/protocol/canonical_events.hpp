@@ -13,7 +13,7 @@ namespace llts::protocol {
 inline constexpr uint8_t kSchemaVersion = 1;
 inline constexpr std::size_t kBlockSize = 64;
 inline constexpr std::size_t kMaxSpanSlots = 4;
-inline constexpr uint64_t kSchemaHash = 0x9EE341A8130E9FABULL;
+inline constexpr uint64_t kSchemaHash = 0xDD8FB5DC034BDAFDULL;
 
 enum class EventType : uint16_t {
     NONE = 0,
@@ -74,6 +74,7 @@ enum class ExecType : uint8_t {
     REJECTED = 5,
     CANCEL_REJECTED = 6,
     EXPIRED = 7,
+    REPLACED = 8,
 };
 
 enum class OrderStatus : uint8_t {
@@ -86,6 +87,7 @@ enum class OrderStatus : uint8_t {
     CANCELED = 6,
     REJECTED = 7,
     UNKNOWN = 8,
+    PENDING_REPLACE = 9,
 };
 
 enum class RejectReason : uint8_t {
@@ -102,6 +104,7 @@ enum class RejectReason : uint8_t {
     STRATEGY_FAULTED = 10,
     FENCED = 11,
     NO_ROUTE = 12,
+    INVALID_ACTION = 13,
 };
 
 enum class ControlCmdType : uint16_t {

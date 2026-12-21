@@ -93,7 +93,7 @@ flowchart TB
 
 ### 鐵律 3：事件溯源與 Bit-identical 確定性
 - 單程序管線（`TradingPipeline`）將時鐘（`ClockConcept`）、網路封包收發（`TransportConcept`）與事件流錄入定序日誌，**單程序 Live、Replay 與 Backtest 共用同一份 `TradingPipeline` 程式碼**，相同輸入重跑 N 次產生的 `OrderIntent` 與帳本 SHA-256 **100% Bit-identical**。
-- **多程序節點現況**：core 的 WAL 記錄它實際消費的輸入（含時間、來源 ring、venue 健康、行情失效旗標、准入決策、讀到的行情發布序號與 CRC），md-gw 另外記錄原始 A/B 行情；`llts_node replay` 共用 `capture::Decisions` 與 `capture::Market` 重建並逐筆比對（策略、ord-gw、交易所不重播，詳見[核心 WAL 反壓與混合 Journaling](/specs/journal-backpressure#replay)）。多程序節點核心（`MultiStrategyCore` + Tier 1 `InlinePreTradeRisk`）與單程序 `TradingPipeline` 是否收斂為單一核心**待組 C 拍板**。
+- **多程序節點現況**：core 的 WAL 記錄它實際消費的輸入（含時間、來源 ring、venue 健康、行情失效旗標、准入決策、讀到的行情發布序號與 CRC），md-gw 另外記錄原始 A/B 行情；`llts_node replay` 共用 `capture::Decisions` 與 `capture::Market` 重建並逐筆比對（策略、ord-gw、交易所不重播，詳見[核心 WAL 反壓與混合 Journaling](/specs/journal-backpressure#replay)）。多程序節點與單程序 `TradingPipeline` 已共用同一個 `core::TradingCore`（組 C 決議 1，見[第三節](#channel-concept)）。
 - 所有價格採 `int64_t` 定點 ticks（例如 1 tick = 10⁻⁴），禁用浮點數以杜絕跨平台或最佳化層級造成的捨入飄移。
 
 ### 鐵律 4：同步風控與交易安全不變量優先
@@ -109,60 +109,70 @@ flowchart TB
 
 ---
 
-## 三、`ChannelConcept` 與兩種部署拓撲：現況與規劃 {#channel-concept}
+## 三、單一交易核心、`ChannelConcept` 與兩種部署拓撲 {#channel-concept}
 
-LLTS 同時提供**單線程直通拓撲**（開發驗證、微結構回測與極致單策略延遲）與**多程序 SHM 匯流排拓撲**（崩潰隔離、多策略與多閘道）。原規劃是以 C++20 `Concept` 抽象統一通訊介面、零改動切換兩種拓撲；實作至 Phase 6 後，**兩種拓撲共用的是領域模組與 POD 訊息格式，而非同一份組裝程式碼**（是否收斂為單一核心架構**待組 C 拍板**）：
+**組 C 決議 1（ARC-01 / ARC-02）已落地：回測與實盤共用同一個交易核心。** 單程序 `core::TradingPipeline` 不再自帶 `OrderStateMachine` 與事件迴圈，而是**由節點本身的各階段組成**：
 
-```cpp
-// include/llts/common/platform.hpp — 目前實際定義的 Ring 契約
-namespace llts {
-template <typename Ch, typename T>
-concept ChannelConcept = requires(Ch& ch, const T& item, T& out) {
-    { ch.try_push(item) } noexcept -> std::same_as<bool>;
-    { ch.try_pop(out) } noexcept -> std::same_as<bool>;
-    { ch.capacity() } noexcept -> std::convertible_to<std::size_t>;
-};
-}  // namespace llts
+```
+feed（解碼 + L3 簿）→ StrategyHost / GroupHost → core::TradingCore（風控、STP、OMS 帳本、SOR）→ OuchVenueAdapter 出口
 ```
 
-目前只有程序內 `memory::SpscRingBuffer` 以 `static_assert` 驗證符合此 concept（`tests/test_lockfree_rings.cpp`）。`llts_node` 直接使用 `ipc::ShmSpscRing` / `ShmSpmcRing` 的 `peek` / `consume`、SPMC cursor、`producer_epoch` fence 等 API，這些語意（零拷貝 peek、overrun / epoch 變更、崩潰後 fence）不在 concept 內。
+兩種拓撲的差別只剩**階段之間的通道**：
+
+```cpp
+// include/llts/core/trading_pipeline.hpp — 階段之間的通道契約
+template <typename Ch, typename T>
+concept ChannelConcept = requires(Ch& ch, const T& v) {
+    { ch.push(v) } -> std::same_as<bool>;
+};
+```
+
+- **單程序（`TradingPipeline`）**：通道是 `FifoChannel<T, Cap>`，每個事件後以 `pump()` run-to-completion 排空，確定性、零鎖。
+- **多程序（`llts_node`）**：通道是 SHM ring（`ShmSpscRing` / `ShmSpmcRing`，含 peek/consume、overrun、`producer_epoch` fence 等崩潰語意，這些仍留在 ring 層，不進 concept）。
+- 兩邊跑的是**同一個** `core::TradingCore`（`MultiStrategyCore` + Tier 1 `InlinePreTradeRisk` + 跨策略 STP + SOR）與**同一個** `StrategyHost` / `GroupHost`；差別只在 `TradingCoreConfig` 的容量 traits（`NodeCoreTraits` / `PipelineCoreTraits`）。
+- 結果：`node_vs_backtest` 對所有內建策略（含使用原生 REPLACE 的 `join_touch_mm` 與 MARKET 單）**逐位元相同**；回歸、Phase 6、重播與 microopt 黃金雜湊**全數不變**（見[Phase 6 報告的黃金雜湊表](/roadmap/phase-6#group-c-golden)）。
+
+### 由統一帶來的語意變化
+
+| 項目 | 統一前（獨立 `OrderStateMachine`） | 統一後（同一個 `TradingCore`） |
+| :--- | :--- | :--- |
+| core 拒單（風控、STP、kill、未上膛） | 在 `submit` 內同步回傳 `on_decision_rejected` | 經通道**非同步**以 `OuchRejected` 回報策略（與節點一致）；只有宿主本地拒絕（`THROTTLED`、`UNKNOWN_ORDER`、`INVALID_QTY`）仍同步回呼 |
+| MARKET 單 | 管線內部特例 | 轉為帶 `market_protection_ticks` 保護價的 IOC 限價單（與節點一致） |
+| REPLACE | 單程序原生、節點以撤單 + 新單模擬 | 兩邊皆為**原生** REPLACE（決議 2） |
+| 改單預扣 | — | 預設非原子：最壞情況同時預扣「舊單剩餘 + 新單剩餘」；`PipelineConfig::atomic_replace` 可改為只預扣差額（RSK-10） |
+| 出口送單失敗 | — | 只要嘗試送出即視為已送（傳輸回傳 false 屬投遞不明，保留預扣等待回報）；只有 `can_send()` 為 false 才拒絕：core 結案 NEW 幽靈單或還原 REPLACE，宿主收到 `TRADING_LOCKED` |
+| `HotPathTuning::kOmsKeySoA` | 切換 OMS 索引佈局 | **已無作用**（帳本佈局由 core 決定）；`kBranchlessRisk` 仍傳入 core |
 
 ### 兩種部署拓撲對比
 
 ```mermaid
 flowchart LR
-    subgraph RTC["模式 A：單線程直通組裝 (TradingPipeline)"]
+    subgraph RTC["模式 A：單程序 (TradingPipeline)"]
         direction LR
-        A1["Feed Decoder"] -->|"inline call / 0 ns"| A2["L3 OrderBook"]
-        A2 -->|"inline call / 0 ns"| A3["Strategy"]
-        A3 -->|"inline call / 0 ns"| A4["OrderStateMachine + Risk"]
-        A4 -->|"inline call / 0 ns"| A5["TransportConcept"]
+        A1["Feed + L3 Book"] -->|"FifoChannel"| A2["StrategyHost / GroupHost"]
+        A2 -->|"FifoChannel"| A3["TradingCore"]
+        A3 -->|"FifoChannel"| A4["OuchVenueAdapter"]
     end
 
-    subgraph SHM["模式 B：多程序 SHM 匯流排組裝 (llts_node + MultiStrategyCore)"]
+    subgraph SHM["模式 B：多程序 SHM 匯流排 (llts_node)"]
         direction LR
-        B1["llts-md-gw"] -->|"SHM SPMC Ring"| B2["llts-strategy ×2"]
-        B2 -->|"SHM SPSC Ring"| B3["llts-core<br/>(MultiStrategyCore + Tier 1 Risk + SOR)"]
+        B1["llts-md-gw"] -->|"SHM SPMC Ring"| B2["llts-strategy ×2<br/>(StrategyHost / GroupHost)"]
+        B2 -->|"SHM SPSC Ring"| B3["llts-core<br/>(TradingCore)"]
         B3 -->|"SHM SPSC Ring"| B4["llts-ord-gw ×2 (OUCH/FIX)"]
     end
 ```
 
-| 比較維度 | 模式 A：單線程直通（`core::TradingPipeline`） | 模式 B：SHM 多程序（`apps/llts_node.cpp`） |
+| 比較維度 | 模式 A：單程序（`core::TradingPipeline`） | 模式 B：SHM 多程序（`apps/llts_node.cpp`） |
 | :--- | :--- | :--- |
-| **適用階段與場景** | Phase 0–2 開發驗證、Phase 4 微優化、Phase 6 確定性回測與 S01–S15 混沌驗證 | Phase 3+ 多策略隔離、多場 OUCH+FIX、崩潰自癒與 S16–S21 混沌驗證 |
-| **跨模組呼叫開銷** | 同執行緒函式呼叫（可 inline，0 ns） | 每跳一次跨核快取行轉移 + acquire/release（`--spin` 約 40–80 ns；macOS 預設 idle-sleep 約數十 µs，實測見 [Phase 3](/roadmap/phase-3)、[Phase 4](/roadmap/phase-4) 報告） |
-| **故障隔離與權限邊界** | 單一模組崩潰拖垮整個程序，共用同一個 OS Process 權限 | 單策略崩潰不影響 core / ord-gw，`core` 自動批撤殘單；策略以 `PROT_READ` 映射 `NodeControl`（僅自身 `ProcSlot` 頁可寫）且無對外連線；OS 層 seccomp/sandbox 列為 Linux 待辦 |
-| **共用的部分（現況）** | 領域模組：L3 book、A/B 仲裁、gap 補包、`InlinePreTradeRisk`、SOR、OUCH/FIX codec；64 B / 256 B POD 訊息格式 | 同左（`MultiStrategyCore` 已串接 Tier 1 `InlinePreTradeRisk`） |
-| **不同的部分（現況）** | 組裝碼（事件迴圈、`OrderStateMachine`）各自一份 | 組裝碼各自一份；多程序版另有 supervisor、SHM fence、WAL 反壓與線上閘道對帳 |
-| **策略（現況）** | 任何 `StrategyConcept` 型別，以樣板參數內聯 | 同一批 `StrategyConcept` 型別經編譯期註冊表與 `StrategyHost<S>` 放上策略程序（`--strategy <sid>=<name>`），見[節點策略程序與意圖環格式](/architecture/node-strategies) |
-| **前置風控（現況）** | `TradingPipeline` 的 OMS 持有一個 `risk::PreTradeRiskEngine`（`PipelineConfig::risk`） | core（`MultiStrategyCore`）每個策略槽位一個同樣的 `risk::PreTradeRiskEngine`，加帳戶上限與跨策略 STP；兩邊同一個 `risk::RiskLimits` 型別、同一檢查順序，見[策略開發指南第四節](/guide/strategy-dev#四、風控設定) |
-| **確定性重播（現況）** | `DeterministicReplayRunner` / 回測器在程序內重跑 `TradingPipeline` | live core 與 `llts_node replay` 共用 `capture::Decisions` 與 `capture::Market`，以注入的 Sink 區分「寫 WAL + ring」與「比對 WAL」，**不經 `ChannelConcept`** |
-
-::: warning 規劃，尚未實作（待組 C 拍板）
-以 `DirectChannel` / `ShmRingChannel` policy 讓**同一份**組裝碼在兩種拓撲間「零行差異」切換，目前**沒有**實作；早期版本本節所稱的「Phase 3 零改動切換」與「0 行差異」不成立。要達成需要把 peek/consume、overrun/epoch 與崩潰 fence 語意納入 concept，並決定是否統一兩套核心（待組 C 拍板）。
-:::
+| **適用場景** | 確定性回測、重播、微優化、S01–S15 混沌驗證 | 多策略隔離、多場 OUCH+FIX、崩潰自癒與 S16–S21 混沌驗證 |
+| **階段通道** | `FifoChannel`，`pump()` run-to-completion | SHM ring；每跳一次跨核快取行轉移 + acquire/release（`--spin` 約 40–80 ns；macOS 預設 idle-sleep 約數十 µs） |
+| **故障隔離** | 單一程序 | 單策略崩潰不影響 core / ord-gw，core 自動批撤殘單；策略以 `PROT_READ` 映射 `NodeControl` |
+| **交易核心** | `core::TradingCore<PipelineCoreTraits>` | `core::TradingCore<NodeCoreTraits>`（同一份程式碼） |
+| **策略** | 任何 `StrategyConcept` 或 `StrategyGroup<S...>`，以樣板參數內聯 | 同一批型別經編譯期註冊表放上策略程序，見[節點策略程序](/architecture/node-strategies) |
+| **確定性重播** | `DeterministicReplayRunner` / 回測器在程序內重跑 | `llts_node replay` 共用 `capture::Decisions` 與 `capture::Market` 比對 WAL |
 
 ---
+
 
 ## 四、三方架構規劃精華對照與融合
 

@@ -28,6 +28,13 @@ namespace llts::core {
 //     (global / account / strategy / instrument), price collar + limit up/down, market-data
 //     staleness (FLAG_STALE / age) and worst-case exposure including hw_reserved. llts_node
 //     always enables it; the budget layer keeps position / STP / throttle bookkeeping.
+//   - RSK-10 (Group C): native REPLACE. A replace is one venue message (OUCH Replace / FIX 35=G);
+//     the order is PENDING_REPLACE until the venue answers REPLACED (successor takes over) or
+//     refuses it (CANCEL_REJECTED on the original). While pending, the worst case of a
+//     non-atomic replace is reserved: the original's leaves AND the successor's leaves can both
+//     trade (atomic_replace = false, the default), or max(old, new) leaves for an atomic venue.
+//     Only one change (cancel or replace) per order may be in flight; a cancel requested during
+//     a pending replace is deferred and sent to whichever order survives.
 // ---------------------------------------------------------------------------------------------
 
 enum class StrategyState : uint8_t {
@@ -58,10 +65,17 @@ enum class CoreOrderState : uint8_t {
     // RSK-03: link down / ack timeout / replayed after a core restart - the venue-side state is
     // not known. Exposure stays reserved; any report or a reconciliation resolves it.
     UNKNOWN = 7,
+    // RSK-10: a replace of this order is in flight (successor id in repl_clord).
+    PENDING_REPLACE = 8,
+    // Terminal: the venue confirmed the replace, the successor order carries on.
+    REPLACED = 9,
+    // Successor id reserved by a pending replace (not live, no exposure of its own yet).
+    PENDING_SUCCESSOR = 10,
 };
 
 [[nodiscard]] inline constexpr bool is_terminal(CoreOrderState s) noexcept {
-    return s == CoreOrderState::FILLED || s == CoreOrderState::CANCELED || s == CoreOrderState::REJECTED;
+    return s == CoreOrderState::FILLED || s == CoreOrderState::CANCELED || s == CoreOrderState::REJECTED ||
+           s == CoreOrderState::REPLACED;
 }
 
 struct CoreOrder {
@@ -76,7 +90,15 @@ struct CoreOrder {
     uint8_t venue{0};
     CoreOrderState state{CoreOrderState::EMPTY};
     CoreOrderState prev_state{CoreOrderState::EMPTY};  // state before it became UNKNOWN
-    uint64_t sent_ns{0};                                // last NEW / CANCEL dispatch (ack timeout)
+    uint64_t sent_ns{0};                                // last NEW / CANCEL / REPLACE dispatch (ack timeout)
+    // RSK-10 replace in flight (state PENDING_REPLACE, or UNKNOWN with prev_state PENDING_REPLACE)
+    uint64_t repl_clord{0};
+    int64_t repl_price{0};
+    int64_t repl_qty{0};    // new TOTAL quantity (OUCH / FIX semantics: includes what already traded)
+    int64_t repl_extra{0};  // additional exposure reserved while the replace is pending
+    uint64_t pred_clord{0}; // PENDING_SUCCESSOR / successor: the order it replaces
+    bool cancel_after_change{false};  // cancel requested while a replace was in flight
+    uint8_t tif{0};
     // intrusive per-(instrument, side) list of the account's resting orders (for STP)
     int32_t prev{-1};
     int32_t next{-1};
@@ -98,16 +120,21 @@ struct StrategyStats {
     uint64_t fills{0};
     uint64_t mass_canceled{0};
     uint64_t loss_kills{0};
+    uint64_t replaces{0};           // REPLACE intents accepted and sent
+    uint64_t replaced{0};           // venue confirmed (REPLACED)
+    uint64_t replace_refused{0};    // venue refused (CANCEL_REJECTED on a pending replace)
+    uint64_t rejected_change{0};    // CANCEL / REPLACE of an order with a change in flight (THROTTLED)
 };
 
 // Output actions produced by the core for the order gateways.
 struct CoreAction {
-    enum class Kind : uint8_t { SEND_NEW = 1, SEND_CANCEL = 2 };
+    enum class Kind : uint8_t { SEND_NEW = 1, SEND_CANCEL = 2, SEND_REPLACE = 3 };
     Kind kind{Kind::SEND_NEW};
     protocol::OrderIntent order{};
 };
 
-template <std::size_t MaxStrategies = 16, std::size_t MaxOrders = 16384, std::size_t MaxInstruments = 16>
+template <std::size_t MaxStrategies = 16, std::size_t MaxOrders = 16384, std::size_t MaxInstruments = 16,
+          bool BranchlessRisk = false>
 class MultiStrategyCore {
     static_assert(is_power_of_two(MaxOrders));
 
@@ -292,8 +319,11 @@ public:
             return request_cancel(in.orig_client_order_id != 0 ? in.orig_client_order_id : in.client_order_id, sid,
                                   emit);
         }
+        if (action == protocol::OrderAction::REPLACE) {
+            return request_replace(in, now_ns, emit);
+        }
         if (action != protocol::OrderAction::NEW) {
-            return reject(s, protocol::RejectReason::INVALID_QTY, s.stats.rejected_risk);
+            return reject(s, protocol::RejectReason::INVALID_ACTION, s.stats.rejected_risk);
         }
         if (LLTS_UNLIKELY(!armed_)) {
             return reject(s, protocol::RejectReason::TRADING_LOCKED, s.stats.rejected_state);
@@ -331,8 +361,8 @@ public:
         auto crosses = [&]() noexcept {
             return stp_policy_ == StpPolicy::REJECT_INCOMING && crosses_own(in.instrument_id, side, in.price_ticks);
         };
-        const protocol::RejectReason rej =
-            s.risk.check_order(c, risk::Exposure{sp.pos, sp.pending_buy, sp.pending_sell}, now_ns, crosses);
+        const protocol::RejectReason rej = s.risk.template check_order<BranchlessRisk>(
+            c, risk::Exposure{sp.pos, sp.pending_buy, sp.pending_sell}, now_ns, crosses);
         if (rej != protocol::RejectReason::NONE) {
             return reject(s, rej,
                           rej == protocol::RejectReason::THROTTLED    ? s.stats.rejected_throttle
@@ -390,6 +420,7 @@ public:
         o.strategy = sid;
         o.side = in.side;
         o.venue = static_cast<uint8_t>(in.header.src_id);
+        o.tif = in.tif;
         o.state = CoreOrderState::PENDING_NEW;
         o.sent_ns = now_ns;
         insert_index(o.clord, idx);
@@ -409,6 +440,50 @@ public:
         return protocol::RejectReason::NONE;
     }
 
+    // Const preview of the shared pre-trade checks of a NEW (TradingPipeline::dry_run cache
+    // warming): same gates and RiskEngine::check_order as on_intent, but nothing is reserved,
+    // counted or rate-limited. Tier 1 is not evaluated.
+    [[nodiscard]] protocol::RejectReason preview_new(const protocol::OrderIntent& in, uint64_t now_ns) const noexcept {
+        const uint16_t sid = in.strategy_id;
+        if (sid >= MaxStrategies || in.instrument_id >= MaxInstruments) {
+            return protocol::RejectReason::INVALID_QTY;
+        }
+        const StrategySlot& s = strat_[sid];
+        if (!armed_) {
+            return protocol::RejectReason::TRADING_LOCKED;
+        }
+        if (s.state != StrategyState::ACTIVE) {
+            return protocol::RejectReason::STRATEGY_FAULTED;
+        }
+        const protocol::RejectReason gate = s.risk.check_gates();
+        if (gate != protocol::RejectReason::NONE) {
+            return gate;
+        }
+        const auto side = static_cast<protocol::Side>(in.side);
+        const PosState& sp = s.pos[in.instrument_id];
+        const PosState& ap = acct_[in.instrument_id];
+        const risk::OrderCheck c{.side = side,
+                                 .price_ticks = in.price_ticks,
+                                 .qty = in.qty,
+                                 .reserve = in.qty,
+                                 .ref_price_ticks = ref_px_[in.instrument_id],
+                                 .open_orders = s.open_orders,
+                                 .count_open = true,
+                                 .duplicate = false,
+                                 .parent_fits = !risk::rules::valid_side(side) ||
+                                                risk::rules::position_fits(acct_limits_.max_long_pos,
+                                                                           acct_limits_.max_short_pos,
+                                                                           risk::Exposure{ap.pos, ap.pending_buy,
+                                                                                          ap.pending_sell},
+                                                                           side, in.qty)};
+        auto crosses = [&]() noexcept {
+            return s.risk.limits().self_trade_prevention && stp_policy_ == StpPolicy::REJECT_INCOMING &&
+                   crosses_own(in.instrument_id, side, in.price_ticks);
+        };
+        return s.risk.template check_order<BranchlessRisk>(
+            c, risk::Exposure{sp.pos, sp.pending_buy, sp.pending_sell}, now_ns, crosses);
+    }
+
     template <typename Emit>
     protocol::RejectReason request_cancel(uint64_t clord, uint16_t requester, Emit&& emit) noexcept {
         const int32_t idx = find(clord);
@@ -420,7 +495,13 @@ public:
             return protocol::RejectReason::UNKNOWN_ORDER;  // isolation: cannot cancel others' orders
         }
         if (is_terminal(o.state) || o.state == CoreOrderState::PENDING_CANCEL ||
+            o.state == CoreOrderState::PENDING_SUCCESSOR ||
             (o.state == CoreOrderState::UNKNOWN && o.prev_state == CoreOrderState::PENDING_CANCEL)) {
+            return protocol::RejectReason::NONE;
+        }
+        if (o.state == CoreOrderState::PENDING_REPLACE ||
+            (o.state == CoreOrderState::UNKNOWN && o.prev_state == CoreOrderState::PENDING_REPLACE)) {
+            o.cancel_after_change = true;  // sent to whichever order survives the replace
             return protocol::RejectReason::NONE;
         }
         if (o.state == CoreOrderState::UNKNOWN) {
@@ -431,6 +512,146 @@ public:
         emit(make_cancel_action(o));
         return protocol::RejectReason::NONE;
     }
+
+    // RSK-10: native REPLACE (in.orig_client_order_id -> in.client_order_id, new price and new
+    // TOTAL quantity). Same gates and checks as a NEW (rate token, collar, size, notional,
+    // worst-case position incl. the pending replace reserve, STP at the new price, Tier 1);
+    // emits SEND_REPLACE. The original stays PENDING_REPLACE until the venue answers.
+    template <typename Emit>
+    protocol::RejectReason request_replace(const protocol::OrderIntent& in, uint64_t now_ns, Emit&& emit) noexcept {
+        const uint16_t sid = in.strategy_id;
+        StrategySlot& s = strat_[sid];
+        const int32_t idx = find(in.orig_client_order_id);
+        if (idx < 0) {
+            return reject(s, protocol::RejectReason::UNKNOWN_ORDER, s.stats.rejected_state);
+        }
+        CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
+        if (o.strategy != sid || is_terminal(o.state) || o.state == CoreOrderState::PENDING_SUCCESSOR) {
+            return reject(s, protocol::RejectReason::UNKNOWN_ORDER, s.stats.rejected_state);
+        }
+        if (o.state != CoreOrderState::LIVE && o.state != CoreOrderState::PENDING_NEW) {
+            // PENDING_CANCEL / PENDING_REPLACE / UNKNOWN: one change at a time (no re-pricing
+            // of a pending replace).
+            return reject(s, protocol::RejectReason::THROTTLED, s.stats.rejected_change);
+        }
+        if (LLTS_UNLIKELY(!armed_)) {
+            return reject(s, protocol::RejectReason::TRADING_LOCKED, s.stats.rejected_state);
+        }
+        if (LLTS_UNLIKELY(s.state != StrategyState::ACTIVE)) {
+            return reject(s, protocol::RejectReason::STRATEGY_FAULTED, s.stats.rejected_state);
+        }
+        const protocol::RejectReason gate = s.risk.check_gates();
+        if (gate != protocol::RejectReason::NONE) {
+            return reject(s, gate, s.stats.rejected_state);
+        }
+        const auto side = static_cast<protocol::Side>(o.side);
+        const int64_t new_leaves = in.qty - o.cum;
+        const int64_t extra = replace_reserve(o.leaves, new_leaves);
+        PosState& sp = s.pos[o.instrument];
+        PosState& ap = acct_[o.instrument];
+        const risk::OrderCheck c{.side = side,
+                                 .price_ticks = in.price_ticks,
+                                 .qty = in.qty,
+                                 .reserve = extra,
+                                 .ref_price_ticks = ref_px_[o.instrument],
+                                 .open_orders = s.open_orders,
+                                 .count_open = false,
+                                 .duplicate = in.client_order_id == 0 || find(in.client_order_id) >= 0,
+                                 .parent_fits = extra == 0 ||
+                                                risk::rules::position_fits(acct_limits_.max_long_pos,
+                                                                           acct_limits_.max_short_pos,
+                                                                           risk::Exposure{ap.pos, ap.pending_buy,
+                                                                                          ap.pending_sell},
+                                                                           side, extra)};
+        if (new_leaves <= 0) {
+            return reject(s, protocol::RejectReason::INVALID_QTY, s.stats.rejected_risk);
+        }
+        const bool stp = s.risk.limits().self_trade_prevention;
+        auto crosses = [&]() noexcept {
+            return stp_policy_ == StpPolicy::REJECT_INCOMING && crosses_own(o.instrument, side, in.price_ticks);
+        };
+        const protocol::RejectReason rej = s.risk.template check_order<BranchlessRisk>(
+            c, risk::Exposure{sp.pos, sp.pending_buy, sp.pending_sell}, now_ns, crosses);
+        if (rej != protocol::RejectReason::NONE) {
+            return reject(s, rej,
+                          rej == protocol::RejectReason::THROTTLED    ? s.stats.rejected_throttle
+                          : rej == protocol::RejectReason::SELF_TRADE ? s.stats.rejected_stp
+                                                                      : s.stats.rejected_risk);
+        }
+        if (tier1_on_) {
+            tier1_->set_position_state(o.instrument, ap.pos, ap.pending_buy, ap.pending_sell);
+            const risk::RiskOrderRequest req{
+                .client_order_id = in.client_order_id,
+                .orig_client_order_id = o.clord,
+                .now_ns = now_ns,
+                .price_ticks = in.price_ticks,
+                .qty = new_leaves,
+                .orig_order_leaves_qty = o.leaves,
+                .instrument_id = o.instrument,
+                .account_id = 0,
+                .strategy_id = sid,
+                .side = side,
+                .action = protocol::OrderAction::REPLACE,
+            };
+            const risk::RiskRejectMask m = tier1_->evaluate(req);
+            if (m != risk::kRiskOk) {
+                if ((m & (risk::kRiskRejectHalted | risk::kRiskRejectReduceOnly)) != 0) {
+                    return reject(s, protocol::RejectReason::KILL_SWITCH, s.stats.rejected_kill);
+                }
+                if ((m & risk::kRiskRejectStaleMd) != 0) {
+                    return reject(s, protocol::RejectReason::RISK_LIMIT, s.stats.rejected_stale_md);
+                }
+                if ((m & risk::kRiskRejectPriceCollar) != 0) {
+                    return reject(s, protocol::RejectReason::INVALID_PRICE, s.stats.rejected_collar);
+                }
+                return reject(s, protocol::RejectReason::RISK_LIMIT, s.stats.rejected_risk);
+            }
+        }
+        const int32_t sidx = alloc();
+        if (sidx < 0) {
+            return reject(s, protocol::RejectReason::RISK_LIMIT, s.stats.rejected_risk);
+        }
+        if (stp && stp_policy_ == StpPolicy::CANCEL_RESTING) {
+            cancel_crossing(o.instrument, side, in.price_ticks, emit);
+        }
+        s.risk.on_accepted(now_ns);
+        // Successor id is reserved now: a report for it (even one overtaking REPLACED) resolves.
+        CoreOrder& succ = orders_[static_cast<std::size_t>(sidx)];
+        succ = CoreOrder{};
+        succ.clord = in.client_order_id;
+        succ.price = in.price_ticks;
+        succ.qty = in.qty;
+        succ.instrument = o.instrument;
+        succ.strategy = sid;
+        succ.side = o.side;
+        succ.venue = o.venue;
+        succ.tif = in.tif;
+        succ.state = CoreOrderState::PENDING_SUCCESSOR;
+        succ.pred_clord = o.clord;
+        insert_index(succ.clord, sidx);
+        // o may have moved? No: orders_ is a fixed array, references stay valid.
+        o.state = CoreOrderState::PENDING_REPLACE;
+        o.repl_clord = in.client_order_id;
+        o.repl_price = in.price_ticks;
+        o.repl_qty = in.qty;
+        o.repl_extra = extra;
+        o.cancel_after_change = false;
+        o.sent_ns = now_ns;
+        reserve(sp, ap, side == protocol::Side::BUY, extra);
+        ++s.stats.replaces;
+        ++s.stats.accepted;
+        CoreAction act{};
+        act.kind = CoreAction::Kind::SEND_REPLACE;
+        act.order = in;
+        act.order.header.src_id = o.venue;
+        act.order.side = o.side;
+        act.order.instrument_id = o.instrument;
+        emit(act);
+        return protocol::RejectReason::NONE;
+    }
+
+    void set_atomic_replace(bool atomic) noexcept { atomic_replace_ = atomic; }
+    [[nodiscard]] bool atomic_replace() const noexcept { return atomic_replace_; }
 
     // Strategy crashed or hung: block new orders and cancel every live order it owns.
     // Positions stay on the books (they are real); exposure is released as cancels confirm.
@@ -449,6 +670,47 @@ public:
             }
         }
         strat_[sid].stats.mass_canceled += n;
+        return n;
+    }
+
+    // Kill switch for one strategy (pipeline kill switch / operator): trips its kill flag (every
+    // later NEW / REPLACE is refused with KILL_SWITCH, cancels still pass) and, optionally,
+    // cancels its live orders. The strategy stays ACTIVE. Returns cancels emitted now.
+    template <typename Emit>
+    uint32_t kill_strategy(uint16_t sid, bool mass_cancel, Emit&& emit) noexcept {
+        if (sid >= MaxStrategies) {
+            return 0;
+        }
+        strat_[sid].risk.trip_kill();
+        return mass_cancel ? cancel_strategy(sid, emit) : 0;
+    }
+
+    // Cancel every live order of one strategy (orders with a replace in flight are canceled as
+    // soon as it resolves) without changing its state or kill flag. Returns cancels emitted now.
+    template <typename Emit>
+    uint32_t cancel_strategy(uint16_t sid, Emit&& emit) noexcept {
+        if (sid >= MaxStrategies) {
+            return 0;
+        }
+        uint32_t n = 0;
+        for (std::size_t i = 0; i < MaxOrders; ++i) {
+            CoreOrder& o = orders_[i];
+            if (o.strategy == sid && mark_cancel_sent(o)) {
+                emit(make_cancel_action(o));
+                ++n;
+            }
+        }
+        strat_[sid].stats.mass_canceled += n;
+        return n;
+    }
+
+    // Loss limit re-evaluated at the last mark of every instrument (after a fill).
+    template <typename Emit>
+    uint32_t recheck_loss(Emit&& emit) noexcept {
+        uint32_t n = 0;
+        for (uint16_t sid = 0; sid < MaxStrategies; ++sid) {
+            n += check_loss(sid, emit) ? 1U : 0U;
+        }
         return n;
     }
 
@@ -495,7 +757,9 @@ public:
         uint32_t venues = 0;
         for (std::size_t i = 0; i < MaxOrders; ++i) {
             CoreOrder& o = orders_[i];
-            if ((o.state == CoreOrderState::PENDING_NEW || o.state == CoreOrderState::PENDING_CANCEL) && o.sent_ns != 0 &&
+            if ((o.state == CoreOrderState::PENDING_NEW || o.state == CoreOrderState::PENDING_CANCEL ||
+                 o.state == CoreOrderState::PENDING_REPLACE) &&
+                o.sent_ns != 0 &&
                 now_ns > o.sent_ns && now_ns - o.sent_ns > timeout_ns && to_unknown(o)) {
                 venues |= 1U << (o.venue & 31U);
             }
@@ -513,15 +777,21 @@ public:
         if (o.state != CoreOrderState::UNKNOWN) {
             return false;
         }
-        leave_unknown(o, o.prev_state == CoreOrderState::PENDING_CANCEL ? CoreOrderState::PENDING_CANCEL
-                                                                          : CoreOrderState::LIVE);
+        leave_unknown(o, resume_state(o));
         return true;
     }
     [[nodiscard]] uint64_t unknown_orders() const noexcept { return unknown_orders_; }
 
     // Apply one execution report. Returns false for duplicates / unknown orders.
+    // `emit` receives the cancels deferred while a replace was in flight (RSK-10).
     bool on_exec(const protocol::ExecutionReport& r) noexcept {
-        if (r.exec_id != 0 && !dedup_insert(r.exec_id)) {
+        return on_exec(r, [](const CoreAction&) noexcept {});
+    }
+
+    template <typename Emit>
+    bool on_exec(const protocol::ExecutionReport& r, Emit&& emit) noexcept {
+        const auto et = static_cast<protocol::ExecType>(r.exec_type);
+        if (et != protocol::ExecType::REPLACED && r.exec_id != 0 && !dedup_insert(r.exec_id)) {
             ++duplicate_execs_;
             return false;
         }
@@ -530,7 +800,31 @@ public:
             ++unknown_reports_;
             return false;
         }
-        CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
+        CoreOrder* op = &orders_[static_cast<std::size_t>(idx)];
+        if (op->state == CoreOrderState::PENDING_SUCCESSOR) {
+            // A report on the successor overtook REPLACED (or refused the replacement id).
+            const int32_t pidx = find(op->pred_clord);
+            if (pidx < 0) {
+                return false;
+            }
+            if (et == protocol::ExecType::NEW_ACK || et == protocol::ExecType::NONE) {
+                return true;
+            }
+            if (et == protocol::ExecType::REJECTED || et == protocol::ExecType::CANCEL_REJECTED) {
+                return refuse_replace(pidx, emit);
+            }
+            int64_t succ_leaves = r.leaves_qty;
+            if (et == protocol::ExecType::PARTIAL_FILL || et == protocol::ExecType::FILL) {
+                succ_leaves += r.last_qty;
+            } else if (et == protocol::ExecType::CANCELED || et == protocol::ExecType::EXPIRED) {
+                succ_leaves = r.last_qty > 0 ? r.last_qty : 0;
+            }
+            if (!complete_replace(pidx, succ_leaves, 0, emit)) {
+                return false;
+            }
+            op = &orders_[static_cast<std::size_t>(idx)];
+        }
+        CoreOrder& o = *op;
         if (is_terminal(o.state)) {
             return false;
         }
@@ -538,17 +832,18 @@ public:
         PosState& sp = s.pos[o.instrument];
         PosState& ap = acct_[o.instrument];
         const bool buy = o.side == static_cast<uint8_t>(protocol::Side::BUY);
-        if (o.state == CoreOrderState::UNKNOWN && r.exec_type != static_cast<uint8_t>(protocol::ExecType::NONE)) {
+        if (o.state == CoreOrderState::UNKNOWN && et != protocol::ExecType::NONE) {
             // Any venue answer resolves UNKNOWN; terminal reports close it below.
-            leave_unknown(o, o.prev_state == CoreOrderState::PENDING_CANCEL ? CoreOrderState::PENDING_CANCEL
-                                                                              : CoreOrderState::LIVE);
+            leave_unknown(o, resume_state(o));
         }
-        switch (static_cast<protocol::ExecType>(r.exec_type)) {
+        switch (et) {
             case protocol::ExecType::NEW_ACK:
                 if (o.state == CoreOrderState::PENDING_NEW) {
                     o.state = CoreOrderState::LIVE;
                 }
-                o.sent_ns = 0;
+                if (o.state != CoreOrderState::PENDING_REPLACE) {
+                    o.sent_ns = 0;
+                }
                 return true;
             case protocol::ExecType::PARTIAL_FILL:
             case protocol::ExecType::FILL: {
@@ -577,6 +872,7 @@ public:
                 }
                 ++s.stats.fills;
                 if (o.leaves == 0) {
+                    drop_pending_replace(o, sp, ap, buy);
                     close(idx, CoreOrderState::FILLED);
                 } else if (o.state == CoreOrderState::PENDING_NEW) {
                     o.state = CoreOrderState::LIVE;
@@ -586,21 +882,61 @@ public:
             case protocol::ExecType::CANCELED:
             case protocol::ExecType::EXPIRED:
             case protocol::ExecType::REJECTED:
+                drop_pending_replace(o, sp, ap, buy);
                 release(o, sp, ap, buy);
-                close(idx, static_cast<protocol::ExecType>(r.exec_type) == protocol::ExecType::REJECTED
-                               ? CoreOrderState::REJECTED
-                               : CoreOrderState::CANCELED);
+                close(idx, et == protocol::ExecType::REJECTED ? CoreOrderState::REJECTED : CoreOrderState::CANCELED);
                 return true;
             case protocol::ExecType::CANCEL_REJECTED:
+                if (o.state == CoreOrderState::PENDING_REPLACE) {
+                    return refuse_replace(idx, emit);
+                }
                 if (o.state == CoreOrderState::PENDING_CANCEL) {
                     o.state = CoreOrderState::LIVE;
                 }
                 o.sent_ns = 0;
                 return true;
+            case protocol::ExecType::REPLACED:
+                // client_order_id = original, exec_id = successor id, leaves_qty = successor's
+                // leaves as the venue computed them, last_price_ticks = new price.
+                if (o.state != CoreOrderState::PENDING_REPLACE || (r.exec_id != 0 && r.exec_id != o.repl_clord)) {
+                    ++unknown_reports_;
+                    return false;
+                }
+                return complete_replace(idx, r.leaves_qty, r.last_price_ticks, emit);
             case protocol::ExecType::NONE:
                 return false;
         }
         return false;
+    }
+
+    // Successor id of a pending replace of `clord` (0 = none).
+    [[nodiscard]] uint64_t pending_replacement(uint64_t clord) const noexcept {
+        const int32_t idx = find(clord);
+        if (idx < 0) {
+            return 0;
+        }
+        const CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
+        const bool pending = o.state == CoreOrderState::PENDING_REPLACE ||
+                             (o.state == CoreOrderState::UNKNOWN && o.prev_state == CoreOrderState::PENDING_REPLACE);
+        return pending ? o.repl_clord : 0;
+    }
+
+    // Reconciliation: the gateway never saw the replace (no successor in its view) - undo it
+    // locally, as if the venue had refused it. Returns true if a replace was pending.
+    template <typename Emit>
+    bool revert_unsent_replace(uint64_t clord, Emit&& emit) noexcept {
+        const int32_t idx = find(clord);
+        if (idx < 0) {
+            return false;
+        }
+        CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
+        if (o.state == CoreOrderState::UNKNOWN && o.prev_state == CoreOrderState::PENDING_REPLACE) {
+            leave_unknown(o, CoreOrderState::PENDING_REPLACE);
+        }
+        if (o.state != CoreOrderState::PENDING_REPLACE) {
+            return false;
+        }
+        return refuse_replace(idx, emit);
     }
 
     // ---------------- recovery (journal replay / reconciliation) ----------------
@@ -648,11 +984,58 @@ public:
             return;
         }
         CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
-        if (o.state == CoreOrderState::UNKNOWN) {
+        if (o.state == CoreOrderState::PENDING_REPLACE ||
+            (o.state == CoreOrderState::UNKNOWN && o.prev_state == CoreOrderState::PENDING_REPLACE)) {
+            o.cancel_after_change = true;
+        } else if (o.state == CoreOrderState::UNKNOWN) {
             o.prev_state = CoreOrderState::PENDING_CANCEL;
-        } else if (!is_terminal(o.state)) {
+        } else if (!is_terminal(o.state) && o.state != CoreOrderState::PENDING_SUCCESSOR) {
             o.state = CoreOrderState::PENDING_CANCEL;
         }
+    }
+
+    // Re-register a replace exactly as journaled (no risk checks: it was already sent).
+    bool restore_replace(const protocol::OrderIntent& in) noexcept {
+        const int32_t idx = find(in.orig_client_order_id);
+        if (idx < 0 || find(in.client_order_id) >= 0) {
+            return false;
+        }
+        CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
+        if (is_terminal(o.state) || o.state == CoreOrderState::PENDING_SUCCESSOR) {
+            return false;
+        }
+        const int32_t sidx = alloc();
+        if (sidx < 0) {
+            return false;
+        }
+        CoreOrder& succ = orders_[static_cast<std::size_t>(sidx)];
+        succ = CoreOrder{};
+        succ.clord = in.client_order_id;
+        succ.price = in.price_ticks;
+        succ.qty = in.qty;
+        succ.instrument = o.instrument;
+        succ.strategy = o.strategy;
+        succ.side = o.side;
+        succ.venue = o.venue;
+        succ.tif = in.tif;
+        succ.state = CoreOrderState::PENDING_SUCCESSOR;
+        succ.pred_clord = o.clord;
+        insert_index(succ.clord, sidx);
+        if (o.state == CoreOrderState::UNKNOWN) {
+            o.prev_state = CoreOrderState::PENDING_REPLACE;
+        } else {
+            o.state = CoreOrderState::PENDING_REPLACE;
+        }
+        o.repl_clord = in.client_order_id;
+        o.repl_price = in.price_ticks;
+        o.repl_qty = in.qty;
+        o.repl_extra = replace_reserve(o.leaves, in.qty - o.cum);
+        o.cancel_after_change = false;
+        StrategySlot& s = strat_[o.strategy];
+        reserve(s.pos[o.instrument], acct_[o.instrument], o.side == static_cast<uint8_t>(protocol::Side::BUY),
+                o.repl_extra);
+        ++s.stats.replaces;
+        return true;
     }
 
     // Reconciliation: the venue side has no record of this order -> it never reached the
@@ -663,11 +1046,13 @@ public:
             return false;
         }
         CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
-        if (is_terminal(o.state)) {
+        if (is_terminal(o.state) || o.state == CoreOrderState::PENDING_SUCCESSOR) {
             return false;
         }
         StrategySlot& s = strat_[o.strategy];
-        release(o, s.pos[o.instrument], acct_[o.instrument], o.side == static_cast<uint8_t>(protocol::Side::BUY));
+        const bool buy = o.side == static_cast<uint8_t>(protocol::Side::BUY);
+        drop_pending_replace(o, s.pos[o.instrument], acct_[o.instrument], buy);
+        release(o, s.pos[o.instrument], acct_[o.instrument], buy);
         close(idx, CoreOrderState::REJECTED);
         return true;
     }
@@ -691,6 +1076,7 @@ public:
     [[nodiscard]] int64_t strategy_pending_sell(uint16_t sid, uint32_t inst) const noexcept {
         return strat_[sid].pos[inst].pending_sell;
     }
+    [[nodiscard]] int64_t strategy_cash(uint16_t sid, uint32_t inst) const noexcept { return strat_[sid].pos[inst].cash; }
     [[nodiscard]] int64_t account_position(uint32_t inst) const noexcept { return acct_[inst].pos; }
     [[nodiscard]] int64_t account_pending_buy(uint32_t inst) const noexcept { return acct_[inst].pending_buy; }
     [[nodiscard]] int64_t account_pending_sell(uint32_t inst) const noexcept { return acct_[inst].pending_sell; }
@@ -704,7 +1090,8 @@ public:
     void for_each_live(Fn&& fn) const noexcept {
         for (std::size_t i = 0; i < MaxOrders; ++i) {
             const CoreOrder& o = orders_[i];
-            if (o.state != CoreOrderState::EMPTY && !is_terminal(o.state)) {
+            if (o.state != CoreOrderState::EMPTY && o.state != CoreOrderState::PENDING_SUCCESSOR &&
+                !is_terminal(o.state)) {
                 fn(o);
             }
         }
@@ -785,6 +1172,11 @@ private:
             o.state = CoreOrderState::PENDING_CANCEL;
             return true;
         }
+        if (o.state == CoreOrderState::PENDING_REPLACE ||
+            (o.state == CoreOrderState::UNKNOWN && o.prev_state == CoreOrderState::PENDING_REPLACE)) {
+            o.cancel_after_change = true;  // deferred until the replace resolves
+            return false;
+        }
         if (o.state == CoreOrderState::UNKNOWN && o.prev_state != CoreOrderState::PENDING_CANCEL) {
             o.prev_state = CoreOrderState::PENDING_CANCEL;
             return true;
@@ -794,7 +1186,7 @@ private:
 
     bool to_unknown(CoreOrder& o) noexcept {
         if (o.state != CoreOrderState::PENDING_NEW && o.state != CoreOrderState::LIVE &&
-            o.state != CoreOrderState::PENDING_CANCEL) {
+            o.state != CoreOrderState::PENDING_CANCEL && o.state != CoreOrderState::PENDING_REPLACE) {
             return false;
         }
         o.prev_state = o.state;
@@ -811,6 +1203,139 @@ private:
                 --unknown_orders_;
             }
         }
+    }
+
+    // State an UNKNOWN order returns to once the venue side is known again.
+    [[nodiscard]] static CoreOrderState resume_state(const CoreOrder& o) noexcept {
+        if (o.prev_state == CoreOrderState::PENDING_CANCEL || o.prev_state == CoreOrderState::PENDING_REPLACE) {
+            return o.prev_state;
+        }
+        return CoreOrderState::LIVE;
+    }
+
+    // Extra exposure a pending replace needs on top of the original's leaves.
+    [[nodiscard]] int64_t replace_reserve(int64_t old_leaves, int64_t new_leaves) const noexcept {
+        if (new_leaves <= 0) {
+            return 0;
+        }
+        if (atomic_replace_) {
+            return new_leaves > old_leaves ? new_leaves - old_leaves : 0;
+        }
+        return new_leaves;  // non-atomic worst case: the original AND the successor both trade
+    }
+
+    static void reserve(PosState& sp, PosState& ap, bool buy, int64_t q) noexcept {
+        if (q == 0) {
+            return;
+        }
+        if (buy) {
+            sp.pending_buy += q;
+            ap.pending_buy += q;
+        } else {
+            sp.pending_sell += q;
+            ap.pending_sell += q;
+        }
+    }
+
+    // The successor id of a replace that will never happen: terminal, never counted as live.
+    void retire_successor(uint64_t clord) noexcept {
+        const int32_t sidx = find(clord);
+        if (sidx < 0) {
+            return;
+        }
+        CoreOrder& succ = orders_[static_cast<std::size_t>(sidx)];
+        if (succ.state != CoreOrderState::PENDING_SUCCESSOR) {
+            return;
+        }
+        succ.state = CoreOrderState::REJECTED;
+        retired_[retired_head_ & (MaxOrders - 1U)] = sidx;
+        ++retired_head_;
+    }
+
+    // The original ends (fill / cancel / reject / ghost) while a replace is pending: release the
+    // replace reserve and retire the successor id.
+    void drop_pending_replace(CoreOrder& o, PosState& sp, PosState& ap, bool buy) noexcept {
+        const bool pending = o.state == CoreOrderState::PENDING_REPLACE ||
+                             (o.state == CoreOrderState::UNKNOWN && o.prev_state == CoreOrderState::PENDING_REPLACE);
+        if (!pending) {
+            return;
+        }
+        reserve(sp, ap, buy, -o.repl_extra);
+        o.repl_extra = 0;
+        retire_successor(o.repl_clord);
+        o.repl_clord = 0;
+        o.cancel_after_change = false;
+    }
+
+    // Venue refused the replace: the original stays as it was.
+    template <typename Emit>
+    bool refuse_replace(int32_t idx, Emit& emit) noexcept {
+        CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
+        if (o.state == CoreOrderState::UNKNOWN && o.prev_state == CoreOrderState::PENDING_REPLACE) {
+            leave_unknown(o, CoreOrderState::PENDING_REPLACE);
+        }
+        if (o.state != CoreOrderState::PENDING_REPLACE) {
+            return false;
+        }
+        StrategySlot& s = strat_[o.strategy];
+        const bool cancel = o.cancel_after_change;
+        drop_pending_replace(o, s.pos[o.instrument], acct_[o.instrument],
+                             o.side == static_cast<uint8_t>(protocol::Side::BUY));
+        o.state = CoreOrderState::LIVE;
+        o.sent_ns = 0;
+        ++s.stats.replace_refused;
+        if (cancel && mark_cancel_sent(o)) {
+            emit(make_cancel_action(o));
+        }
+        return true;
+    }
+
+    // Venue confirmed the replace: the successor takes over with `succ_leaves`.
+    template <typename Emit>
+    bool complete_replace(int32_t idx, int64_t succ_leaves, int64_t px, Emit& emit) noexcept {
+        CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
+        if (o.state == CoreOrderState::UNKNOWN && o.prev_state == CoreOrderState::PENDING_REPLACE) {
+            leave_unknown(o, CoreOrderState::PENDING_REPLACE);
+        }
+        if (o.state != CoreOrderState::PENDING_REPLACE) {
+            return false;
+        }
+        const int32_t sidx = find(o.repl_clord);
+        if (sidx < 0 || orders_[static_cast<std::size_t>(sidx)].state != CoreOrderState::PENDING_SUCCESSOR) {
+            return false;
+        }
+        StrategySlot& s = strat_[o.strategy];
+        PosState& sp = s.pos[o.instrument];
+        PosState& ap = acct_[o.instrument];
+        const bool buy = o.side == static_cast<uint8_t>(protocol::Side::BUY);
+        if (succ_leaves < 0) {
+            succ_leaves = 0;
+        }
+        reserve(sp, ap, buy, succ_leaves - o.leaves - o.repl_extra);
+        CoreOrder& succ = orders_[static_cast<std::size_t>(sidx)];
+        succ.leaves = succ_leaves;
+        succ.cum = o.cum;
+        succ.qty = o.repl_qty;
+        succ.price = px > 0 ? px : o.repl_price;
+        succ.state = CoreOrderState::LIVE;
+        succ.sent_ns = 0;
+        const bool cancel = o.cancel_after_change;
+        o.leaves = 0;
+        o.repl_extra = 0;
+        o.cancel_after_change = false;
+        close(idx, CoreOrderState::REPLACED);
+        ++s.open_orders;
+        ++live_orders_;
+        book_link(sidx);
+        ++s.stats.replaced;
+        if (succ_leaves == 0) {
+            close(sidx, CoreOrderState::FILLED);
+            return true;
+        }
+        if (cancel && mark_cancel_sent(succ)) {
+            emit(make_cancel_action(succ));  // the cancel deferred while the replace was pending
+        }
+        return true;
     }
 
     template <typename Emit>
@@ -842,6 +1367,11 @@ private:
         for (int32_t i = book_heads_[opp]; i >= 0; i = orders_[static_cast<std::size_t>(i)].next) {
             const CoreOrder& o = orders_[static_cast<std::size_t>(i)];
             if (risk::rules::crosses(side, px, false, static_cast<protocol::Side>(o.side), o.price)) {
+                return true;
+            }
+            // A pending replace can trade at its old and at its new price.
+            if (o.state == CoreOrderState::PENDING_REPLACE &&
+                risk::rules::crosses(side, px, false, static_cast<protocol::Side>(o.side), o.repl_price)) {
                 return true;
             }
         }
@@ -1010,6 +1540,7 @@ private:
     std::array<int64_t, MaxInstruments> ref_px_{};
     std::array<int64_t, MaxInstruments> mark_px_{};
     StpPolicy stp_policy_{StpPolicy::REJECT_INCOMING};
+    bool atomic_replace_{false};
     bool armed_{false};
     uint64_t duplicate_execs_{0};
     uint64_t unknown_reports_{0};

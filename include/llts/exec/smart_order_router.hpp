@@ -53,6 +53,7 @@ class SmartOrderRouter {
 
 public:
     void set_venue_count(std::size_t n) noexcept { n_ = n < MaxVenues ? n : MaxVenues; }
+    [[nodiscard]] std::size_t venue_count() const noexcept { return n_; }
     [[nodiscard]] VenueState& venue(std::size_t v) noexcept { return venues_[v]; }
     [[nodiscard]] const VenueState& venue(std::size_t v) const noexcept { return venues_[v]; }
     void set_max_quote_age(uint64_t ns) noexcept { max_quote_age_ns_ = ns; }

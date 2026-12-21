@@ -45,7 +45,8 @@ public:
         if (orders_.on_exec_report(rpt, &fill)) { /* fill.side / fill.qty / fill.price_ticks */ }
     }
 
-    // 選用：決策沒有送上線（本地風控拒絕或 THROTTLED）時呼叫。
+    // 選用：決策被策略宿主在本地拒絕（THROTTLED、UNKNOWN_ORDER、INVALID_QTY、市價單無對側價 INVALID_PRICE、
+    // 出口封鎖 TRADING_LOCKED）時呼叫。core 的風控拒絕改以 REJECTED 回報非同步送回（組 C 決議 1）。
     void on_decision_rejected(const llts::strategy::StrategyDecision& d,
                               llts::protocol::RejectReason why) noexcept {
         if (d.action != llts::strategy::QuoteActionKind::NEW_ORDER) orders_.on_local_reject(d.orig_clord_id);
@@ -68,15 +69,15 @@ static_assert(llts::strategy::StrategyConcept<MyStrategy>);
 | `TopOfBook` 的內容 | 最佳一檔的價、量、筆數；**包含自己的掛單**（我方委託也會出現在 ITCH） | 「改善一檔」的策略會看到自己就是最佳價，要用 `OwnOrderTracker` 判斷最佳價是否只有自己，否則會一路追自己的報價 |
 | `net_pos` | OMS 已成交的淨部位，**不含**在途委託 | 硬上限要自己加上 `working_qty(side)`，否則掛單成交後會超過 |
 | `DecisionBatch` | 固定容量 2（`items[2]`），多推會被丟掉 | 一次最多兩個動作；需要更多動作時分多個 tick 或用 `submit_decisions` |
-| `NEW_ORDER` | 本地風控通過 → 產生 ClOrdID → `on_order_submitted` | 風控拒絕時**沒有** `on_order_submitted`，只有選用的 `on_decision_rejected` |
-| `REPLACE_ORDER` | 產生新 ClOrdID 送出；**不呼叫** `on_order_submitted` | 新 ID 只能從 `REPLACED` 回報得知（`OwnOrderTracker` 會處理） |
+| `NEW_ORDER` | 產生 ClOrdID → 送入 core → `on_order_submitted` | core 風控拒絕會以 `REJECTED 'O'` 回報**非同步**送回（與節點相同）；只有宿主本地拒絕才走 `on_decision_rejected` |
+| `REPLACE_ORDER` | 原生改單：產生新 ClOrdID，`qty` 為新總量；**不呼叫** `on_order_submitted` | 新 ID 只能從 `REPLACED` 回報得知（`OwnOrderTracker` 會處理）；core 預設非原子預扣（最壞同時計入舊單與新單剩餘量，`PipelineConfig::atomic_replace = true` 改為只計差額） |
 | 在途異動 | 每張單同時只允許一個 CANCEL 或 REPLACE 在途；第二個回傳 `THROTTLED`，不送封包 | 自己標記在途（`mark_change_sent`），等回報或 `on_decision_rejected` 再清除 |
 | `EXECUTED` 回報 | 只有 ClOrdID、量、價、剩餘量，**沒有買賣方向** | 方向要用自己的委託表查（`OwnOrderTracker::on_exec_report` 回傳 `OwnFill.side`） |
 | `REJECTED` 回報 | `orig_msg_type` 是 `'O'`（新單）、`'X'`（撤單）、`'U'`（改單） | 新單被拒才代表委託結束；改撤單被拒時原委託仍在 |
 
 ## 三、每筆委託的 TIF、OrderType 與交易所語意
 
-`PipelineConfig::default_tif` 是預設值；`StrategyDecision::tif` 可以逐筆覆寫（`strategy::kDefaultTif` 代表用預設值），新單與改單都適用。`StrategyDecision::order_type` 預設 `LIMIT`，也可指定 `exec::OuchOrderType::MARKET`（僅 `NEW_ORDER`）：送市價單時 `price_ticks` 可填 `0`，OMS 會以 BBO 中價評估名目金額風控；若當下無雙邊參考價則拒絕（`INVALID_PRICE`）。
+`PipelineConfig::default_tif` 是預設值；`StrategyDecision::tif` 可以逐筆覆寫（`strategy::kDefaultTif` 代表用預設值），新單與改單都適用。`StrategyDecision::order_type` 預設 `LIMIT`，也可指定 `exec::OuchOrderType::MARKET`（僅 `NEW_ORDER`）：送市價單時 `price_ticks` 可填 `0`；策略宿主會把它轉成**有保護的 IOC 限價單**（價格 = 對側最差可見檔位 ±`PipelineConfig::market_protection_ticks`），回測與節點相同；沒有對側檔位時本地拒絕（`INVALID_PRICE`）。下表的 `MARKET` 列描述的是交易所模擬器收到原生市價單時的行為。
 
 | TIF / 委託類型 | `ExchangeVenue`（`ExchangeSimulator`） | `QueueVenue`（佇列回測） |
 | :--- | :--- | :--- |
@@ -90,7 +91,7 @@ static_assert(llts::strategy::StrategyConcept<MyStrategy>);
 
 ## 四、風控設定
 
-回測與實盤共用**同一套前置風控**（R2-3）：設定型別是 `risk::RiskLimits`（`include/llts/risk/pretrade_engine.hpp`），檢查由 `risk::PreTradeRiskEngine` 執行。`TradingPipeline` 的 OMS 持有一個引擎（`PipelineConfig::risk`）；`llts_node` 的 core（`MultiStrategyCore`）每個策略槽位持有一個引擎（`StrategyBudget` 就是 `risk::RiskLimits` 的別名）。兩邊跑的是同一份程式碼、同樣的檢查順序，同一筆委託得到同一個拒絕原因。`exec::PreTradeRiskConfig` 保留為 `risk::RiskLimits` 的別名，舊程式不必改型別名。
+回測與實盤共用**同一個交易核心**（組 C 決議 1）與同一套前置風控（R2-3）：設定型別是 `risk::RiskLimits`（`include/llts/risk/pretrade_engine.hpp`），檢查由 `risk::PreTradeRiskEngine` 執行。`TradingPipeline` 內的 `core::TradingCore` 以 `PipelineConfig::risk` 作為每個策略 sid 的限額；`llts_node` 的 core 每個策略 sid 持有一個引擎（`StrategyBudget` 就是 `risk::RiskLimits` 的別名）。兩邊跑的是同一份程式碼、同樣的檢查順序，同一筆委託得到同一個拒絕原因。`exec::PreTradeRiskConfig` 保留為 `risk::RiskLimits` 的別名，舊程式不必改型別名。
 
 | 欄位 | 意義 | 預設 |
 | :--- | :--- | :--- |
@@ -103,7 +104,7 @@ static_assert(llts::strategy::StrategyConcept<MyStrategy>);
 | `self_trade_prevention` | 新單、市價單或改單會碰到自己反方向在場委託（含撤單在途者）時拒絕（`SELF_TRADE`），不送出 | `false` |
 | `trading_armed`、`kill_flag` | 未武裝或急停時拒絕新單與改單；撤單永遠放行 | `false`（RSK-07）/ `false` |
 
-`trading_armed` 預設為 `false`（RSK-07 fail-safe：未明確解鎖前一律拒單）。`phase6_pipeline_config()` 已設為 `true`；自行建構 `PipelineConfig{}` 或 `risk::RiskLimits{}` 時須手動設定 `risk.trading_armed = true`，否則新單與改單都會以 `TRADING_LOCKED` 被拒（`on_decision_rejected` 會收到）。節點 core 的各槽位引擎不看這個欄位，而是跟隨 core 的 `ARM_TRADING` / `DISARM_TRADING`。
+`trading_armed` 預設為 `false`（RSK-07 fail-safe：未明確解鎖前一律拒單）。`phase6_pipeline_config()` 已設為 `true`；自行建構 `PipelineConfig{}` 時須手動設定 `risk.trading_armed = true`，否則管線的 core 以 LOCKED 啟動，新單與改單都會以 `TRADING_LOCKED` 的 `REJECTED` 回報被拒。執行中可用 `set_trading_armed()` 切換。core 的各 sid 引擎本身不看這個欄位，而是跟隨 core 的上膛狀態（管線在 `reset` 時依 `risk.trading_armed` 設定；節點跟隨 `ARM_TRADING` / `DISARM_TRADING`）。
 
 檢查順序（第一個失敗者為拒絕原因，管線與 core 相同）：
 
@@ -121,7 +122,7 @@ static_assert(llts::strategy::StrategyConcept<MyStrategy>);
 | 10 | `THROTTLED` | 訊息頻率 |
 | 11 | `SELF_TRADE` | 自成交（只在 `self_trade_prevention` 開啟時檢查） |
 
-管線與 core 只在帳本不同：OMS 用自己的委託表與部位，core 用策略槽位與帳戶的帳本；STP 在管線檢查本策略的在場單，在 core 檢查整個帳戶（跨策略）的在場單，並可用 `StpPolicy::CANCEL_RESTING` 改成「撤掉被穿的舊單、放行新單」。`InlinePreTradeRisk`（Tier 1 / 硬體鏡像）的護欄、名目、最壞部位與 STP 判斷也改用同一組 `risk::rules` 函式。`llts_node` 的 core 在上述 11 項通過後，另外執行 Tier 1 閘門（RSK-01/02：全域／帳戶／策略／商品多層 kill、漲跌停帶、行情過期、含 `hw_reserved` 的最壞曝險），這些是節點獨有、回測沒有對應的檢查。
+組 C 決議 1 之後管線內就是 core，帳本相同（`oms()` 回傳的 `PipelineLedger` 是 core 帳本的唯讀檢視）；STP 檢查整個帳戶（跨策略）的在場單，管線只有一個策略時等同本策略，並可用 `StpPolicy::CANCEL_RESTING` 改成「撤掉被穿的舊單、放行新單」。`InlinePreTradeRisk`（Tier 1 / 硬體鏡像）的護欄、名目、最壞部位與 STP 判斷也改用同一組 `risk::rules` 函式。`llts_node` 的 core 在上述 11 項通過後，另外執行 Tier 1 閘門（RSK-01/02：全域／帳戶／策略／商品多層 kill、漲跌停帶、行情過期、含 `hw_reserved` 的最壞曝險），這些是節點獨有、回測沒有對應的檢查。
 
 回測與節點要用同一份設定時，直接把同一個物件給兩邊：
 
@@ -175,15 +176,16 @@ bt->run();
 
 | API | 行為 |
 | :--- | :--- |
-| `trip_kill_switch(mass_cancel = true)` | 設 kill flag（新單、改單一律 `KILL_SWITCH`），並對所有未終結委託送出撤單；若連線層（如 `CallbackTransport`）已封鎖（`!can_send()`），不更動 OMS 為 `PENDING_CANCEL` |
-| `clear_kill_switch()` | 解除 OMS kill flag 並重新武裝虧損保護（建議優先於直接呼叫 `oms().clear_kill_flag()`） |
+| `trip_kill_switch(mass_cancel = true)` | 設 kill flag（新單、改單一律 `KILL_SWITCH`），並對所有未終結委託送出撤單；若連線層（如 `CallbackTransport`）已封鎖（`!can_send()`），不更動委託為 `PENDING_CANCEL` |
+| `clear_kill_switch()` | 解除 kill flag 並重新武裝虧損保護 |
+| `set_trading_armed(bool)` | 上膛 / 解除上膛（解除後新單與改單以 `TRADING_LOCKED` 被拒，撤單照常） |
 | `cancel_all_open()` | 只全撤，不鎖新單 |
 | `submit_decisions(batch)` | 不等行情、直接送一批決策（計時器、跨腿對沖） |
 | `update_risk_config(limits)` | 不重置簿與持倉，線上熱更新 `risk::RiskLimits`；保留生效中的 kill flag，頻率參數不變時保留 token；動態開啟 `self_trade_prevention` 時自動重建在場單索引 |
 
 虧損上限、訊息頻率與自成交防範都是 `risk::RiskLimits` 的欄位（見[第四節](#四、風控設定)），預設關閉，不影響既有黃金 hash。管線的虧損上限觸發後會 `trip_kill_switch()`（含全撤），`clear_kill_switch()` 後重新生效；節點 core 的虧損上限只急停該策略、只撤該策略的委託，策略範圍的 `ARM_TRADING` 解除。
 
-接外部回呼型 SDK 時請用 `CallbackTransport`（詳見[訂單閘道的送單與回報執行緒](/architecture/gateway-callbacks)）：連線封鎖後剩餘批次決策會收到 `on_decision_rejected(..., TRADING_LOCKED)`；送單回傳失敗但 OMS 保留在途曝險時仍會呼叫 `on_order_submitted`，確保 `OwnOrderTracker` 不會漏掉已入列的早到成交。注意 `drained()` 僅在連線已封鎖（`close()` / `on_disconnect()`）且收件佇列清空後才為 `true`，連線開啟期間請以 `poll_once() != 0` 排空。
+接外部回呼型 SDK 時請用 `CallbackTransport`（詳見[訂單閘道的送單與回報執行緒](/architecture/gateway-callbacks)）：連線封鎖（`!can_send()`）後剩餘批次決策會收到 `on_decision_rejected(..., TRADING_LOCKED)`，core 結案該新單或還原該改單；只要曾嘗試送出，即使傳輸層回傳失敗也視為投遞不明、保留在途曝險並呼叫 `on_order_submitted`，確保 `OwnOrderTracker` 不會漏掉已入列的早到成交。注意 `drained()` 僅在連線已封鎖（`close()` / `on_disconnect()`）且收件佇列清空後才為 `true`，連線開啟期間請以 `poll_once() != 0` 排空。
 
 ## 七、回測與模擬撮合的一致性
 

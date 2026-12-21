@@ -20,6 +20,16 @@ namespace llts::exec {
 //
 // exec_id is namespaced by venue (top 8 bits) so fills from different venues can never
 // collide in the core's exec_id de-duplication table.
+//
+// REPLACE (RSK-10, Group C): OrderIntent{action=REPLACE, orig_client_order_id, client_order_id =
+// the successor, price, qty = new TOTAL quantity} -> OUCH ReplaceOrder / FIX 35=G. The venue's
+// answer becomes one canonical report keyed by the ORIGINAL id:
+//   REPLACED         client_order_id = original, exec_id = successor id (not a fill id, never
+//                    de-duplicated), last_price_ticks = new price, last_qty = new total qty,
+//                    leaves_qty = successor leaves;
+//   CANCEL_REJECTED  the replace was refused (OUCH Rejected with orig type 'U', FIX 35=9 with
+//                    CxlRejResponseTo=2), exactly like a refused cancel; the core knows which
+//                    change was pending.
 
 using WireSendFn = void (*)(void* ctx, const char* data, std::size_t len);
 
@@ -62,6 +72,13 @@ public:
         logged_in_ = false;
     }
 
+    // Firm / account / STP mode stamped on every ENTER (TradingPipeline: PipelineConfig).
+    void set_order_defaults(uint32_t firm_id, uint64_t account_id, StpMode stp) noexcept {
+        firm_id_ = firm_id;
+        account_id_ = account_id;
+        stp_mode_ = stp;
+    }
+
     void logon(uint64_t /*now_ns*/) noexcept {
         SoupLoginRequest req{};
         std::memcpy(req.username.data(), "LLTS01", 6);
@@ -80,14 +97,30 @@ public:
             .price_ticks = in.price_ticks,
             .tif = static_cast<OuchTif>(in.tif),
             .order_type = OuchOrderType::LIMIT,
-            .stp_mode = StpMode::CANCEL_NEWEST,
+            .stp_mode = stp_mode_,
             .strategy_id = in.strategy_id,
-            .firm_id = 1,
-            .account_id = 1,
+            .firm_id = firm_id_,
+            .account_id = account_id_,
         };
         uint8_t payload[kOuchEnterOrderSize];
         const std::size_t plen = OuchCodec::encode_enter(m, payload, sizeof(payload));
         uint8_t frame[kSoupHeaderSize + kOuchEnterOrderSize];
+        const std::size_t flen = OuchCodec::frame_inbound(payload, plen, frame, sizeof(frame));
+        return send(frame, flen);
+    }
+
+    bool send_replace(const protocol::OrderIntent& in, uint64_t /*now_ns*/) noexcept {
+        const OuchReplaceOrder m{
+            .orig_client_order_id = in.orig_client_order_id,
+            .new_client_order_id = in.client_order_id,
+            .qty = static_cast<uint32_t>(in.qty),
+            .price_ticks = in.price_ticks,
+            .tif = static_cast<OuchTif>(in.tif),
+            .instrument_id = in.instrument_id,
+        };
+        uint8_t payload[kOuchReplaceOrderSize];
+        const std::size_t plen = OuchCodec::encode_replace(m, payload, sizeof(payload));
+        uint8_t frame[kSoupHeaderSize + kOuchReplaceOrderSize];
         const std::size_t flen = OuchCodec::frame_inbound(payload, plen, frame, sizeof(frame));
         return send(frame, flen);
     }
@@ -164,7 +197,8 @@ public:
                                      now_ns, src);
                 return true;
             case OuchOutboundType::REJECTED: {
-                const bool cxl = d.rejected.orig_msg_type == static_cast<uint8_t>(OuchInboundType::CANCEL_ORDER);
+                const bool cxl = d.rejected.orig_msg_type == static_cast<uint8_t>(OuchInboundType::CANCEL_ORDER) ||
+                                 d.rejected.orig_msg_type == static_cast<uint8_t>(OuchInboundType::REPLACE_ORDER);
                 r = make_exec_report(d.rejected.client_order_id, 0,
                                      cxl ? protocol::ExecType::CANCEL_REJECTED : protocol::ExecType::REJECTED,
                                      cxl ? protocol::OrderStatus::NONE : protocol::OrderStatus::REJECTED, 0, 0, 0,
@@ -173,7 +207,11 @@ public:
                 return true;
             }
             case OuchOutboundType::REPLACED:
-                return false;
+                r = make_exec_report(d.replaced.orig_client_order_id, d.replaced.new_client_order_id,
+                                     protocol::ExecType::REPLACED, protocol::OrderStatus::WORKING,
+                                     d.replaced.price_ticks, static_cast<int32_t>(d.replaced.qty),
+                                     static_cast<int32_t>(d.replaced.leaves_qty), 0, 0, now_ns, src);
+                return true;
         }
         return false;
     }
@@ -188,6 +226,9 @@ private:
     }
 
     uint8_t venue_id_{0};
+    uint32_t firm_id_{1};
+    uint64_t account_id_{1};
+    StpMode stp_mode_{StpMode::CANCEL_NEWEST};
     void* ctx_{nullptr};
     WireSendFn fn_{nullptr};
     std::unique_ptr<SoupBinTcpStreamParser<>> parser_;
@@ -261,6 +302,22 @@ public:
         });
     }
 
+    // 35=G OrderCancelReplaceRequest: ClOrdID = successor, OrigClOrdID = original, OrderQty = new
+    // total quantity.
+    bool send_replace(const protocol::OrderIntent& in, uint64_t now_ns) noexcept {
+        return session_.send_app(fix::msg_type::OrderCancelReplaceRequest, now_ns, [&](fix::FixWriter& w) noexcept {
+            w.add_u64(fix::tag::OrigClOrdID, in.orig_client_order_id);
+            w.add_u64(fix::tag::ClOrdID, in.client_order_id);
+            w.add_u64(fix::tag::Symbol, in.instrument_id);
+            w.add_char(fix::tag::Side, fixmap::side_to_fix(in.side));
+            w.add_i64(fix::tag::OrderQty, in.qty);
+            w.add_char(fix::tag::OrdType, '2');
+            w.add_price(fix::tag::Price, in.price_ticks);
+            w.add_char(fix::tag::TimeInForce, fixmap::tif_to_fix(in.tif));
+            w.add_u64(fix::tag::TransactTime, now_ns);
+        });
+    }
+
     bool send_cancel(uint64_t clord, uint32_t instrument, uint64_t now_ns) noexcept {
         return session_.send_app(fix::msg_type::OrderCancelRequest, now_ns, [&](fix::FixWriter& w) noexcept {
             w.add_u64(fix::tag::OrigClOrdID, clord);
@@ -309,6 +366,7 @@ public:
             !m.get_i64(fix::tag::LeavesQty, leaves)) {
             return false;
         }
+        const uint64_t new_clord = clord;
         if (et == '4' || et == '5') {
             uint64_t orig = 0;
             if (m.get_u64(fix::tag::OrigClOrdID, orig)) {
@@ -345,6 +403,16 @@ public:
                 (void)m.get_i64(fix::tag::LastQty, cxl_qty);
                 r = make_exec_report(clord, 0, protocol::ExecType::CANCELED, protocol::OrderStatus::CANCELED, 0,
                                      static_cast<int32_t>(cxl_qty), static_cast<int32_t>(leaves),
+                                     static_cast<uint32_t>(instrument), side, now_ns, src);
+                return true;
+            }
+            case '5': {
+                int64_t px = 0;
+                int64_t qty = 0;
+                (void)m.get_price(fix::tag::Price, px);
+                (void)m.get_i64(fix::tag::OrderQty, qty);
+                r = make_exec_report(clord, new_clord, protocol::ExecType::REPLACED, protocol::OrderStatus::WORKING, px,
+                                     static_cast<int32_t>(qty), static_cast<int32_t>(leaves),
                                      static_cast<uint32_t>(instrument), side, now_ns, src);
                 return true;
             }

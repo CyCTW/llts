@@ -8,6 +8,7 @@
 //       sup::demo_strategy("demo", "..."),                               // legacy built-in demo
 //       sup::hosted<examples::JoinTouchMarketMaker>("join_touch_mm", "..."),
 //       sup::hosted<MyStrategy, &make_my_strategy>("my_strategy", "..."),   // custom config
+//       sup::hosted_group<strategy::StrategyGroup<A, B>>("a_and_b", "..."),  // Group C: one process, two ids
 //   };
 //
 // and the supervisor picks an entry per slot with `--strategy <sid>=<name>`. Every hosted
@@ -31,6 +32,7 @@
 #include "llts/ipc/shm_ring.hpp"
 #include "llts/protocol/canonical_events.hpp"
 #include "llts/strategy/market_maker_mvp.hpp"
+#include "llts/strategy/strategy_group.hpp"
 #include "llts/strategy/strategy_host.hpp"
 #include "llts/supervisor/node_control.hpp"
 
@@ -47,7 +49,8 @@ struct StrategyProcessIo {
     void (*heartbeat)(void* node){nullptr};
     void (*set_ready)(void* node){nullptr};
     bool (*may_trade)(void* node){nullptr};          // exit gate open (ARMED) && !quiesce
-    int64_t (*core_position)(void* node){nullptr};   // the core's ledger for this strategy
+    int64_t (*core_position)(void* node, uint8_t sid){nullptr};  // the core's ledger for one strategy id
+    exec::OrderIdGenerator (*ids_for)(void* node, uint8_t sid){nullptr};  // group member id spaces
     void (*idle)(void* node, bool did_work){nullptr};
     void (*stat)(void* node, std::size_t idx, uint64_t v){nullptr};
     // Optional hot-path allocation guard hooks (ARC-04): armed once the node is ARMED, counts
@@ -80,11 +83,11 @@ struct RingSink {
 // The strategy process main loop: fills first (so a decision sees every report already
 // delivered), then every new snapshot in publication order, then the optional timer.
 // `stat_idx` maps the four published counters onto ProcSlot::stat.
-template <strategy::StrategyConcept S>
-int run_hosted_strategy(StrategyProcessIo& io, S proto, StrategyStatIdx stat_idx = {0, 1, 2, 3}) {
-    auto strat = std::make_unique<S>(proto);
-    strat->reset();
-    auto host = std::make_unique<strategy::StrategyHost<S>>(*strat, io.host, io.ids);
+// One strategy-process loop for any host (StrategyHost<S> or GroupHost<StrategyGroup<...>>):
+// fills first, then market snapshots, timers, stats. `inherit` restores the core's positions
+// when trading (re)starts with no live orders (process restart).
+template <typename HostT, typename Inherit>
+int run_host_loop(StrategyProcessIo& io, HostT& host, Inherit&& inherit, StrategyStatIdx stat_idx) {
     detail::RingSink sink{io.intents};
     auto cur = io.market->cursor_at_latest();
     alignas(64) protocol::MarketBook5Snapshot snap{};
@@ -100,13 +103,13 @@ int run_hosted_strategy(StrategyProcessIo& io, S proto, StrategyStatIdx stat_idx
         io.heartbeat(io.node);
         io.intents->heartbeat(now);
         const bool trading = ready && io.may_trade(io.node);
-        if (trading && !was_trading && host->live_orders() == 0 && io.core_position != nullptr) {
-            host->set_position(io.core_position(io.node));  // restart: inherit the core's ledger
+        if (trading && !was_trading && host.live_orders() == 0 && io.core_position != nullptr) {
+            inherit();  // restart: inherit the core's ledger
         }
         was_trading = trading;
         protocol::ExecutionReport r{};
         while (io.fills->try_pop(r)) {
-            host->on_report(r, sink);
+            host.on_report(r, sink);
             work = true;
         }
         for (int k = 0; k < 64; ++k) {
@@ -120,9 +123,9 @@ int run_hosted_strategy(StrategyProcessIo& io, S proto, StrategyStatIdx stat_idx
                 ++ready_snaps;
                 const bool stale = (snap.header.flags & protocol::FLAG_STALE) != 0;
                 if (trading && !stale) {
-                    (void)host->on_snapshot(snap, sink);
+                    (void)host.on_snapshot(snap, sink);
                 } else {
-                    host->observe(snap);
+                    host.observe(snap);
                 }
                 continue;
             }
@@ -135,18 +138,16 @@ int run_hosted_strategy(StrategyProcessIo& io, S proto, StrategyStatIdx stat_idx
             ready = true;
             io.set_ready(io.node);
         }
-        if constexpr (strategy::HasTimerHook<S>) {
-            if (trading && host->has_book() && now >= next_timer) {
-                next_timer = now + io.host.timer_interval_ns;
-                work = host->on_timer(now, sink) > 0 || work;
-            }
+        if (trading && host.has_book() && now >= next_timer) {
+            next_timer = now + io.host.timer_interval_ns;
+            work = host.on_timer(now, sink) > 0 || work;  // 0 for strategies without HasTimerHook
         }
         if (now >= next_pub) {
-            const auto& st = host->stats();
+            const auto st = host.stats();
             io.stat(io.node, stat_idx.intents, st.intents);
             io.stat(io.node, stat_idx.snapshots, st.snapshots);
             io.stat(io.node, stat_idx.reports, st.reports);
-            io.stat(io.node, stat_idx.live, host->live_orders());
+            io.stat(io.node, stat_idx.live, host.live_orders());
             if (io.publish != nullptr) {
                 io.publish(io.node);
             }
@@ -158,6 +159,42 @@ int run_hosted_strategy(StrategyProcessIo& io, S proto, StrategyStatIdx stat_idx
         io.finish(io.node);
     }
     return 0;
+}
+
+template <strategy::StrategyConcept S>
+int run_hosted_strategy(StrategyProcessIo& io, S proto, StrategyStatIdx stat_idx = {0, 1, 2, 3}) {
+    auto strat = std::make_unique<S>(proto);
+    strat->reset();
+    auto host = std::make_unique<strategy::StrategyHost<S>>(*strat, io.host, io.ids);
+    return run_host_loop(
+        io, *host, [&] { host->set_position(io.core_position(io.node, io.host.strategy_id)); }, stat_idx);
+}
+
+// Node watchdog for hosted groups (RSK-08): a member whose market / timer callback takes longer
+// than 5 ms five times is faulted (muted, its orders canceled); the other members keep trading.
+inline constexpr strategy::WatchdogConfig kNodeGroupWatchdog{.budget_ns = 5'000'000, .max_overruns = 5};
+
+template <typename... S>
+int run_hosted_group(StrategyProcessIo& io, strategy::StrategyGroup<S...> proto, StrategyStatIdx stat_idx = {0, 1, 2, 3}) {
+    using G = strategy::StrategyGroup<S...>;
+    static_assert(G::kSize <= kMaxGroupMembers, "a node strategy process hosts at most kMaxGroupMembers strategies");
+    auto group = std::make_unique<G>(std::move(proto));
+    group->reset();
+    std::array<exec::OrderIdGenerator, G::kSize> ids{};
+    for (std::size_t i = 0; i < G::kSize; ++i) {
+        const auto sid = static_cast<uint8_t>(io.host.strategy_id + i * kNumStrategies);
+        ids[i] = io.ids_for != nullptr ? io.ids_for(io.node, sid) : io.ids;
+    }
+    auto host = std::make_unique<strategy::GroupHost<G>>(*group, io.host, ids, static_cast<uint8_t>(kNumStrategies),
+                                                          kNodeGroupWatchdog);
+    return run_host_loop(
+        io, *host,
+        [&] {
+            for (std::size_t i = 0; i < G::kSize; ++i) {
+                host->set_position(i, io.core_position(io.node, host->member_strategy_id(i)));
+            }
+        },
+        stat_idx);
 }
 
 template <typename S>
@@ -175,6 +212,19 @@ int hosted_strategy_main(StrategyProcessIo& io) {
 template <strategy::StrategyConcept S, S (*Make)() = &default_make<S>>
 constexpr StrategyRegistration hosted(std::string_view name, std::string_view summary) noexcept {
     return StrategyRegistration{name, summary, &hosted_strategy_main<S, Make>};
+}
+
+template <typename G, G (*Make)()>
+int hosted_group_main(StrategyProcessIo& io) {
+    return run_hosted_group(io, Make());
+}
+
+// Several StrategyConcept strategies in one strategy process (G = strategy::StrategyGroup<...>,
+// optionally built by Make). Member i of process slot p trades as strategy id p + i * kNumStrategies.
+template <typename G, G (*Make)() = &default_make<G>>
+    requires strategy::is_strategy_group_v<G>
+constexpr StrategyRegistration hosted_group(std::string_view name, std::string_view summary) noexcept {
+    return StrategyRegistration{name, summary, &hosted_group_main<G, Make>};
 }
 
 constexpr StrategyRegistration demo_strategy(std::string_view name, std::string_view summary) noexcept {

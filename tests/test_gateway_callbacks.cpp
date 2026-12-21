@@ -169,10 +169,12 @@ LLTS_TEST(GatewayEarlyCallbacksPreserveOrderRiskAndJournalReplay) {
         LLTS_EXPECT_TRUE(journal.append(++seq, ts, exec ? Kind::EXEC_WIRE_FRAME : Kind::MD_WIRE_DATAGRAM,
                                         bytes, static_cast<uint16_t>(n)));
     };
-    constexpr int64_t reserved_before[] = {10, 20, 20, 17, 17, 10};
+    // Non-atomic replace reserve (RSK-10, the core default for backtest and node): while a
+    // replace is in flight the old leaves AND the full new leaves stay reserved.
+    constexpr int64_t reserved_before[] = {10, 30, 30, 17, 17, 10};
     constexpr int64_t reserved_after[] = {10, 10, 17, 17, 0, 0};
-    constexpr OrderState after[] = {OrderState::WORKING, OrderState::WORKING, OrderState::PARTIALLY_FILLED,
-                                    OrderState::PARTIALLY_FILLED, OrderState::CANCELED, OrderState::REJECTED};
+    using CS = core::CoreOrderState;
+    constexpr CS after[] = {CS::LIVE, CS::LIVE, CS::LIVE, CS::LIVE, CS::CANCELED, CS::REJECTED};
     for (unsigned i = 0; i < 6; ++i) {
         const unsigned before = strategy.reports;
         sdk.tick = true;
@@ -184,8 +186,8 @@ LLTS_TEST(GatewayEarlyCallbacksPreserveOrderRiskAndJournalReplay) {
         LLTS_EXPECT_EQ(pipe->oms().pending_buy_qty(), reserved_before[i]);
         LLTS_EXPECT_EQ(pipe->poll_once(record), 1U);
         if (i == 2) {
-            LLTS_EXPECT_EQ(pipe->oms().pending_buy_qty(), 17);
-            LLTS_EXPECT_EQ(pipe->oms().find_order(strategy.current)->state, OrderState::PENDING_REPLACE);
+            LLTS_EXPECT_EQ(pipe->oms().pending_buy_qty(), 7 + 20);  // orig leaves after the fill + new leaves
+            LLTS_EXPECT_EQ(pipe->oms().find_order(strategy.current)->state, core::CoreOrderState::PENDING_REPLACE);
             LLTS_EXPECT_EQ(pipe->poll_once(record), 1U);
         }
         LLTS_EXPECT_EQ(pipe->oms().pending_buy_qty(), reserved_after[i]);
@@ -231,7 +233,7 @@ LLTS_TEST(GatewayDisconnectDuringSendKeepsEarlyAckAndBlocksSecondOrder) {
         sdk.tick = true;
         LLTS_EXPECT_EQ(pipe->poll_once(), 1U);
         LLTS_EXPECT_EQ(sdk.sends, 1U);
-        LLTS_EXPECT_EQ(pipe->oms().find_order(sdk.order.enter.client_order_id)->state, OrderState::WORKING);
+        LLTS_EXPECT_EQ(pipe->oms().find_order(sdk.order.enter.client_order_id)->state, core::CoreOrderState::LIVE);
         LLTS_EXPECT_TRUE(wire.drained());
         LLTS_EXPECT_TRUE(sdk.tick);
     }

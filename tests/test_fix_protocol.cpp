@@ -371,8 +371,16 @@ struct Rep {
     int32_t last_qty;
     int32_t leaves;
     int64_t px;
+    uint64_t succ{0};  // REPLACED: the successor id (canonical exec_id)
     bool operator==(const Rep&) const = default;
 };
+
+Rep rep_of(const protocol::ExecutionReport& r) {
+    const auto et = static_cast<protocol::ExecType>(r.exec_type);
+    const bool replaced = et == protocol::ExecType::REPLACED;
+    return Rep{r.client_order_id, r.exec_type, r.last_qty, r.leaves_qty,
+               et == protocol::ExecType::NEW_ACK || replaced ? r.last_price_ticks : 0, replaced ? r.exec_id : 0};
+}
 }  // namespace
 
 LLTS_TEST(fix_venue_equivalent_to_ouch_venue) {
@@ -404,18 +412,14 @@ LLTS_TEST(fix_venue_equivalent_to_ouch_venue) {
             while (!o_down.q.empty()) {
                 auto m = std::move(o_down.q.front());
                 o_down.q.pop_front();
-                oa.on_bytes(reinterpret_cast<const uint8_t*>(m.data()), m.size(), now, [&](const protocol::ExecutionReport& r) {
-                    o_reps.push_back(Rep{r.client_order_id, r.exec_type, r.last_qty, r.leaves_qty,
-                                         r.exec_type == static_cast<uint8_t>(protocol::ExecType::NEW_ACK) ? r.last_price_ticks : 0});
-                });
+                oa.on_bytes(reinterpret_cast<const uint8_t*>(m.data()), m.size(), now,
+                            [&](const protocol::ExecutionReport& r) { o_reps.push_back(rep_of(r)); });
             }
             while (!f_down.q.empty()) {
                 auto m = std::move(f_down.q.front());
                 f_down.q.pop_front();
-                fa.on_bytes(reinterpret_cast<const uint8_t*>(m.data()), m.size(), now, [&](const protocol::ExecutionReport& r) {
-                    f_reps.push_back(Rep{r.client_order_id, r.exec_type, r.last_qty, r.leaves_qty,
-                                         r.exec_type == static_cast<uint8_t>(protocol::ExecType::NEW_ACK) ? r.last_price_ticks : 0});
-                });
+                fa.on_bytes(reinterpret_cast<const uint8_t*>(m.data()), m.size(), now,
+                            [&](const protocol::ExecutionReport& r) { f_reps.push_back(rep_of(r)); });
             }
         }
     };
@@ -436,10 +440,24 @@ LLTS_TEST(fix_venue_equivalent_to_ouch_venue) {
         g1.step(*ouch_ex, now);
         g2.step(fix_ex->engine(), now);
         pump();
-        if (rng.uniform(3) == 0 && !live.empty()) {
+        const auto pick = rng.uniform(4);
+        if (pick == 0 && !live.empty()) {
             const uint64_t c = live[rng.uniform(live.size())];
             (void)oa.send_cancel(c, 1, now);
             (void)fa.send_cancel(c, 1, now);
+        } else if (pick == 1 && !live.empty()) {
+            // RSK-10 native replace: OUCH 'U' and FIX 35=G must answer identically (REPLACED keyed
+            // by the original with the successor in exec_id, or CANCEL_REJECTED on the original)
+            protocol::OrderIntent in{};
+            in.orig_client_order_id = live[rng.uniform(live.size())];
+            in.client_order_id = 1'000'000 + i;
+            in.price_ticks = 100'000 + static_cast<int64_t>(rng.uniform(9)) - 4;
+            in.qty = 1 + static_cast<int64_t>(rng.uniform(20));
+            in.instrument_id = 1;
+            in.tif = static_cast<uint8_t>(protocol::TimeInForce::DAY);
+            (void)oa.send_replace(in, now);
+            (void)fa.send_replace(in, now);
+            live.push_back(in.client_order_id);
         } else {
             protocol::OrderIntent in{};
             in.client_order_id = i;
@@ -464,6 +482,16 @@ LLTS_TEST(fix_venue_equivalent_to_ouch_venue) {
     }
     LLTS_EXPECT_EQ(diff, 0U);
     LLTS_EXPECT_EQ(fa.decode_errors(), 0ULL);
+    std::size_t replaced = 0, refused = 0;
+    for (const auto& r : o_reps) {
+        replaced += r.et == static_cast<uint8_t>(protocol::ExecType::REPLACED) ? 1U : 0U;
+        refused += r.et == static_cast<uint8_t>(protocol::ExecType::CANCEL_REJECTED) ? 1U : 0U;
+    }
+    std::printf("  replaces: REPLACED=%zu CANCEL_REJECTED=%zu (fix venue saw %llu 35=G)\n", replaced, refused,
+                static_cast<unsigned long long>(fix_ex->replaces_received()));
+    LLTS_EXPECT_GT(replaced, 50U);
+    LLTS_EXPECT_GT(refused, 0U);
+    LLTS_EXPECT_GT(fix_ex->replaces_received(), 100ULL);
 }
 
 LLTS_TEST_MAIN()

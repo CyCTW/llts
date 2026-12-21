@@ -302,21 +302,19 @@ LLTS_TEST(phase6_chained_replaces_under_latency_no_late_unknown_order) {
     const auto& v = bt.venue().stats();
     const auto& oms = bt.pipeline().oms();
     std::printf("  400 us link: replaces=%llu venue UNKNOWN_ORDER (replace %llu, cancel %llu) deferred=%llu "
-                "late(benign)=%llu unattributed=%llu/%llu fills=%zu\n",
+                "late(benign)=%llu unattributed=%llu fills=%zu\n",
                 static_cast<unsigned long long>(v.own_replaces), static_cast<unsigned long long>(v.own_replace_unknown),
                 static_cast<unsigned long long>(v.own_cancel_unknown),
-                static_cast<unsigned long long>(oms.changes_deferred()),
+                static_cast<unsigned long long>(bt.pipeline().host().stats().changes_throttled),
                 static_cast<unsigned long long>(oms.late_change_rejects()),
-                static_cast<unsigned long long>(oms.unattributed_rejects()),
                 static_cast<unsigned long long>(oms.unattributed_reports()), bt.fills().size());
-    LLTS_EXPECT_GT(oms.changes_deferred(), 1'000ULL);  // the chained-replace timing really occurred
+    LLTS_EXPECT_GT(bt.pipeline().host().stats().changes_throttled, 1'000ULL);  // the chained-replace timing really occurred
     LLTS_EXPECT_EQ(v.own_replaces, 2'837ULL);
     LLTS_EXPECT_EQ(v.own_replace_unknown, 306ULL);
     LLTS_EXPECT_EQ(v.own_cancel_unknown, 0ULL);
     // every venue UNKNOWN_ORDER is a cancel/replace that crossed a fill of an order the OMS knows is done
     LLTS_EXPECT_EQ(v.own_replace_unknown + v.own_cancel_unknown, oms.late_change_rejects());
     LLTS_EXPECT_LE(oms.late_change_rejects(), static_cast<uint64_t>(bt.fills().size()));
-    LLTS_EXPECT_EQ(oms.unattributed_rejects(), 0ULL);
     LLTS_EXPECT_EQ(oms.unattributed_reports(), 0ULL);
     LLTS_EXPECT_EQ(bt.pipeline().risk_rejects(), 0ULL);
     const auto digest = bt.digest();

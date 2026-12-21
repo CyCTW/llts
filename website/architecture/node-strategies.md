@@ -77,7 +77,7 @@ flowchart LR
 | `qty` | 48 | 數量（> 0） | 0 | |
 | `instrument_id` | 56 | 商品 | 商品 | |
 | `side` | 60 | `BUY`=1 / `SELL`=2 | 原委託方向 | |
-| `action` | 61 | `NEW`=1 | `CANCEL`=2 | `REPLACE`=3 保留：目前 core 不接受原生改單，見下節 |
+| `action` | 61 | `NEW`=1 | `CANCEL`=2 | `REPLACE`=3：原生改單，`client_order_id` = 新 ID、`orig_client_order_id` = 原單、`qty` = 新總量（組 C 決議 2） |
 | `tif` | 62 | `exec::OuchTif` 數值 | 原委託 TIF | `DAY`=0、`IOC`=1、`FOK`=2、`GTC`=3 與 `protocol::TimeInForce` 相同；`POST_ONLY`=4 在 OUCH venue 原樣送出 |
 | `strategy_id` | 63 | 槽位編號 | 槽位編號 | core 以此做策略隔離與子帳本 |
 
@@ -87,17 +87,16 @@ flowchart LR
 - **崩潰**：策略程序崩潰時 supervisor 通知 core 批撤該槽位的委託，並遞增 ring 的 `producer_epoch`；寫到一半的 slot 不會被讀到。重啟後的策略程序從空的委託表開始，第一次進入可交易狀態且沒有在場單時，以 core 發布的 `core_strategy_position[sid]` 作為起始 `net_pos`。
 - **core 端處理**：`FairIntentScheduler` 以 deficit round robin 輪流讀各槽位（每輪每槽最多 4 筆），每筆連同來源 ring、venue 健康與准入決策一起寫入 WAL（`STRATEGY_INPUT`），可被 `llts_node replay` 重算。
 
-**fill ring**（`/l<tag>_fl<sid>`，8,192 slot，core → 策略）每個 slot 是一筆 `protocol::ExecutionReport`，只含該槽位擁有的委託。`exec_type` 對應：`NEW_ACK` → `ACCEPTED`；`PARTIAL_FILL` / `FILL` → `EXECUTED`（方向由 `StrategyHost` 的委託表補上，規範化回報不帶方向）；`CANCELED` / `EXPIRED` → `CANCELED`；`REJECTED` → `REJECTED 'O'`（`reject_reason` 為 0 代表 SOR 找不到可用 venue，轉成 `NO_ROUTE`）；`CANCEL_REJECTED` → `REJECTED 'X'`。
+**fill ring**（`/l<tag>_fl<sid>`，8,192 slot，core → 策略）每個 slot 是一筆 `protocol::ExecutionReport`，只含該槽位擁有的委託。`exec_type` 對應：`NEW_ACK` → `ACCEPTED`；`PARTIAL_FILL` / `FILL` → `EXECUTED`（方向由 `StrategyHost` 的委託表補上，規範化回報不帶方向）；`CANCELED` / `EXPIRED` → `CANCELED`；`REJECTED` → `REJECTED 'O'`（`reject_reason` 為 0 代表 SOR 找不到可用 venue，轉成 `NO_ROUTE`）；`CANCEL_REJECTED` → `REJECTED 'X'`（改單被拒則為 `REJECTED 'U'`）；`REPLACED`（以原單為鍵、`exec_id` 為新 ID）→ `REPLACED{orig → 新 ID}`；新 ID 的回報若比 `REPLACED` 先到，宿主會先補一筆 `REPLACED`。
 
 ## 四、回測與節點的差異
 
-策略收到的契約與 `TradingPipeline` 相同：`net_pos` 是自己成交的淨部位；`NEW` 送出後呼叫 `on_order_submitted`；`NEW` / `REPLACE` 即使被本地拒絕也消耗一個 ClOrdID；對在途異動中的委託再送 `CANCEL` / `REPLACE` 回 `THROTTLED`，對未知委託回 `UNKNOWN_ORDER`。以下是節點上**不同**的地方：
+組 C 決議 1 之後，`TradingPipeline` 本身就跑同一個 `StrategyHost` 與 `core::TradingCore`，策略收到的契約完全相同：`net_pos` 是自己成交的淨部位；`NEW` 送出後呼叫 `on_order_submitted`；`NEW` / `REPLACE` 即使被本地拒絕也消耗一個 ClOrdID；對在途異動中的委託再送 `CANCEL` / `REPLACE` 回 `THROTTLED`，對未知委託回 `UNKNOWN_ORDER`。以下是剩下**不同**的地方（都來自部署環境，而非程式碼分支）：
 
 | 項目 | 回測（`TradingPipeline`） | 節點（`StrategyHost` + core） |
 | :--- | :--- | :--- |
-| `REPLACE_ORDER` | 原生 OUCH 改單 | **以「先撤後下」模擬**：送 `CANCEL(orig)`；撤單確認後送 `NEW(新 ID)`，並回報策略 `REPLACED{orig → 新 ID}`（不轉送 orig 的 `CANCELED` 與新單的 `ACCEPTED`）。orig 先完全成交或撤單被拒時，策略收到 `REJECTED{orig, 'U'}`，與原生改單被拒相同。會失去佇列位置 |
-| `MARKET` | 掃穿對側所有檔位 | 轉成**有保護的限價單**：IOC（或 FOK）價格 = 最後一筆快照對側最差可見檔位 ±`market_protection_ticks`；沒有對側檔位時本地拒絕 `INVALID_PRICE`。`on_order_submitted` 的價格仍是 BBO 中價 |
-| 前置風控 | 管線內 OMS 以 `risk::PreTradeRiskEngine` 同步檢查，拒絕走 `on_decision_rejected` | core 每槽位一個同樣的 `risk::PreTradeRiskEngine`（同一份 `risk::RiskLimits`、同一檢查順序）+ 帳戶上限 + 跨策略 STP，拒絕以 `REJECTED 'O'` 回報**非同步**送回。給兩邊同一份 `RiskLimits` 時拒絕的委託相同 |
+| `MARKET` | 兩邊相同（同一個 `StrategyHost`）：轉成**有保護的限價單**：IOC（或 FOK）價格 = 最後一筆快照對側最差可見檔位 ±`market_protection_ticks`；沒有對側檔位時本地拒絕 `INVALID_PRICE`。`on_order_submitted` 的價格仍是 BBO 中價 |
+| 前置風控 | 兩邊是同一個 `core::TradingCore`：拒絕皆以 `REJECTED 'O'` 回報**非同步**送回。管線的帳戶上限實質關閉（±`INT64_MAX/4`） | 同左，另有節點帳戶上限與跨策略 STP |
 | 非可成交的 IOC | 送到 venue，venue 回 `CANCELED` | core 的 SOR 找不到可成交 venue，直接 `REJECTED`（`NO_ROUTE`） |
 | `TopOfBook` 的筆數 | `bid_order_count` / `ask_order_count` 有值 | 快照不帶筆數，固定為 0 |
 | 計時器 | `Backtester::run_until` + `submit_decisions` 由測試驅動 | 策略實作 `on_timer(tob, net_pos, now, out)`（`HasTimerHook`）時，節點每 `HostConfig::timer_interval_ns`（預設 1 ms）呼叫一次 |
@@ -105,7 +104,7 @@ flowchart LR
 
 ## 五、一致性驗證
 
-`run_node_lockstep()`（`include/llts/backtest/node_lockstep.hpp`）把節點的四段程式碼——md-gw 的 `capture::Market`、策略程序的 `StrategyHost<S>`、core 的 `capture::Decisions`、ord-gw 的 `OuchVenueAdapter`——以程序內佇列取代 SHM ring，接上與 `run_closed_loop_reference()` 相同的外生委託帶與 `ExchangeSimulator`，並以相同規則 lockstep 執行。只用 `NEW` / `CANCEL` 限價單的策略，成交紀錄（時間、ClOrdID、價、量、方向、主被動）與最終部位必須與回測逐筆相同。
+`run_node_lockstep()`（`include/llts/backtest/node_lockstep.hpp`）把節點的四段程式碼——md-gw 的 `capture::Market`、策略程序的 `StrategyHost<S>`、core 的 `capture::Decisions`、ord-gw 的 `OuchVenueAdapter`——以程序內佇列取代 SHM ring，接上與 `run_closed_loop_reference()` 相同的外生委託帶與 `ExchangeSimulator`，並以相同規則 lockstep 執行。所有策略（含原生 REPLACE 與 MARKET），成交紀錄（時間、ClOrdID、價、量、方向、主被動）與最終部位必須與回測逐筆相同。
 
 `./build-release/node_vs_backtest`（6 萬步合成行情，種子 `0xD50001`）：
 
@@ -115,9 +114,9 @@ flowchart LR
 | `DepthImbalanceTaker`（含 247 筆 MARKET → 保護限價） | 656 / −10 | 656 / −10 | 逐筆相同 |
 | `TwapSlicer` | 7 / +60 | 7 / +60 | 逐筆相同 |
 | `ImbalanceTaker`（`default_tif = IOC`） | 496 / +40 | 496 / +40 | 逐筆相同（測試內） |
-| `JoinTouchMarketMaker`（2,570 次改單以先撤後下模擬） | 3,635 / −10 | 3,619 / −18 | 改單語意不同所以不同；策略、core 與成交三方部位一致 |
+| `JoinTouchMarketMaker`（2,607 次原生 REPLACE） | 3,635 / −10 | 3,635 / −10 | 逐筆相同（組 C 決議 2 前以先撤後下模擬為 3,619 / −18） |
 
-`tests/test_node_strategies.cpp` 另外驗證轉譯契約（改單模擬、市價保護、ring 滿、各種拒絕）與真實多程序節點：兩個槽位分別跑 `join_touch_mm` 與 `depth_imbalance`，經 core 風控、跨策略 STP、SOR 與兩個 venue 成交後靜止，`core_position` 等於兩個 venue 的淨成交，且 `llts_node replay` 對該次 capture 判定 `OK`。
+`tests/test_node_strategies.cpp` 另外驗證轉譯契約（原生改單、市價保護、ring 滿、各種拒絕）與真實多程序節點：兩個槽位分別跑 `join_touch_mm` 與 `depth_imbalance`，經 core 風控、跨策略 STP、SOR 與兩個 venue 成交後靜止，`core_position` 等於兩個 venue 的淨成交，且 `llts_node replay` 對該次 capture 判定 `OK`。
 
 ## 六、加入自己的策略
 
@@ -126,8 +125,23 @@ flowchart LR
 3. 用 `run_node_lockstep(rec, MyStrategy{...}, cfg)` 與 `run_closed_loop_reference` 比對；有差異時對照第四節的轉譯差異。
 4. 重新建置 `llts_node`，以 `--strategy <sid>=my_strategy` 啟動，`--replay` 檢查 core 決策可重播。
 
-## 七、限制
+## 七、一個程序跑多個策略（`StrategyGroup`，組 C 決議 2） {#group}
 
-- 節點 core 尚未支援原生 `REPLACE`（owner 已核准「節點支援改單」，屬另一項工作）；屆時 `StrategyHost` 改送 `action = REPLACE` 即可，策略不需修改。
-- 一個策略槽位只服務一個商品（`sup::kInstrument`）；多腿協調者（`PairsSpread`、`CrossVenueArb`）與單一回測多策略（R2-7）不在本項範圍。
-- 節點目前固定兩個策略槽位（`sup::kNumStrategies = 2`）。
+`StrategyGroup<A, B>` 以 tuple 持有多個策略，`GroupHost` 以 fold expression 靜態派發，並量測**每次回呼**的耗時：
+
+```cpp
+// apps/llts_node_strategies.hpp
+using MomentumPair = strategy::StrategyGroup<EmaMomentumTaker, DepthImbalanceTaker>;
+inline MomentumPair make_momentum_pair() noexcept { return MomentumPair{make_ema_momentum(), make_depth_imbalance()}; }
+sup::hosted_group<MomentumPair, &make_momentum_pair>("momentum_pair", "...");
+```
+
+- 以 `--strategy 0=momentum_pair` 啟動。程序槽位 p 的成員 i 使用 `sid = p + i·kNumStrategies`（槽位 0 → sid 0、2；槽位 1 → sid 1、3），各自有 core 子帳本、風控限額、`core_strategy_position[sid]` 與 ClOrdID 空間；所有成員共用槽位的 intent / fill ring（core 以 `sid % 2` 檢查 ring 歸屬，冒用者計入 `foreign_intents`）。
+- **Watchdog**：節點用 `kNodeGroupWatchdog{budget = 5 ms, max_overruns = 5}`。某成員連續超時達上限即被靜音，並對其在途單送出撤單；其他成員繼續交易。程序崩潰時 `STRATEGY_FAULTED` 展開到該程序全部 sid。
+- 回測同樣可用：`TradingPipeline<…, StrategyGroup<A, B>, …>`，`PipelineConfig::watchdog` 設定預算；成員 i 的 sid 為 `strategy_id + i`，`submit_decisions<I>()` 對指定成員送決策。
+- 驗證：`tests/test_node_strategies.cpp` 的 `node_runs_a_strategy_group_in_one_process`（真實多程序節點）與 `tests/test_group_c_core.cpp`（路由、watchdog、管線群組）。
+
+## 八、限制
+
+- 一個策略槽位只服務一個商品（`sup::kInstrument`）；多腿協調者（`PairsSpread`、`CrossVenueArb`）不在本項範圍。
+- 節點固定兩個策略程序槽位（`sup::kNumStrategies = 2`），每個程序最多承載 `kMaxGroupMembers = 2` 個策略（見下節），core 共 4 個策略 sid。

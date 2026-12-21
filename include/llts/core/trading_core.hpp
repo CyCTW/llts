@@ -1,0 +1,761 @@
+#pragma once
+
+// TradingCore: the ONE trading core of LLTS (Group C, ARC-01 / ARC-02).
+//
+// Risk / STP / SOR / OMS decisions, control application, venue reconciliation and the journal
+// restore of the node core live here, and nowhere else:
+//
+//   llts_node core process      TradingCore<NodeCoreTraits>  (capture::Decisions), fed from the
+//                               SHM intent / exec / command rings, outputs to the order / fill
+//                               rings through the WAL sink (apps/llts_node.cpp)
+//   offline node replay         the same object fed from the WAL (persistence/node_replay.hpp)
+//   TradingPipeline / backtest  TradingCore<PipelineCoreTraits<...>>, fed through in-process
+//                               channels (core/trading_pipeline.hpp, backtest/backtester.hpp)
+//
+// Live, replay and backtest differ only in the Sink (where actions and reports go) and in the
+// configuration (TradingCoreConfig: limits, venues, Tier 1 gate). Everything the decisions depend
+// on arrives as data: wall-clock samples, gateway health and the admission gate (CoreInput), the
+// market snapshots actually read, venue reports, reconciliation rows and controls. No clocks,
+// ring polling, RNG or reads of mutable supervisor state in here.
+//
+// Sink concept:
+//   bool order(const protocol::OrderIntent&, bool opening)  -> routed. `opening` = NEW or
+//                         REPLACE; an opening action that could not be recorded is never routed
+//                         (the core then undoes it: ghost NEW closed, unsent REPLACE reverted).
+//   void notify(const protocol::ExecutionReport&, int32_t owner)
+//   template <class T> void record(Kind, const T&)           (RECONCILE_CORRECTION, ADOPT_ORDER)
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <memory>
+#include <type_traits>
+
+#include "llts/core/multi_strategy_core.hpp"
+#include "llts/exec/order_id_codec.hpp"
+#include "llts/exec/smart_order_router.hpp"
+#include "llts/exec/venue_adapters.hpp"
+#include "llts/ha/ha_fencing.hpp"
+#include "llts/persistence/mmap_segmented_journal.hpp"
+
+namespace llts::core {
+
+using CoreRecordKind = persistence::SegmentedRecordKind;
+
+inline constexpr uint32_t kHealthMdStale = 1U << 16;
+
+// One strategy intent as the core consumed it (WAL STRATEGY_INPUT payload).
+struct CoreInput {
+    protocol::OrderIntent order;
+    uint32_t healthy;  // bit v = venue v session up; kHealthMdStale = md stale / unsynced
+    uint16_t ring;     // strategy ring the intent was taken from
+    uint16_t enabled;  // admission gate: ARMED && WAL headroom && !quiesce
+};
+// One report delivered to a strategy (WAL STRATEGY_OUTPUT payload).
+struct CoreOutput {
+    protocol::ExecutionReport report;
+    int64_t owner;
+};
+template <class T>
+struct CoreOnVenue {
+    T ev;
+    uint32_t venue;
+    uint32_t pad;
+};
+static_assert(sizeof(CoreInput) == 72 && sizeof(CoreOutput) == 72 &&
+              sizeof(CoreOnVenue<protocol::ExecutionReport>) == 72);
+
+template <typename T>
+bool decode_record(const uint8_t* p, uint16_t n, T& out) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    if (n != sizeof(T)) {
+        return false;
+    }
+    std::memcpy(&out, p, n);
+    if constexpr (requires { T::kEventType; }) {
+        return out.header.type == static_cast<uint16_t>(T::kEventType) &&
+               out.header.schema_ver == protocol::kSchemaVersion && out.header.slot_count == T::kSlotCount;
+    }
+    return true;
+}
+
+// Final core state (WAL CORE_STATE payload): live == replay end-to-end comparison.
+struct CoreState {
+    int64_t position, buy, sell;
+    uint64_t live, actions, duplicates, unknown;
+    uint32_t crc, armed;
+};
+static_assert(sizeof(CoreState) == 64);
+
+struct NullCoreSink {
+    bool order(const protocol::OrderIntent&, bool) { return true; }
+    void notify(const protocol::ExecutionReport&, int32_t) {}
+    template <class T>
+    void record(CoreRecordKind, const T&) {}
+};
+
+// Compile-time capacities of one TradingCore instantiation.
+template <std::size_t Strategies, std::size_t Orders, std::size_t Instruments, std::size_t Venues,
+          std::size_t ReconGwCap, std::size_t ReconCandCap, bool Branchless = false>
+struct TradingCoreTraits {
+    static constexpr std::size_t kStrategies = Strategies;
+    static constexpr std::size_t kOrders = Orders;
+    static constexpr std::size_t kInstruments = Instruments;
+    static constexpr std::size_t kVenues = Venues;
+    static constexpr std::size_t kReconGwCap = ReconGwCap;      // power of two, >= 2x gateway view
+    static constexpr std::size_t kReconCandCap = ReconCandCap;  // live orders per reconciliation
+    static constexpr bool kBranchlessRisk = Branchless;
+};
+
+// Runtime configuration. The node and the pipeline construct the same class with different values.
+struct TradingCoreConfig {
+    uint32_t instrument_id{1};
+    uint16_t strategy_slots{1};                    // slots [0, strategy_slots) are configured ACTIVE
+    risk::RiskLimits strategy_limits{};            // every configured slot (R2-3 unified limits)
+    risk::AccountLimits account{.max_long_pos = 1'000'000, .max_short_pos = 1'000'000};
+    StpPolicy stp_policy{StpPolicy::REJECT_INCOMING};
+    bool tier1{false};                             // RSK-01/02 Tier 1 InlinePreTradeRisk gate
+    risk::InstrumentRiskConfig tier1_instrument{};
+    uint8_t venues{1};                             // 1 = no SOR choice (venue 0 if healthy)
+    std::array<int64_t, 2> taker_fee_x{0, 0};
+    std::array<uint64_t, 2> venue_latency_ns{0, 0};
+    bool atomic_replace{false};                    // false = non-atomic worst-case replace reserve
+    uint64_t ack_timeout_ns{5'000'000'000ULL};     // RSK-03 PENDING_* -> UNKNOWN; 0 = off
+    // llts_node: number of strategy processes (intent rings). Strategy id s belongs to the
+    // process on ring s % rings (a StrategyGroup hosts several ids in one process); an intent
+    // whose strategy id is not owned by its ring is dropped, and STRATEGY-scoped commands
+    // (STRATEGY_FAULTED, ARM) addressed to a process apply to all of its ids. 0 = no binding.
+    uint16_t rings{0};
+};
+
+template <typename Traits>
+class TradingCore {
+public:
+    static constexpr unsigned kVenues = static_cast<unsigned>(Traits::kVenues);
+    static constexpr std::size_t kReconGwCap = Traits::kReconGwCap;
+    static constexpr std::size_t kReconMask = kReconGwCap - 1U;
+    static constexpr std::size_t kReconCandCap = Traits::kReconCandCap;
+    static_assert((kReconGwCap & (kReconGwCap - 1U)) == 0, "recon table must be a power of two");
+    using Engine = MultiStrategyCore<Traits::kStrategies, Traits::kOrders, Traits::kInstruments, Traits::kBranchlessRisk>;
+    using Kind = CoreRecordKind;
+
+    Engine eng;
+    exec::SmartOrderRouter<2> sor;
+    uint64_t local_seq{0};
+    uint64_t ghosts{0}, orphans{0};
+    uint64_t foreign_intents{0};
+    int64_t last_quote_mid{0};
+    uint64_t last_quote_ns{0};
+    // RSK-03: tracked deterministically from recorded inputs (health + ts) so live core and
+    // offline replay execute identical UNKNOWN transitions.
+    uint32_t prev_venue_healthy{3U};
+    uint64_t next_ack_scan_ns{0};
+    uint32_t last_ack_timeout_venues{0};
+
+    // ARC-04: fixed-capacity, pre-allocated reconciliation table so online reconciliation while
+    // ARMED performs zero dynamic heap allocations (sorted on recon_end for deterministic order).
+    struct Recon {
+        struct GwSlot {
+            uint64_t clord{0};
+            uint32_t gen{0};
+            protocol::ExecutionReport report{};
+        };
+
+        bool active{false};
+        uint64_t request{0};
+        uint32_t gen{1};
+        std::array<GwSlot, kReconGwCap> gw_slots{};
+        std::array<uint32_t, kReconGwCap / 2> gw_active{};
+        std::size_t gw_active_count{0};
+        // Orders live at the moment RECONCILE_REQUEST was queued. Only these can be ghosts:
+        // anything dispatched later sits behind the request in the order ring.
+        std::array<uint64_t, kReconCandCap> candidates{};
+        std::size_t candidate_count{0};
+
+        [[nodiscard]] static std::size_t hash_key(uint64_t k) noexcept {
+            k ^= k >> 31;
+            k *= 0x9E3779B97F4A7C15ULL;
+            return static_cast<std::size_t>(k >> 40) & kReconMask;
+        }
+        void clear() noexcept {
+            gw_active_count = 0;
+            candidate_count = 0;
+            if (++gen == 0) {
+                for (auto& s : gw_slots) {
+                    s.gen = 0;
+                }
+                gen = 1;
+            }
+        }
+        void insert_gw(uint64_t clord, const protocol::ExecutionReport& r) noexcept {
+            std::size_t i = hash_key(clord);
+            for (std::size_t n = 0; n < kReconGwCap; ++n) {
+                GwSlot& s = gw_slots[i];
+                if (s.gen != gen) {
+                    s.clord = clord;
+                    s.gen = gen;
+                    s.report = r;
+                    if (gw_active_count < gw_active.size()) {
+                        gw_active[gw_active_count++] = static_cast<uint32_t>(i);
+                    }
+                    return;
+                }
+                if (s.clord == clord) {
+                    s.report = r;
+                    return;
+                }
+                i = (i + 1U) & kReconMask;
+            }
+        }
+        [[nodiscard]] bool has_gw(uint64_t clord) const noexcept {
+            std::size_t i = hash_key(clord);
+            for (std::size_t n = 0; n < kReconGwCap; ++n) {
+                const GwSlot& s = gw_slots[i];
+                if (s.gen != gen) {
+                    return false;
+                }
+                if (s.clord == clord) {
+                    return true;
+                }
+                i = (i + 1U) & kReconMask;
+            }
+            return false;
+        }
+    };
+    std::unique_ptr<Recon[]> recon;
+
+    explicit TradingCore(const TradingCoreConfig& cfg = {}) : recon(std::make_unique<Recon[]>(kVenues)) {
+        configure(cfg);
+    }
+
+    // (Re)configure: limits, gates, venues. Clears nothing but the configuration.
+    void configure(const TradingCoreConfig& cfg) {
+        cfg_ = cfg;
+        for (uint16_t s = 0; s < cfg.strategy_slots && s < Traits::kStrategies; ++s) {
+            eng.configure_strategy(s, cfg.strategy_limits);
+        }
+        eng.set_account_limits(cfg.account);
+        eng.set_stp_policy(cfg.stp_policy);
+        eng.set_atomic_replace(cfg.atomic_replace);
+        eng.enable_inline_risk(cfg.tier1);
+        if (cfg.tier1) {
+            eng.configure_instrument_risk(cfg.instrument_id, cfg.tier1_instrument);
+        }
+        const uint8_t nv = cfg.venues == 0 ? 1 : (cfg.venues > kVenues ? static_cast<uint8_t>(kVenues) : cfg.venues);
+        sor.set_venue_count(nv);
+        for (uint8_t v = 0; v < nv && v < 2; ++v) {
+            sor.venue(v).taker_fee_x = cfg.taker_fee_x[v];
+            sor.venue(v).latency_ns = cfg.venue_latency_ns[v];
+            sor.venue(v).healthy = true;
+        }
+    }
+
+    // Back to a freshly constructed core (TradingPipeline::reset): every order, ledger, counter
+    // and reconciliation is dropped; trading is DISARMED.
+    void reset(const TradingCoreConfig& cfg) {
+        eng.reset();
+        sor = exec::SmartOrderRouter<2>{};
+        local_seq = 0;
+        ghosts = 0;
+        orphans = 0;
+        foreign_intents = 0;
+        last_quote_mid = 0;
+        last_quote_ns = 0;
+        prev_venue_healthy = 3U;
+        next_ack_scan_ns = 0;
+        last_ack_timeout_venues = 0;
+        for (unsigned v = 0; v < kVenues; ++v) {
+            recon[v].active = false;
+            recon[v].clear();
+        }
+        epoch_ = 1;
+        restoring_ = false;
+        configure(cfg);
+    }
+
+    [[nodiscard]] const TradingCoreConfig& config() const noexcept { return cfg_; }
+    [[nodiscard]] uint32_t instrument() const noexcept { return cfg_.instrument_id; }
+
+    // HA fencing epoch stamped into every order's header.seq (SUP-04).
+    void set_epoch(uint64_t e) noexcept { epoch_ = e == 0 ? 1 : e; }
+    [[nodiscard]] uint64_t epoch() const noexcept { return epoch_; }
+
+    // One market snapshot the core read: SOR quote, collar reference (BBO mid), Tier 1 market
+    // data health and the loss limit mark (a strategy over its max_loss_ticks is killed and its
+    // orders canceled via `s`).
+    template <class Sink>
+    void quote(const protocol::MarketBook5Snapshot& ms, uint64_t now, Sink& s) {
+        const bool stale = (ms.header.flags & protocol::FLAG_STALE) != 0;
+        const uint32_t inst = cfg_.instrument_id;
+        if (ms.bid_levels && ms.ask_levels) {
+            const int64_t mid = (ms.bids[0].price_ticks + ms.asks[0].price_ticks) / 2;
+            if (!stale) {
+                sor.update_quote(0, ms.bids[0].price_ticks, ms.bids[0].qty, ms.asks[0].price_ticks, ms.asks[0].qty, now);
+                last_quote_mid = mid;
+                last_quote_ns = now;
+                eng.set_reference_price(inst, mid);
+                (void)eng.mark_to_market(inst, mid, dispatcher(s));
+            }
+            eng.on_market_data(inst, mid, now, stale);
+        } else if (stale) {
+            eng.set_md_stale(inst);
+        }
+    }
+
+    template <class Sink>
+    auto dispatcher(Sink& s) {
+        return [this, &s](const CoreAction& a) {
+            if (restoring_) {
+                return;  // journal restore: the WAL records that follow carry these actions
+            }
+            auto o = a.order;
+            o.header.seq = ha::make_fenced_seq(epoch_, ++local_seq);
+            const bool is_new = a.kind == CoreAction::Kind::SEND_NEW;
+            const bool opening = is_new || a.kind == CoreAction::Kind::SEND_REPLACE;
+            if (is_new) {
+                ++sor.venue(o.header.src_id).outstanding;
+            }
+            if (!s.order(o, opening)) {
+                if (is_new) {
+                    (void)close_ghost(o.client_order_id);
+                } else if (opening) {
+                    (void)eng.revert_unsent_replace(o.orig_client_order_id, [](const CoreAction&) {});
+                }
+            }
+        };
+    }
+
+    template <class Sink>
+    void notify(Sink& s, const protocol::ExecutionReport& r, int32_t owner) {
+        if (owner >= 0 && static_cast<std::size_t>(owner) < Traits::kStrategies) {
+            s.notify(r, owner);
+        }
+    }
+
+    template <class Sink>
+    void intent(const CoreInput& in, uint64_t now, Sink& s) {
+        for (unsigned v = 0; v < kVenues && v < 2; ++v) {
+            const bool up = (in.healthy & (1U << v)) != 0;
+            sor.venue(v).healthy = up;
+            if (((prev_venue_healthy & (1U << v)) != 0) && !up) {
+                (void)eng.mark_venue_unknown(static_cast<uint8_t>(v));
+            }
+        }
+        prev_venue_healthy = in.healthy & 3U;
+        if (cfg_.ack_timeout_ns != 0 && now >= next_ack_scan_ns) {
+            next_ack_scan_ns = now + 100'000'000ULL;
+            last_ack_timeout_venues |= eng.mark_ack_timeouts(now, cfg_.ack_timeout_ns);
+        }
+        auto x = in.order;
+        if (cfg_.rings != 0 && x.strategy_id % cfg_.rings != in.ring) {
+            ++foreign_intents;  // a process may only trade its own strategy ids
+            return;
+        }
+        auto reject = [&](protocol::RejectReason why) {
+            const bool change = x.action == static_cast<uint8_t>(protocol::OrderAction::REPLACE);
+            // A refused REPLACE leaves the original untouched: report it like a refused cancel.
+            auto r = exec::make_exec_report(change ? x.orig_client_order_id : x.client_order_id, 0,
+                                            change ? protocol::ExecType::CANCEL_REJECTED : protocol::ExecType::REJECTED,
+                                            change ? protocol::OrderStatus::NONE : protocol::OrderStatus::REJECTED, 0,
+                                            0, 0, x.instrument_id, x.side, now, x.header.src_id);
+            r.reject_reason = static_cast<uint8_t>(why);
+            notify(s, r, x.strategy_id);
+        };
+        const bool opening = x.action == static_cast<uint8_t>(protocol::OrderAction::NEW) ||
+                             x.action == static_cast<uint8_t>(protocol::OrderAction::REPLACE);
+        if (opening && !in.enabled) {
+            return reject(protocol::RejectReason::TRADING_LOCKED);
+        }
+        if (x.action == static_cast<uint8_t>(protocol::OrderAction::NEW)) {
+            int venue = -1;
+            if (sor.venue_count() <= 1) {
+                venue = sor.venue(0).healthy ? 0 : -1;
+            } else if (x.tif == static_cast<uint8_t>(protocol::TimeInForce::IOC)) {
+                std::array<exec::RouteSlice, 2> sl{};
+                if (sor.route_marketable(static_cast<protocol::Side>(x.side), x.price_ticks, x.qty, now, sl) > 0) {
+                    venue = sl[0].venue;
+                }
+            } else {
+                venue = sor.route_passive(now);
+            }
+            if (venue < 0) {
+                x.header.src_id = 0;
+                return reject(sor.venue_count() <= 1 ? protocol::RejectReason::NO_ROUTE : protocol::RejectReason::NONE);
+            }
+            x.header.src_id = static_cast<uint16_t>(venue);
+        }
+        if ((in.healthy & kHealthMdStale) != 0) {
+            eng.set_md_stale(cfg_.instrument_id);
+        } else if (last_quote_ns != 0) {
+            eng.on_market_data(cfg_.instrument_id, last_quote_mid, last_quote_ns, false);
+        }
+        const auto rej = eng.on_intent(x, now, dispatcher(s));
+        if (rej != protocol::RejectReason::NONE) {
+            reject(rej);
+        }
+    }
+
+    template <class Sink>
+    void report(const protocol::ExecutionReport& r, Sink& s) {
+        const auto* o = eng.order(r.client_order_id);
+        const auto owner = eng.owner_of(r.client_order_id);
+        const bool terminal = o && is_terminal(o->state);
+        const uint8_t venue = o ? o->venue : 0;
+        const bool applied = eng.on_exec(r, dispatcher(s));
+        if (applied || !terminal) {
+            notify(s, r, owner);
+        }
+        if (applied && o && !terminal && is_terminal(o->state) && o->state != CoreOrderState::REPLACED) {
+            auto& count = sor.venue(venue).outstanding;
+            if (count) {
+                --count;
+            }
+        }
+        const auto et = static_cast<protocol::ExecType>(r.exec_type);
+        if (applied && (et == protocol::ExecType::FILL || et == protocol::ExecType::PARTIAL_FILL)) {
+            (void)eng.recheck_loss(dispatcher(s));  // loss limit at the last mark, after the fill
+        }
+    }
+
+    // Only for commands the live core recorded as CONTROL_APPLIED. Whether a command applies
+    // (e.g. ARM after back-pressure) depends on live supervisor state; that decision is data.
+    template <class Sink>
+    void control(const protocol::ControlCommand& c, Sink& s) {
+        const auto t = static_cast<protocol::ControlCmdType>(c.cmd_type);
+        const bool strategy = c.scope == static_cast<uint8_t>(protocol::ControlScope::STRATEGY);
+        switch (t) {
+            case protocol::ControlCmdType::STRATEGY_FAULTED:
+                for_each_sid_of(c.target_id, [&](uint16_t sid) { (void)eng.mass_cancel_strategy(sid, dispatcher(s)); });
+                break;
+            case protocol::ControlCmdType::ARM_TRADING:
+                if (strategy) {
+                    for_each_sid_of(c.target_id, [&](uint16_t sid) {
+                        eng.set_strategy_state(sid, StrategyState::ACTIVE);
+                        eng.clear_strategy_kill(sid);  // operator re-arm after a loss kill
+                    });
+                } else {
+                    eng.set_trading_armed(true);
+                }
+                break;
+            case protocol::ControlCmdType::DISARM_TRADING:
+                eng.set_trading_armed(false);
+                break;
+            case protocol::ControlCmdType::CANCEL_ALL:
+                eng.set_trading_armed(false);
+                (void)eng.mass_cancel_all(dispatcher(s));
+                break;
+            case protocol::ControlCmdType::MASS_CANCEL_STRATEGY:
+                // Kill flag + cancel every live order of one strategy (operator / pipeline kill
+                // switch); unlike STRATEGY_FAULTED the strategy stays ACTIVE (cancels pass).
+                if (c.target_id < Traits::kStrategies) {
+                    (void)eng.kill_strategy(static_cast<uint16_t>(c.target_id), c.value_ticks != 0, dispatcher(s));
+                }
+                break;
+            case protocol::ControlCmdType::KILL_SWITCH:
+                apply_kill_gate(c);
+                break;
+            default:
+                break;  // RECONCILE_REQUEST: the RECON_REQUEST record that follows carries it
+        }
+    }
+
+    // Strategy ids owned by process / ring `target` (just `target` without ring binding).
+    template <typename Fn>
+    void for_each_sid_of(uint32_t target, Fn&& fn) {
+        if (cfg_.rings == 0) {
+            if (target < Traits::kStrategies) {
+                fn(static_cast<uint16_t>(target));
+            }
+            return;
+        }
+        if (target >= cfg_.rings) {
+            return;
+        }
+        for (uint32_t sid = target; sid < Traits::kStrategies; sid += cfg_.rings) {
+            fn(static_cast<uint16_t>(sid));
+        }
+    }
+
+    void start_recon(const protocol::ControlCommand& req) {
+        if (req.target_id >= kVenues) {
+            return;
+        }
+        Recon& rc = recon[req.target_id];
+        rc.active = true;
+        rc.request = req.command_id;
+        rc.clear();
+        eng.for_each_live([&](const CoreOrder& o) {
+            if (o.venue == req.target_id && rc.candidate_count < kReconCandCap) {
+                rc.candidates[rc.candidate_count++] = o.clord;
+            }
+        });
+    }
+
+    void recon_row(unsigned v, const protocol::ExecutionReport& r) {
+        if (v < kVenues && recon[v].active) {
+            recon[v].insert_gw(r.client_order_id, r);
+        }
+    }
+
+    template <class Sink>
+    bool recon_end(unsigned v, const protocol::ControlCommand& end, uint64_t now, Sink& s) {
+        if (v >= kVenues || !recon[v].active || recon[v].request != end.command_id) {
+            return false;
+        }
+        Recon& rc = recon[v];
+        for (std::size_t ci = 0; ci < rc.candidate_count; ++ci) {
+            const uint64_t clord = rc.candidates[ci];
+            const CoreOrder* lo = eng.order(clord);
+            if (lo == nullptr || is_terminal(lo->state)) {
+                continue;  // resolved by a report that preceded the snapshot
+            }
+            // RSK-10: a replace the gateway never saw (successor absent from its view) is undone.
+            if (const uint64_t succ = eng.pending_replacement(clord); succ != 0 && !rc.has_gw(succ)) {
+                (void)eng.revert_unsent_replace(clord, dispatcher(s));
+            }
+            if (rc.has_gw(clord)) {
+                continue;  // live at the venue
+            }
+            // Ghost: journaled but the gateway never received it.
+            const auto corr = exec::make_exec_report(clord, 0, protocol::ExecType::REJECTED,
+                                                     protocol::OrderStatus::REJECTED, 0, 0, 0, cfg_.instrument_id, 0,
+                                                     now, static_cast<uint16_t>(v));
+            const int32_t owner = eng.owner_of(clord);
+            if (close_ghost(clord)) {
+                ++ghosts;
+                auto j = corr;
+                j.header.flags = protocol::FLAG_REPLAY;
+                s.record(Kind::RECONCILE_CORRECTION, j);
+                notify(s, corr, owner);
+            }
+        }
+        // Sort active gateway slots by ascending ClOrdID in-place (zero-alloc) for deterministic adoption order.
+        std::sort(rc.gw_active.begin(), rc.gw_active.begin() + static_cast<std::ptrdiff_t>(rc.gw_active_count),
+                  [&](uint32_t a, uint32_t b) noexcept { return rc.gw_slots[a].clord < rc.gw_slots[b].clord; });
+        for (std::size_t gi = 0; gi < rc.gw_active_count; ++gi) {
+            const auto& slot = rc.gw_slots[rc.gw_active[gi]];
+            const uint64_t clord = slot.clord;
+            const protocol::ExecutionReport& r = slot.report;
+            if (eng.order(clord) != nullptr) {
+                (void)eng.resolve_unknown_live(clord);  // the gateway holds it live: no longer UNKNOWN
+                continue;
+            }
+            if (r.leaves_qty <= 0) {
+                continue;
+            }
+            // Orphan: live at the venue, unknown locally -> adopt and cancel.
+            protocol::OrderIntent oi{};
+            oi.header = protocol::make_header<protocol::OrderIntent>(0, now, static_cast<uint16_t>(v));
+            oi.client_order_id = clord;
+            oi.price_ticks = r.last_price_ticks;
+            oi.qty = r.leaves_qty;
+            oi.instrument_id = r.instrument_id;
+            oi.side = r.side;
+            oi.action = static_cast<uint8_t>(protocol::OrderAction::NEW);
+            oi.strategy_id = exec::OrderIdCodec::strategy_id(clord);
+            if (eng.restore_order(oi)) {
+                ++orphans;
+                ++sor.venue(v).outstanding;
+                s.record(Kind::ADOPT_ORDER, oi);
+                (void)eng.request_cancel(clord, 0xFFFF, dispatcher(s));
+            }
+        }
+        rc.active = false;
+        rc.clear();
+        return true;
+    }
+
+    [[nodiscard]] bool reconciling() const {
+        for (unsigned v = 0; v < kVenues; ++v) {
+            if (recon[v].active) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Hot restart restores committed actions only. Never re-send an intent observed just
+    // before a crash. Live orders are reconciled with the gateways afterwards.
+    bool restore(Kind k, const uint8_t* p, uint16_t n, uint64_t id, uint64_t version) {
+        struct Start {
+            uint64_t version, capture_id, generation;
+        };
+        protocol::OrderIntent o{};
+        protocol::ExecutionReport r{};
+        protocol::ControlCommand c{};
+        CoreOnVenue<protocol::ExecutionReport> row{};
+        CoreOnVenue<protocol::ControlCommand> end{};
+        Start start{};
+        NullCoreSink null;
+        switch (k) {
+            case Kind::CORE_START:
+                return decode_record(p, n, start) && start.capture_id == id && start.version == version;
+            case Kind::ORDER_INTENT_WAL:
+            case Kind::ADOPT_ORDER:
+                if (!decode_record(p, n, o) || o.header.src_id >= kVenues) {
+                    return false;
+                }
+                if (k == Kind::ORDER_INTENT_WAL) {
+                    // Every core incarnation journals with its own fencing epoch (SUP-04).
+                    const uint64_t e = ha::fence_epoch_of(o.header.seq);
+                    if ((o.header.seq & ha::kLocalSeqMask) != ++local_seq || e == 0) {
+                        return false;
+                    }
+                }
+                if (o.action == static_cast<uint8_t>(protocol::OrderAction::NEW)) {
+                    if (!eng.restore_order(o)) {
+                        return false;
+                    }
+                    ++sor.venue(o.header.src_id).outstanding;
+                } else if (o.action == static_cast<uint8_t>(protocol::OrderAction::REPLACE)) {
+                    if (!eng.restore_replace(o)) {
+                        return false;
+                    }
+                } else {
+                    eng.restore_cancel(o.client_order_id);
+                }
+                return true;
+            case Kind::ORDER_EXEC_APPLIED:
+                if (!decode_record(p, n, r)) {
+                    return false;
+                }
+                restoring_ = true;
+                report(r, null);
+                restoring_ = false;
+                return true;
+            case Kind::RECONCILE_CORRECTION:
+                return decode_record(p, n, r) && close_ghost(r.client_order_id);
+            case Kind::CONTROL_APPLIED:
+                if (!decode_record(p, n, c)) {
+                    return false;
+                }
+                {
+                    const auto t = static_cast<protocol::ControlCmdType>(c.cmd_type);
+                    if (c.scope == static_cast<uint8_t>(protocol::ControlScope::STRATEGY) &&
+                        c.target_id < Traits::kStrategies) {
+                        if (t == protocol::ControlCmdType::STRATEGY_FAULTED) {
+                            eng.set_strategy_state(static_cast<uint16_t>(c.target_id), StrategyState::FAULTED);
+                        } else if (t == protocol::ControlCmdType::ARM_TRADING) {
+                            eng.set_strategy_state(static_cast<uint16_t>(c.target_id), StrategyState::ACTIVE);
+                            eng.clear_strategy_kill(static_cast<uint16_t>(c.target_id));
+                        }
+                    }
+                    if (t == protocol::ControlCmdType::KILL_SWITCH) {
+                        apply_kill_gate(c);
+                    }
+                }
+                return true;
+            case Kind::STRATEGY_INPUT:
+                return n == sizeof(CoreInput);
+            case Kind::STRATEGY_OUTPUT:
+                return n == sizeof(CoreOutput);
+            case Kind::MARKET_READ:
+                return n == 32;
+            case Kind::RECON_REQUEST:
+            case Kind::CONTROL_IGNORED:
+                return decode_record(p, n, c);
+            case Kind::RECON_END:
+                return decode_record(p, n, end);
+            case Kind::RECON_ROW:
+                return decode_record(p, n, row);
+            default:
+                return false;  // GAP, CORE_STATE or foreign: the prefix is not a complete history
+        }
+    }
+
+    bool close_ghost(uint64_t clord) {
+        const auto* o = eng.order(clord);
+        if (!o) {
+            return false;
+        }
+        const auto venue = o->venue;
+        if (!eng.force_close_unsent(clord)) {
+            return false;
+        }
+        auto& count = sor.venue(venue).outstanding;
+        if (count) {
+            --count;
+        }
+        return true;
+    }
+
+    [[nodiscard]] CoreState state() const {
+        const uint32_t inst = cfg_.instrument_id;
+        CoreState result{eng.account_position(inst),
+                         eng.account_pending_buy(inst),
+                         eng.account_pending_sell(inst),
+                         eng.live_orders(),
+                         local_seq,
+                         eng.duplicate_execs(),
+                         eng.unknown_reports(),
+                         0,
+                         eng.trading_armed()};
+        auto mix = [&](auto x) {
+            result.crc = persistence::crc32c_update(result.crc, reinterpret_cast<const uint8_t*>(&x), sizeof(x));
+        };
+        for (uint16_t s = 0; s < 2 && s < Traits::kStrategies; ++s) {
+            mix(eng.strategy_position(s, inst));
+            mix(eng.strategy_pending_buy(s, inst));
+            mix(eng.strategy_pending_sell(s, inst));
+            mix(eng.strategy_state(s));
+            mix(eng.open_orders(s));
+            const auto& st = eng.stats(s);
+            mix(st.intents);
+            mix(st.accepted);
+            mix(st.rejected);
+            mix(st.rejected_stp);
+            mix(st.mass_canceled);
+            mix(st.replaces);
+            mix(st.replaced);
+            const auto& v = sor.venue(s);
+            mix(v.bid_px);
+            mix(v.bid_qty);
+            mix(v.ask_px);
+            mix(v.ask_qty);
+            mix(v.quote_ts_ns);
+            mix(v.outstanding);
+        }
+        mix(ghosts);
+        mix(orphans);
+        eng.for_each_live([&](const auto& o) {
+            mix(o.clord);
+            mix(o.price);
+            mix(o.qty);
+            mix(o.leaves);
+            mix(o.cum);
+            mix(o.strategy);
+            mix(o.side);
+            mix(o.venue);
+            mix(o.state);
+            mix(o.instrument);
+            mix(o.repl_clord);
+        });
+        return result;
+    }
+
+private:
+    void apply_kill_gate(const protocol::ControlCommand& c) {
+        const auto g = c.value_ticks == 1 ? risk::TradingGateState::ACTIVE : risk::TradingGateState::HALTED;
+        const auto scope = static_cast<protocol::ControlScope>(c.scope);
+        if (scope == protocol::ControlScope::STRATEGY && c.target_id < Traits::kStrategies) {
+            eng.set_strategy_gate(static_cast<uint16_t>(c.target_id), g);
+        } else if (scope == protocol::ControlScope::INSTRUMENT) {
+            eng.set_instrument_gate(c.target_id, g);
+        } else if (scope == protocol::ControlScope::GLOBAL) {
+            eng.set_account_gate(g);
+        }
+    }
+
+    TradingCoreConfig cfg_{};
+    uint64_t epoch_{1};
+    bool restoring_{false};
+};
+
+// llts_node core: 4 strategy slots, 2 venues, gateway views up to sup::kGwOrderCap (2^15).
+using NodeCoreTraits = TradingCoreTraits<4, 16384, 4, 2, (1U << 16), 16384>;
+
+// TradingPipeline / backtest: one venue, small reconciliation table.
+template <bool Branchless = false>
+using PipelineCoreTraits = TradingCoreTraits<16, 16384, 16, 1, 1024, 1024, Branchless>;
+
+}  // namespace llts::core
