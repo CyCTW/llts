@@ -107,6 +107,10 @@ llts_add_test(test_node_hw tests/test_node_hw.cpp)
 target_compile_definitions(test_node_hw PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
 add_dependencies(test_node_hw llts_node)
 set_tests_properties(test_node_hw PROPERTIES TIMEOUT 600)
+llts_add_test(test_node_ctrl tests/test_node_ctrl.cpp)
+target_compile_definitions(test_node_ctrl PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
+add_dependencies(test_node_ctrl llts_node)
+set_tests_properties(test_node_ctrl PROPERTIES TIMEOUT 600)
 llts_add_test(test_node_order_ids tests/test_node_order_ids.cpp)
 target_compile_definitions(test_node_order_ids PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
 add_dependencies(test_node_order_ids llts_node)
@@ -187,7 +191,7 @@ endif()
 # Two at once on a small runner (macos-15: 3 vCPU / 7 GB) under ASan/TSan starves the
 # watchdogs and, for ASan, the runner itself. They still run in parallel with everything else.
 set_tests_properties(test_gateway_node test_supervisor_multiprocess test_phase4_node_drills
-                     test_journal_backpressure_node test_node_safety test_node_order_ids test_node_hw
+                     test_journal_backpressure_node test_node_safety test_node_order_ids test_node_hw test_node_ctrl
                      PROPERTIES RESOURCE_LOCK llts_node_cluster)
 
 add_executable(test_schema_interop_dump tests/test_schema_interop_dump.cpp)
