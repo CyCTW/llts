@@ -36,7 +36,7 @@ flowchart LR
     end
     subgraph OPS["韌性與驗證（Phase 2/3/6）"]
         JRN["mmap Journal / Snapshot<br/>三方對帳"]
-        SUP["Supervisor Stage 0–5<br/>HA fencing（獨立 harness）"]
+        SUP["Supervisor Stage 0–5<br/>熱備 core + HA fencing"]
         BT["微結構回測 + Markout<br/>混沌套件 21 情境"]
     end
     EX -- "MoldUDP64/ITCH A+B" --> AB --> GR --> BOOK --> STRAT --> OMS --> RISK --> OUCH -- "SoupBinTCP/OUCH" --> EX
@@ -52,7 +52,7 @@ flowchart LR
 | 地基（Phase 0） | `HardwareClock`（`cntvct_el0`）、128 B 對齊 SPSC/SPMC、16 KB Magic Ring、Slab pool、YAML → C++/Python/SV 單一來源 schema | 快路徑 0 配置；ARM64 弱序 + TSan 提早抓記憶體序錯誤 |
 | 交易閉環（Phase 1） | ITCH/OUCH/SoupBinTCP 零拷貝編解碼、O(1) L3 簿、FIFO 交易所模擬器、表驅動 OMS、做市 MVP | 時鐘與傳輸層依賴注入 → 單程序 `TradingPipeline` 在 Live / Replay / Backtest 共用同一份程式碼（組 C 後單程序與多程序 `llts_node` 共用同一個 `core::TradingCore`） |
 | 風控與耐久（Phase 2） | 7 項同步風控、多層 Kill Switch、RCU 熱調參、mmap Journal（`AsyncMmap` / `StrictWal`）、三方對帳 | 預設 `trading_armed = false`、無硬編碼解鎖 token；未收到終態前不釋放額度；斷線 / 逾時 = `UNKNOWN`，不猜測重送 |
-| 多程序與 HA（Phase 3） | `llts_node` supervisor + 10 個工作程序、SHM 匯流排（`producer_epoch`）、A/B 仲裁、多策略、FIX 4.4 + OUCH 雙市場 SOR、Primary/Standby fencing（獨立 harness） | 逐角色崩潰隔離、獨立 sticky OOB Kill Gate、策略唯讀 `NodeControl`、worker 偵測 supervisor 死亡自鎖；HA fencing 100 次切換 0 雙主（尚未接進 `llts_node`，待組 C 拍板） |
+| 多程序與 HA（Phase 3） | `llts_node` supervisor + 11 個工作程序（含熱備 core）、SHM 匯流排（`producer_epoch`）、A/B 仲裁、多策略、FIX 4.4 + OUCH 雙市場 SOR、節點內熱備 core（fencing epoch、journald 複寫、core 快照） | 逐角色崩潰隔離、獨立 sticky OOB Kill Gate、策略唯讀 `NodeControl`、worker 偵測 supervisor 死亡自鎖；HA fencing 100 次切換 0 雙主（harness）；節點內主 core `SIGKILL` / `SIGSTOP` 後熱備約 500 ms 取得新 epoch 接手、重播一致（組 C 決議 5） |
 | OS 與傳輸（Phase 4） | 開迴路壓測（CO 修正）、Sparse Burst + `dry_run`、單變量 A/B、零拷貝傳輸契約 + ef_vi/DPDK/AF_XDP mock | 先有尺規再最佳化；不過門檻就回退；Linux `SystemHealthChecker` / `Lwire` 尚未實作 |
 | 軟硬體協同（Phase 5） | HAL 四通道（128 B BAR0）、Rule Compiler、額度防雙花協定（雙單調水位）、SwMock / ShmDevice / Verilator RTL | 三個後端與軟體黃金參考逐位元相同；RTL 看門狗與緊急 Kill 獨立於 `op_ready`（HAL 尚未接入 `llts_node`，待組 C 拍板） |
 | 回測與混沌（Phase 6） | 佇列位置回測、延遲模型、markout、21 個混沌情境、一鍵回歸 | 回測與 S01–S15 執行於單程序 `TradingPipeline` / `ChaosNode`；S16–S21 執行於真實多程序 `llts_node`（BLD-01） |
@@ -89,7 +89,7 @@ flowchart LR
 | 量測 | Sparse Burst P99.9/P50 < 2.5–3× **未達成**（最佳 11.8×，持續熱參考也是 12.9×） | Phase 4 |
 | 測試 | **混沌套件受測組裝分工（BLD-01）**：S01–S15 執行於 in-process `ChaosNode`（`TradingPipeline` + `InlinePreTradeRisk` + `StrictWal`），僅 S16–S21 執行於真實多程序 `llts_node`（是否移植 S04/S05/S10/S14 至 `llts_node` 待組 C 拍板）。此外 S15 要求快讀者全數收齊訊息，CTest 保留 `RUN_SERIAL`。 | Phase 6 |
 | 網路 | **Kernel bypass 只有 mock 後端**（ef_vi / DPDK / AF_XDP 只實作契約與一致性測試）；`AF_XDP` 降 60%、`ef_vi` < 2 µs wire-to-wire 未驗證 | Phase 4 |
-| 網路 | 行情 A/B 是兩條 SHM 位元組管道、ord-gw 與交易所之間是 SHM pipe，不是真正的 UDP Multicast / TCP；**SBE 尚未實作**，COD 僅為模擬交易所選項（GW-05）；**HA fencing 僅於獨立 `ha_failover_harness` 驗證，尚未整合進 `llts_node`**（SUP-04，待組 C 拍板） | Phase 3 |
+| 網路 | 行情 A/B 是兩條 SHM 位元組管道、ord-gw 與交易所之間是 SHM pipe，不是真正的 UDP Multicast / TCP；**SBE 尚未實作**，COD 僅為模擬交易所選項（GW-05）；HA 主備在同一台主機、共用 SHM，STONITH 為同主機 `SIGKILL`、複寫為 SHM ring，沒有跨機 fencing 與網路複寫（SUP-04） | Phase 3 |
 | 耐久 | **`StrictWal` 不保證斷電耐久**：macOS `msync(MS_SYNC)`/`fsync` 只交給磁碟控制器，需 `F_FULLFSYNC`（毫秒級）；`kill -9` 模型（OS 存活）下不遺失 | Phase 2 |
 | 耐久 | 磁碟滿以 `RLIMIT_FSIZE` 模擬，未測真實檔案系統滿載 / EIO | Phase 6 |
 | 協定 | FIX Session 只實作本系統需要的子集（無加密、Reject / Logout 邊界情況不完整） | Phase 3 |

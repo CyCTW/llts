@@ -282,6 +282,9 @@ inline ReplayReport replay_capture(const std::string& dir) {
                     }
                     (void)d->eng.mark_all_unknown();
                 }
+                if (ok) {
+                    d->set_epoch(st.epoch);  // SUP-04: this incarnation's fencing epoch
+                }
                 break;
             case Kind::MARKET_READ: {
                 ok = decode(p, n, rd);

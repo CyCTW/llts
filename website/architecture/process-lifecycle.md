@@ -20,6 +20,7 @@ flowchart TB
         MD["llts-md-gw ×M<br/>(行情接收 / A/B 仲裁 / 轉標準事件)"]
         STRAT["llts-strategy ×N<br/>(純運算策略沙盒 — 無連網權限)"]
         CORE["llts-core ×帳戶風控域<br/>(Inline Risk / STP / OMS / SOR / 對帳)"]
+        STBY["llts-core 熱備<br/>(快照 + WAL + 複寫；新 epoch 接手)"]
         ORD["llts-ord-gw ×K<br/>(交易所 Session / OUCH / FIX 收發)"]
     end
 
@@ -41,6 +42,8 @@ flowchart TB
     ORD -->|"SHM SPSC ExecReport Ring"| CORE
     CORE -->|"SHM SPSC Strategy Fill Ring"| STRAT
     CORE -.->|"單一寫入者 WAL<br/>jtp ring (commit 後才釋放)"| JRN
+    JRN -.->|"複寫 rpl ring<br/>(durable frame)"| STBY
+    STBY -.->|"fencing epoch CAS<br/>+ 同主機 STONITH"| CORE
     CORE -.->|"NodeControl 計數器"| TEL
     CTRL -->|"SHM Command Ring (cc)"| CORE
     SUP -->|"獨立 sticky oob_kill"| ORD
@@ -50,16 +53,16 @@ flowchart TB
 
 ### 目前參考實作規模（`llts_node`）
 
-目前單機參考實作將 supervisor 與全部工作角色編譯為同一支執行檔 `llts_node`（以子命令區分角色），預設拓撲為 **1 個 supervisor + 10 個工作程序**（單商品 MVP，`kInstrument = 1`）：
+目前單機參考實作將 supervisor 與全部工作角色編譯為同一支執行檔 `llts_node`（以子命令區分角色），預設拓撲為 **1 個 supervisor + 11 個工作程序**（含熱備 core，組 C 決議 5；單商品 MVP，`kInstrument = 1`）：
 
 | 角色 | 參考實作數量 | 啟動階段 | 現況說明 |
 | :--- | :---: | :---: | :--- |
 | `llts-supervisor` | 1 | Stage 0 | 主程序，管理 SHM、Stage 0–5 與心跳看門狗；supervisor 崩潰時整個節點依序安全停機（組 C 決議 4，**不做 Attach 接管**）；OS `launchd`/`systemd` 單元列為 Linux 階段 |
-| `llts-journald` | 1 | Stage 1 | 消費 `core` 私有 WAL ring（`jtp`），group commit 後才釋放槽位；行情由 `md-gw` 自行記錄至 `capture-<epoch>/market/`（詳見[核心 WAL 反壓與混合 Journaling](/specs/journal-backpressure)） |
+| `llts-journald` | 1 | Stage 1 | 消費 `core` 私有 WAL ring（`jtp`），group commit 後才釋放槽位，並把剛持久化的 frame 複寫給熱備 core（`rpl0`/`rpl1`）；行情由 `md-gw` 自行記錄至 `capture-<epoch>/market/`（詳見[核心 WAL 反壓與混合 Journaling](/specs/journal-backpressure)） |
 | `llts-telemetryd` | 1 | Stage 1 | 每 200 ms 讀取 `NodeControl` 計數器寫入 `telemetry.log`；尚無 Probe Ring、T0–T5 `TraceSpan` 與 Prometheus 匯出（待組 C 拍板） |
 | `llts-ctrl` | 1 | Stage 1 | 監看 `arm_request` 並帶 per-boot 授權 token 透過 `cc` ring 送出 `ARM_TRADING`；尚無 gRPC/CLI、RBAC、RCU 與 HAL 規則編譯接入（待組 C 拍板） |
 | `exchange-sim` | 1 | Stage 1 | 測試用模擬交易所（OUCH + FIX 雙場與 A/B 行情產生器），隨 Stage 1 一併啟動 |
-| `llts-core` | 1 | Stage 2 | 單一帳戶風控域（`MultiStrategyCore` + `InlinePreTradeRisk` Tier 1 閘門 + SOR + 三方對帳與 drop copy） |
+| `llts-core` | 1 主 + 1 熱備 | Stage 2（熱備於 Stage 2 後啟動，Stage 5 上膛前須就緒） | 單一帳戶風控域（`MultiStrategyCore` + `InlinePreTradeRisk` Tier 1 閘門 + SOR + 三方對帳與 drop copy）；熱備以快照 + WAL + journald 複寫保持同步，主 core 心跳停止 500 ms 後以新 fencing epoch 接手（SUP-04，組 C 決議 5） |
 | `llts-md-gw` | 1 | Stage 3 | A/B 仲裁、Gap 補包、L3 建簿、發布 256B `MarketBook5Snapshot`；補包／無效簿期間主動發出 `FLAG_STALE` |
 | `llts-ord-gw` | 2（OUCH / FIX） | Stage 3 | 維護持久化 SHM `GwOrderView`（表滿拒單絕不送出未追蹤委託）與獨立 `exit_gate_open() = ARMED && !oob_kill` 出口閘門 |
 | `llts-strategy` | 2 | Stage 5 | 以 `PROT_READ` 映射 `NodeControl`（僅自身 16 KiB `ProcSlot` 頁可寫，防錯寫安全閘門）；OS 層沙盒列為 Linux 階段待辦 |
@@ -70,7 +73,7 @@ flowchart TB
 | 程序名稱 | 目標數量模型（現況） | 執行平面 | 核心職責與實作現況 | 權限與網路邊界（最小權限原則） |
 | :--- | :--- | :--- | :--- | :--- |
 | **`llts-supervisor`** | 1 / 節點 | Control / Infra | 建立並初始化 SHM Segment 與持久化 `boot_epoch`、依 Stage 0–5 編排啟動順序、執行主迴圈零 syscall 心跳看門狗、維護自身 `supervisor_heartbeat_ns`、接管崩潰清理與自動撤單協調 | 僅具本地程序啟動/訊號權限與 SHM 管理權；獨立掌控 `oob_kill` 與 per-boot ARM token（僅透過環境變數交給 `core` 與 `ctrl`） |
-| **`llts-journald`** | 1 / 節點 | Warm Path | **現況**：只消費 core 的私有 WAL ring（`jtp`），依序寫入 `capture-<epoch>/journal/` 的 `mmap` 分段，group commit（`msync` + `fsync`）成功後才前移 ring 讀指標；行情由 md-gw 自行記錄到 `capture-<epoch>/market/`。**規劃**：Snapshot、推送 Standby（待組 C 拍板） | 唯一擁有 core WAL 目錄寫入權的程序；變慢或停止時 core 依[反壓狀態機](/specs/journal-backpressure)降級為 `CANCEL_ONLY`，不會讓 core 自旋卡死 |
+| **`llts-journald`** | 1 / 節點 | Warm Path | 消費 core 的私有 WAL ring（`jtp`），依序寫入 `capture-<epoch>/journal/` 的 `mmap` 分段，group commit（`msync` + `fsync`）成功後才前移 ring 讀指標；公布 `journal_durable` 後，把剛持久化的 frame 推給非主 core 的複寫 ring（不阻塞，滿了就丟棄並計數，熱備從磁碟補讀）。行情由 md-gw 自行記錄到 `capture-<epoch>/market/`。core 狀態快照由熱備 core 寫入 `capture-<epoch>/snapshot/` | 唯一擁有 core WAL 目錄寫入權的程序；變慢或停止時 core 依[反壓狀態機](/specs/journal-backpressure)降級為 `CANCEL_ONLY`，不會讓 core 自旋卡死 |
 | **`llts-telemetryd`** | 1 / 節點 | Warm Path | 現況為每 200 ms 讀 `NodeControl` 計數器寫入 `telemetry.log`（HDR 統計由 `md-gw`/`ord-gw` 自行彙整寫回）；Probe Ring 與 T0–T5 `TraceSpan` 規劃中（待組 C 拍板） | 唯讀檢視計數器並輸出本地日誌 |
 | **`llts-ctrl`** | 1 / 節點 | Control Path | 現況負責將 `arm_request` 轉為帶 per-boot 授權 token 與遞增 `command_id` 的 `ARM_TRADING` 指令送入 `cc` ring；完整 gRPC/CLI、鑑權與 `ControlPlane`/RCU 接入規劃中（待組 C 拍板） | 持有 per-boot ARM token；所有指令皆須通過 `core` 的 `CoreArmAuthority` 驗證與去重 |
 | **`llts-md-gw`** | × M（現況 1） | SW Hot Path | 接收 A/B 行情（單機以 SHM BytePipe 模擬）、A/B 仲裁、Gap 補包、L3 建簿、自行記錄原始輸入至 `capture-<epoch>/market/` 並發布 256B `MarketBook5Snapshot`；無效簿期間定期發布 `FLAG_STALE` 快照 | 無下單憑證與下單連線能力；ARM 後開啟 `AllocationGuard`（0 動態配置） |
@@ -130,10 +133,10 @@ stateDiagram-v2
 | :--- | :--- | :--- | :--- | :--- |
 | **Stage 0**<br>共享記憶體初始化 | `llts-supervisor` | `LOCKED` | 原子遞增 `boot_epoch`；建立並 `mmap` 所有 SHM Ring 與控制區；預觸碰所有頁面（Pre-fault）以消除開盤後 Page Fault；寫入各 Ring 初始 `producer_epoch = 1` 與 `SCHEMA_HASH`。 | SHM 區段權限、`SCHEMA_HASH` 與容量驗證 100% 通過。 |
 | **Stage 1**<br>基礎設施就緒 | `llts-journald`<br>`llts-telemetryd`<br>`llts-ctrl`<br>*(測試含 `exchange-sim`)* | `LOCKED` | 落盤服務開啟最新分段檔並檢查尾端 CRC（重啟時逐位元比對已附加未釋放重疊區）；遙測開啟計數器日誌；控制面綁定指令 Ring。測試環境同步於 Stage 1 啟動模擬交易所 `exchange-sim`。 | 基礎設施程序皆回報 `STATE_READY` 且開始更新 `heartbeat_ns`。 |
-| **Stage 2**<br>核心重播恢復 | `llts-core` | `LOCKED` | 每次冷啟動建立新 capture；`core` 崩潰後的替換實例以「已持久化的 WAL 前綴 + `jtp` ring 中尚未持久化的 frame」還原委託、回報、對帳修正與策略狀態（不重送意圖），前綴不完整或含 `GAP` 則以空狀態啟動並鎖存 `journal_fault`（Snapshot 與跨 boot 承接待組 C）。凡還原後未達終態之在途單一律標記為 **`UNKNOWN`**（保留曝險不釋放）。 | 前綴序號連續且每筆可解碼，設定 `core_replayed = 1` 並回報真實 `core_unknown_orders`；若 `journald` 停擺則由反壓鎖在 `CANCEL_ONLY` 不得上膛。 |
+| **Stage 2**<br>核心重播恢復 | `llts-core` | `LOCKED` | 每次冷啟動建立新 capture；`core` 崩潰後的替換實例以「已持久化的 WAL 前綴 + `jtp` ring 中尚未持久化的 frame」還原委託、回報、對帳修正與策略狀態（不重送意圖），前綴不完整或含 `GAP` 則以空狀態啟動並鎖存 `journal_fault`（熱備 core 另以快照 + 磁碟 WAL + journald 複寫預先套用，接手時只需補 `jtp` 尾端；跨 boot 承接仍屬規劃）。凡還原後未達終態之在途單一律標記為 **`UNKNOWN`**（保留曝險不釋放）。 | 前綴序號連續且每筆可解碼，設定 `core_replayed = 1` 並回報真實 `core_unknown_orders`；若 `journald` 停擺則由反壓鎖在 `CANCEL_ONLY` 不得上膛。 |
 | **Stage 3**<br>閘道上線與建簿 | `llts-md-gw`<br>`llts-ord-gw ×2` | `LOCKED` *(出口為 cancel-only)* | `md-gw` 完成 A/B 仲裁與 Snapshot + Incremental 補包（無效簿期間發出 `FLAG_STALE`）；`ord-gw` 建立 OUCH/FIX Session（FIX 序號持久化於 SHM）。 | `md_synced == 1` 且兩場 `session_active == 1`；出口閘門（`ARMED && !oob_kill && !journal_cancel_only && !journal_fault`）維持鎖定（僅放行撤單）。 |
 | **Stage 4**<br>三方對帳清零 | `llts-core` + `ord-gw` + `exchange-sim` | `LOCKED` *(僅允許對帳撤單)* | `core` 向各 `ord-gw` 送出 `RECONCILE_REQUEST`。`ord-gw` 向交易所查詢 Open Orders（帶出站串流位置 `out_pos`），處理回報到 `out_pos` 後進行三方比對：交易所列送給 core；只在視圖的活單以 `REJECTED` 結案；只在交易所的單加入視圖。core 據此解除 `UNKNOWN`、以 `REJECTED` 結案 ghost 單、收養並撤掉 orphan 單。交易所 drop copy 另經 `dc<v>` ring 直接進 core（GW-01，組 C 決議 3，見[核心子系統規格](/specs/core-modules)）。 | `core_reconciled == 1` 且真實 **`core_unknown_orders == 0`**。 |
-| **Stage 5**<br>策略就緒與授權解鎖 | `llts-strategy ×2`<br>`llts-ctrl` | `LOCKED` → **`ARMED`** | 啟動策略程序並等待收滿預熱快照；`ctrl` 送出帶 per-boot 授權 token、操作員 ID 與單調遞增 `command_id` 的 `ARM_TRADING`。`core` 經 `CoreArmAuthority`（`MultiLayerKillSwitch::try_unlock`）確認 token、非重放、已對帳、`unknown == 0`、`md_synced`、WAL 健康且無 fault、**`oob_kill == 0`** 後才寫入 `ARMED`，各熱路徑隨即開啟 `AllocationGuard`。 | 所有策略 `STATE_READY` 且授權 `ARM_TRADING` 通過全數閘門並寫入 `CONTROL_APPLIED`；HAL 硬體看門狗尚未接入節點（待組 C 拍板）。 |
+| **Stage 5**<br>策略就緒與授權解鎖 | `llts-strategy ×2`<br>`llts-ctrl` | `LOCKED` → **`ARMED`** | 啟動策略程序並等待收滿預熱快照；`ctrl` 送出帶 per-boot 授權 token、操作員 ID 與單調遞增 `command_id` 的 `ARM_TRADING`。`core` 經 `CoreArmAuthority`（`MultiLayerKillSwitch::try_unlock`）確認 token、非重放、已對帳、`unknown == 0`、`md_synced`、WAL 健康且無 fault、**`oob_kill == 0`** 後才寫入 `ARMED`，各熱路徑隨即開啟 `AllocationGuard`。 | 所有策略與熱備 core 皆 `STATE_READY`，且授權 `ARM_TRADING` 通過全數閘門並寫入 `CONTROL_APPLIED`；HAL 硬體看門狗尚未接入節點（待組 C 拍板）。 |
 
 ---
 
@@ -144,7 +147,7 @@ stateDiagram-v2
 | 崩潰程序 | 即時保護動作（毫秒級自動處置） | 對其他程序的影響 | 重啟與恢復策略 |
 | :--- | :--- | :--- | :--- |
 | **1. 單一 `llts-strategy` 崩潰** | `llts-supervisor` 偵測退出或 `heartbeat_tsc` 超時，立即通知 `llts-core`：<br>① 停用該策略的 Intent Ring 消費並標記 `STRATEGY_FAULTED`<br>② **立即自動批次撤銷該策略所有在途未結委託（Mass Cancel）**<br>③ 保留其已成交部位於風控總帳，鎖定其開倉權限 | **其他策略完全零中斷**；`llts-core`、`md-gw`、`ord-gw` 正常持續交易 | 產出 Core Dump 告警；可選擇隔離該策略或經人工確認後以遞增 `producer_epoch` 單獨冷啟，不需重啟核心 |
-| **2. `llts-core` 崩潰** | `llts-supervisor` 偵測後立刻將 `trading_state` 置為 `LOCKED`（`ord-gw` 切為 cancel-only，**保留現有交易所 Session 不斷線**），重設 core 輸出 Ring 的 `producer_epoch`；若為操作員 OOB 急停則另立獨立 sticky `oob_kill`，`core` 無法覆寫 | 新單全面凍結（安全優先）；行情與交易所連線保持存活 | 自動拉起新 `llts-core`，執行 Stage 2（從磁碟 WAL + `jtp` 未持久化尾端還原，所有未結單轉 `UNKNOWN`）→ Stage 4（與活著的 `ord-gw` 對帳清零 `UNKNOWN`）→ 經授權 `ARM_TRADING` 重新上膛；若 core 拒絕（例如剛重播完 WAL 尚未低於收單門檻、`md_synced` 短暫為 0），supervisor 每次拒絕後以新 `command_id` 重送，最長 60 s，遇到 `DISARM`、OOB 急停、關機、journal fault 或 journal 恢復流程即停止 |
+| **2. `llts-core` 崩潰** | `llts-supervisor` 偵測後立刻將 `trading_state` 置為 `LOCKED`（`ord-gw` 切為 cancel-only，**保留現有交易所 Session 不斷線**），重設 core 輸出 Ring 的 `producer_epoch`；若為操作員 OOB 急停則另立獨立 sticky `oob_kill`，`core` 無法覆寫 | 新單全面凍結（安全優先）；行情與交易所連線保持存活 | **熱備 core 接手**（SUP-04，組 C 決議 5）：主 core 心跳停止 500 ms 後，熱備以 CAS 取得下一個 fencing epoch，`SIGKILL` 舊主（`SIGSTOP` 卡死的舊主同樣處理），等 supervisor 回收舊主並 fence ring（寫入 `ha_fenced_pid`）後才 bind；補上 `jtp` 未持久化尾端（快照與 WAL 早已套用），所有未結單轉 `UNKNOWN`，等兩個 `ord-gw` 都公布 `gw_fenced_epoch ≥` 新 epoch → Stage 4（與活著的 `ord-gw` 對帳清零 `UNKNOWN`）→ 經授權 `ARM_TRADING` 重新上膛。舊 epoch 的殘留委託在 `ord-gw` 被 `FencingGate` 拒絕。死掉的 slot 重啟後成為新的熱備（熱備本身崩潰只重啟，不鎖單）；若 core 拒絕（例如剛重播完 WAL 尚未低於收單門檻、`md_synced` 短暫為 0），supervisor 每次拒絕後以新 `command_id` 重送，最長 60 s，遇到 `DISARM`、OOB 急停、關機、journal fault 或 journal 恢復流程即停止 |
 | **3. 單一 `llts-ord-gw` 崩潰** | `supervisor` 清除該場 `session_active` 並遞增 exec Ring `producer_epoch`；`llts-core` 偵測連線由 1→0 後，**立即將該場所有未確認終態的委託標記為 `UNKNOWN`**（保留風控額度不釋放、不自動改路由） | 僅影響該場委託；另一場仍正常運作（掛單逾時 5 秒亦轉 `UNKNOWN` 並觸發對帳） | `supervisor` 重啟該 `ord-gw` 並以持久化序號重連 Logon；重連後觸發該場線上對帳（預配置零分配表），確認終態並清零 `UNKNOWN` |
 | **4. 單一 `llts-md-gw` 崩潰** | `supervisor` 清除 `md_synced` 並遞增行情 Ring `producer_epoch`；`md-gw` 重啟補包期間主動發布帶 **`FLAG_STALE`** 的快照，`core` 依 `md_synced == 0` 與 `FLAG_STALE` 立即封鎖新開倉單（撤單照常放行） | 策略停止報價、`core` 拒絕新開倉，既有撤單與平倉保護不受阻 | `supervisor` 重啟 `md-gw` 並走 Snapshot + Incremental 重建委託簿，待 `BOOK_SYNCED` 後解除 `FLAG_STALE` |
 | **5. `llts-journald` 崩潰 / 停止 / 變慢** | **現況**：core 對 WAL ring 只嘗試一次、絕不自旋；`journal_lag` ≥ 50 % 告警，≥ 75 % 或 journald 心跳停止 ≥ 500 ms（且有待寫紀錄）時由 **core 自己**鎖存 `CANCEL_ONLY`：記錄並執行 `CANCEL_ALL`、停止讀行情、拒絕 NEW，撤單與回報照常；ord-gw 出口閘門同時檢查此鎖存。ring 真的滿了則寫入 `GAP` 並鎖存 fault | 降級期間只有撤單與回報；耗盡時有明確缺口標記，不覆寫、不靜默丟棄 | 心跳停止 2 s 由看門狗 `SIGKILL` 並重啟；新 journald 修補尾端、逐位元組比對「已附加未釋放」的重疊紀錄後續寫。lag 歸零後 core 重新對帳，確認雙方無在途單且部位一致才接受**屏障之後**的授權 `ARM_TRADING`；`GAP` 不在程序內恢復。詳見[核心 WAL 反壓與混合 Journaling](/specs/journal-backpressure) |

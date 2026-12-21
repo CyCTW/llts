@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <type_traits>
 
 #include "llts/common/platform.hpp"
 #include "llts/protocol/canonical_events.hpp"
@@ -1085,6 +1086,45 @@ public:
     [[nodiscard]] uint64_t duplicate_execs() const noexcept { return duplicate_execs_; }
     // GW-01: a fill id already applied (from the gateway or from the venue drop copy).
     [[nodiscard]] bool seen_exec(uint64_t exec_id) const noexcept { return exec_id != 0 && dedup_contains(exec_id); }
+
+    // ---- SUP-04 / Group C decision 5: core state snapshot ------------------------------------
+    // Every member is a trivially copyable value or a fixed-size array, written field by field
+    // (no padding-sensitive whole-object copies of non-trivial types). W: put(const void*, size);
+    // R: get(void*, size) -> bool. load_state() fails closed on a short read.
+    template <class W>
+    void save_state(W& w) const {
+        static_assert(std::is_trivially_copyable_v<CoreOrder> && std::is_trivially_copyable_v<StrategySlot> &&
+                      std::is_trivially_copyable_v<PosState> && std::is_trivially_copyable_v<AccountLimits> &&
+                      std::is_trivially_copyable_v<Tier1Risk>);
+        w.put(tier1_.get(), sizeof(Tier1Risk));
+        w.put(&tier1_on_, sizeof(tier1_on_));
+        w.put(orders_.get(), sizeof(CoreOrder) * MaxOrders);
+        w.put(index_.get(), sizeof(int32_t) * kHashCap);
+        w.put(index_keys_.get(), sizeof(uint64_t) * kHashCap);
+        w.put(dedup_.get(), sizeof(uint64_t) * kDedupCap);
+        put_all(w, free_list_, free_top_, retired_, retired_head_, retired_tail_, strat_, acct_, book_heads_, acct_limits_,
+                ref_px_, mark_px_, stp_policy_, atomic_replace_, armed_, duplicate_execs_, unknown_reports_,
+                live_orders_, unknown_orders_);
+    }
+    template <class R>
+    bool load_state(R& r) {
+        return r.get(tier1_.get(), sizeof(Tier1Risk)) && r.get(&tier1_on_, sizeof(tier1_on_)) &&
+               r.get(orders_.get(), sizeof(CoreOrder) * MaxOrders) && r.get(index_.get(), sizeof(int32_t) * kHashCap) &&
+               r.get(index_keys_.get(), sizeof(uint64_t) * kHashCap) && r.get(dedup_.get(), sizeof(uint64_t) * kDedupCap) &&
+               get_all(r, free_list_, free_top_, retired_, retired_head_, retired_tail_, strat_, acct_, book_heads_,
+                       acct_limits_, ref_px_, mark_px_, stp_policy_, atomic_replace_, armed_, duplicate_execs_,
+                       unknown_reports_, live_orders_, unknown_orders_);
+    }
+    template <class W, class... T>
+    static void put_all(W& w, const T&... v) {
+        static_assert((std::is_trivially_copyable_v<T> && ...));
+        (w.put(&v, sizeof(T)), ...);
+    }
+    template <class R, class... T>
+    static bool get_all(R& r, T&... v) {
+        static_assert((std::is_trivially_copyable_v<T> && ...));
+        return (r.get(&v, sizeof(T)) && ...);
+    }
     [[nodiscard]] uint64_t unknown_reports() const noexcept { return unknown_reports_; }
     [[nodiscard]] uint64_t live_orders() const noexcept { return live_orders_; }
 

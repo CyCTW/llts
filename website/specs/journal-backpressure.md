@@ -3,7 +3,7 @@
 本章規定 `llts_node` 多程序節點的**持久化與重播契約**：core 的單一寫入者 WAL 如何在 journald 變慢、停止或被殺時維持「不丟失、不覆寫、可驗證」，行情如何由 md-gw 獨立記錄，以及離線重播到底驗證了什麼、沒驗證什麼。
 
 ::: info 適用範圍與版本
-本章描述的是**目前已實作**的行為（`include/llts/persistence/node_wal.hpp`、`node_market.hpp`、`node_decisions.hpp`、`node_replay.hpp`、`apps/llts_node.cpp`），capture 格式版本 `kVersion = 1`、分段格式 `kSegFormatVersion = 2`。標示「規劃」的段落尚未實作。
+本章描述的是**目前已實作**的行為（`include/llts/persistence/node_wal.hpp`、`node_market.hpp`、`node_decisions.hpp`、`node_replay.hpp`、`apps/llts_node.cpp`），capture 格式版本 `kVersion = 2`（組 C 決議 5：`CORE_START` 增加 fencing epoch；版本 1 的 capture 以 `VERSION` 拒絕重播）、分段格式 `kSegFormatVersion = 2`。標示「規劃」的段落尚未實作。
 :::
 
 ---
@@ -117,15 +117,22 @@ supervisor 看到 `journal_recovery_ready` 後每 100 ms 最多請求一次 ARM�
 | :--- | :--- | :--- |
 | journald `kill -9`（含在 append 與 release 之間） | 新 journald 先修補尾端（見下），掃描 `journal/`，對 `read_idx` 之後、磁碟上已存在的每一筆**逐位元組比對** ring 中保留的 frame；一致才 `fsync` 舊分段並前移 `read_idx`，從下一個新分段續寫 | 任何不一致（或已確認的前綴缺損）→ 拒絕恢復、鎖存 fault、ring 不釋放 |
 | journald 被 SIGSTOP（看門狗 2 s 後 SIGKILL） | 同上；停止期間 core 依第三節降級 | 測試：停 3 s 後被重啟、無洞、replay OK |
-| core `kill -9` | supervisor 鎖單並 fence core 的 ring（`recover_after_producer_crash` 只清空**空閒** slot，未消費的 WAL frame 保留）；新 core 以「`journal/` 中已持久化的前綴（至 `read_idx`）+ ring 中尚未持久化的 frame」還原，寫入 `CORE_START`，再對帳 | 前綴不完整、含 GAP、序號不連續 → 以空狀態啟動並鎖存 fault |
+| 主 core `kill -9` / `SIGSTOP` | 熱備 core 取得新 fencing epoch 並 `SIGKILL` 舊主；supervisor 回收舊主後鎖單並 fence core 的 ring（`recover_after_producer_crash` 只清空**空閒** slot，未消費的 WAL frame 保留）。熱備早已套用「快照 + `journal/` 已持久化的前綴」，bind 後只補 ring 中尚未持久化的 frame（`restore(..., from_seq)`），寫入帶新 epoch 的 `CORE_START`，再對帳 | 前綴不完整、含 GAP、序號不連續 → 以空狀態啟動並鎖存 fault |
+| 熱備 core `kill -9` | 只重啟；新的熱備載入最新快照（`wal_seq ≤ journal_durable`、CRC 相符），再從磁碟與複寫 ring 追上 | 主 core 與交易不受影響 |
 | md-gw `kill -9` | 新 md-gw 修補 `market/` 尾端，以新的 `generation` 寫 `MD_START`，從頭重建 L3 簿（snapshot 補包） | 發布序號帶 generation，不與舊 generation 混淆 |
 | 寫入者在 append 中途被殺 | `repair_tail()`：只接受**最新分段末端**的一筆未提交紀錄（清零），或最新分段標頭未寫完且無任何已提交紀錄（刪除） | 其他任何損壞（中段損毀、缺段、別的格式）一律拒絕 |
 
 分段掃描（`scan_directory`）額外要求：分段編號從 0 連續、每段 `start_seq` 必須接在上一段之後、紀錄序號連續；別的格式版本回報 `FORMAT_MISMATCH`。因此**缺段不會被當成「比較短的日誌」**。
 
+### journald 複寫與 core 快照（SUP-04，組 C 決議 5）
+
+- **複寫**：每次 group commit 成功、公布 `journal_durable` 之後，journald 把剛持久化的 frame 推給每個**非主 core** slot 的複寫 ring（`rpl0` 給 slot 7、`rpl1` 給 slot 10），再釋放 `jtp` 槽位。複寫不阻塞：ring 滿時丟棄並計入 `ha_repl_dropped`。熱備發現序號跳號時，用 `apply_durable(dir, from, through)` 從磁碟補讀（最多每 20 ms 一次）。因為先公布持久化序號才推送，熱備收到的任何 frame 都已經在磁碟上。
+- **快照**：熱備每 `--snapshot-every N` 筆（預設 200,000）把整個 core 狀態（`MultiStrategyCore` 全部表、SOR、ghost/orphan、drop copy 計數、`local_seq`、epoch 等）寫成 `snapshot/core-<wal_seq>.snap`。寫入順序是暫存檔、`fsync`、`rename`、目錄 `fsync`，只保留 2 份。標頭帶 capture id、WAL 序號、payload FNV-1a 與 core 狀態 CRC；載入時任一項不符就改用前一份。對帳進行中的狀態不寫快照。
+- **等價性**：`core_snapshot_plus_suffix_equals_full_history` 驗證「載入快照 + 套用其後紀錄」與「從頭套用」得到逐位元組相同的狀態與相同的輸出。
+
 ---
 
-## 五、記錄內容（capture v1）
+## 五、記錄內容（capture v2）
 
 每次 supervisor 冷啟動（`boot_epoch` 遞增）建立一個**不可重用**的 capture 目錄：
 
@@ -138,7 +145,7 @@ supervisor 看到 `journal_recovery_ready` 後每 100 ms 最多請求一次 ARM�
 
 | 紀錄 | 誰寫 | 內容 | 用途 |
 | :--- | :--- | :--- | :--- |
-| `CORE_START` | core | 版本、capture id、generation | 標記一次 core 啟動；replay 在此重建替換 core 的狀態 |
+| `CORE_START` | core | 版本、capture id、generation、fencing epoch | 標記一次 core 啟動；replay 在此重建替換 core 的狀態，並套回該實例的 epoch（委託 `header.seq` 的高位） |
 | `MARKET_READ` | core | 發布 id（含 md generation）、exchange seq、接收時間、整個 256 B 快照的 CRC、本批消費筆數 | 每輪迴圈只套用最新一筆雙邊報價（SOR 報價是覆寫語意，且同一批之間不處理任何意圖，因此等價） |
 | `STRATEGY_INPUT` | core | 原始意圖 + 來源 ring + 本輪 venue 健康 + 准入閘門結果 | 策略不確定性、跨 ring 順序、健康與 ARMED 狀態都變成資料 |
 | `ORDER_EXEC_APPLIED` | core | 交易所回報 | 回報定序以 core 消費順序為準 |
@@ -247,6 +254,6 @@ llts_node replay /tmp/run/capture-1                                   # 或事�
 - **GAP 後不在程序內恢復**：需要操作員重啟並以外部資料確認部位；GAP 後若 core 再崩潰，core 的部位視為未知。
 - **重播範圍**：策略、ord-gw、交易所不重播；重播驗證的是 core 的決策與 md-gw 的行情重建。替換 core 的還原規則（只還原委託、回報、對帳修正與策略狀態，不還原 SOR 報價與 armed）與 live 相同，replay 也照此重建。
 - **跨 boot**：每次冷啟動一個新 capture；不再像舊版那樣在冷啟動時重播上一次的 journal（exchange-sim 也會重啟，沒有跨 boot 的在途單）。真實交易所環境需要的跨日／跨 boot 狀態承接屬於**規劃**。
-- **資源**：replay 會把 core WAL 全部載入記憶體並保留 core 讀過的發布（每筆 256 B）；長時間 capture 需要串流化（規劃）。沒有 snapshot / 壓縮 / 保留期限（規劃）。
+- **資源**：replay 會把 core WAL 全部載入記憶體並保留 core 讀過的發布（每筆 256 B）；長時間 capture 需要串流化（規劃）。熱備 core 的狀態快照（`capture-<epoch>/snapshot/`，只保留 2 份）只用來加速熱備；replay 仍從頭重播，不讀快照。壓縮與保留期限屬於規劃。
 - **反壓政策取捨**：持續過載時會在 CANCEL_ONLY 與 ARMED 之間反覆（每次都完整撤單、對帳），偏向安全而非可用性。
 - **同時只支援單一商品與兩個 venue**（與節點本身相同）。

@@ -14,6 +14,7 @@
 #include "llts/common/platform.hpp"
 #include "llts/exec/fix_session.hpp"
 #include "llts/ipc/shm_region.hpp"
+#include "llts/ha/ha_fencing.hpp"
 #include "llts/protocol/canonical_events.hpp"
 
 namespace llts::sup {
@@ -107,7 +108,10 @@ inline constexpr std::size_t kSlotOrdGw0 = 5;  // OUCH venue
 inline constexpr std::size_t kSlotOrdGw1 = 6;  // FIX venue
 inline constexpr std::size_t kSlotCore = 7;
 inline constexpr std::size_t kSlotStrategy0 = 8;
-inline constexpr std::size_t kNumSlots = kSlotStrategy0 + kNumStrategies;
+// SUP-04 (Group C decision 5): the hot-standby core. Either core slot may hold the primary
+// (NodeControl::ha_primary_slot); core statistics are always published on kSlotCore's page.
+inline constexpr std::size_t kSlotCoreStandby = kSlotStrategy0 + kNumStrategies;
+inline constexpr std::size_t kNumSlots = kSlotCoreStandby + 1;
 
 struct SlotSpec {
     Role role;
@@ -117,6 +121,7 @@ struct SlotSpec {
 inline constexpr SlotSpec kSlotSpecs[kNumSlots] = {
     {Role::JOURNALD, 0}, {Role::TELEMETRYD, 0}, {Role::CTRL, 0},  {Role::EXCHANGE_SIM, 0}, {Role::MD_GW, 0},
     {Role::ORD_GW, 0},   {Role::ORD_GW, 1},     {Role::CORE, 0},  {Role::STRATEGY, 0},     {Role::STRATEGY, 1},
+    {Role::CORE, 1},
 };
 
 // Role-specific counters exported through ProcSlot::stat[]
@@ -349,7 +354,28 @@ struct NodeControl {
     std::atomic<uint64_t> orphan_shutdown_ns{0};
     std::atomic<uint64_t> orphan_core_live_at_exit{~0ULL};  // core live orders when it left
     std::atomic<uint32_t> orphan_core_flat{0};              // 1: core left with no live order
-    std::atomic<uint32_t> orphan_role_exited[kNumSlots]{};       // per slot: 1 once the worker returned
+    std::atomic<uint32_t> orphan_role_exited[kNumSlots]{};
+    // SUP-04 HA (Group C decision 5): hot-standby core with epoch fencing, journald replication
+    // and snapshots. `ha` is the fencing block (epoch CAS, primary heartbeat).
+    ha::HaControlBlock ha{};
+    std::atomic<uint32_t> ha_primary_slot{static_cast<uint32_t>(kSlotCore)};
+    std::atomic<int32_t> ha_primary_pid{0};          // pid of the bound primary core
+    std::atomic<int32_t> ha_fenced_pid{0};           // supervisor: this primary is reaped, rings fenced
+    std::atomic<uint64_t> ha_standby_applied{0};     // WAL seq applied by the standby
+    std::atomic<uint32_t> ha_standby_warm{0};        // standby applied a clean prefix and follows
+    std::atomic<uint64_t> ha_takeovers{0};
+    std::atomic<uint64_t> ha_last_takeover_ns{0};    // primary heartbeat stale -> new primary bound
+    std::atomic<uint64_t> ha_last_takeover_gap_ns{0};
+    std::atomic<uint64_t> ha_last_catchup_records{0};  // records the new primary still had to apply
+    std::atomic<uint64_t> ha_repl_published{0};      // journald -> standby replication frames
+    std::atomic<uint64_t> ha_repl_dropped{0};        // replication ring full (standby reads disk)
+    std::atomic<uint64_t> ha_standby_disk_catchups{0};
+    std::atomic<uint64_t> gw_fenced_epoch[kNumVenues]{};  // ord-gw drained everything older
+    std::atomic<uint64_t> gw_stale_epoch_rejects[kNumVenues]{};
+    uint64_t snapshot_every{200'000};                // standby writes a snapshot every N WAL records
+    std::atomic<uint64_t> snapshots_written{0};
+    std::atomic<uint64_t> snapshot_last_seq{0};
+    std::atomic<uint64_t> snapshot_loaded_seq{0};    // last core start: snapshot it began from       // per slot: 1 once the worker returned
 
     std::atomic<uint32_t> stage{0};
     // Written by core only (ARM / DISARM after authorization), plus by the supervisor while core
@@ -607,5 +633,6 @@ inline constexpr const char* kShmCtrlCmd = "cc";    // ctrl -> core
 inline constexpr const char* kShmVenueQuery = "vq";  // + venue: ord-gw -> exchange (open-order query)
 inline constexpr const char* kShmVenueQueryResp = "vr";  // + venue: exchange -> ord-gw (query answer)
 inline constexpr const char* kShmDropCopy = "dc";    // + venue: exchange drop copy -> core
+inline constexpr const char* kShmReplica = "rpl";    // journald -> core slot i (0 kSlotCore, 1 kSlotCoreStandby) while it is a standby
 
 }  // namespace llts::sup

@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -31,7 +32,7 @@ namespace llts::capture {
 using Kind = persistence::SegmentedRecordKind;
 using Journal = persistence::MmapSegmentedJournal;
 using Ring = ipc::ShmSpscRing;
-constexpr uint64_t kVersion = 1;
+constexpr uint64_t kVersion = 2;  // v2: CORE_START carries the HA fencing epoch (Group C decision 5)
 
 // Back-pressure policy, as fractions of the ring's frame capacity.
 constexpr uint64_t kAlertNum = 1, kAlertDen = 2;      // >= 50 %: alert (counted, logged)
@@ -41,6 +42,7 @@ constexpr uint64_t kStaleNs = 500'000'000ULL;         // journald heartbeat age 
 
 struct Start {
     uint64_t version, capture_id, generation;
+    uint64_t epoch;  // SUP-04: fencing epoch this core incarnation stamps on its orders
 };
 
 // Private jtp envelope, never published to a canonical gateway ring. Fixed size
@@ -367,6 +369,16 @@ class Consumer {
 public:
     Consumer(Ring& ring, sup::NodeControl& nc) : ring_(ring), nc_(nc) {}
 
+    // SUP-04 (Group C decision 5): journald replication. Every record that became durable is
+    // also offered to each core slot's replica ring while that slot is a standby (never
+    // blocking: a full ring drops the record and the standby catches the range up from disk).
+    // One SPSC ring per core slot: two standbys (the standby slot and a just-restarted core)
+    // can follow the journal at the same time.
+    void set_replicas(Ring* core_slot, Ring* standby_slot) noexcept {
+        replica_[0] = core_slot;
+        replica_[1] = standby_slot;
+    }
+
     bool open(const std::string& dir, uint64_t now) {
         if (!resume(j_, ring_, dir, now)) {
             return false;
@@ -410,11 +422,27 @@ public:
             fault(nc_);
             return false;
         }
+        const uint64_t first_new = durable_ + 1;
         durable_ = appended_;
         last_commit_ns_ = now;
         ++commits_;
+        publish();  // durable on disk before any replica sees it: a standby's disk catch-up always covers a gap
+        // Frames are copied out before the tap slots are released below.
+        const std::size_t primary = nc_.ha_primary_slot.load(std::memory_order_acquire) == sup::kSlotCore ? 0U : 1U;
+        for (std::size_t i = 0; i < 2; ++i) {
+            if (replica_[i] == nullptr || i == primary) {
+                continue;  // the primary needs no replica
+            }
+            for (uint64_t seq = first_new; seq <= durable_; ++seq) {
+                const Frame f = frame_at(ring_, seq);
+                if (replica_[i]->try_push(f)) {
+                    nc_.ha_repl_published.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    nc_.ha_repl_dropped.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
         ring_.control()->read_idx.store(durable_ * 2, std::memory_order_release);
-        publish();
         return true;
     }
 
@@ -425,34 +453,49 @@ public:
 
 private:
     void publish() {
-        nc_.journal_durable.store(durable_, std::memory_order_relaxed);
+        nc_.journal_durable.store(durable_, std::memory_order_release);
         nc_.journal_commits.store(commits_, std::memory_order_relaxed);
         nc_.journal_segments.store(j_.current_segment_id() + 1, std::memory_order_relaxed);
     }
     Ring& ring_;
     sup::NodeControl& nc_;
     Journal j_;
+    Ring* replica_[2]{nullptr, nullptr};
     uint64_t appended_{0}, durable_{0}, last_commit_ns_{0}, commits_{0};
 };
 
-// No other producer while the replacement core replays. Even if journald
-// advances its cursor concurrently, none of these SHM bytes can be reused.
+// Durable records (from_seq, through] from the journal directory, in order. Returns the last
+// applied seq, or ~0 on a gap / undecodable record / apply failure.
 template <class Apply>
-bool restore(Ring& ring, const std::string& dir, Apply apply) {
-    const auto last = tail(ring);
-    const auto ack = synced(ring);
-    if (ack > last || last - ack > frames(ring)) {
-        return false;
+uint64_t apply_durable(const std::string& dir, uint64_t from_seq, uint64_t through, Apply apply) {
+    if (through <= from_seq) {
+        return from_seq;
     }
-    uint64_t count = 0;
+    uint64_t count = from_seq;
     bool valid = true;
     const auto scan = Journal::scan_directory(dir, [&](uint64_t seq, uint64_t, Kind k, const uint8_t* p, uint16_t n) {
         valid = valid && seq == ++count && apply(k, p, n);
-    }, 0, ack);
-    if (!valid || (ack > 0 && scan.status != persistence::JournalScanStatus::OK) || count != ack) {
+    }, from_seq, through);
+    if (!valid || scan.status != persistence::JournalScanStatus::OK || count != through) {
+        return ~0ULL;
+    }
+    return count;
+}
+
+// No other producer while the replacement core replays. Even if journald
+// advances its cursor concurrently, none of these SHM bytes can be reused.
+// from_seq > 0: records 1..from_seq are already applied (hot standby / snapshot).
+template <class Apply>
+bool restore(Ring& ring, const std::string& dir, Apply apply, uint64_t from_seq = 0) {
+    const auto last = tail(ring);
+    const auto ack = synced(ring);
+    if (ack > last || last - ack > frames(ring) || from_seq > last) {
         return false;
     }
-    for (uint64_t seq = ack + 1; seq <= last; ++seq) {
+    if (from_seq < ack && apply_durable(dir, from_seq, ack, apply) != ack) {
+        return false;
+    }
+    for (uint64_t seq = std::max(ack, from_seq) + 1; seq <= last; ++seq) {
         const Frame f = frame_at(ring, seq);
         if (f.header.seq != seq || f.len > sizeof(f.data) || !apply(f.kind, f.data, f.len)) {
             return false;
