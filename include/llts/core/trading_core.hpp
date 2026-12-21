@@ -31,6 +31,7 @@
 #include <memory>
 #include <type_traits>
 
+#include "llts/core/hw_credit.hpp"
 #include "llts/core/multi_strategy_core.hpp"
 #include "llts/exec/order_id_codec.hpp"
 #include "llts/exec/smart_order_router.hpp"
@@ -157,6 +158,8 @@ public:
     uint32_t prev_venue_healthy{3U};
     uint64_t next_ack_scan_ns{0};
     uint32_t last_ack_timeout_venues{0};
+    // HAL-01 (Group C decision 6): credit handed to the hardware fast path.
+    HwCreditLedger hw{};
 
     // ARC-04: fixed-capacity, pre-allocated reconciliation table so online reconciliation while
     // ARMED performs zero dynamic heap allocations (sorted on recon_end for deterministic order).
@@ -275,6 +278,7 @@ public:
         prev_venue_healthy = 3U;
         next_ack_scan_ns = 0;
         last_ack_timeout_venues = 0;
+        hw = HwCreditLedger{};
         for (unsigned v = 0; v < kVenues; ++v) {
             recon[v].active = false;
             recon[v].clear();
@@ -458,6 +462,102 @@ public:
         return true;
     }
 
+    // ---- HAL-01 (Group C decision 6): hardware credit (see hw_credit.hpp) ------------------
+    // Free headroom for a new hardware instance under the account limit, counting live orders
+    // and every quota already handed to the hardware.
+    [[nodiscard]] int64_t hw_headroom(protocol::Side side) const noexcept {
+        const uint32_t inst = cfg_.instrument_id;
+        const auto& l = eng.account_limits();
+        const int64_t pos = eng.account_position(inst);
+        if (side == protocol::Side::BUY) {
+            return l.max_long_pos - (pos + eng.account_pending_buy(inst) + hw.reserved_buy);
+        }
+        return l.max_short_pos - (-pos + eng.account_pending_sell(inst) + hw.reserved_sell);
+    }
+    // A bank flip the core published: every older instance is frozen; an armed rule reserves
+    // its whole quota. Returns false when there is no free instance (never published then).
+    bool hw_publish(const HwPublish& p) noexcept {
+        HwRuleInstance* fresh = nullptr;
+        if (p.arm != 0) {
+            for (auto& i : hw.inst) {
+                if (i.used == 0) {
+                    fresh = &i;
+                    break;
+                }
+            }
+            if (fresh == nullptr) {
+                return false;
+            }
+        }
+        for (auto& i : hw.inst) {
+            if (i.used != 0 && i.freeze_version == 0) {
+                i.freeze_version = p.version;
+            }
+        }
+        hw.bank_version = p.version;
+        hw.active_bank = p.bank;
+        ++hw.publishes;
+        hw.resyncs += p.arm == 0 ? 1U : 0U;
+        if (fresh != nullptr) {
+            *fresh = HwRuleInstance{p.version, 0, p.slot, p.side, p.strategy_id, 1, p.quota, 0};
+            (p.side == static_cast<uint8_t>(protocol::Side::BUY) ? hw.reserved_buy : hw.reserved_sell) += p.quota;
+        }
+        hw_sync_reserved();
+        return true;
+    }
+    // One device audit event, in ring order.
+    void hw_audit(const protocol::HwAuditEvent& e) noexcept {
+        ++hw.audits;
+        const auto code = static_cast<protocol::HwAuditCode>(e.audit_code);
+        const uint32_t version = static_cast<uint32_t>(e.trigger_rule_id >> 16);
+        switch (code) {
+            case protocol::HwAuditCode::RULE_FIRED: {
+                HwRuleInstance* in = hw.find(version, static_cast<uint8_t>(e.trigger_rule_id & 0xFFFFU));
+                if (in == nullptr) {
+                    ++hw.unmatched_fires;
+                    break;
+                }
+                protocol::OrderIntent oi{};
+                oi.header = protocol::make_header<protocol::OrderIntent>(0, e.hw_ts_ns, 0);
+                oi.client_order_id = e.client_order_id;
+                oi.price_ticks = e.price_ticks;
+                oi.qty = e.qty;
+                oi.instrument_id = e.instrument_id;
+                oi.side = in->side;
+                oi.action = static_cast<uint8_t>(protocol::OrderAction::NEW);
+                oi.strategy_id = in->strategy_id;
+                if (eng.restore_order(oi)) {
+                    ++sor.venue(0).outstanding;
+                    ++hw.fired_orders;
+                }
+                in->fired += e.qty;
+                (in->side == static_cast<uint8_t>(protocol::Side::BUY) ? hw.reserved_buy : hw.reserved_sell) -= e.qty;
+                hw.release(*in);  // one-shot: the device disabled the rule when it fired
+                break;
+            }
+            case protocol::HwAuditCode::BANK_COMMIT:
+                for (auto& i : hw.inst) {
+                    if (i.used != 0 && i.freeze_version != 0 && i.freeze_version <= version) {
+                        hw.release(i);
+                    }
+                }
+                break;
+            case protocol::HwAuditCode::RISK_BLOCKED:
+                ++hw.blocked;
+                break;
+            case protocol::HwAuditCode::WATCHDOG_TRIP:
+                ++hw.watchdog_trips;
+                break;
+            case protocol::HwAuditCode::KILL_ASSERTED:
+                ++hw.kills;
+                break;
+            default:
+                break;
+        }
+        hw_sync_reserved();
+    }
+    void hw_sync_reserved() noexcept { eng.set_hw_reserved(cfg_.instrument_id, hw.reserved_buy, hw.reserved_sell); }
+
     // Only for commands the live core recorded as CONTROL_APPLIED. Whether a command applies
     // (e.g. ARM after back-pressure) depends on live supervisor state; that decision is data.
     template <class Sink>
@@ -624,7 +724,7 @@ public:
         eng.save_state(w);
         Engine::put_all(w, sor, local_seq, ghosts, orphans, dropcopy_applied, dropcopy_seen, dropcopy_deferred,
                         recon_leaves_breaks, foreign_intents, last_quote_mid, last_quote_ns, prev_venue_healthy,
-                        next_ack_scan_ns, last_ack_timeout_venues, cfg_, epoch_);
+                        next_ack_scan_ns, last_ack_timeout_venues, cfg_, epoch_, hw);
         return true;
     }
     template <class R>
@@ -636,7 +736,7 @@ public:
         return eng.load_state(r) &&
                Engine::get_all(r, sor, local_seq, ghosts, orphans, dropcopy_applied, dropcopy_seen, dropcopy_deferred,
                                recon_leaves_breaks, foreign_intents, last_quote_mid, last_quote_ns, prev_venue_healthy,
-                               next_ack_scan_ns, last_ack_timeout_venues, cfg_, epoch_);
+                               next_ack_scan_ns, last_ack_timeout_venues, cfg_, epoch_, hw);
     }
 
     [[nodiscard]] bool reconciling() const {
@@ -707,6 +807,19 @@ public:
                 return true;
             case Kind::RECONCILE_CORRECTION:
                 return decode_record(p, n, r) && close_ghost(r.client_order_id);
+            case Kind::HW_PUBLISH: {
+                HwPublish hp{};
+                return decode_record(p, n, hp) && hw_publish(hp);
+            }
+            case Kind::HW_AUDIT: {
+                protocol::HwAuditEvent he{};
+                if (!decode_record(p, n, he)) {
+                    return false;
+                }
+                hw_audit(he);
+                return true;
+            }
+
             case Kind::CONTROL_APPLIED:
                 if (!decode_record(p, n, c)) {
                     return false;

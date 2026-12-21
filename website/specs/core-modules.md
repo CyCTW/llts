@@ -133,7 +133,7 @@ LLTS 將急停體系區分為**執行位置（L1–L6）**與**嚴重度分級�
 | **L2 Core 策略／標的／帳戶級** | `MultiLayerKillSwitch` 策略／標的／帳戶閘門 + `MassCancelDirective` | **已接入節點**：`core` 處理 `KILL_SWITCH` 指令，轉入 `InlinePreTradeRisk` 對應閘門 | 策略活死鎖時核心仍可微秒截斷 |
 | **L3 Core 全域級** | `GlobalKillLevel`：`LOCKED_STARTUP` / `ACTIVE` / `LEVEL1_REDUCE_ONLY` / `LEVEL2_HARD_FLATTEN` | **已接入節點**：`trading_state`（`LOCKED`/`ARMED`），ARM 經 `CoreArmAuthority` 授權與去重 | 解鎖需驗證 token、版本、對帳、`unknown == 0`、`md_synced` 與 `!oob_kill` |
 | **L4 `ord-gw` 出口閘門（OOB）** | `NodeControl::oob_kill`（獨立 sticky 原子字）+ `LEVEL3_OOB_DISCONNECT` | **已接入節點**：`ord-gw` 驗證 `ARMED && !oob_kill`，僅 supervisor / OOB 路徑可寫，`core` 無法覆寫 | 即使 `core` 發生 Bug 狂送新單或重送 ARM，出口閘門仍物理攔截 |
-| **L5 硬體 BAR0 + 看門狗** | `HalControlRegisters.kill_switch` + RTL 獨立 1 µs 看門狗（即時優先權） | Phase 5 HAL / Verilator RTL 驗證（HAL 接入節點待組 C） | 連續滿載 RX 下急停 0 拍等待、看門狗準時觸發鎖死 TX |
+| **L5 硬體 BAR0 + 看門狗** | `HalControlRegisters.kill_switch` + RTL 獨立 1 µs 看門狗（即時優先權） | Phase 5 HAL / Verilator RTL 驗證；`llts_node` 由 core 經 `hwc` 寫 BAR0 Kill 並餵心跳（組 C 決策 6） | 連續滿載 RX 下急停 0 拍等待、看門狗準時觸發鎖死 TX |
 | **L6 交易所 COD** | `ExchangeSimulator` 斷線自動撤單（COD） | Phase 2 測試與 ChaosNode 驗證；`llts_node` 模擬器尚未接斷線 COD 路徑 | 主機斷電或網路黑洞的最終外部安全網 |
 
 ---

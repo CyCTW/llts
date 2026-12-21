@@ -25,7 +25,7 @@ Phase 5 把 Phase 1 的 OUCH 樣板與 Phase 2 的前置風控「搬到網卡上
 | 封包 | `include/llts/hal/hal_frames.hpp` | ingress：Eth/IPv4/UDP/MoldUDP64/ITCH AddOrder，100 B。egress：Eth/IPv4/TCP/SoupBinTCP/OUCH Enter，101 B，取自 Phase 1 `OuchEnterOrderTemplate`。另有全量重算 checksum 的黃金版本，以及和硬體等價的 RFC 1624 增量版本。 |
 | 裝置規格 | `include/llts/hal/hal_device_model.hpp` | `HalDeviceModel` 是位元精確規格；`SwMockDevice` 是 Stage A 後端；`HalDriver` 負責 Double-Bank 寫入與翻轉。 |
 | Rule Compiler | `include/llts/hal/rule_compiler.hpp` | 文字 DSL → 規則表位元格式，含 validate、compile 與 disassemble。`GoldenInterpreter` 是軟體解譯規則的黃金參考，接上 Phase 1 `ItchDecoder` 與 OUCH 樣板。 |
-| SHM 裝置 | `include/llts/hal/shm_device.hpp`、`apps/llts_node.cpp`（`hw-sim`） | `ShmDeviceServer` 跑裝置迴圈；`ShmDevice` 是 host 端，可在同程序 thread 開裝置，也可 spawn `llts_node hw-sim <prefix>` 子程序。 |
+| SHM 裝置 | `include/llts/hal/shm_device.hpp`、`apps/llts_node.cpp`（`hw-sim`） | `ShmDeviceServer` 跑裝置迴圈；`ShmDevice` 是 host 端，可在同程序 thread 開裝置，也可 spawn `llts_node hw-sim <prefix>` 子程序。完整節點中 `hw-sim` 另由 supervisor 以槽位 11 管理（組 C 決策 6）。 |
 | 防雙花 | `include/llts/hal/quota_protocol.hpp` | `HwQuotaCoordinator`：額度硬分割、`one_shot` 自鎖、Freeze → Drain → Reconcile → Reclaim、以 Mold 序號決定訊號歸屬。 |
 | RTL | `rtl/axi_eth_rx_parser.sv`、`hw_trigger_cam.sv`、`hw_inline_risk_gate.sv`、`tx_template_patcher.sv`、`llts_hw_top.sv` | 4 模組 + top：MMIO 解碼、看門狗、DMA 稽核輸出。 |
 | 模擬 | `rtl/sim/verilator_device.{hpp,cpp}` | `VerilatorDevice` 實作同一個 `HalDevice`，另可做串流、mid-packet MMIO 注入、VCD 與 ASCII 波形。 |

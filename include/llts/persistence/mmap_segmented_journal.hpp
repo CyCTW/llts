@@ -134,6 +134,10 @@ enum class SegmentedRecordKind : uint16_t {
     MD_END,
     // GW-01 (Group C decision 3): a venue drop-copy fill the core consumed (OnVenue<ExecutionReport>).
     DROP_COPY,
+    // HAL-01 (Group C decision 6): hardware fast path. A bank flip the core published
+    // (core::HwPublish) and a device audit event the core consumed (protocol::HwAuditEvent).
+    HW_PUBLISH,
+    HW_AUDIT,
 };
 
 struct alignas(64) SegmentFileHeader {

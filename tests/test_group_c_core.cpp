@@ -573,4 +573,79 @@ LLTS_TEST(node_snapshot_files_roundtrip_and_fall_back) {
     (void)std::system(("rm -rf " + cap).c_str());
 }
 
+// HAL-01 (Group C decision 6): hardware credit ledger - hard partition, fire adoption, and
+// Freeze -> Drain -> Reclaim on the BANK_COMMIT of the flip that froze an instance.
+LLTS_TEST(core_hw_credit_partition_fire_and_reclaim) {
+    core::TradingCoreConfig cfg{};
+    cfg.strategy_slots = 4;
+    cfg.rings = 2;
+    cfg.strategy_limits = loose_limits();
+    cfg.ack_timeout_ns = 0;
+    using TC = core::TradingCore<core::NodeCoreTraits>;
+    auto tc = std::make_unique<TC>(cfg);
+    tc->eng.set_trading_armed(true);
+    tc->eng.set_account_limits(risk::AccountLimits{.max_long_pos = 30, .max_short_pos = 30});
+    LLTS_EXPECT_EQ(tc->hw_headroom(Side::BUY), 30);
+
+    core::HwPublish p{};
+    p.version = 1;
+    p.bank = 1;
+    p.arm = 1;
+    p.side = static_cast<uint8_t>(Side::BUY);
+    p.instrument_id = 1;
+    p.quota = 20;
+    p.order_qty = 5;
+    p.base_clord = exec::OrderIdCodec::encode(1, 0, core::kHwGatewayId, 1ULL << 12);
+    LLTS_REQUIRE(tc->hw_publish(p));
+    LLTS_EXPECT_EQ(tc->hw.reserved_buy, 20);
+    LLTS_EXPECT_EQ(tc->hw_headroom(Side::BUY), 10);  // software sees the partition
+    LLTS_EXPECT_TRUE(core::is_hw_clord(p.base_clord));
+
+    // RULE_FIRED: the order joins the OMS, its qty moves to pending, the one-shot remainder frees.
+    protocol::HwAuditEvent fire{};
+    fire.trigger_rule_id = hal::audit_rule_key(1, 0);
+    fire.client_order_id = p.base_clord;
+    fire.price_ticks = 100;
+    fire.qty = 5;
+    fire.instrument_id = 1;
+    fire.audit_code = static_cast<uint8_t>(protocol::HwAuditCode::RULE_FIRED);
+    tc->hw_audit(fire);
+    LLTS_REQUIRE(tc->eng.order(p.base_clord) != nullptr);
+    LLTS_EXPECT_EQ(tc->eng.account_pending_buy(1), 5);
+    LLTS_EXPECT_EQ(tc->hw.reserved_buy, 0);
+    LLTS_EXPECT_EQ(tc->hw.fired_orders, 1U);
+    LLTS_EXPECT_EQ(tc->hw_headroom(Side::BUY), 25);
+
+    // A second instance, frozen by an empty-bank flip: its quota stays reserved until the
+    // BANK_COMMIT of that flip is drained.
+    p.version = 2;
+    p.bank = 0;
+    p.base_clord = exec::OrderIdCodec::encode(1, 0, core::kHwGatewayId, 2ULL << 12);
+    LLTS_REQUIRE(tc->hw_publish(p));
+    core::HwPublish empty{};
+    empty.version = 3;
+    empty.bank = 1;
+    LLTS_REQUIRE(tc->hw_publish(empty));
+    LLTS_EXPECT_EQ(tc->hw.reserved_buy, 20);
+    LLTS_EXPECT_FALSE(tc->hw.any_live());
+    protocol::HwAuditEvent commit{};
+    commit.audit_code = static_cast<uint8_t>(protocol::HwAuditCode::BANK_COMMIT);
+    commit.trigger_rule_id = hal::audit_rule_key(2, hal::kHalBankCommitRule);
+    tc->hw_audit(commit);  // the commit of version 2 does not cover the freeze at version 3
+    LLTS_EXPECT_EQ(tc->hw.reserved_buy, 20);
+    commit.trigger_rule_id = hal::audit_rule_key(3, hal::kHalBankCommitRule);
+    tc->hw_audit(commit);
+    LLTS_EXPECT_EQ(tc->hw.reserved_buy, 0);
+    LLTS_EXPECT_FALSE(tc->hw.any_used());
+
+    // The ledger is part of the snapshot.
+    capture::ByteWriter w;
+    LLTS_REQUIRE(tc->save_state(w));
+    auto back = std::make_unique<TC>(cfg);
+    capture::ByteReader r{w.b.data(), w.b.size()};
+    LLTS_REQUIRE(back->load_state(r));
+    LLTS_EXPECT_EQ(back->hw.publishes, 3U);
+    LLTS_EXPECT_EQ(back->hw.bank_version, 3U);
+}
+
 LLTS_TEST_MAIN()
