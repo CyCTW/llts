@@ -982,15 +982,35 @@ void s04n(Result& r) {
     const uint64_t recons = n.nc->core_session_recons.load();
     const uint64_t logons = n.st(sup::kSlotOrdGw0, sup::stat::kGwLogons);
     const uint64_t dup0 = n.dups();
-    check(r, "client orders resting at venue 0 before the drop",
-          wait_for(10'000, [&] { return n.nc->venue_live_client_orders[0].load() > 0; }));
-    n.nc->fault_session_drop_ms[0].store(30);
-    check(r, "session dropped", wait_for(5'000, [&] { return n.nc->session_drops[0].load() > drops; }));
-    check(r, "cancel-on-disconnect fired at the venue", wait_for(5'000, [&] { return n.nc->venue_cod_canceled[0].load() > cod0; }),
+    // Resting orders turn over quickly: on a slow (sanitizer) runner every order seen live before
+    // the drop can fill or cancel before the venue processes it, leaving COD nothing to cancel.
+    // Repeat the drop (up to 5 cycles, each fully re-logged on) until COD cancelled something.
+    bool resting = false;
+    bool dropped = false;
+    bool relogon = false;
+    uint64_t drops_seen = drops;
+    for (int attempt = 0; attempt < 5 && n.nc->venue_cod_canceled[0].load() == cod0; ++attempt) {
+        const uint64_t logons_now = n.st(sup::kSlotOrdGw0, sup::stat::kGwLogons);
+        resting = wait_for(10'000, [&] { return n.nc->venue_live_client_orders[0].load() > 0; });
+        if (!resting) {
+            break;
+        }
+        n.nc->fault_session_drop_ms[0].store(30);
+        dropped = wait_for(5'000, [&] { return n.nc->session_drops[0].load() > drops_seen; });
+        drops_seen = n.nc->session_drops[0].load();
+        (void)wait_for(1'000, [&] { return n.nc->venue_cod_canceled[0].load() > cod0; });
+        relogon = wait_for(10'000, [&] {
+            return n.st(sup::kSlotOrdGw0, sup::stat::kGwLogons) > logons_now && n.nc->session_active[0].load() != 0;
+        });
+        if (!dropped || !relogon) {
+            break;
+        }
+    }
+    check(r, "client orders resting at venue 0 before the drop", resting);
+    check(r, "session dropped", dropped);
+    check(r, "cancel-on-disconnect fired at the venue", n.nc->venue_cod_canceled[0].load() > cod0,
           fmt("%llu", static_cast<U>(n.nc->venue_cod_canceled[0].load() - cod0)));
-    check(r, "re-logon, session active again", wait_for(10'000, [&] {
-              return n.st(sup::kSlotOrdGw0, sup::stat::kGwLogons) > logons && n.nc->session_active[0].load() != 0;
-          }));
+    check(r, "re-logon, session active again", relogon && n.st(sup::kSlotOrdGw0, sup::stat::kGwLogons) > logons);
     check(r, "core reconciled the venue after the re-logon, 0 unknown orders", wait_for(20'000, [&] {
               return n.nc->core_session_recons.load() > recons && n.nc->core_unknown_orders.load() == 0;
           }));
