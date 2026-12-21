@@ -2868,6 +2868,7 @@ int run_journald(WorkerCtx& w) {
     w.drain_done = [&] { return w.nc->core_done.load(std::memory_order_acquire) != 0; };
     uint64_t next_pub = 0, stop_seen = 0;
     bool fsize_capped = false;
+    bool roll_failed = false;
     for (;;) {
         const uint64_t now = xproc_now_ns();
         w.heartbeat();
@@ -2891,8 +2892,11 @@ int run_journald(WorkerCtx& w) {
             (void)::getrlimit(RLIMIT_FSIZE, &rl);
             rl.rlim_cur = 1;
             fsize_capped = ::setrlimit(RLIMIT_FSIZE, &rl) == 0;
+            // The disk is full from now on: allocate the next segment immediately instead of
+            // waiting for the current one to fill (minutes on a slow sanitizer build).
+            roll_failed = fsize_capped && !c->roll(now);
         }
-        const int n = c->step(now, delay != 0 ? 64 : 512);
+        const int n = roll_failed ? -1 : c->step(now, delay != 0 ? 64 : 512);
         if (n < 0) {
             if (fsize_capped) {
                 w.nc->journal_disk_full.fetch_add(1, std::memory_order_relaxed);

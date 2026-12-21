@@ -414,6 +414,16 @@ public:
         return n;
     }
 
+    // Fault injection (chaos S10N): commit what is appended, then allocate the next segment now.
+    // A failure latches the journal fault exactly like a failed rollover inside step().
+    bool roll(uint64_t now) {
+        if (!commit(now) || !j_.roll(now)) {
+            fault(nc_);
+            return false;
+        }
+        return true;
+    }
+
     bool commit(uint64_t now) {
         if (appended_ == durable_) {
             return true;

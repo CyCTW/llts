@@ -635,6 +635,19 @@ public:
         return res;
     }
 
+    // Seal the current segment and allocate the next one now, exactly as append() does when a
+    // record no longer fits (fault injection: "the disk is full from here on"). On failure the
+    // journal has no open segment and every later append fails.
+    bool roll(uint64_t ts_ns) {
+        if (mapped_ == nullptr) {
+            return false;
+        }
+        if (cfg_.sync_on_roll ? !flush_sync() : !flush_async()) {
+            return false;
+        }
+        return open_new_segment(current_seg_id_ + 1U, next_seq_, ts_ns);
+    }
+
 private:
     // Background flusher entry point. It never touches the writer-owned `write_offset_`; it
     // reads the release-published `bg_offset_` and holds `seg_mu_` so a concurrent segment roll
