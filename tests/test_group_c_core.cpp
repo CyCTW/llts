@@ -12,6 +12,9 @@
 #include "tests/test_framework.hpp"
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <memory>
 #include <vector>
 
@@ -19,6 +22,8 @@
 #include "llts/core/trading_core.hpp"
 #include "llts/core/trading_pipeline.hpp"
 #include "llts/exec/venue_adapters.hpp"
+#include "llts/persistence/node_decisions.hpp"
+#include "llts/persistence/node_snapshot.hpp"
 #include "llts/strategy/strategy_group.hpp"
 #include "llts/supervisor/node_control.hpp"
 
@@ -462,6 +467,110 @@ LLTS_TEST(trading_core_drop_copy_applies_each_fill_once) {
     LLTS_EXPECT_FALSE(tc->drop_copy(v, rep(21, ExecType::CANCELED, 0, 0, 0), s));
     LLTS_EXPECT_EQ(tc->dropcopy_applied, 1U);
     LLTS_EXPECT_EQ(tc->eng.order(21)->leaves, 4);
+}
+
+// SUP-04 (Group C decision 5): a core state snapshot is a faithful cut of the replicated
+// history - a core loaded from it and then fed the remaining records ends byte-identical to the
+// core that saw everything; a damaged newest snapshot falls back to the previous one.
+namespace {
+template <class C>
+std::vector<uint8_t> state_bytes(const C& c) {
+    capture::ByteWriter w;
+    if (!c.save_state(w)) {
+        w.b.clear();  // the comparisons below fail on an empty cut
+    }
+    return w.b;
+}
+template <class C>
+void drive(C& c, RecSink& s, uint64_t clord, uint64_t exec_id) {
+    c.intent(core::CoreInput{intent(protocol::OrderAction::NEW, clord, 0, Side::BUY, 100, 10, 0), 1U, 0, 1U}, clord, s);
+    c.report(rep(clord, ExecType::NEW_ACK, 100, 0, 10), s);
+    auto f = rep(clord, ExecType::PARTIAL_FILL, 100, 3, 7, exec_id);
+    f.side = static_cast<uint8_t>(Side::BUY);
+    c.report(f, s);
+}
+}  // namespace
+
+LLTS_TEST(core_snapshot_plus_suffix_equals_full_history) {
+    core::TradingCoreConfig cfg{};
+    cfg.strategy_slots = 4;
+    cfg.rings = 2;
+    cfg.strategy_limits = loose_limits();
+    cfg.ack_timeout_ns = 0;
+    using TC = core::TradingCore<core::NodeCoreTraits>;
+    auto full = std::make_unique<TC>(cfg);
+    full->eng.set_trading_armed(true);
+    full->set_epoch(3);
+    RecSink s1;
+    drive(*full, s1, 31, 0x901);
+    drive(*full, s1, 32, 0x902);
+    LLTS_REQUIRE(s1.orders.size() == 2U);
+    LLTS_EXPECT_EQ(ha::fence_epoch_of(s1.orders[0].header.seq), 3ULL);
+    const auto cut = state_bytes(*full);
+    LLTS_REQUIRE(!cut.empty());
+
+    auto restored = std::make_unique<TC>(cfg);
+    capture::ByteReader r{cut.data(), cut.size()};
+    LLTS_REQUIRE(restored->load_state(r));
+    LLTS_EXPECT_EQ(r.n, 0U);
+    LLTS_EXPECT_EQ(restored->state().crc, full->state().crc);
+    LLTS_EXPECT_EQ(restored->epoch(), 3ULL);
+    LLTS_EXPECT_TRUE(state_bytes(*restored) == cut);
+
+    // the suffix: identical inputs -> identical outputs and identical state
+    RecSink a, b;
+    drive(*full, a, 33, 0x903);
+    drive(*restored, b, 33, 0x903);
+    LLTS_REQUIRE(a.orders.size() == 1U && b.orders.size() == 1U);
+    LLTS_EXPECT_EQ(a.orders[0].header.seq, b.orders[0].header.seq);  // local_seq continues, same epoch
+    LLTS_EXPECT_EQ(a.notes.size(), b.notes.size());
+    LLTS_EXPECT_TRUE(state_bytes(*full) == state_bytes(*restored));
+    // a duplicate of a fill seen before the cut is still recognised after it
+    auto dup = rep(31, ExecType::PARTIAL_FILL, 100, 3, 7, 0x901);
+    dup.side = static_cast<uint8_t>(Side::BUY);
+    restored->report(dup, b);
+    LLTS_EXPECT_EQ(restored->eng.order(31)->leaves, 7);
+    // truncated payloads are refused
+    auto short_core = std::make_unique<TC>(cfg);
+    capture::ByteReader trunc{cut.data(), cut.size() / 2};
+    LLTS_EXPECT_FALSE(short_core->load_state(trunc));
+}
+
+LLTS_TEST(node_snapshot_files_roundtrip_and_fall_back) {
+    char tmpl[] = "/tmp/llts-snap-XXXXXX";
+    LLTS_REQUIRE(::mkdtemp(tmpl) != nullptr);
+    const std::string cap = tmpl;
+    constexpr uint64_t kId = 0xC5C5;
+    auto d = std::make_unique<capture::Decisions>();
+    d->eng.set_trading_armed(true);
+    d->set_epoch(2);
+    LLTS_REQUIRE(capture::write_snapshot(cap, kId, 100, *d));
+    const uint64_t crc100 = d->state().crc;
+    LLTS_REQUIRE(capture::write_snapshot(cap, kId, 200, *d));
+    LLTS_REQUIRE(capture::write_snapshot(cap, kId, 300, *d));
+    LLTS_EXPECT_EQ(capture::list_snapshots(capture::snapshot_dir(cap)).size(), capture::kSnapshotKeep);
+
+    auto x = std::make_unique<capture::Decisions>();
+    LLTS_EXPECT_EQ(capture::load_latest_snapshot(cap, kId, ~0ULL, x), 300ULL);
+    LLTS_EXPECT_EQ(x->state().crc, crc100);
+    LLTS_EXPECT_EQ(x->epoch(), 2ULL);
+    // only snapshots at or below the durable WAL seq qualify
+    x = std::make_unique<capture::Decisions>();
+    LLTS_EXPECT_EQ(capture::load_latest_snapshot(cap, kId, 250, x), 200ULL);
+    // another capture's snapshot is never loaded
+    x = std::make_unique<capture::Decisions>();
+    LLTS_EXPECT_EQ(capture::load_latest_snapshot(cap, kId + 1, ~0ULL, x), 0ULL);
+    // a damaged newest snapshot falls back to the previous one
+    char path[128];
+    std::snprintf(path, sizeof(path), "%s/core-%020llu.snap", capture::snapshot_dir(cap).c_str(), 300ULL);
+    if (FILE* f = std::fopen(path, "r+b"); f != nullptr) {
+        std::fseek(f, 4096, SEEK_SET);
+        std::fputc(0x5A, f);
+        std::fclose(f);
+    }
+    x = std::make_unique<capture::Decisions>();
+    LLTS_EXPECT_EQ(capture::load_latest_snapshot(cap, kId, ~0ULL, x), 200ULL);
+    (void)std::system(("rm -rf " + cap).c_str());
 }
 
 LLTS_TEST_MAIN()

@@ -612,6 +612,33 @@ public:
         return true;
     }
 
+    // ---- SUP-04 / Group C decision 5: snapshot of the whole decision state -------------------
+    // Only between reconciliations (the reconciliation table is transient and not saved).
+    // Loading a snapshot taken after WAL record S and applying records S+1.. gives exactly the
+    // state of applying 1.. (tests/test_group_c_ha.cpp checks byte-identical state).
+    template <class W>
+    bool save_state(W& w) const {
+        if (reconciling()) {
+            return false;
+        }
+        eng.save_state(w);
+        Engine::put_all(w, sor, local_seq, ghosts, orphans, dropcopy_applied, dropcopy_seen, dropcopy_deferred,
+                        recon_leaves_breaks, foreign_intents, last_quote_mid, last_quote_ns, prev_venue_healthy,
+                        next_ack_scan_ns, last_ack_timeout_venues, cfg_, epoch_);
+        return true;
+    }
+    template <class R>
+    bool load_state(R& r) {
+        for (unsigned v = 0; v < kVenues; ++v) {
+            recon[v].active = false;
+            recon[v].clear();
+        }
+        return eng.load_state(r) &&
+               Engine::get_all(r, sor, local_seq, ghosts, orphans, dropcopy_applied, dropcopy_seen, dropcopy_deferred,
+                               recon_leaves_breaks, foreign_intents, last_quote_mid, last_quote_ns, prev_venue_healthy,
+                               next_ack_scan_ns, last_ack_timeout_venues, cfg_, epoch_);
+    }
+
     [[nodiscard]] bool reconciling() const {
         for (unsigned v = 0; v < kVenues; ++v) {
             if (recon[v].active) {
@@ -625,7 +652,7 @@ public:
     // before a crash. Live orders are reconciled with the gateways afterwards.
     bool restore(Kind k, const uint8_t* p, uint16_t n, uint64_t id, uint64_t version) {
         struct Start {
-            uint64_t version, capture_id, generation;
+            uint64_t version, capture_id, generation, epoch;
         };
         protocol::OrderIntent o{};
         protocol::ExecutionReport r{};

@@ -117,8 +117,15 @@ struct Node {
             ::kill(sup, SIGKILL);
         }
         const int rc = sup > 0 ? test::wait_exit(sup) : -1;
+        sup = -1;
         (void)std::system(("rm -rf " + run_dir).c_str());
         return rc;
+    }
+    // A test that stopped early (failed REQUIRE) must not leave its node running.
+    ~Node() {
+        if (sup > 0) {
+            (void)stop();
+        }
     }
 };
 
@@ -137,7 +144,8 @@ void cleanup_shm(unsigned family, const std::string& run_dir) {
     }
     for (unsigned i = 0; i < 2; ++i) {
         for (const char* s : {sup::kShmVenueIn, sup::kShmVenueOut, sup::kShmOrder, sup::kShmExec, sup::kShmIntent,
-                              sup::kShmFill, sup::kShmVenueQuery, sup::kShmVenueQueryResp, sup::kShmDropCopy}) {
+                              sup::kShmFill, sup::kShmVenueQuery, sup::kShmVenueQueryResp, sup::kShmDropCopy,
+                              sup::kShmReplica}) {
             sn.make_idx(buf, sizeof(buf), s, i);
             ipc::ShmRegion::unlink(buf);
         }
@@ -347,8 +355,15 @@ LLTS_TEST(NodeOobKillIsStickyAndCoreCannotOverrideIt) {
     LLTS_REQUIRE(wait_for(5'000, [&] {
         return n.nc->gate_lock_seen_ns[0].load() >= t0 && n.nc->gate_lock_seen_ns[1].load() >= t0;
     }));
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    const uint64_t sent_locked = n.sent();
+    // ord-gw publishes its send counter every 10 ms: wait until sends made before the lock have
+    // been published (a loaded / TSan host can delay a publication well past 20 ms).
+    uint64_t sent_locked = n.sent();
+    for (int stable = 0, i = 0; stable < 10 && i < 400; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const uint64_t s = n.sent();
+        stable = s == sent_locked ? stable + 1 : 0;
+        sent_locked = s;
+    }
 
     // ARM through ctrl (carries the real token): core must refuse it because of oob_kill.
     const uint64_t rejects = n.nc->arm_rejects.load();
@@ -713,6 +728,115 @@ LLTS_TEST(NodeThreeWayReconciliationUsesVenueOpenOrders) {
     LLTS_EXPECT_EQ(n.nc->core_recon_leaves_breaks.load(), 0ULL);
     LLTS_EXPECT_EQ(n.nc->core_unknown_orders.load(), 0ULL);
     LLTS_EXPECT_EQ(n.stop(), 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// SUP-04 (Group C decision 5): hot-standby core with fencing epochs, journald replication and
+// snapshots.
+// ---------------------------------------------------------------------------------------------
+namespace {
+std::size_t primary_slot(const NodeControl* nc) { return nc->ha_primary_slot.load(); }
+// Shut down, replay the capture, clean up. Returns the replay exit code.
+int stop_and_replay(Node& n) {
+    n.nc->shutdown.store(1);
+    LLTS_EXPECT_EQ(test::wait_exit(n.sup), 0);
+    n.sup = -1;
+    const pid_t rp = test::spawn_exe(LLTS_NODE_PATH, {"replay", n.run_dir + "/capture-1"});
+    const int rc = rp > 0 ? test::wait_exit(rp) : -1;
+    (void)std::system(("rm -rf " + n.run_dir).c_str());
+    return rc;
+}
+}  // namespace
+
+LLTS_TEST(NodeHotStandbyTakesOverWithANewFencingEpoch) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0xEU, {"--snapshot-every", "2000"}));
+    LLTS_EXPECT_EQ(n.nc->ha.fencing_epoch.load(), 1ULL);
+    LLTS_EXPECT_EQ(primary_slot(n.nc), sup::kSlotCore);
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 50 && n.nc->snapshots_written.load() > 0; }));
+    LLTS_EXPECT_EQ(n.nc->ha_standby_warm.load(), 1U);
+
+    // 1. The standby dies: trading is untouched; the restarted standby starts from a snapshot.
+    const uint32_t sb_restarts = n.nc->procs[sup::kSlotCoreStandby].restarts.load();
+    ::kill(n.nc->procs[sup::kSlotCoreStandby].pid.load(), SIGKILL);
+    LLTS_REQUIRE(wait_for(20'000, [&] {
+        return n.nc->procs[sup::kSlotCoreStandby].restarts.load() > sb_restarts &&
+               n.nc->procs[sup::kSlotCoreStandby].state.load() == static_cast<uint32_t>(sup::ProcState::READY);
+    }));
+    LLTS_EXPECT_TRUE(n.armed());
+    LLTS_EXPECT_GT(n.nc->snapshot_loaded_seq.load(), 0ULL);
+    LLTS_EXPECT_EQ(n.nc->ha.fencing_epoch.load(), 1ULL);
+
+    // 2. The primary dies: the standby takes epoch 2, binds the rings after the supervisor fenced
+    // them, reconciles and trading resumes.
+    const pid_t p1 = n.nc->procs[sup::kSlotCore].pid.load();
+    ::kill(p1, SIGKILL);
+    LLTS_REQUIRE(wait_for(20'000, [&] {
+        return n.nc->ha_takeovers.load() == 1 && n.nc->ha.fencing_epoch.load() == 2 && n.nc->ha_primary_pid.load() > 0 &&
+               n.nc->ha_primary_pid.load() != p1 && n.nc->core_reconciled.load() != 0;
+    }));
+    // Normally the warm standby slot wins; the respawned kSlotCore (snapshot + disk) may win the CAS.
+    std::printf("  takeover 1 won by core slot %zu\n", primary_slot(n.nc));
+    LLTS_EXPECT_EQ(n.nc->ha_fenced_pid.load(), p1);
+    LLTS_EXPECT_GE(n.nc->gw_fenced_epoch[0].load(), 2ULL);
+    LLTS_EXPECT_GE(n.nc->gw_fenced_epoch[1].load(), 2ULL);
+    LLTS_REQUIRE(wait_for(30'000, [&] { return n.armed(); }));
+    uint64_t sent = n.sent();
+    LLTS_EXPECT_TRUE(wait_for(20'000, [&] { return n.sent() > sent + 20; }));
+    std::printf("  takeover 1: gap %.1f ms after the last primary heartbeat, %llu records caught up at bind, "
+                "standby applied=%llu (disk catch-ups %llu), replicated=%llu dropped=%llu, snapshots=%llu loaded@%llu\n",
+                static_cast<double>(n.nc->ha_last_takeover_gap_ns.load()) / 1e6,
+                static_cast<unsigned long long>(n.nc->ha_last_catchup_records.load()),
+                static_cast<unsigned long long>(n.nc->ha_standby_applied.load()),
+                static_cast<unsigned long long>(n.nc->ha_standby_disk_catchups.load()),
+                static_cast<unsigned long long>(n.nc->ha_repl_published.load()),
+                static_cast<unsigned long long>(n.nc->ha_repl_dropped.load()),
+                static_cast<unsigned long long>(n.nc->snapshots_written.load()),
+                static_cast<unsigned long long>(n.nc->snapshot_loaded_seq.load()));
+    LLTS_EXPECT_LT(n.nc->ha_last_takeover_gap_ns.load(), 2'000'000'000ULL);
+
+    // 3. The other slot is a standby again; killing the new primary hands out epoch 3 (to
+    // whichever standby wins the epoch CAS).
+    const std::size_t other = primary_slot(n.nc) == sup::kSlotCore ? sup::kSlotCoreStandby : sup::kSlotCore;
+    LLTS_REQUIRE(wait_for(20'000, [&] {
+        return n.nc->procs[other].state.load() == static_cast<uint32_t>(sup::ProcState::READY) &&
+               n.nc->ha_standby_warm.load() == 1;
+    }));
+    const pid_t p2 = n.nc->ha_primary_pid.load();
+    ::kill(p2, SIGKILL);
+    LLTS_REQUIRE(wait_for(20'000, [&] {
+        return n.nc->ha_takeovers.load() == 2 && n.nc->ha.fencing_epoch.load() == 3 &&
+               n.nc->ha_primary_pid.load() != p2 && n.nc->ha_fenced_pid.load() == p2;
+    }));
+    LLTS_REQUIRE(wait_for(30'000, [&] { return n.armed(); }));
+    sent = n.sent();
+    LLTS_EXPECT_TRUE(wait_for(20'000, [&] { return n.sent() > sent + 20; }));
+    LLTS_EXPECT_EQ(n.nc->core_unknown_orders.load(), 0ULL);
+    LLTS_EXPECT_EQ(stop_and_replay(n), 0);
+}
+
+// A primary that is alive but silent (SIGSTOP) is fenced by epoch and killed by the standby
+// (STONITH); the stale core never sends another order.
+LLTS_TEST(NodeStandbyFencesAndKillsAStalledPrimary) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0xFU));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 50 && n.nc->ha_standby_warm.load() == 1; }));
+    const pid_t p1 = n.nc->procs[sup::kSlotCore].pid.load();
+    ::kill(p1, SIGSTOP);
+    LLTS_REQUIRE(wait_for(20'000, [&] {
+        return n.nc->ha_takeovers.load() == 1 && n.nc->ha.fencing_epoch.load() == 2 && n.nc->ha_fenced_pid.load() == p1;
+    }));
+    // STONITH: the stalled primary is gone (reaped by the supervisor), not merely demoted.
+    LLTS_EXPECT_TRUE(wait_for(5'000, [&] { return ::kill(p1, 0) != 0 && errno == ESRCH; }));
+    LLTS_EXPECT_EQ(n.nc->hangs_detected.load(), 0ULL);  // the standby acted before the 2 s watchdog
+    LLTS_REQUIRE(wait_for(30'000, [&] { return n.armed(); }));
+    const uint64_t sent = n.sent();
+    LLTS_EXPECT_TRUE(wait_for(20'000, [&] { return n.sent() > sent + 20; }));
+    std::printf("  stalled primary: takeover gap %.1f ms, stale-epoch rejects at the gateways=%llu\n",
+                static_cast<double>(n.nc->ha_last_takeover_gap_ns.load()) / 1e6,
+                static_cast<unsigned long long>(n.nc->gw_stale_epoch_rejects[0].load() +
+                                                n.nc->gw_stale_epoch_rejects[1].load()));
+    LLTS_EXPECT_EQ(stop_and_replay(n), 0);
 }
 
 LLTS_TEST_MAIN()

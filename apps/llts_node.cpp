@@ -31,6 +31,7 @@
 //   --journal-delay-us N   fault injection: journald sleeps N us after every batch (slow disk).
 //   --journal-stall-ms N   fault injection: SIGSTOP journald for N ms, --journal-stall-at-ms T after ARM.
 //   --journal-flood N      fault injection: N DISARM commands while journald is stopped (forces a GAP).
+//   --snapshot-every N     hot-standby core writes a state snapshot every N WAL records (default 200000).
 //   --replay               replay this boot's capture offline after shutdown and print the verdict.
 //
 // The supervisor creates every SHM segment (Stage 0), starts the workers in Stage 1..5 order,
@@ -90,6 +91,7 @@
 #include "llts/persistence/mmap_segmented_journal.hpp"
 #include "llts/persistence/node_market.hpp"
 #include "llts/persistence/node_decisions.hpp"
+#include "llts/persistence/node_snapshot.hpp"
 #include "llts/persistence/node_replay.hpp"
 #include "llts/risk/inline_pretrade_risk.hpp"
 #include "llts/sim/exchange_simulator.hpp"
@@ -170,7 +172,17 @@ struct WorkerCtx {
     uint64_t drain_budget_ns{0};
     mutable uint64_t orphan_since_ns{0};
 
-    void heartbeat() noexcept { slot->heartbeat_ns.store(xproc_now_ns(), std::memory_order_relaxed); }
+    // SUP-04: the primary core's HA heartbeat rides on every worker heartbeat (also inside
+    // blocking pushes), so a busy primary is never mistaken for a dead one.
+    ha::HaNode* ha_node{nullptr};
+    ProcSlot* stat_page{nullptr};  // core: statistics always on kSlotCore's page
+    void heartbeat() noexcept {
+        const uint64_t now = xproc_now_ns();
+        slot->heartbeat_ns.store(now, std::memory_order_relaxed);
+        if (ha_node != nullptr) {
+            (void)ha_node->tick(now);
+        }
+    }
     void set_ready() noexcept {
         slot->ready_ns.store(xproc_now_ns(), std::memory_order_relaxed);
         slot->state.store(static_cast<uint32_t>(ProcState::READY), std::memory_order_release);
@@ -241,7 +253,9 @@ struct WorkerCtx {
             cpu_relax();
         }
     }
-    void stat(std::size_t i, uint64_t v) noexcept { slot->stat[i].store(v, std::memory_order_relaxed); }
+    void stat(std::size_t i, uint64_t v) noexcept {
+        (stat_page != nullptr ? stat_page : slot)->stat[i].store(v, std::memory_order_relaxed);
+    }
 };
 
 // ARC-04: best-effort mlockall (skipped under ASan/TSan where shadow memory is huge, and
@@ -741,7 +755,7 @@ int run_md_gw(WorkerCtx& w) {
     bool recording = scan.status == persistence::JournalScanStatus::OK &&
                      scan.last_valid_seq >= w.nc->raw_durable.load() &&
                      raw.append_pod(xproc_now_ns(), Kind::MD_START,
-                                    capture::Start{capture::kVersion, w.nc->capture_id, generation}) != 0;
+                                    capture::Start{capture::kVersion, w.nc->capture_id, generation, 0}) != 0;
     auto failed = [&] {
         if (recording) {
             std::fprintf(stderr, "[md-gw] market capture failed in %s -> CANCEL_ONLY (journal fault)\n", mdir.c_str());
@@ -1193,6 +1207,141 @@ int run_core(WorkerCtx& w) {
         return 2;
     }
     const auto pid = static_cast<int32_t>(::getpid());
+    const std::string cdir = capture::capture_dir(w.run_dir, w.nc->boot_epoch);
+    const uint64_t capture_id = w.nc->capture_id;
+    auto decisions = std::make_unique<capture::Decisions>();
+
+    // ---------------- SUP-04 (Group C decision 5): primary or hot standby ----------------
+    // The first core of a boot claims fencing epoch 1. Every other core incarnation (the
+    // standby slot, or any restarted core) is a hot standby: it loads the newest snapshot,
+    // applies the durable WAL and then follows journald's replication ring. When the primary's
+    // HA heartbeat is older than the takeover timeout it takes the next epoch (CAS), kills the
+    // old primary (same host: SIGKILL is the fence for the shared rings, the epoch is the fence
+    // at the gateways), waits until the supervisor reaped it and fenced the rings, and continues
+    // below exactly like a replacement core - with almost everything already applied.
+    auto ha_node = std::make_unique<ha::HaNode>(&w.nc->ha, static_cast<int32_t>(w.slot_idx), pid);
+    w.ha_node = ha_node.get();  // heartbeat() refreshes the HA heartbeat once this core is primary
+    const bool cold_primary = w.slot_idx == sup::kSlotCore && w.nc->ha.fencing_epoch.load() == 0 &&
+                              ha_node->try_acquire_initial(xproc_now_ns());
+    uint64_t applied = 0;  // WAL records 1..applied are in `decisions`
+    bool prefix_ok = true;
+    uint64_t takeover_hb_ns = 0;
+    uint64_t apply_count = 0;
+    auto apply_record = [&](Kind k, const uint8_t* p, uint16_t n) {
+        if ((++apply_count & 0x1FFFU) == 0) {
+            w.heartbeat();  // long disk catch-ups stay visible to the supervisor's watchdog
+        }
+        return decisions->restore(k, p, n, capture_id);  // GAP / CORE_STATE: not a restorable prefix
+    };
+    if (!cold_primary) {
+        ipc::ShmSpscRing rpl;
+        if (!attach_ring(rpl, w.names.get(sup::kShmReplica, w.slot_idx == sup::kSlotCore ? 0U : 1U))) {
+            return 2;
+        }
+        rpl.consumer_bind(pid);
+        applied = capture::load_latest_snapshot(cdir, capture_id, w.nc->journal_durable.load(), decisions);
+        w.nc->snapshot_loaded_seq.store(applied, std::memory_order_relaxed);
+        uint64_t last_snapshot = applied;
+        uint64_t next_disk = 0;
+        auto disk_catch_up = [&] {
+            const uint64_t through = w.nc->journal_durable.load(std::memory_order_acquire);
+            if (!prefix_ok || through <= applied) {
+                return;
+            }
+            next_disk = xproc_now_ns() + 20'000'000ULL;  // a scan at most every 20 ms
+            const uint64_t r = capture::apply_durable(cdir + "/journal", applied, through, apply_record);
+            w.nc->ha_standby_disk_catchups.fetch_add(1, std::memory_order_relaxed);
+            if (r == ~0ULL) {
+                prefix_ok = false;  // gapped / damaged: promotion falls back to an empty, faulted core
+                std::fprintf(stderr, "[core standby] WAL prefix not applicable at %llu -> standby cold\n",
+                             static_cast<unsigned long long>(applied));
+            } else {
+                applied = r;
+            }
+        };
+        disk_catch_up();
+        w.nc->ha_standby_applied.store(applied, std::memory_order_relaxed);
+        w.nc->ha_standby_warm.store(prefix_ok ? 1U : 0U, std::memory_order_release);
+        w.set_ready();
+        const uint64_t takeover_ns = 500'000'000ULL;
+        bool promoted = false;
+        int32_t old_pid = 0;  // epoch holder we take over from
+        while (!w.stop()) {
+            const uint64_t now = xproc_now_ns();
+            w.heartbeat();
+            bool work = false;
+            for (int k = 0; k < 256; ++k) {
+                const protocol::EventHeader* h = rpl.peek();
+                if (h == nullptr) {
+                    break;
+                }
+                capture::Frame f{};
+                std::memcpy(&f, h, sizeof(f));
+                rpl.consume(h->slot_count);
+                work = true;
+                if (f.header.seq <= applied) {
+                    continue;  // already applied from disk / snapshot
+                }
+                if (f.header.seq != applied + 1 || f.len > sizeof(f.data)) {
+                    // Replication dropped frames: read the range back from disk (rate limited; a
+                    // frame still ahead of the disk copy is skipped and read back later).
+                    if (xproc_now_ns() >= next_disk) {
+                        disk_catch_up();
+                    }
+                    if (f.header.seq != applied + 1 || f.len > sizeof(f.data)) {
+                        continue;
+                    }
+                }
+                if (prefix_ok && !apply_record(f.kind, f.data, f.len)) {
+                    prefix_ok = false;
+                }
+                applied = f.header.seq;
+            }
+            if (!work && now >= next_disk && w.nc->journal_durable.load(std::memory_order_acquire) > applied) {
+                disk_catch_up();
+                next_disk = now + 50'000'000ULL;
+            }
+            w.nc->ha_standby_applied.store(applied, std::memory_order_relaxed);
+            w.nc->ha_standby_warm.store(prefix_ok ? 1U : 0U, std::memory_order_relaxed);
+            if (prefix_ok && applied - last_snapshot >= w.nc->snapshot_every && !decisions->reconciling()) {
+                if (capture::write_snapshot(cdir, capture_id, applied, *decisions)) {
+                    last_snapshot = applied;
+                    w.nc->snapshots_written.fetch_add(1, std::memory_order_relaxed);
+                    w.nc->snapshot_last_seq.store(applied, std::memory_order_relaxed);
+                }
+            }
+            const uint64_t hb = w.nc->ha.primary_hb_ns.load(std::memory_order_acquire);
+            const int32_t bound = w.nc->ha_primary_pid.load(std::memory_order_acquire);
+            const int32_t holder = bound > 0 ? bound : w.nc->ha.primary_pid.load(std::memory_order_acquire);
+            if (hb != 0 && now > hb && now - hb > takeover_ns && ha_node->maybe_take_over(now, takeover_ns)) {
+                takeover_hb_ns = hb;
+                old_pid = holder;
+                promoted = true;
+                break;
+            }
+            if (!work) {
+                sleep_us(200);
+            }
+        }
+        if (!promoted) {
+            return 0;
+        }
+        w.nc->ha_primary_slot.store(static_cast<uint32_t>(w.slot_idx), std::memory_order_release);
+        std::fprintf(stderr, "[core %zu] primary heartbeat stale -> took fencing epoch %llu, fencing pid %d\n", w.slot_idx,
+                     static_cast<unsigned long long>(ha_node->epoch()), old_pid);
+        if (old_pid > 0 && old_pid != pid) {
+            ::kill(old_pid, SIGKILL);  // STONITH (a SIGSTOPped primary dies too)
+            while (w.nc->ha_fenced_pid.load(std::memory_order_acquire) != old_pid) {
+                if (w.stop()) {
+                    return 0;
+                }
+                w.heartbeat();
+                sleep_us(200);
+            }
+        }
+    }
+    w.stat_page = &w.nc->procs[sup::kSlotCore];
+
     for (auto& r : fl) {
         if (!r.producer_bind(pid)) {
             return 3;
@@ -1219,14 +1368,10 @@ int run_core(WorkerCtx& w) {
     cc.consumer_bind(pid);
     auto mcur = mkt.cursor_at_latest();
 
-    const std::string cdir = capture::capture_dir(w.run_dir, w.nc->boot_epoch);
-    auto decisions = std::make_unique<capture::Decisions>();
     capture::Producer wal(jtp, *w.nc);
     const uint64_t generation = w.slot->generation.load();
     const auto replayed = capture::tail(jtp);
-    if (!capture::restore(jtp, cdir + "/journal", [&](Kind k, const uint8_t* p, uint16_t n) {
-            return decisions->restore(k, p, n, w.nc->capture_id);
-        })) {
+    if (!prefix_ok || !capture::restore(jtp, cdir + "/journal", apply_record, applied)) {
         // Damaged or gapped history: never guess. Start empty with the fault latched. Venue
         // reconciliation adopts and cancels everything still live; NEW stays blocked until an
         // operator restart (fresh capture).
@@ -1234,19 +1379,33 @@ int run_core(WorkerCtx& w) {
         std::fprintf(stderr, "[core] WAL prefix not restorable -> empty state, journal fault latched\n");
         decisions = std::make_unique<capture::Decisions>();
     }
+    const uint64_t epoch = ha_node->epoch();
+    decisions->set_epoch(epoch);  // SUP-04: every order this incarnation sends carries its epoch
     auto* eng = &decisions->eng;
     w.stat(sup::stat::kCoreReplayed, replayed);
     // RSK-03 / SUP-03: nothing replayed is known to be live until the gateways' views have been
     // reconciled (Stage 4): every non-terminal order starts UNKNOWN, with its exposure reserved.
     w.nc->core_replay_unknown.store(eng->mark_all_unknown(), std::memory_order_relaxed);
     w.nc->core_unknown_orders.store(eng->unknown_orders(), std::memory_order_relaxed);
-    (void)wal.put(Kind::CORE_START, capture::Start{capture::kVersion, w.nc->capture_id, generation}, xproc_now_ns());
+    (void)wal.put(Kind::CORE_START, capture::Start{capture::kVersion, capture_id, generation, epoch}, xproc_now_ns());
+    w.nc->ha_primary_slot.store(static_cast<uint32_t>(w.slot_idx), std::memory_order_release);  // cold primary: kSlotCore
+    w.nc->ha_primary_pid.store(pid, std::memory_order_release);
+    if (takeover_hb_ns != 0) {
+        const uint64_t t = xproc_now_ns();
+        w.nc->ha_takeovers.fetch_add(1, std::memory_order_relaxed);
+        w.nc->ha_last_takeover_ns.store(t, std::memory_order_relaxed);
+        w.nc->ha_last_takeover_gap_ns.store(t - takeover_hb_ns, std::memory_order_relaxed);
+        w.nc->ha_last_catchup_records.store(replayed > applied ? replayed - applied : 0, std::memory_order_relaxed);
+        std::fprintf(stderr, "[core %zu] PRIMARY epoch %llu bound %.1f ms after the last primary heartbeat (%llu records to catch up)\n",
+                     w.slot_idx, static_cast<unsigned long long>(epoch), static_cast<double>(t - takeover_hb_ns) / 1e6,
+                     static_cast<unsigned long long>(replayed > applied ? replayed - applied : 0));
+    }
     w.nc->core_replayed.store(1, std::memory_order_release);
     sup::CoreArmAuthority arm(w.arm_token);
     CoreSink sink{wal, orq, fl, w};
 
     // ---------------- Stage 4: reconcile with every ord-gw ----------------
-    uint64_t cmd_id = (generation << 32) | 1;
+    uint64_t cmd_id = (epoch << 48) | ((generation & 0xFFFFULL) << 32) | 1;
     auto start_recon = [&](unsigned v, uint64_t now) {
         const auto c = make_cmd(protocol::ControlCmdType::RECONCILE_REQUEST, v,
                                 static_cast<uint8_t>(protocol::ControlScope::GATEWAY), cmd_id++);
@@ -1273,6 +1432,20 @@ int run_core(WorkerCtx& w) {
             break;
         }
         sleep_us(500);
+    }
+    // SUP-04: a new epoch reconciles only once every ord-gw has fenced the previous epoch
+    // (its queue drained and its FencingGate raised), so no stale intent can reach a venue after
+    // the venue's open-order snapshot was taken.
+    while (!w.stop()) {
+        w.heartbeat();
+        bool fenced = true;
+        for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+            fenced = fenced && w.nc->gw_fenced_epoch[v].load(std::memory_order_acquire) >= epoch;
+        }
+        if (fenced) {
+            break;
+        }
+        sleep_us(200);
     }
     for (unsigned v = 0; v < sup::kNumVenues; ++v) {
         start_recon(v, xproc_now_ns());
@@ -1319,6 +1492,12 @@ int run_core(WorkerCtx& w) {
         bool work = false;
         const uint64_t now = xproc_now_ns();
         w.heartbeat();
+        if (!ha_node->still_primary()) {
+            // SUP-04: another core holds a newer epoch - this one is fenced; touch nothing more.
+            std::fprintf(stderr, "[core %zu] fenced by epoch %llu -> exit\n", w.slot_idx,
+                         static_cast<unsigned long long>(w.nc->ha.fencing_epoch.load()));
+            return 0;
+        }
         for (auto& r : orq) {
             r.heartbeat(now);
         }
@@ -1675,6 +1854,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
     vi.writer_resync();
     ad.set_transport(&vi, &pipe_send_cb);
     sup::GwOrderView& view = w.nc->gw_orders[v];
+    ha::FencingGate epoch_gate(&w.nc->ha);  // SUP-04: intents of a superseded core epoch never reach the wire
     auto hist = std::make_unique<telemetry::LatencyHistogram>();
     // Phase 4: strategy-1 T2T split by the supervisor's fault window (strategy-kill drill).
     auto s1_hist = std::make_unique<std::array<telemetry::LatencyHistogram, 2>>();
@@ -2070,7 +2250,17 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
             } else if (h->type == static_cast<uint16_t>(protocol::EventType::ORDER_INTENT)) {
                 protocol::OrderIntent o{};
                 std::memcpy(&o, h, sizeof(o));
-                if (o.action == static_cast<uint8_t>(protocol::OrderAction::NEW)) {
+                if (!epoch_gate.admit(ha::fence_epoch_of(o.header.seq))) {
+                    // SUP-04: written by a core whose epoch has been superseded - never send it.
+                    const bool is_new = o.action == static_cast<uint8_t>(protocol::OrderAction::NEW);
+                    const bool is_replace = o.action == static_cast<uint8_t>(protocol::OrderAction::REPLACE);
+                    auto r = exec::make_exec_report(is_replace ? o.orig_client_order_id : o.client_order_id, 0, is_new ? protocol::ExecType::REJECTED : protocol::ExecType::CANCEL_REJECTED,
+                                                    is_new ? protocol::OrderStatus::REJECTED : protocol::OrderStatus::NONE, 0, 0, 0,
+                                                    o.instrument_id, o.side, now, static_cast<uint16_t>(v));
+                    r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::TRADING_LOCKED);
+                    w.nc->gw_stale_epoch_rejects[v].fetch_add(1, std::memory_order_relaxed);
+                    push_exec(r);
+                } else if (o.action == static_cast<uint8_t>(protocol::OrderAction::NEW)) {
                     const sup::GwAdmit adm = sup::gw_admit_new(view, o, sup::exit_gate_open(*w.nc));
                     bool skip_wire = false;
                     if (adm == sup::GwAdmit::SEND) {
@@ -2151,6 +2341,15 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
             }
             orq.consume(h->slot_count);
         }
+        if (active && !recon.active) {
+            // SUP-04: read the epoch first, then see the queue empty - every older intent has been
+            // handled, and the gate rejects any that still arrives.
+            const uint64_t e = epoch_gate.current_epoch();
+            if (e > w.nc->gw_fenced_epoch[v].load(std::memory_order_relaxed) && orq.peek() == nullptr) {
+                (void)epoch_gate.admit(e);
+                w.nc->gw_fenced_epoch[v].store(e, std::memory_order_release);
+            }
+        }
         if (now >= next_timer) {
             ad.heartbeat(now);
             next_timer = now + 100'000'000;
@@ -2213,8 +2412,17 @@ int run_journald(WorkerCtx& w) {
         return 2;
     }
     jtp.consumer_bind(static_cast<int32_t>(::getpid()));
+    // SUP-04: every durable frame is also pushed to the hot-standby core (best effort - the
+    // standby reads any gap back from disk).
+    ipc::ShmSpscRing rpl[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!attach_ring(rpl[i], w.names.get(sup::kShmReplica, i)) || !rpl[i].producer_bind(static_cast<int32_t>(::getpid()))) {
+            return 3;
+        }
+    }
     const std::string dir = capture::capture_dir(w.run_dir, w.nc->boot_epoch) + "/journal";
     auto c = std::make_unique<capture::Consumer>(jtp, *w.nc);
+    c->set_replicas(&rpl[0], &rpl[1]);
     if (!c->open(dir, xproc_now_ns())) {
         // Acknowledged history damaged, or unrelated files: never release ring slots past
         // it. Fail closed: the core sees the fault and the lag and stays cancel-only.
@@ -2240,7 +2448,7 @@ int run_journald(WorkerCtx& w) {
             // supervisor's 3 s shutdown deadline is never hit.
             stop_seen = stop_seen == 0 ? now : stop_seen;
             const bool core_gone = w.nc->core_done.load(std::memory_order_acquire) != 0 ||
-                                   w.nc->procs[sup::kSlotCore].pid.load() <= 0;
+                                   w.nc->procs[w.nc->ha_primary_slot.load(std::memory_order_acquire)].pid.load() <= 0;
             if ((core_gone && c->appended() == capture::tail(jtp)) || now - stop_seen > 2'000'000'000ULL) {
                 break;
             }
@@ -2430,6 +2638,7 @@ struct Supervisor {
     uint64_t journal_stall_ms{0};
     uint64_t journal_stall_at_ms{200};
     uint64_t journal_flood{0};
+    uint64_t snapshot_every{200000};  // SUP-04: standby core snapshot interval (WAL records)
     bool replay_after{false};
     std::array<std::string, sup::kNumStrategies> strategy_names{};
     std::string capture;
@@ -2438,7 +2647,7 @@ struct Supervisor {
     NodeControl* nc{nullptr};
     ipc::ShmBytePipe md_a, md_b, snq, sns, vi[2], vo[2], vq[2], vr[2];
     ipc::ShmSpmcRing mkt;
-    ipc::ShmSpscRing in[sup::kNumStrategies], fl[sup::kNumStrategies], orq[sup::kNumVenues], ex[sup::kNumVenues], dc[sup::kNumVenues], jtp, sc, cc;
+    ipc::ShmSpscRing in[sup::kNumStrategies], fl[sup::kNumStrategies], orq[sup::kNumVenues], ex[sup::kNumVenues], dc[sup::kNumVenues], jtp, rpl[2], sc, cc;
     uint64_t cmd_id{1};
     uint64_t t0{0};
     uint64_t arm_token{0};  // RSK-06: per-boot random token, handed to core + ctrl only
@@ -2496,6 +2705,7 @@ struct Supervisor {
         nc->spin_mode = spin ? 1U : 0U;
         nc->split_gateway_rx = split_gateway_rx ? 1U : 0U;
         nc->md_rate_steps_per_sec = md_rate;
+        nc->snapshot_every = snapshot_every;
         nc->strat_quote_interval_ns = quote_interval_us * 1'000ULL;
         for (unsigned s = 0; s < sup::kNumStrategies; ++s) {
             std::snprintf(nc->strategy_name[s], sizeof(nc->strategy_name[s]), "%s",
@@ -2524,6 +2734,8 @@ struct Supervisor {
                   sns.create(names.get(sup::kShmSnapResp), kSnapRespBytes, epoch) &&
                   mkt.create(names.get(sup::kShmMarket), kMarketSlots, epoch) &&
                   jtp.create(names.get(sup::kShmJournalTap), jtp_slots, epoch) &&
+                  rpl[0].create(names.get(sup::kShmReplica, 0), jtp_slots, epoch) &&
+                  rpl[1].create(names.get(sup::kShmReplica, 1), jtp_slots, epoch) &&
                   sc.create(names.get(sup::kShmSupCmd), kCmdSlots, epoch) && cc.create(names.get(sup::kShmCtrlCmd), kCmdSlots, epoch);
         for (unsigned v = 0; v < sup::kNumVenues && ok; ++v) {
             ok = vi[v].create(names.get(sup::kShmVenueIn, v), kVenuePipeBytes, epoch) &&
@@ -2558,7 +2770,8 @@ struct Supervisor {
         }
         for (unsigned i = 0; i < 2; ++i) {
             for (const char* s : {sup::kShmVenueIn, sup::kShmVenueOut, sup::kShmOrder, sup::kShmExec, sup::kShmIntent,
-                                  sup::kShmFill, sup::kShmVenueQuery, sup::kShmVenueQueryResp, sup::kShmDropCopy}) {
+                                  sup::kShmFill, sup::kShmVenueQuery, sup::kShmVenueQueryResp, sup::kShmDropCopy,
+                                  sup::kShmReplica}) {
                 ipc::ShmRegion::unlink(names.get(s, i));
             }
         }
@@ -2645,6 +2858,7 @@ struct Supervisor {
     void on_crash(std::size_t slot, int status) {
         ProcSlot& ps = nc->procs[slot];
         const sup::SlotSpec spec = sup::kSlotSpecs[slot];
+        const int32_t dead_pid = ps.pid.load();
         nc->last_crash_detect_ns.store(xproc_now_ns(), std::memory_order_relaxed);
         nc->crashes_handled.fetch_add(1, std::memory_order_relaxed);
         ps.state.store(static_cast<uint32_t>(ProcState::FAULTED), std::memory_order_release);
@@ -2667,6 +2881,15 @@ struct Supervisor {
                 break;
             }
             case Role::CORE: {
+                // The bound primary (ha_primary_pid), or the epoch holder that died before binding.
+                // A standby's takeover overwrites ha.primary_pid before the old primary is reaped,
+                // so the bound pid is checked first.
+                if (dead_pid <= 0 || (dead_pid != nc->ha_primary_pid.load(std::memory_order_acquire) &&
+                                      dead_pid != nc->ha.primary_pid.load(std::memory_order_acquire))) {
+                    // SUP-04: a hot standby (or a fenced ex-primary) owns no ring - just restart it.
+                    log("  core %zu was not the epoch holder (standby) -> restart as standby", slot);
+                    break;
+                }
                 nc->trading_state.store(static_cast<uint32_t>(sup::TradingState::LOCKED), std::memory_order_release);
                 nc->core_replayed.store(0);
                 nc->core_reconciled.store(0);
@@ -2678,7 +2901,11 @@ struct Supervisor {
                 }
                 (void)jtp.recover_after_producer_crash();
                 pending_core_rearm = true;
-                log("  TRADING=LOCKED (ord-gw cancel-only, sessions kept); core rings fenced");
+                // SUP-04: the hot standby that took (or will take) the next epoch binds the rings
+                // only after this point.
+                nc->ha_fenced_pid.store(dead_pid, std::memory_order_release);
+                log("  TRADING=LOCKED (ord-gw cancel-only, sessions kept); core rings fenced (epoch %llu holder pid %d)",
+                    static_cast<unsigned long long>(nc->ha.fencing_epoch.load()), dead_pid);
                 break;
             }
             case Role::MD_GW:
@@ -2693,6 +2920,11 @@ struct Supervisor {
                 break;
             case Role::CTRL:
                 (void)cc.recover_after_producer_crash();
+                break;
+            case Role::JOURNALD:
+                for (auto& r : rpl) {
+                    (void)r.recover_after_producer_crash();
+                }
                 break;
             default:
                 break;
@@ -2742,7 +2974,7 @@ struct Supervisor {
                 log("strategy %u restarted and mass cancel confirmed -> re-armed", s);
             }
         }
-        if (pending_core_rearm && nc->core_reconciled.load() != 0 && slot_ready(sup::kSlotCore)) {
+        if (pending_core_rearm && nc->core_reconciled.load() != 0 && slot_ready(nc->ha_primary_slot.load())) {
             pending_core_rearm = false;
             for (unsigned s = 0; s < sup::kNumStrategies; ++s) {
                 if (!pending_strategy_rearm[s]) {
@@ -2839,8 +3071,11 @@ struct Supervisor {
             return fail("Stage 2 timeout");
         }
         mark_stage(2);
-        log("Stage 2: core journal replay done (%llu records)",
-            static_cast<unsigned long long>(nc->procs[sup::kSlotCore].stat[sup::stat::kCoreReplayed].load()));
+        log("Stage 2: core journal replay done (%llu records), fencing epoch %llu",
+            static_cast<unsigned long long>(nc->procs[sup::kSlotCore].stat[sup::stat::kCoreReplayed].load()),
+            static_cast<unsigned long long>(nc->ha.fencing_epoch.load()));
+        // SUP-04: the hot-standby core follows the replicated journal from now on.
+        (void)spawn(sup::kSlotCoreStandby);
         // Stage 3: gateways
         for (std::size_t s : {sup::kSlotMdGw, sup::kSlotOrdGw0, sup::kSlotOrdGw1}) {
             (void)spawn(s);
@@ -2866,13 +3101,13 @@ struct Supervisor {
             (void)spawn(sup::kSlotStrategy0 + s);
         }
         if (!wait_until(30'000, [&] {
-                bool all = true;
+                bool all = slot_ready(sup::kSlotCoreStandby);  // SUP-04: hot standby warm before ARM
                 for (unsigned s = 0; s < sup::kNumStrategies; ++s) {
                     all = all && slot_ready(sup::kSlotStrategy0 + s);
                 }
                 return all;
             })) {
-            return fail("Stage 5 strategy warm-up timeout");
+            return fail("Stage 5 strategy / standby warm-up timeout");
         }
         // Stage 5 is entered LOCKED; ARM_TRADING is its last step.
         mark_stage(5);
@@ -3293,6 +3528,8 @@ int supervisor_main(int argc, char** argv) {
             s.journal_stall_at_ms = std::strtoull(argv[++i], nullptr, 10);
         } else if (a == "--journal-flood" && i + 1 < argc) {
             s.journal_flood = std::strtoull(argv[++i], nullptr, 10);
+        } else if (a == "--snapshot-every" && i + 1 < argc) {
+            s.snapshot_every = std::max<uint64_t>(1, std::strtoull(argv[++i], nullptr, 10));
         } else if (a == "--replay") {
             s.replay_after = true;
         } else if (a == "--strategy" && i + 1 < argc) {
@@ -3361,7 +3598,7 @@ int main(int argc, char** argv) {
                  "              [--md-min-messages N] [--md-min-samples N]\n"
                  "              [--strategy-kill-drill K] [--strategy-leash-ms MS]\n"
                  "              [--jtp-slots N] [--journal-delay-us N] [--journal-stall-ms N]\n"
-                 "              [--journal-stall-at-ms T] [--journal-flood N] [--replay]\n"
+                 "              [--journal-stall-at-ms T] [--journal-flood N] [--snapshot-every N] [--replay]\n"
                  "              [--strategy SID=NAME]...\n"
                  "  %s strategies\n"
                  "  %s replay <run-dir>/capture-<boot-epoch>\n"

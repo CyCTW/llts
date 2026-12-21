@@ -122,6 +122,10 @@ zombie:   仍持有舊 epoch 的 handle 在 claim 時被拒（fenced_writes++）
 
 被 SIGSTOP 暫停的舊 Primary 醒來時，在下一次心跳檢查前仍以為自己是主，會用舊 epoch 送出一批單。這正是閘道 fence 要擋下的情況（下面的實測中擋下了 21,603 筆）。
 
+::: tip 組 C 決議 5：已整合進 `llts_node`
+上述 harness 的 `HaNode` / `FencingGate` 已接進多程序節點：slot 10 的熱備 core 以快照 + WAL + journald 複寫保持同步，主 core 心跳停止 500 ms 後取得新 epoch、同主機 `SIGKILL` 舊主，等 supervisor fence ring 與兩個 `ord-gw` 公布 `gw_fenced_epoch` 後才接手。節點內不採用第 3 步的「閘道已接受日誌」，改由 Stage 4 三方對帳收斂。詳見[核心子系統規格 SUP-04](/specs/core-modules)。
+:::
+
 ---
 
 ## 四、測試矩陣（Debug ASan+UBSan / TSan `halt_on_error=1` / Release 三種組態全綠）

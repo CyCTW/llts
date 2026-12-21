@@ -227,9 +227,35 @@ stateDiagram-v2
   - Drop copy 是 SHM ring，不是獨立的 FIX drop-copy session；ring 滿時丟棄該筆並計數，閘道路徑與對帳仍會帶到該成交。
   - FIX venue 的視圖外殘單撤單依賴 FIX adapter 能否以未知 `ClOrdID` 送出撤單。
 
-### Hot Standby HA 與 Fencing（SUP-04，待組 C 拍板）
-- **已驗證範圍**：`ha::HaNode`、`ha::FencingGate` 與 `tests/ha_failover_harness.hpp` 已完成 100 次雙主故障注入（50 `SIGKILL` + 50 `SIGSTOP`），達成 0 重複、0 遺失、0 epoch 倒退。
-- **目前限制**：HA Standby 與 `FencingGate` **尚未整合進 `llts_node`**（目前節點只有單一 `core` 且 epoch 固定為 1，也沒有 Snapshot 與 Standby 日誌複寫）。是否將 Standby 核心整合進節點**待組 C 拍板**。
+### Hot Standby HA 與 Fencing（SUP-04，組 C 決議 5）
+節點內建一台熱備 core（slot 10，`kSlotCoreStandby`），與主 core 共用同一個 `NodeControl::ha`（`ha::HaControlBlock`）。
+
+- **角色與 epoch**：
+  - 開機時 slot 7 的 core 以 CAS 取得 fencing epoch 1，成為主 core。之後啟動的任何 core（standby slot，或崩潰後重啟的 slot 7）都是熱備。
+  - 主 core 每次 `heartbeat()` 都刷新 `ha.primary_hb_ns`。熱備發現心跳超過 **500 ms** 未更新時，以 CAS 取下一個 epoch（`HaNode::maybe_take_over`）；同時有多台熱備時只有一台會成功。
+  - 主 core 送出的每筆委託，`header.seq` 都是 `make_fenced_seq(epoch, local_seq)`；`cmd_id` 也帶 epoch。WAL 的 `CORE_START` 記錄該實例的 epoch（WAL 版本 2），重播時逐段套回。
+- **熱備如何保持同步**：
+  1. **Snapshot**：先載入最新的 core 狀態快照（`capture-<epoch>/snapshot/core-<wal_seq>.snap`，標頭含 capture id、WAL 序號、FNV 與狀態 CRC），只接受 `wal_seq ≤ journal_durable` 的快照。毀損的快照會被略過，改用前一份。
+  2. **磁碟 WAL**：從快照位置套用已持久化的 WAL 到 `journal_durable`。
+  3. **journald 複寫**：之後追 journald 的複寫 ring。每個 core slot 一條（`rpl0`/`rpl1`），journald 在 group commit、公布 `journal_durable` 之後，把剛持久化的 frame 推給**非主 core** 的 slot，不會阻塞。ring 滿時丟棄並計數；熱備發現序號跳號時，從磁碟補讀該區段（最多每 20 ms 一次）。
+  4. **定期快照**：熱備每 `--snapshot-every N` 筆（預設 200,000）寫一份快照：先寫暫存檔，`fsync` 後 `rename`，再 `fsync` 目錄，只保留最新 2 份。對帳進行中不寫快照。
+- **接手順序（fencing）**：
+  1. 熱備取得新 epoch 後，記下舊主 pid，送出 `SIGKILL`（同主機 STONITH，`SIGSTOP` 卡死的舊主也會被殺）。
+  2. 等 supervisor 回收舊主並 fence core 的輸出 ring（`orq`/`fl`/`jtp` 的 `producer_epoch` 遞增、`TRADING=LOCKED`、寫入 `ha_fenced_pid`）後，才 bind ring。
+  3. 補上 `jtp` 中尚未持久化的尾端（`restore(..., from_seq)`），把所有未終結的單轉為 `UNKNOWN`，寫入帶新 epoch 的 `CORE_START`。
+  4. 等兩個 `ord-gw` 都公布 `gw_fenced_epoch[v] ≥` 新 epoch，再走 Stage 4 對帳，然後由 supervisor 重新上膛。
+- **閘道端 fencing**：`ord-gw` 在每筆 `ORDER_INTENT` 送上線前用 `ha::FencingGate` 檢查 `fence_epoch_of(header.seq)`。舊 epoch 的 NEW 回 `REJECTED`，CANCEL/REPLACE 回 `CANCEL_REJECTED`，計入 `gw_stale_epoch_rejects[v]`。`ord-gw` 先讀取目前 epoch、再確認 `orq` 已清空，才公布 `gw_fenced_epoch[v]`。
+- **舊主自我隔離**：主 core 每圈都檢查 `HaNode::still_primary()`。epoch 已被取走時立即退出，不再寫任何 ring。
+- **崩潰處理**：supervisor 只把「已綁定的主 core」（`ha_primary_pid`）或「尚未綁定的 epoch 持有者」的死亡當成主 core 崩潰並 fence ring。熱備崩潰只會重啟，交易不受影響；重啟後的熱備會從快照開始。
+- **觀測**：`ha.fencing_epoch`、`ha_primary_slot / ha_primary_pid / ha_fenced_pid`、`ha_takeovers`、`ha_last_takeover_gap_ns`（最後一次主心跳到新主綁定的時間）、`ha_last_catchup_records`、`ha_standby_applied / ha_standby_warm / ha_standby_disk_catchups`、`ha_repl_published / ha_repl_dropped`、`snapshots_written / snapshot_last_seq / snapshot_loaded_seq`、`gw_fenced_epoch[v] / gw_stale_epoch_rejects[v]`。core 的統計固定發布在 slot 7 的頁面，與哪一台是主 core 無關。
+- **測試**：
+  - `test_group_c_core`：快照 + 後續紀錄 = 完整歷史（狀態位元組相同），以及快照檔的輪替與毀損回退。
+  - `test_node_safety`：`NodeHotStandbyTakesOverWithANewFencingEpoch` 驗證熱備崩潰不影響交易且重啟後從快照開始，以及兩次主 core `SIGKILL` 的接手（epoch 1→2→3）與重播一致。`NodeStandbyFencesAndKillsAStalledPrimary` 驗證 `SIGSTOP` 卡死的主 core 在 2 s 看門狗之前就被熱備 STONITH。
+- **限制**：
+  - 主備在同一台主機、共用 SHM。STONITH 是同主機的 `SIGKILL`，不是跨機 fencing（例如 IPMI 或交換器埠）。
+  - 複寫是 SHM ring，不是跨機網路複寫。
+  - 接手時間約等於 500 ms 心跳逾時，再加上對帳時間。
+  - 快照只用在同一個 capture 內（熱備重啟）；supervisor 冷啟動仍建立新的 capture，不承接前一次 boot 的狀態。
 
 ---
 
