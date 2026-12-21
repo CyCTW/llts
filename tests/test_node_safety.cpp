@@ -7,7 +7,9 @@
 //   SUP-03  Stage 2 fails while the journal tap is not drained
 //   GW-02   ord-gw rejects (never sends) an order its full SHM view cannot track
 //   ARC-04  hot roles (md-gw, strategy, core, ord-gw) arm AllocationGuard after ARM (0 new)
-//   SUP-01  workers detect supervisor death (PID/heartbeat), self-LOCK, and exit cleanly
+//   SUP-01  workers detect supervisor death (PID/heartbeat), self-LOCK, and wind the node down in
+//           order: core cancels everything, ord-gw carries it, journald makes it durable, the
+//           capture replays (Group C decision 4, no reattach)
 //   GW-01   three-way reconciliation (core <-> ord-gw view <-> venue open orders) and the venue
 //           drop copy fed into core (Group C decision 3)
 // Later spec-alignment items add their node-level regressions here as well.
@@ -119,6 +121,29 @@ struct Node {
         return rc;
     }
 };
+
+
+// SHM segments and run dir of a node whose supervisor never ran its own cleanup.
+void cleanup_shm(unsigned family, const std::string& run_dir) {
+    sup::ShmNames sn{};
+    const unsigned tag = (family << 20U) | (static_cast<unsigned>(::getpid()) & 0xFFFFFU);
+    std::snprintf(sn.tag, sizeof(sn.tag), "%06x", tag);
+    char buf[48]{};
+    const char* fixed[] = {sup::kShmControl, sup::kShmMdLineA, sup::kShmMdLineB, sup::kShmSnapReq, sup::kShmSnapResp,
+                           sup::kShmMarket, sup::kShmJournalTap, sup::kShmSupCmd, sup::kShmCtrlCmd};
+    for (const char* s : fixed) {
+        sn.make(buf, sizeof(buf), s);
+        ipc::ShmRegion::unlink(buf);
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        for (const char* s : {sup::kShmVenueIn, sup::kShmVenueOut, sup::kShmOrder, sup::kShmExec, sup::kShmIntent,
+                              sup::kShmFill, sup::kShmVenueQuery, sup::kShmVenueQueryResp, sup::kShmDropCopy}) {
+            sn.make_idx(buf, sizeof(buf), s, i);
+            ipc::ShmRegion::unlink(buf);
+        }
+    }
+    (void)std::system(("rm -rf " + run_dir).c_str());
+}
 
 }  // namespace
 
@@ -534,6 +559,12 @@ LLTS_TEST(NodeWorkersSelfLockAndExitWhenSupervisorDies) {
     Node n;
     LLTS_REQUIRE(n.boot(0xCU));
     LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 10; }));
+    // Group C decision 4: die while orders are resting at the venues, so the orphan shutdown has
+    // something to cancel.
+    LLTS_REQUIRE(wait_for(10'000, [&] {
+        return n.nc->venue_live_client_orders[0].load() + n.nc->venue_live_client_orders[1].load() > 0 &&
+               n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreLiveOrders].load() > 0;
+    }));
 
     std::array<pid_t, sup::kNumSlots> wpids{};
     for (std::size_t s = 0; s < sup::kNumSlots; ++s) {
@@ -566,26 +597,65 @@ LLTS_TEST(NodeWorkersSelfLockAndExitWhenSupervisorDies) {
     LLTS_EXPECT_EQ(n.nc->trading_state.load(std::memory_order_acquire),
                    static_cast<uint32_t>(sup::TradingState::LOCKED));
     LLTS_EXPECT_GT(n.nc->supervisor_dead_detected.load(std::memory_order_relaxed), 0ULL);
-
-    // Clean up any leftover SHM segments for this test tag (supervisor was SIGKILL'd).
-    sup::ShmNames sn{};
-    const unsigned tag = (0xCU << 20U) | (static_cast<unsigned>(::getpid()) & 0xFFFFFU);
-    std::snprintf(sn.tag, sizeof(sn.tag), "%06x", tag);
-    char buf[48]{};
-    const char* fixed[] = {sup::kShmControl, sup::kShmMdLineA, sup::kShmMdLineB, sup::kShmSnapReq, sup::kShmSnapResp,
-                           sup::kShmMarket, sup::kShmJournalTap, sup::kShmSupCmd, sup::kShmCtrlCmd};
-    for (const char* s : fixed) {
-        sn.make(buf, sizeof(buf), s);
-        ipc::ShmRegion::unlink(buf);
-    }
-    for (unsigned i = 0; i < 2; ++i) {
-        for (const char* s : {sup::kShmVenueIn, sup::kShmVenueOut, sup::kShmOrder, sup::kShmExec, sup::kShmIntent,
-                              sup::kShmFill, sup::kShmVenueQuery, sup::kShmVenueQueryResp, sup::kShmDropCopy}) {
-            sn.make_idx(buf, sizeof(buf), s, i);
-            ipc::ShmRegion::unlink(buf);
+    // Orderly wind-down without a supervisor: core cancelled everything and left flat, the venue
+    // holds nothing, the journal is durable, and the capture replays end to end.
+    LLTS_EXPECT_EQ(n.nc->orphan_shutdown.load(), 1U);
+    LLTS_EXPECT_EQ(n.nc->orphan_core_flat.load(), 1U);
+    LLTS_EXPECT_EQ(n.nc->orphan_core_live_at_exit.load(), 0ULL);
+    LLTS_EXPECT_EQ(n.nc->venue_live_client_orders[0].load() + n.nc->venue_live_client_orders[1].load(), 0ULL);
+    LLTS_EXPECT_EQ(n.nc->core_position.load(), n.nc->venue_net_fill[0].load() + n.nc->venue_net_fill[1].load());
+    LLTS_EXPECT_EQ(n.nc->journal_done.load(), 1U);
+    for (std::size_t s = 0; s < sup::kNumSlots; ++s) {
+        if (sup::kSlotSpecs[s].role != sup::Role::STRATEGY) {  // strategies map NodeControl read-only
+            LLTS_EXPECT_EQ(n.nc->orphan_role_exited[s].load(), 1U);
         }
     }
-    (void)std::system(("rm -rf " + n.run_dir).c_str());
+    std::printf("  orphan shutdown: core live at exit=%llu, venue live=%llu, core pos=%lld venue net=%lld\n",
+                static_cast<unsigned long long>(n.nc->orphan_core_live_at_exit.load()),
+                static_cast<unsigned long long>(n.nc->venue_live_client_orders[0].load() +
+                                                n.nc->venue_live_client_orders[1].load()),
+                static_cast<long long>(n.nc->core_position.load()),
+                static_cast<long long>(n.nc->venue_net_fill[0].load() + n.nc->venue_net_fill[1].load()));
+    const pid_t rp = test::spawn_exe(LLTS_NODE_PATH, {"replay", n.run_dir + "/capture-1"});
+    LLTS_REQUIRE(rp > 0);
+    LLTS_EXPECT_EQ(test::wait_exit(rp), 0);
+
+    // Clean up any leftover SHM segments for this test tag (supervisor was SIGKILL'd).
+    cleanup_shm(0xCU, n.run_dir);
+}
+
+// Group C decision 4: a hung supervisor (SIGSTOP: alive but silent past the 2 s leash) is handled
+// like a crash - same orderly wind-down, and the node never resumes under it (no reattach).
+LLTS_TEST(NodeHungSupervisorWindsDownLikeACrash) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0xDU));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 10; }));
+    ::kill(n.sup, SIGSTOP);
+    // Workers are children of the stopped supervisor (zombies until it is reaped), so the per-role
+    // exit marks are the observable signal. Strategies map NodeControl read-only: no mark.
+    LLTS_EXPECT_TRUE(wait_for(15'000, [&] {
+        for (std::size_t s = 0; s < sup::kNumSlots; ++s) {
+            if (sup::kSlotSpecs[s].role != sup::Role::STRATEGY && n.nc->orphan_role_exited[s].load() == 0) {
+                return false;
+            }
+        }
+        return true;
+    }));
+    LLTS_EXPECT_EQ(n.nc->orphan_shutdown.load(), 1U);
+    LLTS_EXPECT_EQ(n.nc->oob_kill.load(), 1U);
+    LLTS_EXPECT_EQ(n.nc->orphan_core_flat.load(), 1U);
+    LLTS_EXPECT_EQ(n.nc->venue_live_client_orders[0].load() + n.nc->venue_live_client_orders[1].load(), 0ULL);
+    LLTS_EXPECT_EQ(n.nc->journal_done.load(), 1U);
+    const pid_t rp = test::spawn_exe(LLTS_NODE_PATH, {"replay", n.run_dir + "/capture-1"});
+    LLTS_REQUIRE(rp > 0);
+    LLTS_EXPECT_EQ(test::wait_exit(rp), 0);
+    // Release the stopped supervisor: it must not bring anything back.
+    ::kill(n.sup, SIGKILL);
+    ::kill(n.sup, SIGCONT);
+    int st = 0;
+    (void)::waitpid(n.sup, &st, 0);
+    n.sup = -1;
+    cleanup_shm(0xDU, n.run_dir);
 }
 
 // ---------------------------------------------------------------------------------------------

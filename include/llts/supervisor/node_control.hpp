@@ -342,6 +342,14 @@ struct NodeControl {
     std::atomic<uint64_t> supervisor_heartbeat_ns{0};
     uint64_t supervisor_leash_ns{2'000'000'000ULL};
     std::atomic<uint64_t> supervisor_dead_detected{0};
+    // Group C decision 4: orphan shutdown. The first writable worker to see the supervisor gone
+    // latches it; core, ord-gw, journald and the exchange simulator then drain in order
+    // (cancel everything -> reports in -> journal durable) before exiting. No reattach.
+    std::atomic<uint32_t> orphan_shutdown{0};
+    std::atomic<uint64_t> orphan_shutdown_ns{0};
+    std::atomic<uint64_t> orphan_core_live_at_exit{~0ULL};  // core live orders when it left
+    std::atomic<uint32_t> orphan_core_flat{0};              // 1: core left with no live order
+    std::atomic<uint32_t> orphan_role_exited[kNumSlots]{};       // per slot: 1 once the worker returned
 
     std::atomic<uint32_t> stage{0};
     // Written by core only (ARM / DISARM after authorization), plus by the supervisor while core
