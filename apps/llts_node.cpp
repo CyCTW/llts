@@ -4,6 +4,8 @@
 //                        [--md-rate STEPS_PER_SEC] [--quote-interval-us N]
 //                        [--md-min-messages N] [--md-min-samples N]
 //                        [--kill-drill N] [--strategy-kill-drill K] [--strategy-leash-ms MS]
+//                        [--strategy SID=NAME]...
+//   llts_node strategies                                   (list the compiled-in strategy registry)
 //   llts_node worker <role-slot> <tag> <run-dir>          (spawned by the supervisor)
 //   llts_node replay <run-dir>/capture-<boot-epoch>        (offline deterministic replay)
 //   llts_node hw-sim <shm-prefix>                          (Phase 5 ShmDevice: HAL device process)
@@ -19,6 +21,10 @@
 //                          the fault windows.
 //   --md-min-messages N / --md-min-samples N  wait for event counts before draining a timed soak.
 //   --strategy-leash-ms MS heartbeat watchdog timeout for strategies (default 250 ms).
+//
+// Pluggable strategies (R2-5, see supervisor/strategy_process.hpp and apps/llts_node_strategies.hpp):
+//   --strategy SID=NAME    run registry entry NAME in strategy slot SID (default "demo" for every
+//                          slot). Any StrategyConcept strategy registered there runs unchanged.
 //
 // Core WAL / capture options (see persistence/node_wal.hpp and website specs/journal-backpressure):
 //   --jtp-slots N          WAL ring size in 64 B slots (frames = N / 2, default 65536).
@@ -90,7 +96,15 @@
 #include "llts/supervisor/arm_authority.hpp"
 #include "llts/supervisor/node_control.hpp"
 #include "llts/supervisor/node_order_ids.hpp"
+#include "llts/supervisor/strategy_process.hpp"
 #include "llts/telemetry/latency_histogram.hpp"
+
+// Compile-time strategy registry (R2-5). Override with -DLLTS_NODE_STRATEGIES_HEADER="...".
+#if defined(LLTS_NODE_STRATEGIES_HEADER)
+#include LLTS_NODE_STRATEGIES_HEADER
+#else
+#include "apps/llts_node_strategies.hpp"
+#endif
 
 extern char** environ;
 
@@ -897,6 +911,73 @@ int run_strategy(WorkerCtx& w, unsigned sid) {
     }
     alloc_guard.disarm(w);
     return 0;
+}
+
+// Hosted strategy (R2-5): a StrategyConcept strategy from the registry behind StrategyHost.
+// Same rings, binding, warm-up and trading gate as the demo loop above.
+int run_hosted(WorkerCtx& w, unsigned sid, sup::StrategyMain main) {
+    ipc::ShmSpmcRing mkt;
+    ipc::ShmSpscRing intents, fills;
+    if (!attach_ring(mkt, w.names.get(sup::kShmMarket)) || !attach_ring(intents, w.names.get(sup::kShmIntent, sid)) ||
+        !attach_ring(fills, w.names.get(sup::kShmFill, sid))) {
+        return 2;
+    }
+    if (!intents.producer_bind(static_cast<int32_t>(::getpid()))) {
+        return 3;
+    }
+    fills.consumer_bind(static_cast<int32_t>(::getpid()));
+    struct Node {
+        WorkerCtx* w;
+        unsigned sid;
+        HotAllocGuard alloc_guard;
+    } node{&w, sid, {}};
+    sup::StrategyProcessIo io{};
+    io.market = &mkt;
+    io.intents = &intents;
+    io.fills = &fills;
+    io.host.instrument_id = sup::kInstrument;
+    io.host.strategy_id = static_cast<uint8_t>(sid);
+    // IPC-04: (boot_epoch, incarnation) are both encoded, see node_order_ids.hpp
+    io.ids = sup::strategy_order_ids(w.nc->boot_epoch, w.slot->generation.load(), static_cast<uint8_t>(sid));
+    io.node = &node;
+    io.stop = [](void* p) { return static_cast<Node*>(p)->w->stop(); };
+    io.heartbeat = [](void* p) { static_cast<Node*>(p)->w->heartbeat(); };
+    io.set_ready = [](void* p) { static_cast<Node*>(p)->w->set_ready(); };
+    io.may_trade = [](void* p) {
+        const NodeControl& nc = *static_cast<Node*>(p)->w->nc;
+        return sup::exit_gate_open(nc) && nc.quiesce.load(std::memory_order_relaxed) == 0;
+    };
+    io.core_position = [](void* p) {
+        const auto* n = static_cast<Node*>(p);
+        return n->w->nc->core_strategy_position[n->sid].load(std::memory_order_relaxed);
+    };
+    io.idle = [](void* p, bool did_work) { static_cast<Node*>(p)->w->idle(did_work); };
+    io.stat = [](void* p, std::size_t i, uint64_t v) { static_cast<Node*>(p)->w->stat(i, v); };
+    io.loop_begin = [](void* p) {
+        auto* n = static_cast<Node*>(p);
+        n->alloc_guard.arm_if_node_armed(*n->w);
+    };
+    io.publish = [](void* p) {
+        auto* n = static_cast<Node*>(p);
+        n->alloc_guard.publish(*n->w);
+    };
+    io.finish = [](void* p) {
+        auto* n = static_cast<Node*>(p);
+        n->alloc_guard.disarm(*n->w);
+    };
+    return main(io);
+}
+
+int run_strategy_slot(WorkerCtx& w, unsigned sid) {
+    const std::string_view name(w.nc->strategy_name[sid]);
+    const sup::StrategyRegistration* e =
+        sup::find_strategy(node_registry::kNodeStrategies, name.empty() ? std::string_view("demo") : name);
+    if (e == nullptr) {
+        std::fprintf(stderr, "[llts] strategy %u: unknown registry entry '%.*s'\n", sid, static_cast<int>(name.size()),
+                     name.data());
+        return 4;
+    }
+    return e->main == nullptr ? run_strategy(w, sid) : run_hosted(w, sid, e->main);
 }
 
 // Live side of capture::Decisions: record into the WAL (enqueue only, never waits), then
@@ -1880,7 +1961,7 @@ int worker_main(std::size_t slot_idx, const char* tag, const char* run_dir) {
         case Role::CORE:
             return run_core(w);
         case Role::STRATEGY:
-            return run_strategy(w, spec.instance);
+            return run_strategy_slot(w, spec.instance);
     }
     return 1;
 }
@@ -1931,6 +2012,7 @@ struct Supervisor {
     uint64_t journal_stall_at_ms{200};
     uint64_t journal_flood{0};
     bool replay_after{false};
+    std::array<std::string, sup::kNumStrategies> strategy_names{};
     std::string capture;
     uint64_t seen_alerts{0}, seen_locks{0}, last_recovery_arm_ns{0};
     ipc::ShmRegion ctl;
@@ -1996,6 +2078,10 @@ struct Supervisor {
         nc->split_gateway_rx = split_gateway_rx ? 1U : 0U;
         nc->md_rate_steps_per_sec = md_rate;
         nc->strat_quote_interval_ns = quote_interval_us * 1'000ULL;
+        for (unsigned s = 0; s < sup::kNumStrategies; ++s) {
+            std::snprintf(nc->strategy_name[s], sizeof(nc->strategy_name[s]), "%s",
+                          strategy_names[s].empty() ? "demo" : strategy_names[s].c_str());
+        }
         nc->capture_id = (xproc_now_ns() ^ (epoch << 48) ^ (static_cast<uint64_t>(::getpid()) << 20)) | 1U;
         capture = capture::capture_dir(run_dir, epoch);
         if (!capture::write_manifest(capture, capture::Manifest{capture::kVersion, nc->capture_id, epoch, jtp_slots / 2})) {
@@ -2354,6 +2440,7 @@ struct Supervisor {
             static_cast<unsigned long long>(nc->procs[sup::kSlotCore].stat[sup::stat::kCoreReconOrphans].load()));
         // Stage 5: strategies warm up, then ARM_TRADING through ctrl
         for (unsigned s = 0; s < sup::kNumStrategies; ++s) {
+            log("Stage 5: strategy %u runs '%s'", s, nc->strategy_name[s]);
             (void)spawn(sup::kSlotStrategy0 + s);
         }
         if (!wait_until(30'000, [&] {
@@ -2786,6 +2873,19 @@ int supervisor_main(int argc, char** argv) {
             s.journal_flood = std::strtoull(argv[++i], nullptr, 10);
         } else if (a == "--replay") {
             s.replay_after = true;
+        } else if (a == "--strategy" && i + 1 < argc) {
+            // SID=NAME: run registry entry NAME in strategy slot SID
+            const std::string v = argv[++i];
+            const auto eq = v.find('=');
+            const unsigned long sid = eq == std::string::npos ? sup::kNumStrategies : std::strtoul(v.c_str(), nullptr, 10);
+            const std::string name = eq == std::string::npos ? std::string() : v.substr(eq + 1);
+            if (sid >= sup::kNumStrategies || name.size() >= sup::kStrategyNameLen ||
+                sup::find_strategy(node_registry::kNodeStrategies, name) == nullptr) {
+                std::fprintf(stderr, "--strategy %s: expected SID=NAME with SID < %zu and NAME from `llts_node strategies`\n",
+                             v.c_str(), sup::kNumStrategies);
+                return 1;
+            }
+            s.strategy_names[sid] = name;
         }
     }
     s.names.n.set(tag);
@@ -2807,6 +2907,13 @@ int main(int argc, char** argv) {
     }
     if (argc >= 2 && std::strcmp(argv[1], "supervisor") == 0) {
         return supervisor_main(argc, argv);
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "strategies") == 0) {
+        for (const auto& e : node_registry::kNodeStrategies) {
+            std::printf("%-24.*s %s%.*s\n", static_cast<int>(e.name.size()), e.name.data(),
+                        e.main == nullptr ? "[built-in] " : "", static_cast<int>(e.summary.size()), e.summary.data());
+        }
+        return 0;
     }
     if (argc >= 3 && std::strcmp(argv[1], "replay") == 0) {
         // Offline deterministic replay of one capture directory (<run-dir>/capture-<epoch>).
@@ -2833,8 +2940,10 @@ int main(int argc, char** argv) {
                  "              [--strategy-kill-drill K] [--strategy-leash-ms MS]\n"
                  "              [--jtp-slots N] [--journal-delay-us N] [--journal-stall-ms N]\n"
                  "              [--journal-stall-at-ms T] [--journal-flood N] [--replay]\n"
+                 "              [--strategy SID=NAME]...\n"
+                 "  %s strategies\n"
                  "  %s replay <run-dir>/capture-<boot-epoch>\n"
                  "  %s hw-sim <shm-prefix>\n",
-                 argv[0], argv[0], argv[0]);
+                 argv[0], argv[0], argv[0], argv[0]);
     return 1;
 }

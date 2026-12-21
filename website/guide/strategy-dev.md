@@ -154,7 +154,13 @@ bt->run();
 2. `Backtester<S, ExchangeVenue>` 零延遲：與 1 的 SHA-256 與每筆成交相同。
 3. `run_socket_lockstep(rec, pcfg, strategy)`（`include/llts/backtest/socket_lockstep.hpp`）：同一策略經真實 POSIX loopback socket（UDP 行情 + TCP 委託）逐訊息同步執行，SHA-256 必須與 1 相同；不同代表傳輸或分框層有問題，而不是策略。
 
-多程序節點 `llts_node` 目前只跑內建的兩個示範策略，**不能載入自訂策略**；這是待 owner 決定的設計項目（見驗證紀錄）。
+4. `run_node_lockstep(rec, strategy, cfg)`（`include/llts/backtest/node_lockstep.hpp`）：同一策略改走多程序節點的程式碼路徑（md-gw `capture::Market` → `StrategyHost` → core `capture::Decisions` → ord-gw OUCH adapter），只用限價 `NEW` / `CANCEL` 的策略成交紀錄必須與 1 逐筆相同。
+
+## 七之一、放上多程序節點 `llts_node`
+
+回測過的 `StrategyConcept` 策略**不需修改**即可在 `llts_node` 的策略程序執行：在 `apps/llts_node_strategies.hpp` 的編譯期註冊表加一行 `sup::hosted<MyStrategy>("my_strategy", "說明")`，重新建置後以 `llts_node supervisor --strategy 0=my_strategy` 啟動（`llts_node strategies` 列出所有項目）。`./build-release/node_vs_backtest` 示範同一批範例策略在回測與節點路徑上的成交比對。
+
+節點與回測的差異（改單以先撤後下模擬、市價單轉成有保護的 IOC 限價、風控拒絕改由 core 非同步回報、`on_timer` 由節點定時呼叫等）與意圖環格式，見[節點策略程序與意圖環格式](/architecture/node-strategies)。
 
 ## 八、多商品與多 venue
 
