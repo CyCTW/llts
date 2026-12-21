@@ -74,10 +74,10 @@
 | :--- | :--- | :--- | :--- | :--- |
 | R2-1 | 高 | `order_state_machine.hpp:194`：`TradingPipeline` 唯一的急停是 OMS kill flag，只擋新單與改單，不撤在場單。規格模組 7 的 L2/L3 要求急停時批次撤單 | 回測中途急停後，做市的兩張報價仍在場，kill 後 10 µs 之後還成交 4 筆 | **已修**：`trip_kill_switch(mass_cancel = true)`、`cancel_all_open()`；改單在途的委託先記下，`REPLACED` 到達後撤其後繼 ID。`rd_r2_kill_switch_mass_cancels_resting_quotes_mid_backtest`、`rd_r2_mass_cancel_chases_inflight_replace_successor` |
 | R2-2 | 中 | `Backtester::run()` 只能一次跑完，無法在指定時間做營運動作（急停、手動下單） | — | **已修**：`run_until(ts)` 與可寫的 `pipeline()` |
-| R2-3 | 中 | `TradingPipeline` 的 OMS 只實作規格 7 項檢查的 1–4；當日虧損、頻率限制、STP 只存在於 `InlinePreTradeRisk` / `MultiStrategyCore`（`llts_node` 使用）。回測時的風控比實盤弱 | — | **部分修正**：`PipelineRiskGuard`（`max_loss_ticks`、`max_msgs_per_sec` + `burst`、`local_stp`），預設關閉、不改黃金 hash。`rd_r2_local_stp_guard`、`rd_r2_loss_and_rate_guards_in_backtest`。**兩套風控引擎是否統一，待 owner 決定** |
+| R2-3 | 中 | `TradingPipeline` 的 OMS 只實作規格 7 項檢查的 1–4；當日虧損、頻率限制、STP 只存在於 `InlinePreTradeRisk` / `MultiStrategyCore`（`llts_node` 使用）。回測時的風控比實盤弱 | — | **已修（owner 決定：統一）**：單一引擎 `risk::PreTradeRiskEngine` + 單一設定型別 `risk::RiskLimits`（`include/llts/risk/pretrade_engine.hpp`）。`TradingPipeline` 的 OMS 與 `llts_node` core 的每個策略槽位跑同一份檢查、同一個順序；`PipelineRiskGuard` 併入 `RiskLimits`（`max_loss_ticks`、`max_msgs_per_sec` + `burst`、`self_trade_prevention`，預設關閉、不改黃金 hash），core 新增價格護欄與每策略虧損上限；`InlinePreTradeRisk` 共用 `risk::rules`。`tests/test_unified_risk.cpp` 對同一隨機委託流比對管線與 core 的拒絕原因（約 2.4 萬筆新單、11 類檢查都觸發，0 差異）；`node_lockstep_tight_shared_limits_identical` 以同一份緊縮 `RiskLimits` 跑回測與節點，成交逐筆相同 |
 | R2-4 | 中 | 沒有工具能確認策略在真實 socket 上與回測一致 | — | **已修**：`run_socket_lockstep()`，三個策略的 SHA-256 與閉環相同。`rd_r2_socket_paper_trading_equals_closed_loop` |
 | R2-5 | 高（設計） | `apps/llts_node.cpp:603` 的 `run_strategy` 寫死兩個示範策略，多程序節點**無法載入使用者策略**，回測過的策略不能直接放上模擬盤節點 | — | **已修（owner 決定：可插拔）**：編譯期註冊表 `apps/llts_node_strategies.hpp` + `sup::hosted<S>()`，以 `--strategy <sid>=<name>` 選擇；`StrategyHost<S>` 轉譯行情／意圖／回報，意圖環格式見[節點策略程序與意圖環格式](/architecture/node-strategies#intent-ring)。`run_node_lockstep()` 證明 `EmaMomentumTaker`、`DepthImbalanceTaker`、`TwapSlicer`、`ImbalanceTaker` 在節點路徑的成交與回測逐筆相同；改單以先撤後下模擬。`tests/test_node_strategies.cpp`（含真實節點兩槽位 + `llts_node replay`） |
-| R2-6 | 低（設計） | 空方上限的正負號三處不同：`PreTradeRiskConfig::max_short_pos` 是負數（`-1000`），`InlinePreTradeRisk` 的 `max_short_pos` 與 `StrategyBudget::max_short` 是正數 | 在 `PipelineConfig` 填 `+150` 會讓所有賣單被拒 | 指南已標註；**是否統一待 owner 決定** |
+| R2-6 | 低（設計） | 空方上限的正負號三處不同：`PreTradeRiskConfig::max_short_pos` 是負數（`-1000`），`InlinePreTradeRisk` 的 `max_short_pos` 與 `StrategyBudget::max_short` 是正數 | 在 `PipelineConfig` 填 `+150` 會讓所有賣單被拒 | **已修（owner 決定：統一）**：所有空方上限都是正數大小（`150` 允許 `-150`），舊的負數寫法視為同一上限，既有設定行為不變。遷移說明見[策略開發指南第四節](/guide/strategy-dev#short-limit-sign)。`unified_risk_short_limit_is_a_magnitude_everywhere` |
 | R2-7 | 低（設計） | 一個回測只能跑一個策略；跨策略 STP 與子帳本只在 `MultiStrategyCore` | — | **待 owner 決定**；目前可用 `RiskGuarded` 這類包裝或多腿協調者組合 |
 
 ### 第 3 輪：配對交易與雙 venue 套利
@@ -130,7 +130,8 @@
 | `md::BookDepth<N>`（含 `depth_imbalance_bps`、`sweep_vwap_ticks`）、`L3OrderBook::top_depth<N>()` | `include/llts/md/l3_order_book.hpp` |
 | `OuchEnterOrderTemplate::set_tif / set_order_type` | `include/llts/exec/ouch_codec.hpp` |
 | `OwnOrderTracker`、`OwnOrder`、`OwnFill` | `include/llts/strategy/own_order_tracker.hpp` |
-| `TradingPipeline::submit_decisions / cancel_all_open / trip_kill_switch / clear_kill_switch / update_guard / update_risk_config`、`PipelineRiskGuard` | `include/llts/core/trading_pipeline.hpp` |
+| `TradingPipeline::submit_decisions / cancel_all_open / trip_kill_switch / clear_kill_switch / update_risk_config` | `include/llts/core/trading_pipeline.hpp` |
+| `risk::RiskLimits`、`risk::PreTradeRiskEngine`、`risk::AccountLimits`、`risk::rules`（取代 `PipelineRiskGuard`、`StrategyBudget` 的獨立實作） | `include/llts/risk/pretrade_engine.hpp`、`include/llts/risk/risk_rules.hpp` |
 | `OrderStateMachine::for_each_open / update_risk_config` | `include/llts/exec/order_state_machine.hpp` |
 | `Backtester::run_until`、可寫 `pipeline()`、`clock()` | `include/llts/backtest/backtester.hpp` |
 | `run_socket_lockstep` | `include/llts/backtest/socket_lockstep.hpp` |
@@ -148,8 +149,8 @@
 ## 六、待 owner 決定
 
 1. ~~**R2-5**：`llts_node` 的策略程序是否改為可插拔~~ → owner 決定可插拔，已實作（編譯期註冊表，不用 `dlopen`），見[節點策略程序與意圖環格式](/architecture/node-strategies)。單腿策略已可放上節點；多腿協調者上節點仍未支援。
-2. **R2-3**：`TradingPipeline` 的 `PreTradeRiskConfig` + `PipelineRiskGuard` 與 `InlinePreTradeRisk` / `MultiStrategyCore` 是否統一成同一個風控引擎。
-3. **R2-6**：空方上限的正負號慣例是否統一。
+2. ~~**R2-3**：`TradingPipeline` 的 `PreTradeRiskConfig` + `PipelineRiskGuard` 與 `InlinePreTradeRisk` / `MultiStrategyCore` 是否統一成同一個風控引擎~~ → owner 決定統一，已實作（`risk::PreTradeRiskEngine`），見[策略開發指南第四節](/guide/strategy-dev#四、風控設定)。
+3. ~~**R2-6**：空方上限的正負號慣例是否統一~~ → 已統一為正數大小，負數寫法相容。
 4. **R2-7**：回測是否需要原生支援多策略同帳戶（子帳本與跨策略 STP）。
 
 可能與其他工作分支重疊的地方：本分支已乾淨合併 `origin/main`（`41798b1`，含 PR #2 Journal 反壓與 PR #3 Gateway 回呼）。本分支修改了 `include/llts/sim/exchange_simulator.hpp`（R1-4 / R3-2 / R5-4）、`include/llts/core/trading_pipeline.hpp`（R1–R5）、`website/.vitepress/config.mts`（新增「使用者指南」側欄群組）與 `website/architecture/gateway-callbacks.md`（R5-8 補充 `drained()` 語意）；R3-4 的規格圖留給規格對齊審查。沒有修改 journal 程式碼。

@@ -76,8 +76,7 @@ int main(int argc, char** argv) {
     const auto rec = record_synthetic_market(phase6_recording(steps, 0xD5'0001ULL));
     const auto pc = phase6_pipeline_config(1);
     NodeLockstepConfig nc{};
-    nc.budget.max_long = 150;  // the pipeline's PreTradeRiskConfig position limits
-    nc.budget.max_short = 150;
+    nc.budget = pc.risk;  // R2-3: one risk::RiskLimits for the backtest and the node core
     bool ok = true;
     ok = compare("ema_momentum", rec, examples::EmaMomentumTaker{}, pc, nc, true) && ok;
     ok = compare("depth_imbalance", rec, examples::DepthImbalanceTaker{}, pc, nc, true) && ok;

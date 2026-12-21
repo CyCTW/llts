@@ -8,13 +8,16 @@
 #include "llts/common/platform.hpp"
 #include "llts/protocol/canonical_events.hpp"
 #include "llts/risk/inline_pretrade_risk.hpp"
+#include "llts/risk/pretrade_engine.hpp"
 
 namespace llts::core {
 
 // ---------------------------------------------------------------------------------------------
 // Multi-strategy isolation inside llts-core:
-//   - every strategy has its own budget (position, open orders, order size, notional, message
-//     rate) and its own risk state; one strategy exhausting its budget cannot consume another's;
+//   - every strategy has its own budget (risk::RiskLimits: position, open orders, order size,
+//     notional, collar, message rate, loss, STP) checked by its own risk::PreTradeRiskEngine -
+//     the same engine, checks and priority TradingPipeline's OMS runs (R2-3); one strategy
+//     exhausting its budget cannot consume another's;
 //   - an account-wide limit sits on top (sum over strategies);
 //   - cross-strategy self-trade prevention (STP) against all of the account's resting orders;
 //   - mass cancel of one strategy (crash / watchdog) without touching the others;
@@ -39,20 +42,10 @@ enum class StpPolicy : uint8_t {
     CANCEL_RESTING = 1,   // cancel the crossing resting order(s), let the incoming one go
 };
 
-struct StrategyBudget {
-    int64_t max_long{1000};      // per instrument: pos + pending_buy + qty <= max_long
-    int64_t max_short{1000};     // per instrument: pos - pending_sell - qty >= -max_short
-    int64_t max_order_qty{100};
-    int64_t max_notional_ticks{1'000'000'000'000LL};
-    uint32_t max_open_orders{256};
-    uint64_t max_msgs_per_sec{0};  // 0 = unlimited
-    uint64_t burst{0};
-};
-
-struct AccountLimits {
-    int64_t max_long{10'000};
-    int64_t max_short{10'000};
-};
+// R2-3: the per-strategy budget IS the unified risk::RiskLimits; R2-6: short limits are
+// magnitudes (max_short_pos = 200 allows -200; a negative value means the same).
+using StrategyBudget = risk::RiskLimits;
+using AccountLimits = risk::AccountLimits;
 
 enum class CoreOrderState : uint8_t {
     EMPTY = 0,
@@ -104,6 +97,7 @@ struct StrategyStats {
     uint64_t stp_cancels{0};
     uint64_t fills{0};
     uint64_t mass_canceled{0};
+    uint64_t loss_kills{0};
 };
 
 // Output actions produced by the core for the order gateways.
@@ -154,6 +148,8 @@ public:
         for (auto& a : acct_) {
             a = PosState{};
         }
+        ref_px_.fill(0);
+        mark_px_.fill(0);
         for (auto& b : book_heads_) {
             b = -1;
         }
@@ -171,15 +167,77 @@ public:
             return;
         }
         StrategySlot& s = strat_[sid];
-        s.budget = b;
-        s.bucket.configure(b.max_msgs_per_sec, b.burst);
+        s.risk.configure(b);
+        // The armed gate of every slot engine follows the core's ARM / DISARM (RSK-07: the
+        // core starts LOCKED), not the trading_armed field of the limits.
+        s.risk.set_armed(armed_);
         s.state = StrategyState::ACTIVE;
+    }
+
+    // Live limit update (control plane): keeps the strategy's kill flag and rate tokens.
+    void update_strategy_limits(uint16_t sid, const StrategyBudget& b) noexcept {
+        if (sid < MaxStrategies) {
+            strat_[sid].risk.update(b);
+            strat_[sid].risk.set_armed(armed_);
+        }
+    }
+    [[nodiscard]] const StrategyBudget& strategy_limits(uint16_t sid) const noexcept {
+        return strat_[sid].risk.limits();
+    }
+    [[nodiscard]] bool strategy_killed(uint16_t sid) const noexcept {
+        return sid < MaxStrategies && strat_[sid].risk.killed();
+    }
+    void clear_strategy_kill(uint16_t sid) noexcept {
+        if (sid < MaxStrategies) {
+            strat_[sid].risk.clear_kill();
+        }
+    }
+
+    // Collar reference (BBO mid, ticks) for one instrument; 0 = unknown, collar skipped.
+    void set_reference_price(uint32_t inst, int64_t mid_ticks) noexcept {
+        if (inst < MaxInstruments) {
+            ref_px_[inst] = mid_ticks;
+        }
+    }
+    [[nodiscard]] int64_t reference_price(uint32_t inst) const noexcept {
+        return inst < MaxInstruments ? ref_px_[inst] : 0;
+    }
+
+    // Loss limit: mark every strategy's position in `inst` at `mid_ticks`; a strategy whose
+    // cash + pos * mid (summed over instruments with a known mark) is at or below
+    // -max_loss_ticks has its kill flag tripped and its live orders canceled. Returns the
+    // number of strategies killed now.
+    template <typename Emit>
+    uint32_t mark_to_market(uint32_t inst, int64_t mid_ticks, Emit&& emit) noexcept {
+        if (inst >= MaxInstruments || mid_ticks <= 0) {
+            return 0;
+        }
+        mark_px_[inst] = mid_ticks;
+        uint32_t n = 0;
+        for (uint16_t sid = 0; sid < MaxStrategies; ++sid) {
+            n += check_loss(sid, emit) ? 1U : 0U;
+        }
+        return n;
+    }
+    [[nodiscard]] int64_t strategy_pnl_ticks(uint16_t sid) const noexcept {
+        const StrategySlot& s = strat_[sid];
+        __int128 pnl = 0;
+        for (std::size_t i = 0; i < MaxInstruments; ++i) {
+            pnl += static_cast<__int128>(s.pos[i].cash);
+            if (mark_px_[i] > 0) {
+                pnl += static_cast<__int128>(s.pos[i].pos) * mark_px_[i];
+            }
+        }
+        return static_cast<int64_t>(pnl);
     }
 
     void set_account_limits(const AccountLimits& l) noexcept { acct_limits_ = l; }
     void set_stp_policy(StpPolicy p) noexcept { stp_policy_ = p; }
     void set_trading_armed(bool armed) noexcept {
         armed_ = armed;
+        for (auto& st : strat_) {
+            st.risk.set_armed(armed);
+        }
         tier1_->set_global_gate(armed ? risk::TradingGateState::ACTIVE : risk::TradingGateState::HALTED);
     }
     [[nodiscard]] bool trading_armed() const noexcept { return armed_; }
@@ -245,34 +303,45 @@ public:
         }
         const int64_t qty = in.qty;
         const auto side = static_cast<protocol::Side>(in.side);
-        if (qty <= 0 || qty > s.budget.max_order_qty || in.price_ticks <= 0 ||
-            (side != protocol::Side::BUY && side != protocol::Side::SELL)) {
-            return reject(s, protocol::RejectReason::INVALID_QTY, s.stats.rejected_risk);
+        const protocol::RejectReason gate = s.risk.check_gates();
+        if (gate != protocol::RejectReason::NONE) {
+            return reject(s, gate, s.stats.rejected_state);
         }
-        if (find(in.client_order_id) >= 0) {
-            return reject(s, protocol::RejectReason::DUPLICATE_ORDER, s.stats.rejected_risk);
-        }
-        const __int128 notional = static_cast<__int128>(in.price_ticks) * static_cast<__int128>(qty);
-        if (notional > static_cast<__int128>(s.budget.max_notional_ticks)) {
-            return reject(s, protocol::RejectReason::RISK_LIMIT, s.stats.rejected_risk);
-        }
-        if (s.open_orders >= s.budget.max_open_orders) {
-            return reject(s, protocol::RejectReason::RISK_LIMIT, s.stats.rejected_risk);
-        }
-        // Strategy-level worst case (per instrument)
+        // Same engine, checks and priority as the pipeline OMS; the core supplies its own ledgers
+        // (strategy exposure, account limit as the parent, account-wide resting orders for STP).
         PosState& sp = s.pos[in.instrument_id];
         PosState& ap = acct_[in.instrument_id];
-        if (side == protocol::Side::BUY) {
-            if (sp.pos + sp.pending_buy + qty > s.budget.max_long ||
-                ap.pos + ap.pending_buy + qty > acct_limits_.max_long) {
-                return reject(s, protocol::RejectReason::RISK_LIMIT, s.stats.rejected_risk);
-            }
-        } else {
-            if (sp.pos - sp.pending_sell - qty < -s.budget.max_short ||
-                ap.pos - ap.pending_sell - qty < -acct_limits_.max_short) {
-                return reject(s, protocol::RejectReason::RISK_LIMIT, s.stats.rejected_risk);
-            }
+        const risk::OrderCheck c{.side = side,
+                                 .price_ticks = in.price_ticks,
+                                 .qty = qty,
+                                 .reserve = qty,
+                                 .ref_price_ticks = ref_px_[in.instrument_id],
+                                 .open_orders = s.open_orders,
+                                 .count_open = true,
+                                 .duplicate = in.client_order_id == 0 || find(in.client_order_id) >= 0,
+                                 .parent_fits = !risk::rules::valid_side(side) ||
+                                                risk::rules::position_fits(acct_limits_.max_long_pos,
+                                                                           acct_limits_.max_short_pos,
+                                                                           risk::Exposure{ap.pos, ap.pending_buy,
+                                                                                          ap.pending_sell},
+                                                                           side, qty)};
+        // REJECT_INCOMING: a crossing order is refused (SELF_TRADE). CANCEL_RESTING: it passes and
+        // the crossing resting orders are canceled below.
+        const bool stp = s.risk.limits().self_trade_prevention;
+        auto crosses = [&]() noexcept {
+            return stp_policy_ == StpPolicy::REJECT_INCOMING && crosses_own(in.instrument_id, side, in.price_ticks);
+        };
+        const protocol::RejectReason rej =
+            s.risk.check_order(c, risk::Exposure{sp.pos, sp.pending_buy, sp.pending_sell}, now_ns, crosses);
+        if (rej != protocol::RejectReason::NONE) {
+            return reject(s, rej,
+                          rej == protocol::RejectReason::THROTTLED    ? s.stats.rejected_throttle
+                          : rej == protocol::RejectReason::SELF_TRADE ? s.stats.rejected_stp
+                                                                      : s.stats.rejected_risk);
         }
+        // Tier 1 (RSK-01/02, llts_node): the extra layers the shared engine does not cover -
+        // multi-layer kill gates, limit up/down band, market-data staleness, hw_reserved
+        // exposure - after the shared checks, before anything is reserved or canceled.
         if (tier1_on_) {
             // Tier 1 sees the account's exposure as tracked here (single account 0).
             tier1_->set_position_state(in.instrument_id, ap.pos, ap.pending_buy, ap.pending_sell);
@@ -303,21 +372,14 @@ public:
                 return reject(s, protocol::RejectReason::RISK_LIMIT, s.stats.rejected_risk);
             }
         }
-        if (!s.bucket.can_consume(now_ns)) {
-            return reject(s, protocol::RejectReason::THROTTLED, s.stats.rejected_throttle);
-        }
-        // Cross-strategy STP against the account's resting orders on the opposite side.
-        if (crosses_own(in.instrument_id, side, in.price_ticks)) {
-            if (stp_policy_ == StpPolicy::REJECT_INCOMING) {
-                return reject(s, protocol::RejectReason::SELF_TRADE, s.stats.rejected_stp);
-            }
-            cancel_crossing(in.instrument_id, side, in.price_ticks, emit);
-        }
         const int32_t idx = alloc();
         if (idx < 0) {
             return reject(s, protocol::RejectReason::RISK_LIMIT, s.stats.rejected_risk);
         }
-        s.bucket.consume(now_ns);
+        if (stp && stp_policy_ == StpPolicy::CANCEL_RESTING) {
+            cancel_crossing(in.instrument_id, side, in.price_ticks, emit);
+        }
+        s.risk.on_accepted(now_ns);
         CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
         o = CoreOrder{};
         o.clord = in.client_order_id;
@@ -499,16 +561,19 @@ public:
                 }
                 o.leaves -= q;
                 o.cum += q;
+                const int64_t px = r.last_price_ticks > 0 ? r.last_price_ticks : o.price;
                 if (buy) {
                     sp.pending_buy -= q;
                     ap.pending_buy -= q;
                     sp.pos += q;
                     ap.pos += q;
+                    sp.cash -= px * q;
                 } else {
                     sp.pending_sell -= q;
                     ap.pending_sell -= q;
                     sp.pos -= q;
                     ap.pos -= q;
+                    sp.cash += px * q;
                 }
                 ++s.stats.fills;
                 if (o.leaves == 0) {
@@ -650,13 +715,13 @@ private:
         int64_t pos{0};
         int64_t pending_buy{0};
         int64_t pending_sell{0};
+        int64_t cash{0};  // strategy ledgers only: -sum(buy px*q) + sum(sell px*q)
     };
 
     struct alignas(kCacheLineSize) StrategySlot {
         StrategyState state{StrategyState::INACTIVE};
         uint32_t open_orders{0};
-        StrategyBudget budget{};
-        risk::IntegerTokenBucket bucket{};
+        risk::PreTradeRiskEngine risk{};
         std::array<PosState, MaxInstruments> pos{};
         StrategyStats stats{};
     };
@@ -748,15 +813,35 @@ private:
         }
     }
 
+    template <typename Emit>
+    bool check_loss(uint16_t sid, Emit& emit) noexcept {
+        StrategySlot& s = strat_[sid];
+        if (s.state == StrategyState::INACTIVE || s.risk.limits().max_loss_ticks <= 0 || s.risk.killed()) {
+            return false;
+        }
+        if (!s.risk.loss_breached(strategy_pnl_ticks(sid))) {
+            return false;
+        }
+        s.risk.trip_kill();
+        ++s.stats.loss_kills;
+        for (std::size_t i = 0; i < MaxOrders; ++i) {
+            CoreOrder& o = orders_[i];
+            if (o.strategy == sid && mark_cancel_sent(o)) {
+                emit(make_cancel_action(o));
+                ++s.stats.mass_canceled;
+            }
+        }
+        return true;
+    }
+
     [[nodiscard]] bool crosses_own(uint32_t inst, protocol::Side side, int64_t px) const noexcept {
-        // BUY crosses own SELL at price <= px; SELL crosses own BUY at price >= px.
+        // BUY crosses own SELL at price <= px; SELL crosses own BUY at price >= px. An order with
+        // a cancel in flight still counts: it can trade until the venue confirms the cancel
+        // (same rule as the pipeline's local STP index).
         const std::size_t opp = book_slot(inst, side == protocol::Side::BUY ? protocol::Side::SELL : protocol::Side::BUY);
         for (int32_t i = book_heads_[opp]; i >= 0; i = orders_[static_cast<std::size_t>(i)].next) {
             const CoreOrder& o = orders_[static_cast<std::size_t>(i)];
-            if (o.state == CoreOrderState::PENDING_CANCEL) {
-                continue;
-            }
-            if (side == protocol::Side::BUY ? o.price <= px : o.price >= px) {
+            if (risk::rules::crosses(side, px, false, static_cast<protocol::Side>(o.side), o.price)) {
                 return true;
             }
         }
@@ -922,6 +1007,8 @@ private:
     std::array<PosState, MaxInstruments> acct_{};
     std::array<int32_t, MaxInstruments * 2U> book_heads_{};
     AccountLimits acct_limits_{};
+    std::array<int64_t, MaxInstruments> ref_px_{};
+    std::array<int64_t, MaxInstruments> mark_px_{};
     StpPolicy stp_policy_{StpPolicy::REJECT_INCOMING};
     bool armed_{false};
     uint64_t duplicate_execs_{0};

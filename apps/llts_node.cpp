@@ -1367,7 +1367,7 @@ int run_core(WorkerCtx& w) {
                 auto ref = capture::reference(use);
                 ref.consumed = consumed;
                 (void)wal.put(Kind::MARKET_READ, ref, now);
-                decisions->quote(use, now);
+                decisions->quote(use, now, sink);
                 work = true;
             }
         }

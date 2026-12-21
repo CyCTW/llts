@@ -85,7 +85,7 @@ LLTS_TEST(InMemoryClosedLoopZeroAllocHotPath) {
     PipelineConfig pcfg{};
     pcfg.instrument_id = 1;
     pcfg.risk.max_long_pos = 150;
-    pcfg.risk.max_short_pos = -150;
+    pcfg.risk.max_short_pos = 150;
     pcfg.risk.trading_armed = true;
 
     auto pipeline = std::make_unique<
@@ -299,7 +299,7 @@ LLTS_TEST(TenMillionEventDeterministicReplayTenRuns) {
     PipelineConfig pcfg{};
     pcfg.instrument_id = 1;
     pcfg.risk.max_long_pos = 1000;
-    pcfg.risk.max_short_pos = -1000;
+    pcfg.risk.max_short_pos = 1000;
     pcfg.risk.trading_armed = true;
 
     // Run 10 independent 10,000,000-event deterministic replays and assert 100% Bit-identical SHA-256!
@@ -467,7 +467,7 @@ LLTS_TEST(PosixLoopbackUdpTcpClosedLoop) {
     PipelineConfig pcfg{};
     pcfg.instrument_id = 1;
     pcfg.risk.max_long_pos = 200;
-    pcfg.risk.max_short_pos = -200;
+    pcfg.risk.max_short_pos = 200;
     pcfg.risk.trading_armed = true;
 
     auto pipeline = std::make_unique<

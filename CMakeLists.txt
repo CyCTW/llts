@@ -66,6 +66,7 @@ target_compile_definitions(test_gateway_node PRIVATE LLTS_NODE_PATH="$<TARGET_FI
 add_dependencies(test_gateway_node llts_node)
 set_tests_properties(test_gateway_node PROPERTIES TIMEOUT 180)
 llts_add_test(test_multi_strategy_sor tests/test_multi_strategy_sor.cpp)
+llts_add_test(test_unified_risk tests/test_unified_risk.cpp)
 llts_add_test(test_ha_failover tests/test_ha_failover.cpp)
 llts_add_test(test_supervisor_multiprocess tests/test_supervisor_multiprocess.cpp)
 target_compile_definitions(test_supervisor_multiprocess PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")

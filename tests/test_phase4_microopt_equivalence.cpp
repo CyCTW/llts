@@ -90,7 +90,7 @@ LLTS_TEST(BranchlessRiskAndKeySoAMatchBaselineOnRandomOps) {
     using Soa = exec::OrderStateMachine<4096, 16384, false, true>;
     exec::PreTradeRiskConfig cfg{};
     cfg.max_long_pos = 20'000;
-    cfg.max_short_pos = -20'000;
+    cfg.max_short_pos = 20'000;
     cfg.max_order_qty = 120;
     cfg.max_notional_ticks = 15'000'000;
     cfg.price_collar_bps = 300;

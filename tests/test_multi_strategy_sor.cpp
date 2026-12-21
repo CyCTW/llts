@@ -58,13 +58,14 @@ protocol::ExecutionReport rep(uint64_t clord, ExecType et, int32_t last_qty, uin
 std::unique_ptr<Core> make_core() {
     auto c = std::make_unique<Core>();
     core::StrategyBudget b{};
-    b.max_long = 100;
-    b.max_short = 100;
+    b.max_long_pos = 100;
+    b.max_short_pos = 100;
     b.max_order_qty = 50;
+    b.self_trade_prevention = true;
     c->configure_strategy(0, b);
     c->configure_strategy(1, b);
     c->configure_strategy(2, b);
-    c->set_account_limits(core::AccountLimits{150, 150});
+    c->set_account_limits(core::AccountLimits{.max_long_pos = 150, .max_short_pos = 150});
     c->set_trading_armed(true);
     return c;
 }
@@ -124,10 +125,12 @@ LLTS_TEST(ms_cross_strategy_stp_reject_incoming) {
     // same strategy is checked too
     LLTS_EXPECT_EQ(c->on_intent(intent(5, 0, Side::SELL, 100, 5), 1, s), RejectReason::SELF_TRADE);
     LLTS_EXPECT_EQ(c->stats(1).rejected_stp, 2ULL);
-    // once the resting bid is canceled, the sell is allowed
+    // a resting order with a cancel in flight still blocks: it can trade until the venue confirms
     (void)c->request_cancel(1, 0, s);
-    // a resting order with a pending cancel no longer blocks (it can't trade after the venue acks)
-    LLTS_EXPECT_EQ(c->on_intent(intent(6, 1, Side::SELL, 100, 5), 1, s), RejectReason::NONE);
+    LLTS_EXPECT_EQ(c->on_intent(intent(6, 1, Side::SELL, 100, 5), 1, s), RejectReason::SELF_TRADE);
+    // once the cancel is confirmed, the sell is allowed
+    LLTS_EXPECT_TRUE(c->on_exec(rep(1, ExecType::CANCELED, 0, 2)));
+    LLTS_EXPECT_EQ(c->on_intent(intent(7, 1, Side::SELL, 100, 5), 1, s), RejectReason::NONE);
 }
 
 LLTS_TEST(ms_cross_strategy_stp_cancel_resting) {
@@ -234,14 +237,15 @@ LLTS_TEST(ms_randomized_invariants) {
     //   - no two live orders of the account cross each other (STP), checked against a mirror
     auto c = std::make_unique<Core>();
     core::StrategyBudget b{};
-    b.max_long = 60;
-    b.max_short = 60;
+    b.max_long_pos = 60;
+    b.max_short_pos = 60;
     b.max_order_qty = 10;
     b.max_open_orders = 40;
+    b.self_trade_prevention = true;
     for (uint16_t i = 0; i < 4; ++i) {
         c->configure_strategy(i, b);
     }
-    c->set_account_limits(core::AccountLimits{150, 150});
+    c->set_account_limits(core::AccountLimits{.max_long_pos = 150, .max_short_pos = 150});
     c->set_trading_armed(true);
     sim::FastPrng rng(42);
     std::vector<core::CoreAction> outbox;
@@ -312,10 +316,10 @@ LLTS_TEST(ms_randomized_invariants) {
             sp += p;
             spb += pb;
             sps += ps;
-            if (p + pb > b.max_long + 0 && pb > 0) {
+            if (p + pb > b.max_long_pos + 0 && pb > 0) {
                 ++violations;
             }
-            if (p - ps < -b.max_short && ps > 0) {
+            if (p - ps < -b.max_short_pos && ps > 0) {
                 ++violations;
             }
         }

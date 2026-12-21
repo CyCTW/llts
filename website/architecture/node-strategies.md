@@ -97,7 +97,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | `REPLACE_ORDER` | 原生 OUCH 改單 | **以「先撤後下」模擬**：送 `CANCEL(orig)`；撤單確認後送 `NEW(新 ID)`，並回報策略 `REPLACED{orig → 新 ID}`（不轉送 orig 的 `CANCELED` 與新單的 `ACCEPTED`）。orig 先完全成交或撤單被拒時，策略收到 `REJECTED{orig, 'U'}`，與原生改單被拒相同。會失去佇列位置 |
 | `MARKET` | 掃穿對側所有檔位 | 轉成**有保護的限價單**：IOC（或 FOK）價格 = 最後一筆快照對側最差可見檔位 ±`market_protection_ticks`；沒有對側檔位時本地拒絕 `INVALID_PRICE`。`on_order_submitted` 的價格仍是 BBO 中價 |
-| 前置風控 | 管線內 OMS 同步檢查，拒絕走 `on_decision_rejected` | core 檢查（每槽位 `StrategyBudget` + 帳戶上限 + 跨策略 STP），拒絕以 `REJECTED 'O'` 回報**非同步**送回 |
+| 前置風控 | 管線內 OMS 以 `risk::PreTradeRiskEngine` 同步檢查，拒絕走 `on_decision_rejected` | core 每槽位一個同樣的 `risk::PreTradeRiskEngine`（同一份 `risk::RiskLimits`、同一檢查順序）+ 帳戶上限 + 跨策略 STP，拒絕以 `REJECTED 'O'` 回報**非同步**送回。給兩邊同一份 `RiskLimits` 時拒絕的委託相同 |
 | 非可成交的 IOC | 送到 venue，venue 回 `CANCELED` | core 的 SOR 找不到可成交 venue，直接 `REJECTED`（`NO_ROUTE`） |
 | `TopOfBook` 的筆數 | `bid_order_count` / `ask_order_count` 有值 | 快照不帶筆數，固定為 0 |
 | 計時器 | `Backtester::run_until` + `submit_decisions` 由測試驅動 | 策略實作 `on_timer(tob, net_pos, now, out)`（`HasTimerHook`）時，節點每 `HostConfig::timer_interval_ns`（預設 1 ms）呼叫一次 |

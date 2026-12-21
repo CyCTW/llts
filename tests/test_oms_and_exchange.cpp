@@ -38,7 +38,7 @@ LLTS_TEST(OrderIdCodecBitPackingRoundTrip) {
 LLTS_TEST(OutOfOrderOmsRacesAndWorstCaseExposure) {
     PreTradeRiskConfig rcfg{};
     rcfg.max_long_pos = 100;
-    rcfg.max_short_pos = -100;
+    rcfg.max_short_pos = 100;
     rcfg.max_order_qty = 50;
     rcfg.price_collar_bps = 500;  // 5%
     rcfg.trading_armed = true;

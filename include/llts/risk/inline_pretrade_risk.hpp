@@ -8,6 +8,7 @@
 
 #include "llts/common/platform.hpp"
 #include "llts/protocol/canonical_events.hpp"
+#include "llts/risk/risk_rules.hpp"
 
 namespace llts::risk {
 
@@ -579,13 +580,8 @@ public:
                                static_cast<__int128>(s.ref_price_ticks))
                             : (static_cast<__int128>(s.ref_price_ticks) -
                                static_cast<__int128>(req.price_ticks));
-                    if (s.max_collar_bps > 0) {
-                        const __int128 lhs = diff * static_cast<__int128>(10'000);
-                        const __int128 rhs = static_cast<__int128>(s.ref_price_ticks) *
-                                             static_cast<__int128>(s.max_collar_bps);
-                        if (lhs > rhs) {
-                            mask |= kRiskRejectPriceCollar;
-                        }
+                    if (rules::outside_collar(req.price_ticks, s.ref_price_ticks, s.max_collar_bps)) {
+                        mask |= kRiskRejectPriceCollar;
                     }
                     if (s.max_collar_ticks > 0 &&
                         diff > static_cast<__int128>(s.max_collar_ticks)) {
@@ -601,9 +597,7 @@ public:
         if (LLTS_UNLIKELY(req.qty <= 0 || req.qty > s.max_order_qty)) {
             mask |= kRiskRejectOrderSizeOrNotional;
         } else if (LLTS_LIKELY(req.price_ticks > 0)) {
-            const __int128 notional =
-                static_cast<__int128>(req.price_ticks) * static_cast<__int128>(req.qty);
-            if (LLTS_UNLIKELY(notional > static_cast<__int128>(s.max_order_notional_ticks))) {
+            if (LLTS_UNLIKELY(rules::over_notional(req.price_ticks, req.qty, s.max_order_notional_ticks))) {
                 mask |= kRiskRejectOrderSizeOrNotional;
             }
         }
@@ -612,24 +606,11 @@ public:
         // Check 4: Worst-Case Position & Exposure Limit (incl. HW + Non-Atomic Replace)
         // -------------------------------------------------------------------------
         if (LLTS_LIKELY(req.qty > 0)) {
-            if (req.side == protocol::Side::BUY) {
-                const __int128 worst_long =
-                    static_cast<__int128>(s.confirmed_pos) +
-                    static_cast<__int128>(s.pending_buy) +
-                    static_cast<__int128>(s.hw_reserved_buy) +
-                    static_cast<__int128>(delta_qty);
-                if (LLTS_UNLIKELY(worst_long > static_cast<__int128>(s.max_long_pos))) {
-                    mask |= kRiskRejectPositionLimit;
-                }
-            } else {
-                const __int128 worst_short =
-                    static_cast<__int128>(s.confirmed_pos) -
-                    static_cast<__int128>(s.pending_sell) -
-                    static_cast<__int128>(s.hw_reserved_sell) -
-                    static_cast<__int128>(delta_qty);
-                if (LLTS_UNLIKELY(worst_short < -static_cast<__int128>(s.max_short_pos))) {
-                    mask |= kRiskRejectPositionLimit;
-                }
+            // Hardware reservations count as pending exposure (same rule as the core / OMS).
+            const Exposure e{s.confirmed_pos, s.pending_buy + s.hw_reserved_buy, s.pending_sell + s.hw_reserved_sell};
+            const protocol::Side side = req.side == protocol::Side::BUY ? protocol::Side::BUY : protocol::Side::SELL;
+            if (LLTS_UNLIKELY(!rules::position_fits(s.max_long_pos, s.max_short_pos, e, side, delta_qty))) {
+                mask |= kRiskRejectPositionLimit;
             }
         }
 
@@ -644,16 +625,13 @@ public:
         // Check 6: Internal Self-Trade Prevention (Same-Account Cross-Strategy STP)
         // -------------------------------------------------------------------------
         if (s.stp_enabled != 0 && LLTS_LIKELY(req.price_ticks > 0)) {
-            if (req.side == protocol::Side::BUY) {
-                if (LLTS_UNLIKELY(s.own_ask_count[req.account_id] > 0 &&
-                                  req.price_ticks >= s.best_own_ask_ticks[req.account_id])) {
-                    mask |= kRiskRejectSelfTrade;
-                }
-            } else {
-                if (LLTS_UNLIKELY(s.own_bid_count[req.account_id] > 0 &&
-                                  req.price_ticks <= s.best_own_bid_ticks[req.account_id])) {
-                    mask |= kRiskRejectSelfTrade;
-                }
+            // Best own opposite price stands for every own resting order on that side.
+            const bool buy = req.side == protocol::Side::BUY;
+            const bool any = buy ? s.own_ask_count[req.account_id] > 0 : s.own_bid_count[req.account_id] > 0;
+            const int64_t best = buy ? s.best_own_ask_ticks[req.account_id] : s.best_own_bid_ticks[req.account_id];
+            if (LLTS_UNLIKELY(any && rules::crosses(buy ? protocol::Side::BUY : protocol::Side::SELL, req.price_ticks,
+                                                    false, buy ? protocol::Side::SELL : protocol::Side::BUY, best))) {
+                mask |= kRiskRejectSelfTrade;
             }
         }
 

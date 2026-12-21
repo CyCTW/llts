@@ -275,7 +275,7 @@ private:
     [[nodiscard]] core::PipelineConfig make_pcfg() const noexcept {
         core::PipelineConfig p = backtest::phase6_pipeline_config(1, exec::OuchTif::DAY);
         p.risk.max_long_pos = cfg_.max_pos;
-        p.risk.max_short_pos = -cfg_.max_pos;
+        p.risk.max_short_pos = cfg_.max_pos;
         return p;
     }
 
