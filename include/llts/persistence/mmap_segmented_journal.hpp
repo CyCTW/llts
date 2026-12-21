@@ -132,6 +132,8 @@ enum class SegmentedRecordKind : uint16_t {
     MD_SNAPSHOT_ORDERS,
     MD_SNAPSHOT_END,
     MD_END,
+    // GW-01 (Group C decision 3): a venue drop-copy fill the core consumed (OnVenue<ExecutionReport>).
+    DROP_COPY,
 };
 
 struct alignas(64) SegmentFileHeader {

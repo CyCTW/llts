@@ -143,7 +143,8 @@ supervisor 看到 `journal_recovery_ready` 後每 100 ms 最多請求一次 ARM�
 | `STRATEGY_INPUT` | core | 原始意圖 + 來源 ring + 本輪 venue 健康 + 准入閘門結果 | 策略不確定性、跨 ring 順序、健康與 ARMED 狀態都變成資料 |
 | `ORDER_EXEC_APPLIED` | core | 交易所回報 | 回報定序以 core 消費順序為準 |
 | `CONTROL_APPLIED` / `CONTROL_IGNORED` | core | 控制指令（含來源 0=supervisor 1=ctrl 2=core 內部） | 是否套用取決於即時狀態，因此把「決定」記下來 |
-| `RECON_REQUEST` / `RECON_ROW` / `RECON_END` | core | 對帳請求、ord-gw 快照列（含 venue）、結束標記 | 幽靈單 / 孤兒單判定可重播 |
+| `RECON_REQUEST` / `RECON_ROW` / `RECON_END` | core | 對帳請求、ord-gw 轉送的交易所 Open Orders 列（含 venue；三方比對後）、結束標記 | 幽靈單 / 孤兒單判定可重播 |
+| `DROP_COPY` | core | core 消費的交易所 drop-copy 成交（含 venue） | 重播與 core 崩潰恢復以同一規則重新套用（GW-01，組 C 決議 3） |
 | `ORDER_INTENT_WAL`、`STRATEGY_OUTPUT`、`RECONCILE_CORRECTION`、`ADOPT_ORDER` | core | 輸出 | replay 重新產生並逐位元組比對 |
 | `GAP` | core | first / count / kinds | 明確缺口 |
 | `CORE_STATE` | core（正常關機） | 部位、在途、動作數、重複 / 未知回報數、整體 OMS + SOR 狀態 CRC | replay 終點比對 |

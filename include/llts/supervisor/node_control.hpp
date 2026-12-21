@@ -472,6 +472,22 @@ struct NodeControl {
     std::atomic<uint64_t> gw_view_erased[kNumVenues]{};
     std::atomic<uint64_t> gw_replaces_sent[kNumVenues]{};  // RSK-10 native REPLACE frames per venue
     std::atomic<uint64_t> gw_view_full_rejects[kNumVenues]{};  // GW-02: NEW refused, view full
+    // GW-01 three-way reconciliation (Group C decision 3): core ledger <-> ord-gw view <-> venue.
+    std::atomic<uint64_t> gw_recon_queries[kNumVenues]{};         // open-order queries sent to the venue
+    std::atomic<uint64_t> gw_recon_venue_rows[kNumVenues]{};      // live orders the venue reported
+    std::atomic<uint64_t> gw_recon_view_only[kNumVenues]{};       // live in the view, unknown to the venue
+    std::atomic<uint64_t> gw_recon_venue_only[kNumVenues]{};      // live at the venue, missing from the view
+    std::atomic<uint64_t> core_dropcopy_applied{0};   // fills the core took from the drop copy first
+    std::atomic<uint64_t> core_dropcopy_seen{0};      // drop-copy fills already applied via the gateway
+    std::atomic<uint64_t> core_dropcopy_deferred{0};  // drop-copy fills left to the gateway path
+    std::atomic<uint64_t> core_recon_leaves_breaks{0};  // venue shows fewer leaves than the core
+    std::atomic<uint64_t> sim_dropcopy_published[kNumVenues]{};
+    std::atomic<uint64_t> sim_dropcopy_overflow[kNumVenues]{};  // drop-copy ring full: record dropped
+    // Fault injection (tests): ord-gw records the next N NEWs in its view but never sends them
+    // (crash between view write and wire); exchange-sim enters N resting client orders that no
+    // gateway session sent (orders outside the view, e.g. left by another session).
+    std::atomic<uint32_t> fault_gw_unsent_news[kNumVenues]{};
+    std::atomic<uint32_t> fault_sim_foreign_orders[kNumVenues]{};
 
     ProcSlot procs[kMaxProcs]{};
     GwOrderView gw_orders[kNumVenues];
@@ -580,5 +596,8 @@ inline constexpr const char* kShmExec = "ex";       // + venue: ord-gw -> core
 inline constexpr const char* kShmJournalTap = "jtp";
 inline constexpr const char* kShmSupCmd = "sc";     // supervisor -> core
 inline constexpr const char* kShmCtrlCmd = "cc";    // ctrl -> core
+inline constexpr const char* kShmVenueQuery = "vq";  // + venue: ord-gw -> exchange (open-order query)
+inline constexpr const char* kShmVenueQueryResp = "vr";  // + venue: exchange -> ord-gw (query answer)
+inline constexpr const char* kShmDropCopy = "dc";    // + venue: exchange drop copy -> core
 
 }  // namespace llts::sup

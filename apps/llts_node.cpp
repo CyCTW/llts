@@ -342,16 +342,49 @@ using capture::SnapHdrWire;
 using capture::SnapOrderWire;
 using capture::Kind;
 
+// GW-01 (Group C decision 3): open-order query between ord-gw and the venue. The answer is
+// stamped with the venue's outbound stream position at the moment of the snapshot (out_pos):
+// once the gateway has consumed exactly that far, the snapshot and the reports it passed to the
+// core describe the same instant. Record tags: 1 header, 2 rows, 3 end.
+struct VenueQueryWire {
+    uint64_t request;
+    uint32_t venue;
+    uint32_t pad;
+};
+struct VenueQueryHdrWire {
+    uint64_t request;
+    uint64_t out_pos;
+    int64_t net_fill;
+    uint32_t rows;
+    uint32_t venue;
+};
+struct VenueQueryRowWire {
+    uint64_t clord;
+    int64_t price;
+    int64_t leaves;
+    uint8_t side;
+    uint8_t pad[7];
+};
+static_assert(sizeof(VenueQueryRowWire) == 32);
+
 int run_exchange_sim(WorkerCtx& w) {
     ipc::ShmBytePipe md_a, md_b, snq, sns, vi[2], vo[2];
     if (!attach_ring(md_a, w.names.get(sup::kShmMdLineA)) || !attach_ring(md_b, w.names.get(sup::kShmMdLineB)) ||
         !attach_ring(snq, w.names.get(sup::kShmSnapReq)) || !attach_ring(sns, w.names.get(sup::kShmSnapResp))) {
         return 2;
     }
+    ipc::ShmBytePipe vq[2], vr[2];
+    ipc::ShmSpscRing dc[2];
     for (unsigned v = 0; v < 2; ++v) {
-        if (!attach_ring(vi[v], w.names.get(sup::kShmVenueIn, v)) || !attach_ring(vo[v], w.names.get(sup::kShmVenueOut, v))) {
+        if (!attach_ring(vi[v], w.names.get(sup::kShmVenueIn, v)) || !attach_ring(vo[v], w.names.get(sup::kShmVenueOut, v)) ||
+            !attach_ring(vq[v], w.names.get(sup::kShmVenueQuery, v)) ||
+            !attach_ring(vr[v], w.names.get(sup::kShmVenueQueryResp, v)) || !attach_ring(dc[v], w.names.get(sup::kShmDropCopy, v))) {
             return 2;
         }
+        if (!dc[v].producer_bind(static_cast<int32_t>(::getpid()))) {
+            return 3;
+        }
+        vr[v].writer_resync();
     }
     auto v0 = std::make_unique<sim::ExchangeSimulator>(sup::kInstrument);
     auto v1 = std::make_unique<sim::FixVenueSimulator>(sup::kInstrument);
@@ -360,6 +393,8 @@ int run_exchange_sim(WorkerCtx& w) {
     uint64_t md_packets = 0, drop_a = 0, drop_b = 0, drop_both = 0, snaps = 0;
 
     uint64_t sim_msgs = 0, lost_both_msgs = 0, pipe_full = 0;
+    bool foreign_entry = false;  // fault injection: an order entered outside every gateway session
+    uint32_t foreign_seq = 0;
     v0->set_sinks(
         [&](const uint8_t* d, std::size_t n) {
             ++md_packets;
@@ -384,16 +419,28 @@ int run_exchange_sim(WorkerCtx& w) {
                 lost_both_msgs += msgs;  // neither line carries it: only snapshot recovery helps
             }
         },
-        [&](const uint8_t* d, std::size_t n) { pipe_write_blocking(vo[0], d, n); });
+        [&](const uint8_t* d, std::size_t n) {
+            if (!foreign_entry) {
+                pipe_write_blocking(vo[0], d, n);
+            }
+        });
     v1->set_transport(&vo[1], &pipe_send_cb);
 
     // Exchange-side truth for client orders (drop copy): net fills, acks, duplicates, live.
+    // GW-01: the same records feed the venue's open-order query and the drop-copy ring to core.
+    struct LiveOrder {
+        int64_t leaves{0};
+        int64_t price{0};
+        protocol::Side side{protocol::Side::NONE};
+    };
     struct Truth {
         int64_t net{0};
         uint64_t acks{0};
         uint64_t dups{0};
+        uint64_t dc_published{0};
+        uint64_t dc_overflow{0};
         std::unordered_set<uint64_t> acked;
-        std::unordered_map<uint64_t, int64_t> live;
+        std::unordered_map<uint64_t, LiveOrder> live;
     };
     Truth truth[2];
     auto on_dc = [&](unsigned v, const sim::ExchangeSimulator::DropCopyRecord& r) {
@@ -408,18 +455,34 @@ int run_exchange_sim(WorkerCtx& w) {
                     t.live.erase(r.orig_client_order_id);  // RSK-10: a replace retires the original id
                 }
                 if (r.leaves_qty > 0) {
-                    t.live[r.client_order_id] = r.leaves_qty;
+                    t.live[r.client_order_id] = LiveOrder{r.leaves_qty, r.price_ticks, r.side};
                 }
                 break;
             case protocol::ExecType::PARTIAL_FILL:
-            case protocol::ExecType::FILL:
+            case protocol::ExecType::FILL: {
                 t.net += r.side == protocol::Side::BUY ? r.exec_qty : -r.exec_qty;
                 if (r.leaves_qty == 0) {
                     t.live.erase(r.client_order_id);
+                } else if (auto it = t.live.find(r.client_order_id); it != t.live.end()) {
+                    it->second.leaves = r.leaves_qty;
+                }
+                // Drop copy -> core: the fill as the venue booked it, same exec id the gateway
+                // will report (venue-namespaced). A full ring drops the record; the gateway path
+                // and reconciliation still carry the fill.
+                auto x = exec::make_exec_report(r.client_order_id, exec::venue_exec_id(static_cast<uint8_t>(v), r.exec_id),
+                                                r.exec_type,
+                                                r.leaves_qty == 0 ? protocol::OrderStatus::FILLED
+                                                                  : protocol::OrderStatus::PARTIALLY_FILLED,
+                                                r.price_ticks, static_cast<int32_t>(r.exec_qty),
+                                                static_cast<int32_t>(r.leaves_qty), r.instrument_id,
+                                                static_cast<uint8_t>(r.side), r.ts_ns, static_cast<uint16_t>(v));
+                if (dc[v].try_push(x)) {
+                    ++t.dc_published;
                 } else {
-                    t.live[r.client_order_id] = r.leaves_qty;
+                    ++t.dc_overflow;
                 }
                 break;
+            }
             case protocol::ExecType::CANCELED:
             case protocol::ExecType::REJECTED:
             case protocol::ExecType::EXPIRED:
@@ -506,6 +569,62 @@ int run_exchange_sim(WorkerCtx& w) {
                 work = true;
             }
         }
+        // GW-01: open-order queries. Client bytes already written before the query are processed
+        // first (the gateway wrote them earlier), so the snapshot covers every order it sent.
+        for (unsigned v = 0; v < 2; ++v) {
+            const uint8_t* q = vq[v].peek(len, tag);
+            if (q == nullptr) {
+                continue;
+            }
+            VenueQueryWire req{};
+            std::memcpy(&req, q, std::min(len, sizeof(req)));
+            vq[v].consume(len);
+            for (const uint8_t* p = vi[v].peek(len, tag); p != nullptr; p = vi[v].peek(len, tag)) {
+                if (v == 0) {
+                    (void)v0->on_client_wire_bytes(p, len, now);
+                } else {
+                    v1->on_client_bytes(p, len, now);
+                }
+                vi[v].consume(len);
+            }
+            const Truth& t = truth[v];
+            const VenueQueryHdrWire h{req.request, vo[v].write_pos(), t.net, static_cast<uint32_t>(t.live.size()), v};
+            pipe_write_blocking(vr[v], &h, sizeof(h), 1);
+            std::array<VenueQueryRowWire, 128> chunk{};
+            std::size_t c = 0;
+            for (const auto& [clord, o] : t.live) {
+                chunk[c++] = VenueQueryRowWire{clord, o.price, o.leaves, static_cast<uint8_t>(o.side), {}};
+                if (c == chunk.size()) {
+                    pipe_write_blocking(vr[v], chunk.data(), c * sizeof(VenueQueryRowWire), 2);
+                    c = 0;
+                }
+            }
+            if (c > 0) {
+                pipe_write_blocking(vr[v], chunk.data(), c * sizeof(VenueQueryRowWire), 2);
+            }
+            pipe_write_blocking(vr[v], &h, sizeof(h), 3);
+            work = true;
+        }
+        // Fault injection: resting client orders entered outside every gateway session (venue 0).
+        // Far from the touch so they stay live; ids decode to strategy 0 with a foreign generation.
+        if (const uint32_t n = w.nc->fault_sim_foreign_orders[0].exchange(0); n != 0) {
+            for (uint32_t i = 0; i < n; ++i) {
+                exec::OuchEnterOrder e{};
+                e.client_order_id = exec::OrderIdCodec::encode(static_cast<uint8_t>(w.nc->boot_epoch), 0,
+                                                               static_cast<uint8_t>(exec::OrderIdCodec::kGatewayMask),
+                                                               0xF0000U + foreign_seq++);
+                e.side = protocol::Side::BUY;
+                e.qty = 1;
+                e.price_ticks = 50'000;
+                e.instrument_id = sup::kInstrument;
+                e.order_type = exec::OuchOrderType::LIMIT;
+                e.tif = exec::OuchTif::DAY;
+                foreign_entry = true;
+                v0->submit_enter(e, now, true);
+                foreign_entry = false;
+            }
+            work = true;
+        }
         if (const uint8_t* p = snq.peek(len, tag); p != nullptr) {
             snq.consume(len);
             const auto snap = v0->capture_l3_snapshot();
@@ -550,6 +669,8 @@ int run_exchange_sim(WorkerCtx& w) {
                 w.nc->venue_acks[v].store(truth[v].acks, std::memory_order_relaxed);
                 w.nc->venue_duplicate_orders[v].store(truth[v].dups, std::memory_order_relaxed);
                 w.nc->venue_live_client_orders[v].store(truth[v].live.size(), std::memory_order_relaxed);
+                w.nc->sim_dropcopy_published[v].store(truth[v].dc_published, std::memory_order_relaxed);
+                w.nc->sim_dropcopy_overflow[v].store(truth[v].dc_overflow, std::memory_order_relaxed);
             }
             next_pub = now + 1'000'000;
             if (frozen) {
@@ -1031,8 +1152,10 @@ int run_core(WorkerCtx& w) {
             return 2;
         }
     }
+    ipc::ShmSpscRing dc[sup::kNumVenues];
     for (unsigned v = 0; v < sup::kNumVenues; ++v) {
-        if (!attach_ring(orq[v], w.names.get(sup::kShmOrder, v)) || !attach_ring(ex[v], w.names.get(sup::kShmExec, v))) {
+        if (!attach_ring(orq[v], w.names.get(sup::kShmOrder, v)) || !attach_ring(ex[v], w.names.get(sup::kShmExec, v)) ||
+            !attach_ring(dc[v], w.names.get(sup::kShmDropCopy, v))) {
             return 2;
         }
     }
@@ -1058,6 +1181,9 @@ int run_core(WorkerCtx& w) {
         r.consumer_bind(pid);
     }
     for (auto& r : ex) {
+        r.consumer_bind(pid);
+    }
+    for (auto& r : dc) {
         r.consumer_bind(pid);
     }
     sc.consumer_bind(pid);
@@ -1303,6 +1429,24 @@ int run_core(WorkerCtx& w) {
                 ex[v].consume(h->slot_count);
             }
         }
+        // 2b. GW-01: venue drop copy (exchange truth, independent of ord-gw). Recorded, then
+        //     applied when the core can attribute the fill; duplicates of gateway fills drop out.
+        for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+            for (int k = 0; k < 64; ++k) {
+                const protocol::EventHeader* h = dc[v].peek();
+                if (h == nullptr) {
+                    break;
+                }
+                work = true;
+                if (h->type == static_cast<uint16_t>(protocol::EventType::EXECUTION_REPORT)) {
+                    protocol::ExecutionReport r{};
+                    std::memcpy(&r, h, sizeof(r));
+                    (void)wal.put(Kind::DROP_COPY, capture::OnVenue<protocol::ExecutionReport>{r, v, 0}, now);
+                    (void)decisions->drop_copy(v, r, sink);
+                }
+                dc[v].consume(h->slot_count);
+            }
+        }
         // RSK-03: link-down and ack-timeout UNKNOWN transitions happen deterministically inside
         // Decisions::intent() from recorded STRATEGY_INPUT; trigger reconciliation if any timed out.
         if (const uint32_t timed_out = decisions->last_ack_timeout_venues; timed_out != 0) {
@@ -1446,6 +1590,10 @@ int run_core(WorkerCtx& w) {
             w.stat(sup::stat::kCoreLiveOrders, eng->live_orders());
             w.stat(sup::stat::kCoreReconGhosts, decisions->ghosts);
             w.stat(sup::stat::kCoreReconOrphans, decisions->orphans);
+            w.nc->core_dropcopy_applied.store(decisions->dropcopy_applied, std::memory_order_relaxed);
+            w.nc->core_dropcopy_seen.store(decisions->dropcopy_seen, std::memory_order_relaxed);
+            w.nc->core_dropcopy_deferred.store(decisions->dropcopy_deferred, std::memory_order_relaxed);
+            w.nc->core_recon_leaves_breaks.store(decisions->recon_leaves_breaks, std::memory_order_relaxed);
             w.nc->core_stp_rejects.store(stp, std::memory_order_relaxed);
             w.nc->core_stale_md_rejects.store(stale_rej, std::memory_order_relaxed);
             w.nc->core_collar_rejects.store(collar_rej, std::memory_order_relaxed);
@@ -1473,10 +1621,13 @@ template <typename Adapter>
 int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
     ipc::ShmSpscRing orq, ex;
     ipc::ShmBytePipe vi, vo;
+    ipc::ShmBytePipe vq, vr;
     if (!attach_ring(orq, w.names.get(sup::kShmOrder, v)) || !attach_ring(ex, w.names.get(sup::kShmExec, v)) ||
-        !attach_ring(vi, w.names.get(sup::kShmVenueIn, v)) || !attach_ring(vo, w.names.get(sup::kShmVenueOut, v))) {
+        !attach_ring(vi, w.names.get(sup::kShmVenueIn, v)) || !attach_ring(vo, w.names.get(sup::kShmVenueOut, v)) ||
+        !attach_ring(vq, w.names.get(sup::kShmVenueQuery, v)) || !attach_ring(vr, w.names.get(sup::kShmVenueQueryResp, v))) {
         return 2;
     }
+    vq.writer_resync();
     const auto pid = static_cast<int32_t>(::getpid());
     if (!ex.producer_bind(pid)) {
         return 3;
@@ -1591,6 +1742,138 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
         }
     }
     uint32_t last_gate = static_cast<uint32_t>(sup::TradingState::LOCKED);
+
+    // GW-01 three-way reconciliation (Group C decision 3). On RECONCILE_REQUEST ord-gw queries the
+    // venue's open orders. The answer carries the venue's outbound stream position at the
+    // snapshot; once this gateway has consumed that far, every report the venue sent before the
+    // snapshot is already in core's ring, so the rows sent next describe the same instant:
+    //   venue rows      -> core (live at the venue; core adopts + cancels the ones it lacks)
+    //   view-only live  -> closed in the view as REJECTED and not reported (core closes its ghost)
+    //   venue-only live -> added to the view so the core's cancel can be sent
+    // No answer within 1 s -> the query is re-sent (fail closed: core stays reconciling).
+    struct ReconState {
+        bool active{false};
+        bool have_hdr{false};
+        bool complete{false};
+        protocol::ControlCommand cmd{};
+        uint64_t request{0};
+        uint64_t sent_ns{0};
+        VenueQueryHdrWire hdr{};
+        std::size_t rows{0};
+    } recon;
+    auto qrows = std::make_unique<std::array<VenueQueryRowWire, sup::kGwOrderCap>>();
+    uint64_t query_seq = 0;
+    auto send_query = [&](uint64_t now) {
+        recon.request = (static_cast<uint64_t>(static_cast<uint32_t>(::getpid())) << 32) | ++query_seq;
+        recon.have_hdr = false;
+        recon.complete = false;
+        recon.rows = 0;
+        recon.sent_ns = now;
+        const VenueQueryWire q{recon.request, v, 0};
+        pipe_write_blocking(vq, &q, sizeof(q), 1);
+        w.nc->gw_recon_queries[v].fetch_add(1, std::memory_order_relaxed);
+    };
+    auto finish_recon = [&](uint64_t now) {
+        auto* rows = qrows->data();
+        std::sort(rows, rows + recon.rows,
+                  [](const VenueQueryRowWire& a, const VenueQueryRowWire& b) { return a.clord < b.clord; });
+        auto at_venue = [&](uint64_t clord) {
+            return std::binary_search(rows, rows + recon.rows, VenueQueryRowWire{clord, 0, 0, 0, {}},
+                                      [](const VenueQueryRowWire& a, const VenueQueryRowWire& b) { return a.clord < b.clord; });
+        };
+        uint64_t view_only = 0, venue_only = 0;
+        for (auto& e : view.e) {
+            if (e.used != 0 && !is_terminal_status(e.status) && !at_venue(e.clord)) {
+                // Live here, unknown to the venue: it never reached the wire (or a replace
+                // successor the venue never accepted). Never report it live.
+                ++view_only;
+                e.status = static_cast<uint8_t>(protocol::OrderStatus::REJECTED);
+                e.leaves = 0;
+                drop_successor(e);
+                schedule_retire(e.clord, now);
+            }
+        }
+        for (auto& e : view.e) {
+            // an original whose replace successor just closed keeps working without it
+            if (e.used != 0 && e.repl != 0) {
+                if (const sup::GwOrderEntry* sc = view.find(e.repl); sc == nullptr || is_terminal_status(sc->status)) {
+                    e.repl = 0;
+                }
+            }
+        }
+        for (std::size_t i = 0; i < recon.rows; ++i) {
+            const VenueQueryRowWire& q = rows[i];
+            sup::GwOrderEntry* e = view.find(q.clord);
+            if (e == nullptr || is_terminal_status(e->status)) {
+                ++venue_only;
+                if (e == nullptr) {
+                    e = view.insert(q.clord);
+                }
+                if (e != nullptr) {
+                    *e = sup::GwOrderEntry{q.clord, q.price, q.leaves, q.leaves, sup::kInstrument, q.side,
+                                           static_cast<uint8_t>(protocol::OrderStatus::WORKING),
+                                           exec::OrderIdCodec::strategy_id(q.clord), 1};
+                }
+            } else {
+                e->leaves = q.leaves;
+            }
+            auto r = exec::make_exec_report(q.clord, 0, protocol::ExecType::NONE,
+                                            e != nullptr ? static_cast<protocol::OrderStatus>(e->status)
+                                                         : protocol::OrderStatus::WORKING,
+                                            q.price, 0, static_cast<int32_t>(q.leaves), sup::kInstrument, q.side, now,
+                                            static_cast<uint16_t>(v));
+            r.header.flags = protocol::FLAG_REPLAY;
+            push_exec(r);
+        }
+        push_blocking(ex, recon.cmd, w);  // end-of-snapshot marker
+        w.nc->gw_recon_venue_rows[v].fetch_add(recon.rows, std::memory_order_relaxed);
+        w.nc->gw_recon_view_only[v].fetch_add(view_only, std::memory_order_relaxed);
+        w.nc->gw_recon_venue_only[v].fetch_add(venue_only, std::memory_order_relaxed);
+        if (view_only != 0 || venue_only != 0) {
+            std::fprintf(stderr, "[ord-gw %u] three-way reconciliation: venue rows=%zu view-only=%llu venue-only=%llu\n", v,
+                         recon.rows, static_cast<unsigned long long>(view_only),
+                         static_cast<unsigned long long>(venue_only));
+        }
+        recon = ReconState{};
+    };
+    auto poll_recon = [&](uint64_t now) -> bool {
+        bool did = false;
+        std::size_t qlen = 0;
+        uint32_t qtag = 0;
+        while (!recon.complete) {
+            const uint8_t* p = vr.peek(qlen, qtag);
+            if (p == nullptr) {
+                break;
+            }
+            did = true;
+            if (qtag == 1 && qlen >= sizeof(VenueQueryHdrWire)) {
+                VenueQueryHdrWire hdr{};
+                std::memcpy(&hdr, p, sizeof(hdr));
+                recon.have_hdr = hdr.request == recon.request;
+                recon.hdr = hdr;
+                recon.rows = 0;
+            } else if (qtag == 2 && recon.have_hdr) {
+                const std::size_t n = qlen / sizeof(VenueQueryRowWire);
+                for (std::size_t i = 0; i < n && recon.rows < qrows->size(); ++i) {
+                    std::memcpy(&(*qrows)[recon.rows++], p + i * sizeof(VenueQueryRowWire), sizeof(VenueQueryRowWire));
+                }
+            } else if (qtag == 3 && recon.have_hdr) {
+                recon.complete = true;  // stale answers (older request ids) are skipped whole
+            }
+            vr.consume(qlen);
+        }
+        if (!recon.complete) {
+            if (now - recon.sent_ns > 1'000'000'000ULL) {
+                send_query(now);
+            }
+            return did;
+        }
+        if (vo.read_pos() < recon.hdr.out_pos) {
+            return did;  // reports from before the snapshot still to be processed
+        }
+        finish_recon(now);
+        return true;
+    };
 
     // Optional stand-in for a framework-owned RX thread. Only RX touches
     // peek_at's cached write cursor. Only the owner commits the SHM read cursor,
@@ -1715,7 +1998,10 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
             ready = true;
             w.set_ready();
         }
-        for (int k = 0; k < 64 && active; ++k) {
+        if (recon.active) {
+            work = poll_recon(now) || work;
+        }
+        for (int k = 0; k < 64 && active && !recon.active; ++k) {
             if (rx && rx->state() != exec::GatewayState::OPEN) {
                 break;
             }
@@ -1728,24 +2014,33 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                 protocol::ControlCommand c{};
                 std::memcpy(&c, h, sizeof(c));
                 if (static_cast<protocol::ControlCmdType>(c.cmd_type) == protocol::ControlCmdType::RECONCILE_REQUEST) {
-                    for (const auto& e : view.e) {
-                        if (e.used != 0 && !is_terminal_status(e.status)) {
-                            auto r = exec::make_exec_report(e.clord, 0, protocol::ExecType::NONE,
-                                                            static_cast<protocol::OrderStatus>(e.status), e.price, 0,
-                                                            static_cast<int32_t>(e.leaves), e.instrument, e.side, now,
-                                                            static_cast<uint16_t>(v));
-                            r.header.flags = protocol::FLAG_REPLAY;
-                            push_exec(r);
-                        }
-                    }
-                    push_blocking(ex, c, w);  // end-of-snapshot marker
+                    // GW-01: ask the venue for its open orders; the rows go to core once the
+                    // answer and every report written before it have been processed (below).
+                    // Orders behind this request wait until then.
+                    recon.active = true;
+                    recon.cmd = c;
+                    send_query(now);
+                    orq.consume(h->slot_count);
+                    break;
                 }
             } else if (h->type == static_cast<uint16_t>(protocol::EventType::ORDER_INTENT)) {
                 protocol::OrderIntent o{};
                 std::memcpy(&o, h, sizeof(o));
                 if (o.action == static_cast<uint8_t>(protocol::OrderAction::NEW)) {
                     const sup::GwAdmit adm = sup::gw_admit_new(view, o, sup::exit_gate_open(*w.nc));
+                    bool skip_wire = false;
                     if (adm == sup::GwAdmit::SEND) {
+                        // Fault injection: view written, process "dies" before the wire.
+                        for (uint32_t f = w.nc->fault_gw_unsent_news[v].load(std::memory_order_relaxed); f != 0;) {
+                            if (w.nc->fault_gw_unsent_news[v].compare_exchange_weak(f, f - 1U)) {
+                                skip_wire = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (adm == sup::GwAdmit::SEND && skip_wire) {
+                        ++sent;
+                    } else if (adm == sup::GwAdmit::SEND) {
                         (void)ad.send_new(o, now);
                         const uint64_t t = xproc_now_ns();
                         if (o.header.ts_ns != 0 && t > o.header.ts_ns) {
@@ -2084,9 +2379,9 @@ struct Supervisor {
     uint64_t seen_alerts{0}, seen_locks{0}, last_recovery_arm_ns{0};
     ipc::ShmRegion ctl;
     NodeControl* nc{nullptr};
-    ipc::ShmBytePipe md_a, md_b, snq, sns, vi[2], vo[2];
+    ipc::ShmBytePipe md_a, md_b, snq, sns, vi[2], vo[2], vq[2], vr[2];
     ipc::ShmSpmcRing mkt;
-    ipc::ShmSpscRing in[sup::kNumStrategies], fl[sup::kNumStrategies], orq[sup::kNumVenues], ex[sup::kNumVenues], jtp, sc, cc;
+    ipc::ShmSpscRing in[sup::kNumStrategies], fl[sup::kNumStrategies], orq[sup::kNumVenues], ex[sup::kNumVenues], dc[sup::kNumVenues], jtp, sc, cc;
     uint64_t cmd_id{1};
     uint64_t t0{0};
     uint64_t arm_token{0};  // RSK-06: per-boot random token, handed to core + ctrl only
@@ -2177,7 +2472,10 @@ struct Supervisor {
             ok = vi[v].create(names.get(sup::kShmVenueIn, v), kVenuePipeBytes, epoch) &&
                  vo[v].create(names.get(sup::kShmVenueOut, v), kVenuePipeBytes, epoch) &&
                  orq[v].create(names.get(sup::kShmOrder, v), kOrderSlots, epoch) &&
-                 ex[v].create(names.get(sup::kShmExec, v), kExecSlots, epoch);
+                 ex[v].create(names.get(sup::kShmExec, v), kExecSlots, epoch) &&
+                 vq[v].create(names.get(sup::kShmVenueQuery, v), kSnapReqBytes, epoch) &&
+                 vr[v].create(names.get(sup::kShmVenueQueryResp, v), kSnapRespBytes, epoch) &&
+                 dc[v].create(names.get(sup::kShmDropCopy, v), kExecSlots, epoch);
         }
         for (unsigned s = 0; s < sup::kNumStrategies && ok; ++s) {
             ok = in[s].create(names.get(sup::kShmIntent, s), kIntentSlots, epoch) &&
@@ -2203,7 +2501,7 @@ struct Supervisor {
         }
         for (unsigned i = 0; i < 2; ++i) {
             for (const char* s : {sup::kShmVenueIn, sup::kShmVenueOut, sup::kShmOrder, sup::kShmExec, sup::kShmIntent,
-                                  sup::kShmFill}) {
+                                  sup::kShmFill, sup::kShmVenueQuery, sup::kShmVenueQueryResp, sup::kShmDropCopy}) {
                 ipc::ShmRegion::unlink(names.get(s, i));
             }
         }
