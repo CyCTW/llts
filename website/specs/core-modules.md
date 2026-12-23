@@ -186,6 +186,8 @@ stateDiagram-v2
 ```
 
 - **冪等去重**：每筆委託記錄已處理之 `exec_id` 集合，重送回報絕不重複加計成交量。
+- **撤單與改單交錯**（`tests/test_order_change_races.cpp` 逐一驗證）：
+  - 撤單一律送給「還活著的那張單」：以已被 `REPLACED` 的舊 ID 撤單，core 沿改單鏈轉送給最後的後繼單；以尚未確認的後繼 ID 撤單，記在原單上，等改單有結果再送。只有整條鏈都已終結時才不送。
 - **跨場 SOR（`SmartOrderRouter`，GW-03）**：目前實作為**跨場路由**（在 OUCH 場與 FIX 場之間依延遲、手續費與連線健康度選擇被動／主動路徑）；同交易所多條 Session 的 **Session Striping** 尚未實作，列為待辦。
 
 ---

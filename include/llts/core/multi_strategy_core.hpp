@@ -486,18 +486,24 @@ public:
             c, risk::Exposure{sp.pos, sp.pending_buy, sp.pending_sell}, now_ns, crosses);
     }
 
+    // The requester may still know the order by an id the venue has already replaced (its CANCEL
+    // crossed the REPLACED) or by a successor id the venue has not confirmed yet: the cancel
+    // always goes to the order that carries on, never nowhere.
     template <typename Emit>
     protocol::RejectReason request_cancel(uint64_t clord, uint16_t requester, Emit&& emit) noexcept {
-        const int32_t idx = find(clord);
+        int32_t idx = find(clord);
         if (idx < 0) {
             return protocol::RejectReason::UNKNOWN_ORDER;
         }
-        CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
-        if (requester < MaxStrategies && o.strategy != requester) {
+        if (requester < MaxStrategies && orders_[static_cast<std::size_t>(idx)].strategy != requester) {
             return protocol::RejectReason::UNKNOWN_ORDER;  // isolation: cannot cancel others' orders
         }
-        if (is_terminal(o.state) || o.state == CoreOrderState::PENDING_CANCEL ||
-            o.state == CoreOrderState::PENDING_SUCCESSOR ||
+        idx = surviving(idx);
+        if (idx < 0) {
+            return protocol::RejectReason::NONE;  // finished
+        }
+        CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
+        if (o.state == CoreOrderState::PENDING_CANCEL ||
             (o.state == CoreOrderState::UNKNOWN && o.prev_state == CoreOrderState::PENDING_CANCEL)) {
             return protocol::RejectReason::NONE;
         }
@@ -1254,6 +1260,23 @@ private:
             return o.prev_state;
         }
         return CoreOrderState::LIVE;
+    }
+
+    // The live order that `idx` turned into: itself, the end of its chain of confirmed replaces,
+    // or - for a successor id still waiting for REPLACED - the original that carries the pending
+    // replace. -1 if nothing of it is left alive.
+    [[nodiscard]] int32_t surviving(int32_t idx) const noexcept {
+        for (std::size_t n = 0; idx >= 0 && n < MaxOrders; ++n) {
+            const CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
+            if (o.state == CoreOrderState::REPLACED) {
+                idx = find(o.repl_clord);  // recycled slot: the successor finished long ago
+            } else if (o.state == CoreOrderState::PENDING_SUCCESSOR) {
+                idx = find(o.pred_clord);
+            } else {
+                return is_terminal(o.state) ? -1 : idx;
+            }
+        }
+        return -1;
     }
 
     // Extra exposure a pending replace needs on top of the original's leaves.
