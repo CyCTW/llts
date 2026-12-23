@@ -21,7 +21,8 @@
 // Sink concept:
 //   bool order(const protocol::OrderIntent&, bool opening)  -> routed. `opening` = NEW or
 //                         REPLACE; an opening action that could not be recorded is never routed
-//                         (the core then undoes it: ghost NEW closed, unsent REPLACE reverted).
+//                         (the core then undoes it: ghost NEW closed, unsent REPLACE reverted
+//                         and answered to the strategy as a refused replace).
 //   void notify(const protocol::ExecutionReport&, int32_t owner)
 //   template <class T> void record(Kind, const T&)           (RECONCILE_CORRECTION, ADOPT_ORDER)
 
@@ -331,8 +332,8 @@ public:
     }
 
     template <class Sink>
-    auto dispatcher(Sink& s) {
-        return [this, &s](const CoreAction& a) {
+    auto dispatcher(Sink& s, uint64_t now = 0) {
+        return [this, &s, now](const CoreAction& a) {
             if (restoring_) {
                 return;  // journal restore: the WAL records that follow carry these actions
             }
@@ -348,9 +349,24 @@ public:
                     (void)close_ghost(o.client_order_id);
                 } else if (opening) {
                     (void)eng.revert_unsent_replace(o.orig_client_order_id, [](const CoreAction&) {});
+                    replace_undone(o.orig_client_order_id, o.client_order_id, protocol::RejectReason::TRADING_LOCKED,
+                                   now, s);
                 }
             }
         };
+    }
+
+    // The core undid a replace the venue never got. The strategy still waits for an answer.
+    template <class Sink>
+    void replace_undone(uint64_t orig, uint64_t successor, protocol::RejectReason why, uint64_t now, Sink& s) {
+        const CoreOrder* o = eng.order(orig);
+        if (o == nullptr) {
+            return;
+        }
+        auto r = exec::make_exec_report(orig, successor, protocol::ExecType::CANCEL_REJECTED,
+                                        protocol::OrderStatus::NONE, 0, 0, 0, o->instrument, o->side, now, o->venue);
+        r.reject_reason = static_cast<uint8_t>(why);
+        notify(s, r, o->strategy);
     }
 
     template <class Sink>
@@ -419,7 +435,7 @@ public:
         } else if (last_quote_ns != 0) {
             eng.on_market_data(cfg_.instrument_id, last_quote_mid, last_quote_ns, false);
         }
-        const auto rej = eng.on_intent(x, now, dispatcher(s));
+        const auto rej = eng.on_intent(x, now, dispatcher(s, now));
         if (rej != protocol::RejectReason::NONE) {
             reject(rej);
         }
@@ -722,8 +738,9 @@ public:
                 continue;  // resolved by a report that preceded the snapshot
             }
             // RSK-10: a replace the gateway never saw (successor absent from its view) is undone.
-            if (const uint64_t succ = eng.pending_replacement(clord); succ != 0 && !rc.has_gw(succ)) {
-                (void)eng.revert_unsent_replace(clord, dispatcher(s));
+            if (const uint64_t succ = eng.pending_replacement(clord);
+                succ != 0 && !rc.has_gw(succ) && eng.revert_unsent_replace(clord, dispatcher(s))) {
+                replace_undone(clord, succ, protocol::RejectReason::NO_ROUTE, now, s);
             }
             if (const auto* row = rc.gw_report(clord); row != nullptr) {
                 // As of the snapshot the core has applied every report the venue sent before it, so

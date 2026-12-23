@@ -8,7 +8,9 @@
 //
 //   * a cancel that crosses the REPLACED of the same order reaches the successor;
 //   * a refused cancel the core sent on its own is not mistaken for a refused replace;
-//   * a venue rejection keyed by the successor id leaves the original working on both sides.
+//   * a venue rejection keyed by the successor id leaves the original working on both sides;
+//   * a replace the core undoes on its own (not recorded, or never seen by the gateway) is
+//     answered to the strategy.
 
 #include "tests/test_framework.hpp"
 
@@ -313,6 +315,53 @@ LLTS_TEST(host_reads_a_rejected_successor_as_a_refused_replace) {
     LLTS_EXPECT_EQ(w.host.stats().replaces_refused, 1U);
     LLTS_EXPECT_EQ(w.strat.rejected(exec::OuchInboundType::REPLACE_ORDER), 1U);
     LLTS_EXPECT_EQ(w.decide(Decide::CANCEL_ORDER, a), a);
+}
+
+// The journal has no room for the REPLACE: the core does not send it and restores A. The
+// strategy was not told and could never change A again.
+LLTS_TEST(unrecorded_replace_is_answered_to_the_strategy) {
+    World w;
+    const uint64_t a = w.live_order();
+    const uint64_t b = w.decide(Decide::REPLACE_ORDER, a, 101);
+    w.sink.journal_full = true;
+    const std::size_t sent = w.sink.wire.size();
+    const std::size_t told = w.sink.up.size();
+    w.core_reads_intents();
+    w.sink.journal_full = false;
+    LLTS_EXPECT_EQ(w.sink.wire.size(), sent);
+    LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::LIVE);
+    LLTS_REQUIRE(w.sink.up.size() == told + 1U);  // once
+    LLTS_EXPECT_EQ(w.sink.up.back().client_order_id, a);
+    LLTS_EXPECT_EQ(w.sink.up.back().exec_id, b);
+    LLTS_EXPECT_EQ(w.sink.up.back().exec_type, static_cast<uint8_t>(ExecType::CANCEL_REJECTED));
+    LLTS_EXPECT_EQ(w.sink.up.back().reject_reason, static_cast<uint8_t>(RejectReason::TRADING_LOCKED));
+    w.host_reads_reports();
+    LLTS_EXPECT_EQ(w.strat.rejected(exec::OuchInboundType::REPLACE_ORDER), 1U);
+    LLTS_EXPECT_TRUE(w.decide(Decide::REPLACE_ORDER, a, 102) != 0U);  // A can be changed again
+}
+
+// Reconciliation: the gateway holds A but never saw the successor (it died before the wire).
+LLTS_TEST(replace_undone_by_reconciliation_is_answered_to_the_strategy) {
+    World w;
+    const uint64_t a = w.live_order();
+    const uint64_t b = w.decide(Decide::REPLACE_ORDER, a, 101);
+    w.core_reads_intents();
+    protocol::ControlCommand c{};
+    c.cmd_type = static_cast<uint16_t>(protocol::ControlCmdType::RECONCILE_REQUEST);
+    c.command_id = 77;
+    c.target_id = 0;
+    const std::size_t told = w.sink.up.size();
+    w.core->start_recon(c);
+    w.core->recon_row(0, venue(a, ExecType::NONE, 100, 0, 10));
+    LLTS_REQUIRE(w.core->recon_end(0, c, 500, w.sink));
+    LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::LIVE);
+    LLTS_REQUIRE(w.sink.up.size() == told + 1U);
+    LLTS_EXPECT_EQ(w.sink.up.back().client_order_id, a);
+    LLTS_EXPECT_EQ(w.sink.up.back().exec_id, b);
+    LLTS_EXPECT_EQ(w.sink.up.back().header.ts_ns, 500U);
+    w.host_reads_reports();
+    LLTS_EXPECT_EQ(w.strat.rejected(exec::OuchInboundType::REPLACE_ORDER), 1U);
+    LLTS_EXPECT_TRUE(w.decide(Decide::REPLACE_ORDER, a, 102) != 0U);
 }
 
 LLTS_TEST_MAIN()

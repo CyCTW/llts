@@ -1037,13 +1037,13 @@ private:
     // venue may have the order; e.g. a callback SDK posted its ACK first), so the reservation
     // stays until reports or reconciliation resolve it, as before Group C. Only a NEW / REPLACE
     // that could not be attempted (transport sealed) returns false: the core closes the unsent
-    // NEW / reverts the unsent REPLACE and the strategy gets TRADING_LOCKED.
+    // NEW / reverts the unsent REPLACE and the strategy gets TRADING_LOCKED (for a REPLACE from
+    // the core itself).
     bool egress(const protocol::OrderIntent& o) noexcept {
         const auto action = static_cast<protocol::OrderAction>(o.action);
-        const bool opening = action == protocol::OrderAction::NEW || action == protocol::OrderAction::REPLACE;
         if (!can_send()) {
             ++send_failures_;
-            if (opening) {
+            if (action == protocol::OrderAction::NEW) {
                 refuse_to_host(o, protocol::RejectReason::TRADING_LOCKED);
             }
             return false;
