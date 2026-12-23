@@ -7,7 +7,8 @@
 //                              ^------- [fill ring] <-------'    ^---- venue report ----'
 //
 //   * a cancel that crosses the REPLACED of the same order reaches the successor;
-//   * a refused cancel the core sent on its own is not mistaken for a refused replace.
+//   * a refused cancel the core sent on its own is not mistaken for a refused replace;
+//   * a venue rejection keyed by the successor id leaves the original working on both sides.
 
 #include "tests/test_framework.hpp"
 
@@ -268,6 +269,50 @@ LLTS_TEST(refused_replace_names_its_successor) {
     w.from_venue(venue(a, ExecType::CANCEL_REJECTED));
     LLTS_EXPECT_EQ(w.sink.up.back().exec_id, 0U);
     LLTS_EXPECT_EQ(w.host.live_orders(), 1U);
+}
+
+// The venue refuses the replacement id itself (REJECTED(B), e.g. a duplicate id) instead of the
+// change of A. The core kept A, the host released the order: a live order nobody managed.
+LLTS_TEST(rejected_successor_id_keeps_the_original_on_both_sides) {
+    for (const ExecType how : {ExecType::REJECTED, ExecType::CANCEL_REJECTED}) {
+        World w;
+        const uint64_t a = w.live_order();
+        const uint32_t outstanding = w.core->sor.venue(0).outstanding;
+        const uint64_t b = w.decide(Decide::REPLACE_ORDER, a, 101, 12);
+        w.core_reads_intents();
+        auto no = venue(b, how);
+        no.reject_reason = static_cast<uint8_t>(RejectReason::DUPLICATE_ORDER);
+        w.from_venue(no);
+        w.host_reads_reports();
+        LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::LIVE);
+        LLTS_EXPECT_EQ(w.core->eng.open_orders(0), 1U);
+        LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 10);
+        LLTS_EXPECT_EQ(w.core->sor.venue(0).outstanding, outstanding);
+        LLTS_EXPECT_EQ(w.host.live_orders(), 1U);
+        // the strategy sees a refused replace of A, never a REPLACED
+        LLTS_EXPECT_EQ(w.host.stats().replaces_done, 0U);
+        LLTS_EXPECT_EQ(w.strat.rejected(exec::OuchInboundType::REPLACE_ORDER), 1U);
+        LLTS_EXPECT_EQ(w.strat.rejected(exec::OuchInboundType::ENTER_ORDER), 0U);
+        LLTS_EXPECT_EQ(w.strat.seen.back().rejected.client_order_id, a);
+        LLTS_EXPECT_TRUE(w.strat.seen.back().rejected.reason == RejectReason::DUPLICATE_ORDER);
+        // and still controls it
+        LLTS_EXPECT_EQ(w.decide(Decide::CANCEL_ORDER, a), a);
+        w.core_reads_intents();
+        LLTS_EXPECT_EQ(w.cancels_on_wire(a), 1U);
+    }
+}
+
+// The host alone, fed with the venue's own report: same conclusion as the core.
+LLTS_TEST(host_reads_a_rejected_successor_as_a_refused_replace) {
+    World w;
+    const uint64_t a = w.live_order();
+    const uint64_t b = w.decide(Decide::REPLACE_ORDER, a, 101, 12);
+    w.host.on_report(venue(b, ExecType::REJECTED), w.intents);
+    LLTS_EXPECT_EQ(w.host.live_orders(), 1U);
+    LLTS_EXPECT_EQ(w.host.stats().replaces_done, 0U);
+    LLTS_EXPECT_EQ(w.host.stats().replaces_refused, 1U);
+    LLTS_EXPECT_EQ(w.strat.rejected(exec::OuchInboundType::REPLACE_ORDER), 1U);
+    LLTS_EXPECT_EQ(w.decide(Decide::CANCEL_ORDER, a), a);
 }
 
 LLTS_TEST_MAIN()

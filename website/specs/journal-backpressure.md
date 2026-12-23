@@ -142,7 +142,7 @@ supervisor 看到 `journal_recovery_ready` 後每 100 ms 最多請求一次 ARM�
 | :--- | :--- | :--- |
 | 1 | 初版 | — |
 | 2 | `CORE_START` 增加 fencing epoch（組 C 決議 5） | 不讀版本 1 |
-| 3 | 紀錄配置與版本 2 相同；撤單與改單交錯時的決策改變：改單被拒的 `STRATEGY_OUTPUT` 以 `exec_id` 帶後繼 ID | 版本 2 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`，不會誤判成 `MISMATCH`。每次冷啟動都建立新 capture，升級不需轉檔 |
+| 3 | 紀錄配置與版本 2 相同；撤單與改單交錯時的決策改變：改單被拒的 `STRATEGY_OUTPUT` 以 `exec_id` 帶後繼 ID，後繼 ID 被拒時改以原單回報 | 版本 2 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`，不會誤判成 `MISMATCH`。每次冷啟動都建立新 capture，升級不需轉檔 |
 
 每次 supervisor 冷啟動（`boot_epoch` 遞增）建立一個**不可重用**的 capture 目錄：
 

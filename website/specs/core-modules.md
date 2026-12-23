@@ -189,6 +189,7 @@ stateDiagram-v2
 - **撤單與改單交錯**（`tests/test_order_change_races.cpp` 逐一驗證）：
   - 撤單一律送給「還活著的那張單」：以已被 `REPLACED` 的舊 ID 撤單，core 沿改單鏈轉送給最後的後繼單；以尚未確認的後繼 ID 撤單，記在原單上，等改單有結果再送。只有整條鏈都已終結時才不送。
   - `CANCEL_REJECTED` 可能回答撤單，也可能回答改單。core 送給策略時，改單被拒一律以 `exec_id` 帶後繼 ID，撤單被拒則為 0；宿主只在後繼 ID 相符時才清掉改單在途標記，因此 core 自己發的撤單（批撤、急停、STP）被拒不會被誤認成改單失敗。
+  - 交易所以後繼 ID 回 `REJECTED`（或 `CANCEL_REJECTED`）等於拒絕這次改單：core 先轉成「原單的改單被拒」再記帳與通知策略，原單在 core 與宿主兩邊都保持在場。連續拒單熔斷仍依交易所原始回報計數。
 - **跨場 SOR（`SmartOrderRouter`，GW-03）**：目前實作為**跨場路由**（在 OUCH 場與 FIX 場之間依延遲、手續費與連線健康度選擇被動／主動路徑）；同交易所多條 Session 的 **Session Striping** 尚未實作，列為待辦。
 
 ---

@@ -425,8 +425,28 @@ public:
         }
     }
 
+    // A venue may refuse a replace by refusing the replacement id (REJECTED on the successor, which
+    // never became an order). That is a refused replace of the original; everything below, and the
+    // strategy, sees it in the one canonical form.
+    [[nodiscard]] protocol::ExecutionReport canonical_report(const protocol::ExecutionReport& r) const noexcept {
+        const auto et = static_cast<protocol::ExecType>(r.exec_type);
+        if (LLTS_LIKELY(et != protocol::ExecType::REJECTED && et != protocol::ExecType::CANCEL_REJECTED)) {
+            return r;
+        }
+        const CoreOrder* o = eng.order(r.client_order_id);
+        if (o == nullptr || o->state != CoreOrderState::PENDING_SUCCESSOR) {
+            return r;
+        }
+        auto c = r;
+        c.client_order_id = o->pred_clord;
+        c.exec_type = static_cast<uint8_t>(protocol::ExecType::CANCEL_REJECTED);
+        c.order_status = static_cast<uint8_t>(protocol::OrderStatus::NONE);
+        return c;
+    }
+
     template <class Sink>
-    void report(const protocol::ExecutionReport& r, Sink& s) {
+    void report(const protocol::ExecutionReport& raw, Sink& s) {
+        const protocol::ExecutionReport r = canonical_report(raw);
         const auto* o = eng.order(r.client_order_id);
         const auto owner = eng.owner_of(r.client_order_id);
         const bool terminal = o && is_terminal(o->state);
@@ -457,7 +477,7 @@ public:
                 --count;
             }
         }
-        const auto et = static_cast<protocol::ExecType>(r.exec_type);
+        const auto et = static_cast<protocol::ExecType>(raw.exec_type);  // the breaker counts what the venue sent
         if (applied && (et == protocol::ExecType::FILL || et == protocol::ExecType::PARTIAL_FILL)) {
             (void)eng.recheck_loss(dispatcher(s));  // loss limit at the last mark, after the fill
         }
