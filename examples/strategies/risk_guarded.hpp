@@ -17,6 +17,7 @@
 #include <cstdint>
 
 #include "llts/strategy/market_maker_mvp.hpp"
+#include "llts/strategy/order_state.hpp"
 #include "llts/strategy/own_order_tracker.hpp"
 
 namespace llts::examples {
@@ -81,6 +82,13 @@ public:
             orders_.on_local_reject(d.orig_clord_id);
         }
         reject_to_inner(d, why);
+    }
+
+    // Preserve HasOrderStateHook of the inner strategy.
+    void on_order_state(const strategy::OrderStateEvent& e) noexcept
+        requires strategy::HasOrderStateHook<Inner>
+    {
+        inner_.on_order_state(e);
     }
 
     struct Stats {

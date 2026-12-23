@@ -58,6 +58,7 @@ flowchart LR
 | 決策 → core | `DecisionBatch` → `OrderIntent`（寫入該策略的 intent ring） |
 | 回報 → 策略 | 規範化 `ExecutionReport` → `exec::OuchOutboundDecoded` → `on_exec_report` |
 | 本地拒絕 | `on_decision_rejected`（選用 hook，理由碼與管線相同） |
+| 意圖已送出 | `on_order_state`（選用 hook，每個 `NEW`／`REPLACE`／`CANCEL` 一次；策略被隔離靜音後不再通知） |
 
 策略程序迴圈（`run_hosted_strategy`）每一圈：先排空 fill ring（決策前一定已看到所有已送達的回報），再依發布順序處理每一筆新行情（**不合併**，與回測每個封包呼叫一次相同），最後是選用的計時器。行情帶 `FLAG_STALE`、出口閘門未開（`sup::exit_gate_open()`，即未 `ARMED`）或節點 quiesce 時只更新本地簿，不呼叫策略。讀到 20 筆行情後回報 READY（與示範策略相同）。節點 `ARMED` 後，迴圈與示範策略一樣在熱路徑 `AllocationGuard` 下執行，策略在熱路徑配置記憶體會讓程序中止（`hot_allocs` 必須為 0）。
 
