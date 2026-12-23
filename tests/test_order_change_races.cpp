@@ -637,4 +637,22 @@ LLTS_TEST(replace_sent_during_reconciliation_is_not_undone) {
     LLTS_EXPECT_EQ(w.cancels_on_wire(b), 1U);
 }
 
+// The same missing answer for a NEW the journal has no room for: the host kept a slot for an
+// order that never existed.
+LLTS_TEST(unrecorded_new_is_answered_to_the_strategy) {
+    World w;
+    const uint64_t a = w.decide(Decide::NEW_ORDER, 0, 100);
+    w.sink.journal_full = true;
+    w.core_reads_intents();
+    LLTS_EXPECT_TRUE(w.sink.wire.empty());
+    LLTS_EXPECT_EQ(w.core->eng.live_orders(), 0U);
+    LLTS_REQUIRE(w.sink.up.size() == 1U);
+    LLTS_EXPECT_EQ(w.sink.up.back().client_order_id, a);
+    LLTS_EXPECT_EQ(w.sink.up.back().exec_type, static_cast<uint8_t>(ExecType::REJECTED));
+    LLTS_EXPECT_EQ(w.sink.up.back().reject_reason, static_cast<uint8_t>(RejectReason::TRADING_LOCKED));
+    w.host_reads_reports();
+    LLTS_EXPECT_EQ(w.host.live_orders(), 0U);
+    LLTS_EXPECT_EQ(w.strat.rejected(exec::OuchInboundType::ENTER_ORDER), 1U);
+}
+
 LLTS_TEST_MAIN()

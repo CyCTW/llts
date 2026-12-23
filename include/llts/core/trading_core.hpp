@@ -21,8 +21,8 @@
 // Sink concept:
 //   bool order(const protocol::OrderIntent&, bool opening)  -> routed. `opening` = NEW or
 //                         REPLACE; an opening action that could not be recorded is never routed
-//                         (the core then undoes it: ghost NEW closed, unsent REPLACE reverted
-//                         and answered to the strategy as a refused replace).
+//                         (the core then undoes it - ghost NEW closed, unsent REPLACE reverted -
+//                         and answers the strategy with a refusal, TRADING_LOCKED).
 //   void notify(const protocol::ExecutionReport&, int32_t owner)
 //   template <class T> void record(Kind, const T&)           (RECONCILE_CORRECTION, ADOPT_ORDER)
 
@@ -350,6 +350,11 @@ public:
             if (!s.order(o, opening)) {
                 if (is_new) {
                     (void)close_ghost(o.client_order_id);
+                    auto r = exec::make_exec_report(o.client_order_id, 0, protocol::ExecType::REJECTED,
+                                                    protocol::OrderStatus::REJECTED, 0, 0, 0, o.instrument_id, o.side,
+                                                    now, o.header.src_id);
+                    r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::TRADING_LOCKED);
+                    notify(s, r, o.strategy_id);
                 } else if (opening) {
                     (void)eng.revert_unsent_replace(o.orig_client_order_id, [](const CoreAction&) {});
                     replace_undone(o.orig_client_order_id, o.client_order_id, protocol::RejectReason::TRADING_LOCKED,
