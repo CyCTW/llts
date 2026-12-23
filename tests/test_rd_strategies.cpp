@@ -420,10 +420,10 @@ RunSummary run_bt(const MarketRecording& rec, const S& proto, const core::Pipeli
     r.orders = bt->pipeline().orders_sent();
     r.risk_rejects = bt->pipeline().risk_rejects();
     // strategy-side view == OMS view == fill log once everything has been delivered
-    const auto& trk = bt->strategy().tracker();
-    r.ledger_consistent = pos == r.final_pos && trk.live_count() == oms.active_order_count() &&
-                          trk.working_qty(protocol::Side::BUY) == oms.pending_buy_qty() &&
-                          trk.working_qty(protocol::Side::SELL) == oms.pending_sell_qty() &&
+    const auto& trk = bt->strategy().orders();
+    r.ledger_consistent = pos == r.final_pos && trk.size() == oms.active_order_count() &&
+                          trk.total(protocol::Side::BUY, strategy::leg::kCurrent).qty == oms.pending_buy_qty() &&
+                          trk.total(protocol::Side::SELL, strategy::leg::kCurrent).qty == oms.pending_sell_qty() &&
                           trk.untracked_reports() == 0;
     return r;
 }
@@ -577,7 +577,7 @@ LLTS_TEST(rd_r2_kill_switch_mass_cancels_resting_quotes_mid_backtest) {
             LLTS_EXPECT_EQ(oms.active_order_count(), 0U);
             LLTS_EXPECT_EQ(late_fills, 0U);
             LLTS_EXPECT_EQ(oms.pending_buy_qty() + oms.pending_sell_qty(), 0);
-            LLTS_EXPECT_TRUE(bt->strategy().tracker().live_count() == 0U);
+            LLTS_EXPECT_TRUE(bt->strategy().orders().size() == 0U);
         } else {
             LLTS_EXPECT_GT(late_fills, 0U);  // the gap the mass cancel closes: quotes kept trading
         }
@@ -694,7 +694,7 @@ LLTS_TEST(rd_r2_loss_and_rate_guards_in_backtest) {
                     secs, sent_new_replace, 2'000.0 * secs, static_cast<unsigned long long>(p.rate_throttled()));
         LLTS_EXPECT_GT(p.rate_throttled(), 0U);
         LLTS_EXPECT_LE(sent_new_replace, 2'000.0 * secs + 20.0 + 1.0);
-        LLTS_EXPECT_TRUE(bt->strategy().tracker().live_count() == p.oms().active_order_count());
+        LLTS_EXPECT_TRUE(bt->strategy().orders().size() == p.oms().active_order_count());
     }
 }
 
@@ -732,7 +732,7 @@ LLTS_TEST(rd_r2_risk_guarded_strategy_halts_and_caps) {
     bt2->run();
     LLTS_EXPECT_TRUE(bt2->strategy().halted());
     LLTS_EXPECT_EQ(bt2->pipeline().oms().active_order_count(), 0U);
-    LLTS_EXPECT_EQ(bt2->strategy().tracker().live_count(), 0U);
+    LLTS_EXPECT_EQ(bt2->strategy().orders().size(), 0U);
 }
 
 // Backtest -> paper trading consistency: the same strategies over real loopback UDP + TCP,
@@ -1382,7 +1382,7 @@ LLTS_TEST(rd_r5_twap_slicer_passive_to_ioc_to_market_and_timer_consistency) {
             bt->run();
             LLTS_EXPECT_EQ(bt->strategy().filled_qty(), bt->pipeline().oms().net_position());
             LLTS_EXPECT_EQ(bt->strategy().filled_qty(), tcfg.target_qty);
-            LLTS_EXPECT_EQ(bt->strategy().tracker().untracked_reports(), 0U);
+            LLTS_EXPECT_EQ(bt->strategy().orders().untracked_reports(), 0U);
             LLTS_EXPECT_EQ(bt->pipeline().oms().active_order_count(), 0U);
             LLTS_EXPECT_GT(bt->strategy().stats().passive_slices, 0U);
         } else {
@@ -1391,7 +1391,7 @@ LLTS_TEST(rd_r5_twap_slicer_passive_to_ioc_to_market_and_timer_consistency) {
             bt->run();
             LLTS_EXPECT_EQ(bt->strategy().filled_qty(), bt->pipeline().oms().net_position());
             LLTS_EXPECT_EQ(bt->strategy().filled_qty(), tcfg.target_qty);
-            LLTS_EXPECT_EQ(bt->strategy().tracker().untracked_reports(), 0U);
+            LLTS_EXPECT_EQ(bt->strategy().orders().untracked_reports(), 0U);
             LLTS_EXPECT_EQ(bt->pipeline().oms().active_order_count(), 0U);
         }
     }
@@ -1466,7 +1466,7 @@ LLTS_TEST(rd_r5_depth_imbalance_taker_top5_hook_and_dry_run_purity) {
         LLTS_EXPECT_GT(st.multi_level_ticks, 500U);
         LLTS_EXPECT_GT(st.entries, 0U);
         LLTS_EXPECT_EQ(bt_q->strategy().strategy_position(), bt_q->pipeline().oms().net_position());
-        LLTS_EXPECT_EQ(bt_q->strategy().tracker().untracked_reports(), 0U);
+        LLTS_EXPECT_EQ(bt_q->strategy().orders().untracked_reports(), 0U);
         LLTS_EXPECT_LE(std::abs(bt_q->pipeline().oms().net_position()), 30);
 
         auto bt_e = std::make_unique<Backtester<examples::DepthImbalanceTaker, ExchangeVenue>>();
@@ -1474,7 +1474,7 @@ LLTS_TEST(rd_r5_depth_imbalance_taker_top5_hook_and_dry_run_purity) {
         bt_e->run();
         LLTS_EXPECT_GT(bt_e->strategy().stats().multi_level_ticks, 500U);
         LLTS_EXPECT_EQ(bt_e->strategy().strategy_position(), bt_e->pipeline().oms().net_position());
-        LLTS_EXPECT_EQ(bt_e->strategy().tracker().untracked_reports(), 0U);
+        LLTS_EXPECT_EQ(bt_e->strategy().orders().untracked_reports(), 0U);
     }
 
     // 2) dry_run() purity with HasBookDepthHook + PipelineRiskGuard: calling dry_run between events
@@ -1565,7 +1565,7 @@ LLTS_TEST(rd_r6_risk_guarded_depth_and_twap_composition) {
         bt->run();
         LLTS_EXPECT_GT(bt->strategy().inner().stats().multi_level_ticks, 500U);
         LLTS_EXPECT_EQ(bt->strategy().strategy_position(), bt->pipeline().oms().net_position());
-        LLTS_EXPECT_EQ(bt->strategy().tracker().untracked_reports(), 0U);
+        LLTS_EXPECT_EQ(bt->strategy().orders().untracked_reports(), 0U);
         LLTS_EXPECT_LE(std::abs(bt->pipeline().oms().net_position()), 20);
     }
     // RiskGuarded<TwapSlicer> handles IOC REPLACE with omitted .side and MARKET sweep without false STP.
@@ -1579,7 +1579,7 @@ LLTS_TEST(rd_r6_risk_guarded_depth_and_twap_composition) {
         bt->run();
         LLTS_EXPECT_EQ(bt->strategy().strategy_position(), bt->pipeline().oms().net_position());
         LLTS_EXPECT_EQ(bt->strategy().inner().filled_qty(), 40);
-        LLTS_EXPECT_EQ(bt->strategy().tracker().untracked_reports(), 0U);
+        LLTS_EXPECT_EQ(bt->strategy().orders().untracked_reports(), 0U);
     }
 }
 
@@ -1668,11 +1668,11 @@ LLTS_TEST(rd_r6_full_sweep_new_strategies_seeds_venues) {
                     auto bt = std::make_unique<Backtester<S, ExchangeVenue>>();
                     bt->reset(rec, BacktestConfig{pc, lat.cfg}, ExchangeVenueConfig{1}, proto);
                     bt->run();
-                    const auto& trk = bt->strategy().tracker();
+                    const auto& trk = bt->strategy().orders();
                     const auto& oms = bt->pipeline().oms();
-                    LLTS_EXPECT_EQ(trk.live_count(), oms.active_order_count());
-                    LLTS_EXPECT_EQ(trk.working_qty(protocol::Side::BUY), oms.pending_buy_qty());
-                    LLTS_EXPECT_EQ(trk.working_qty(protocol::Side::SELL), oms.pending_sell_qty());
+                    LLTS_EXPECT_EQ(trk.size(), oms.active_order_count());
+                    LLTS_EXPECT_EQ(trk.total(protocol::Side::BUY, strategy::leg::kCurrent).qty, oms.pending_buy_qty());
+                    LLTS_EXPECT_EQ(trk.total(protocol::Side::SELL, strategy::leg::kCurrent).qty, oms.pending_sell_qty());
                     LLTS_EXPECT_LE(std::abs(oms.net_position()), pos_bound);
                     LLTS_EXPECT_EQ(trk.untracked_reports(), 0U);
                     ++runs;
@@ -1680,11 +1680,11 @@ LLTS_TEST(rd_r6_full_sweep_new_strategies_seeds_venues) {
                     auto bt = std::make_unique<Backtester<S, QueueVenue>>();
                     bt->reset(rec, BacktestConfig{pc, lat.cfg}, vcfg, proto);
                     bt->run();
-                    const auto& trk = bt->strategy().tracker();
+                    const auto& trk = bt->strategy().orders();
                     const auto& oms = bt->pipeline().oms();
-                    LLTS_EXPECT_EQ(trk.live_count(), oms.active_order_count());
-                    LLTS_EXPECT_EQ(trk.working_qty(protocol::Side::BUY), oms.pending_buy_qty());
-                    LLTS_EXPECT_EQ(trk.working_qty(protocol::Side::SELL), oms.pending_sell_qty());
+                    LLTS_EXPECT_EQ(trk.size(), oms.active_order_count());
+                    LLTS_EXPECT_EQ(trk.total(protocol::Side::BUY, strategy::leg::kCurrent).qty, oms.pending_buy_qty());
+                    LLTS_EXPECT_EQ(trk.total(protocol::Side::SELL, strategy::leg::kCurrent).qty, oms.pending_sell_qty());
                     LLTS_EXPECT_LE(std::abs(oms.net_position()), pos_bound);
                     LLTS_EXPECT_EQ(trk.untracked_reports(), 0U);
                     ++runs;

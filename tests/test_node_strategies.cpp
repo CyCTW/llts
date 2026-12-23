@@ -393,8 +393,8 @@ LLTS_TEST(node_lockstep_replace_strategy_identical) {
     LLTS_EXPECT_EQ(nl.host_position, fill_pos);
     LLTS_EXPECT_EQ(nl.core_position, fill_pos);
     LLTS_EXPECT_EQ(nl.host.untracked_reports, 0U);
-    LLTS_EXPECT_EQ(nl.strategy.tracker().untracked_reports(), 0U);
-    LLTS_EXPECT_LE(nl.strategy.tracker().live_count(), 2U);
+    LLTS_EXPECT_EQ(nl.strategy.orders().untracked_reports(), 0U);
+    LLTS_EXPECT_LE(nl.strategy.orders().size(), 2U);
     LLTS_EXPECT_LE(fill_pos < 0 ? -fill_pos : fill_pos, 60 + 10);  // the strategy's hard cap still holds
     std::printf("  join_touch_mm    backtest fills=%zu pos=%lld | node fills=%zu pos=%lld replaces=%llu\n",
                 cl.fills.size(), static_cast<long long>(cl.digest.position), nl.fills.size(),

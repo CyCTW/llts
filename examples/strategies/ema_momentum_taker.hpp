@@ -14,7 +14,7 @@
 #include <cstdint>
 
 #include "llts/strategy/market_maker_mvp.hpp"
-#include "llts/strategy/own_order_tracker.hpp"
+#include "llts/strategy/own_order_book.hpp"
 
 namespace llts::examples {
 
@@ -75,17 +75,16 @@ public:
             const bool reversal = is_long ? signal < -cfg_.entry_threshold_q16 : signal > cfg_.entry_threshold_q16;
             const bool stop = pnl_ticks <= -cfg_.stop_loss_ticks || reversal ||
                               (!cfg_.passive_take_profit && pnl_ticks >= cfg_.take_profit_ticks);
-            const strategy::OwnOrder* tp = orders_.working(exit_side);
+            const strategy::OwnOrderView* tp = orders_.first(exit_side, strategy::leg::kAll);
             if (stop) {
                 if (tp != nullptr) {
-                    if (!tp->change_in_flight) {
+                    if (!tp->changing()) {
                         out.push({.action = strategy::QuoteActionKind::CANCEL_ORDER, .side = exit_side,
                                   .orig_clord_id = tp->clord_id, .price_ticks = 0, .qty = 0});
-                        orders_.mark_change_sent(tp->clord_id);
                     }
                     return;  // IOC out once the take-profit is gone
                 }
-                if (orders_.live_count() != 0) {
+                if (orders_.size() != 0) {
                     return;
                 }
                 const int64_t px = is_long ? tob.bid_price - cfg_.slippage_ticks : tob.ask_price + cfg_.slippage_ticks;
@@ -94,7 +93,7 @@ public:
                 ++stats_.stop_exits;
                 return;
             }
-            if (cfg_.passive_take_profit && orders_.live_count() == 0) {
+            if (cfg_.passive_take_profit && orders_.size() == 0) {
                 const int64_t px = is_long ? avg_px_ + cfg_.take_profit_ticks : avg_px_ - cfg_.take_profit_ticks;
                 out.push({.action = strategy::QuoteActionKind::NEW_ORDER, .side = exit_side, .orig_clord_id = 0,
                           .price_ticks = px, .qty = static_cast<uint32_t>(abs_pos), .tif = exec::OuchTif::DAY});
@@ -103,7 +102,7 @@ public:
             return;  // flat before the next entry
         }
         // ---- flat: entries
-        if (orders_.live_count() != 0) {
+        if (orders_.size() != 0) {
             return;
         }
         if (last_entry_ns_ != 0 && now_ns - last_entry_ns_ < cfg_.cooldown_ns) {
@@ -122,16 +121,15 @@ public:
         }
     }
 
-    void on_decision_rejected(const strategy::StrategyDecision& d, protocol::RejectReason) noexcept {
+    void on_decision_rejected(const strategy::StrategyDecision&, protocol::RejectReason) noexcept {
         ++stats_.local_rejects;
-        if (d.action != strategy::QuoteActionKind::NEW_ORDER) {
-            orders_.on_local_reject(d.orig_clord_id);
-        }
     }
 
     void on_order_submitted(protocol::Side side, uint64_t id, int64_t px, uint32_t qty) noexcept {
-        orders_.add(side, id, px, qty);
+        (void)orders_.on_order_submitted(side, id, px, qty);
     }
+
+    void on_order_state(const strategy::OrderStateEvent& e) noexcept { orders_.on_order_state(e); }
 
     void on_exec_report(const exec::OuchOutboundDecoded& rpt) noexcept {
         strategy::OwnFill f{};
@@ -162,12 +160,12 @@ public:
         uint64_t local_rejects{0};
     };
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
-    [[nodiscard]] const strategy::OwnOrderTracker<>& tracker() const noexcept { return orders_; }
+    [[nodiscard]] const strategy::OwnOrderBook<16>& orders() const noexcept { return orders_; }
     [[nodiscard]] int64_t strategy_position() const noexcept { return pos_; }
 
 private:
     EmaMomentumConfig cfg_{};
-    strategy::OwnOrderTracker<> orders_{};
+    strategy::OwnOrderBook<16> orders_{};
     int64_t fast_q16_{0};
     int64_t slow_q16_{0};
     uint64_t updates_{0};
@@ -178,6 +176,7 @@ private:
 };
 
 static_assert(strategy::StrategyConcept<EmaMomentumTaker>);
+static_assert(strategy::HasOrderStateHook<EmaMomentumTaker>);
 static_assert(strategy::HasDecisionRejectHook<EmaMomentumTaker>);
 
 }  // namespace llts::examples
