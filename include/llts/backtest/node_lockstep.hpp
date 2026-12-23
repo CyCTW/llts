@@ -55,6 +55,9 @@ struct NodeLockstepConfig {
     // PipelineConfig{}.risk; the live node's own default is capture::Decisions::kStrategyLimits.
     risk::RiskLimits budget{};
     risk::AccountLimits account{.max_long_pos = 1'000'000, .max_short_pos = 1'000'000};
+    // False: the strategy process counts no messages itself and learns the core's rate limit only
+    // from refusals (a host that queues waits as long as the core tells it to).
+    bool host_knows_rate{true};
 };
 
 template <typename StrategyT>
@@ -143,6 +146,10 @@ template <typename StrategyT>
     hcfg.strategy_id = cfg.strategy_slot;
     hcfg.default_tif = cfg.default_tif;
     hcfg.market_protection_ticks = cfg.market_protection_ticks;
+    if (cfg.host_knows_rate) {
+        hcfg.max_msgs_per_sec = cfg.budget.max_msgs_per_sec;
+        hcfg.burst = cfg.budget.burst;
+    }
     auto host = std::make_unique<strategy::StrategyHost<StrategyT>>(strat, hcfg, cfg.ids);
 
     // The rings, as queues.

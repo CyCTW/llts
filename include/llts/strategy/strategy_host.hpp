@@ -74,6 +74,10 @@ struct HostConfig {
     exec::OuchTif default_tif{exec::OuchTif::DAY};  // resolves StrategyDecision::tif == kDefaultTif
     int64_t market_protection_ticks{0};              // MARKET -> limit beyond the worst visible level
     uint64_t timer_interval_ns{1'000'000};           // HasTimerHook cadence in the node loop
+    // The core's rate limit of this strategy (risk::RiskLimits), 0 = off. Only read by a host that
+    // holds actions back: it then waits instead of being refused.
+    uint64_t max_msgs_per_sec{0};
+    uint64_t burst{0};
 };
 
 struct HostStats {
@@ -94,6 +98,7 @@ struct HostStats {
     // Held-back actions (order_queue.hpp)
     uint64_t queued{0};      // had to wait
     uint64_t released{0};    // sent after waiting
+    uint64_t bounced{0};     // came back from the core: over its rate limit
     uint64_t superseded{0};  // replaced by a newer decision while waiting
     uint64_t expired{0};
     uint64_t purged{0};      // dropped because trading stopped, a session dropped or the core changed
@@ -131,7 +136,9 @@ public:
                   "a strategy with queue_config() needs on_order_state: it is told there what is still waiting");
 
     StrategyHost(S& strat, HostConfig cfg, exec::OrderIdGenerator ids) noexcept
-        : strat_(strat), cfg_(cfg), ids_(ids), q_(make_queue(strat)) {}
+        : strat_(strat), cfg_(cfg), ids_(ids), q_(make_queue(strat)) {
+        set_rate_limit(cfg.max_msgs_per_sec, cfg.burst);
+    }
 
     // Every end-of-packet snapshot while trading is allowed. Returns intents pushed.
     template <IntentSink Sink>
@@ -237,10 +244,11 @@ public:
                 pushed += release_cancel(q_.front(Queue::CANCELS), trig, sink);
             }
             if (!hold_openings) {
-                for (; budget != 0 && !q_.ring_full && q_.in_line(Queue::REPLACES) != 0; --budget) {
+                const auto open = [&] { return budget != 0 && !q_.ring_full && q_.openings_from_ns() <= now_ns; };
+                for (; open() && q_.in_line(Queue::REPLACES) != 0; --budget) {
                     pushed += release_replace(q_.front(Queue::REPLACES), trig, sink);
                 }
-                for (; budget != 0 && !q_.ring_full && q_.in_line(Queue::NEWS) != 0; --budget) {
+                for (; open() && q_.in_line(Queue::NEWS) != 0; --budget) {
                     pushed += release_new(q_.front(Queue::NEWS), trig, sink);
                 }
             }
@@ -266,6 +274,7 @@ public:
     // Drop every waiting NEW and REPLACE; the strategy is told and decides again. Cancels stay.
     void purge_queue(OrderCause why, uint64_t now_ns) noexcept {
         if constexpr (kQueue) {
+            q_.new_era();
             for (std::size_t i = 0; q_.waiting() != 0 && i < MaxOrders; ++i) {
                 const auto action = q_.at(i).action;
                 if (action == protocol::OrderAction::NEW || action == protocol::OrderAction::REPLACE) {
@@ -294,6 +303,16 @@ public:
             }
         } else {
             (void)now_ns;
+        }
+    }
+
+    // The core's limits changed.
+    void set_rate_limit(uint64_t msgs_per_sec, uint64_t burst) noexcept {
+        if constexpr (kQueue) {
+            q_.set_rate(msgs_per_sec, burst);
+        } else {
+            (void)msgs_per_sec;
+            (void)burst;
         }
     }
 
@@ -451,6 +470,9 @@ private:
                 return;
             }
             case protocol::ExecType::REJECTED: {
+                if (take_back(*o, protocol::OrderAction::NEW, r)) {
+                    return;
+                }
                 const uint64_t id = o->clord;
                 const WaitingAction left = waiting_of(*o);
                 const protocol::Side side = o->side;
@@ -466,7 +488,9 @@ private:
                         ++stats_.untracked_reports;
                         return;
                     }
-                    refuse_replace(*o, r);
+                    if (!take_back(*o, protocol::OrderAction::REPLACE, r)) {
+                        refuse_replace(*o, r);
+                    }
                     return;
                 }
                 // A refused cancel - ours, or one the core sent on its own while our replace was on
@@ -773,8 +797,10 @@ private:
             ++stats_.markets_converted;
         }
         if constexpr (kQueue) {
-            if ((q_.ring_full || q_.in_line(Queue::NEWS) != 0) && may_wait(d, tif)) {
-                return wait_new(id, d, px, eval_px, tif, trig.ts_ns);  // nobody passes the line
+            const bool rationed = q_.openings_from_ns() > trig.ts_ns || (q_.rationed() && q_.in_line(Queue::REPLACES) != 0);
+            if ((rationed || q_.ring_full || q_.in_line(Queue::NEWS) != 0) && may_wait(d, tif)) {
+                return wait_new(id, d, px, eval_px, tif, trig.ts_ns,  // nobody passes the line
+                                q_.ring_full ? OrderCause::RING_FULL : OrderCause::RATE_LIMIT);
             }
         }
         Slot* s = alloc();
@@ -787,7 +813,7 @@ private:
             release(*s);
             if constexpr (kQueue) {
                 if (may_wait(d, tif)) {
-                    (void)wait_new(id, d, px, eval_px, tif, trig.ts_ns);
+                    (void)wait_new(id, d, px, eval_px, tif, trig.ts_ns, OrderCause::RING_FULL);
                     q_.ring_full = q_.in_line(Queue::NEWS) != 0;
                     return 0;
                 }
@@ -800,6 +826,12 @@ private:
         s->leaves = d.qty;
         s->side = d.side;
         s->tif = tif;
+        if constexpr (kQueue) {
+            q_.consume(trig.ts_ns);
+            if (may_wait(d, tif)) {
+                q_.sent(index_of(*s), waiting_new(id, d, px, tif, trig.ts_ns, OrderCause::NONE));
+            }
+        }
         strat_.on_order_submitted(d.side, id, eval_px, d.qty);
         sent(in);
         return 1;
@@ -887,6 +919,10 @@ private:
             refuse(d, protocol::RejectReason::THROTTLED);
             return 0;
         }
+        if constexpr (kQueue) {
+            q_.consume(trig.ts_ns);
+            q_.sent_for_good(index_of(*o));
+        }
         replace_sent(*o, in);
         return 1;
     }
@@ -955,8 +991,14 @@ private:
                tif != exec::OuchTif::FOK;
     }
 
+    [[nodiscard]] WaitingAction waiting_new(uint64_t id, const StrategyDecision& d, int64_t px, exec::OuchTif tif,
+                                            uint64_t ts_ns, OrderCause why) const noexcept {
+        return {.op_id = id, .price_ticks = px, .deadline_ns = ts_ns + q_.config().ttl_ns, .mid_x2 = mid_x2(),
+                .qty = d.qty, .action = protocol::OrderAction::NEW, .cause = why, .tif = tif, .type = d.order_type};
+    }
+
     std::size_t wait_new(uint64_t id, const StrategyDecision& d, int64_t px, int64_t eval_px, exec::OuchTif tif,
-                         uint64_t ts_ns) noexcept {
+                         uint64_t ts_ns, OrderCause why) noexcept {
         if (q_.in_line(Queue::NEWS) >= q_.config().max_queued_new) {
             refuse(d, protocol::RejectReason::THROTTLED);
             return 0;
@@ -972,9 +1014,7 @@ private:
         s->side = d.side;
         s->tif = tif;
         const std::size_t i = index_of(*s);
-        q_.put(i, {.op_id = id, .price_ticks = px, .deadline_ns = ts_ns + q_.config().ttl_ns, .mid_x2 = mid_x2(),
-                   .qty = d.qty, .action = protocol::OrderAction::NEW, .cause = OrderCause::RING_FULL, .tif = tif,
-                   .type = d.order_type});
+        q_.put(i, waiting_new(id, d, px, tif, ts_ns, why));
         q_.line_up(i);
         strat_.on_order_submitted(d.side, id, eval_px, d.qty);
         tell_waiting(i, ts_ns);
@@ -1066,19 +1106,27 @@ private:
             replace_waiting_new(i, w, trig.ts_ns);
             return 0;
         }
+        bool ring_full = q_.ring_full;
         if (!o.replace_pending) {
+            const std::size_t others = q_.in_line(Queue::REPLACES) - (old.action == protocol::OrderAction::REPLACE ? 1U : 0U);
+            const bool rationed = q_.openings_from_ns() > trig.ts_ns || (q_.rationed() && others != 0);
             const auto in = make_intent(trig, protocol::OrderAction::REPLACE, new_id, o.clord, o.side, d.price_ticks,
                                         d.qty, tif);
-            if ((!q_.ring_full || !waits) && push(sink, in)) {
-                supersede(i, trig.ts_ns);
-                replace_sent(o, in);
-                return 1;
+            if (!waits || (!rationed && !ring_full)) {
+                if (push(sink, in)) {
+                    supersede(i, trig.ts_ns);
+                    q_.consume(trig.ts_ns);
+                    waits ? q_.sent(i, w) : q_.sent_for_good(i);
+                    replace_sent(o, in);
+                    return 1;
+                }
+                ring_full = true;
             }
             if (!waits) {
                 refuse(d, protocol::RejectReason::THROTTLED);
                 return 0;
             }
-            w.cause = OrderCause::RING_FULL;
+            w.cause = ring_full ? OrderCause::RING_FULL : OrderCause::RATE_LIMIT;
         }
         if (old.action == protocol::OrderAction::REPLACE) {
             ++stats_.superseded;
@@ -1087,7 +1135,7 @@ private:
         q_.put(i, w);
         if (!o.replace_pending) {
             q_.line_up(i);
-            q_.ring_full = true;
+            q_.ring_full = ring_full;
         }
         tell_waiting(i, trig.ts_ns);
         return 0;
@@ -1154,6 +1202,8 @@ private:
             q_.ring_full = true;
             return 0;
         }
+        q_.consume(trig.ts_ns);
+        q_.sent(i, w);
         q_.clear(i);
         replace_sent(o, in);
         return 1;
@@ -1173,6 +1223,8 @@ private:
             q_.ring_full = true;
             return 0;
         }
+        q_.consume(trig.ts_ns);
+        q_.sent(i, w);
         q_.clear(i);
         o.price = w.price_ticks;
         o.tif = w.tif;
@@ -1256,6 +1308,50 @@ private:
         } else {
             (void)o;
             (void)ts_ns;
+        }
+    }
+
+    // The core refused a NEW / REPLACE because it came too early, and said when to try again. The id
+    // is still unused, so the action returns to its place in line. False: treat it as refused.
+    bool take_back(Slot& o, protocol::OrderAction action, const protocol::ExecutionReport& r) noexcept {
+        if constexpr (kQueue) {
+            if (reason_of(r) != protocol::RejectReason::THROTTLED || r.last_price_ticks <= 0) {
+                return false;
+            }
+            q_.hold(static_cast<uint64_t>(r.last_price_ticks));
+            const std::size_t i = index_of(o);
+            WaitingAction back = q_.flight(i);
+            const WaitingAction newer = q_.at(i);
+            // `flight` is the last action sent, so a NEW with a replace already behind it is not taken
+            // back: the core refuses that replace as well, it never knew the order.
+            if (back.action != action || muted_ || o.cancel_pending || newer.action == protocol::OrderAction::CANCEL) {
+                return false;  // sent for good, dropped with everything else, or not wanted any more
+            }
+            ++stats_.bounced;
+            q_.sent_for_good(i);
+            o.replace_pending = false;
+            if (action == protocol::OrderAction::REPLACE && newer.action == protocol::OrderAction::REPLACE) {
+                ++stats_.superseded;
+                tell(OrderPhase::SUPERSEDED, OrderCause::NEWER_DECISION, o.clord, o.side, back, r.header.ts_ns);
+                q_.inherit_place(i, back.seq);
+                q_.line_up(i);
+                return true;
+            }
+            back.cause = OrderCause::CORE_THROTTLED;
+            q_.put(i, back);
+            q_.line_up(i);
+            tell_waiting(i, r.header.ts_ns);
+            if (action == protocol::OrderAction::REPLACE) {
+                filled_past_total(o, r.header.ts_ns);
+            } else if (newer.action == protocol::OrderAction::REPLACE) {
+                replace_waiting_new(i, newer, r.header.ts_ns);  // it waited behind this NEW
+            }
+            return true;
+        } else {
+            (void)o;
+            (void)action;
+            (void)r;
+            return false;
         }
     }
 

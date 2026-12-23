@@ -555,6 +555,8 @@ struct NodeControl {
     // ---- Group C decision 8: chaos scenarios S04 / S05 / S10 / S14 against the real node ----
     std::atomic<uint32_t> core_reject_breaker{0};          // --reject-breaker N (recorded UPDATE_PARAM)
     std::atomic<uint64_t> core_reject_breaker_trips{0};
+    uint64_t strategy_msgs_per_sec{0};  // --strategy-rate, set in Stage 0: the core's limit (recorded
+    uint64_t strategy_burst{0};         // UPDATE_PARAM); a strategy that queues counts it as well
     std::atomic<uint32_t> core_strategy_killed_mask{0};    // bit s: core strategy slot s killed
     std::atomic<uint32_t> fault_sim_reject_ms[kNumVenues]{};  // S05: venue rejects every NEW for N ms
     std::atomic<uint64_t> sim_rejects_injected[kNumVenues]{};

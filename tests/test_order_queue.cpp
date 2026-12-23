@@ -83,7 +83,9 @@ struct Rig {
     StrategyHost<Recorder> host;
     uint64_t now{1'000'000};
 
-    explicit Rig(QueueConfig cfg = Recorder{}.cfg) : strat{.cfg = cfg}, host(strat, {.instrument_id = 7}, {1, 0, 0, 1}) {
+    explicit Rig(QueueConfig cfg = Recorder{}.cfg, uint64_t per_sec = 0, uint64_t burst = 0)
+        : strat{.cfg = cfg},
+          host(strat, {.instrument_id = 7, .max_msgs_per_sec = per_sec, .burst = burst}, {1, 0, 0, 1}) {
         market(100, 102);
     }
     void market(int64_t bid, int64_t ask) {
@@ -118,6 +120,14 @@ struct Rig {
                 RejectReason why = RejectReason::NONE) {
         auto r = exec::make_exec_report(id, exec_id, t, protocol::OrderStatus::NONE, px, last, leaves, 7, 0, ++now, 0);
         r.reject_reason = static_cast<uint8_t>(why);
+        host.on_report(r, sink);
+    }
+    // The core refuses what it just read: over its rate limit until `retry`.
+    void too_early(uint64_t id, uint64_t retry, uint64_t successor = 0) {
+        auto r = exec::make_exec_report(id, successor, successor != 0 ? ExecType::CANCEL_REJECTED : ExecType::REJECTED,
+                                        protocol::OrderStatus::NONE, 0, 0, 0, 7, 0, ++now, 0);
+        r.reject_reason = static_cast<uint8_t>(RejectReason::THROTTLED);
+        r.last_price_ticks = static_cast<int64_t>(retry);
         host.on_report(r, sink);
     }
     uint64_t working(int64_t px, int32_t qty) {
@@ -529,388 +539,7 @@ LLTS_TEST(queue_of_each_group_member_is_its_own) {
     LLTS_EXPECT_EQ(host.next_wakeup_ns(), UINT64_MAX);
 }
 
-// ---- random events against an independent model --------------------------------------------------------------
-
-namespace {
-
-struct Rng {
-    uint64_t s;
-    uint32_t below(uint32_t n) {
-        uint64_t z = (s += 0x9E37'79B9'7F4A'7C15ULL);
-        z = (z ^ (z >> 30U)) * 0xBF58'476D'1CE4'E5B9ULL;
-        z = (z ^ (z >> 27U)) * 0x94D0'49BB'1331'11EBULL;
-        return static_cast<uint32_t>((z ^ (z >> 31U)) % n);
-    }
-};
-
-// The rules again, written with plain containers and nothing shared with the host.
-struct Model {
-    enum Kind : uint8_t { NOTHING, NEW, REPLACE, CANCEL };
-    struct Change {
-        uint64_t id{0};
-        int64_t px{0};
-        int64_t total{0};
-        uint64_t deadline{0};
-    };
-    struct Order {
-        uint64_t id{0};
-        int64_t px{0};
-        int64_t total{0};
-        int64_t filled{0};
-        bool acked{false};
-        bool cancel_sent{false};
-        bool flying{false};
-        Change fly{};
-        Kind waits{NOTHING};
-        Change wait{};
-    };
-    struct Sent {
-        Kind kind;
-        uint64_t id;
-        uint64_t orig;
-        int64_t px;
-        int64_t total;
-        bool operator==(const Sent&) const = default;
-    };
-
-    std::map<int, Order> orders;  // by birth
-    std::list<int> cancels, replaces, news;
-    std::vector<Sent> sent;
-    bool room{true};
-    bool blocked{false};
-    int births{0};
-
-    bool push(Sent s) {
-        if (!room) {
-            blocked = true;
-            return false;
-        }
-        sent.push_back(s);
-        return true;
-    }
-    void leave_line(int k) {
-        cancels.remove(k);
-        replaces.remove(k);
-        news.remove(k);
-        orders.at(k).waits = NOTHING;
-        unblock();
-    }
-    void unblock() {
-        blocked = blocked && !(cancels.empty() && replaces.empty() && news.empty());
-    }
-    void end(int k) {
-        leave_line(k);
-        orders.erase(k);
-    }
-    int find(uint64_t id) const {
-        for (const auto& [k, o] : orders) {
-            if (o.id == id) {
-                return k;
-            }
-        }
-        return -1;
-    }
-    void decide_new(uint64_t id, int64_t px, int64_t qty, uint64_t now) {
-        const bool must_wait = blocked || !news.empty();
-        if (!must_wait && push({NEW, id, 0, px, qty})) {
-            orders[births++] = Order{.id = id, .px = px, .total = qty};
-        } else if (news.size() < 4) {
-            orders[births] = Order{.id = id, .px = px, .total = qty, .waits = NEW, .wait = {id, px, qty, now + kTtl}};
-            news.push_back(births++);
-        }
-    }
-    void decide_replace(int k, uint64_t id, int64_t px, int64_t qty, uint64_t now) {
-        Order& o = orders.at(k);
-        if (o.cancel_sent || o.waits == CANCEL) {
-            return;
-        }
-        const Change c{id, px, qty, now + kTtl};
-        if (o.waits == NEW) {
-            o.id = id;
-            o.px = px;
-            o.total = qty;
-            o.wait = c;
-        } else if (!o.flying && !blocked && push({REPLACE, id, o.id, px, qty})) {
-            leave_line(k);
-            o.waits = NOTHING;
-            o.flying = true;
-            o.fly = c;
-        } else {
-            if (!o.flying && o.waits == NOTHING) {
-                replaces.push_back(k);
-            }
-            o.waits = REPLACE;
-            o.wait = c;
-        }
-    }
-    void send_cancel(int k) {
-        Order& o = orders.at(k);
-        if (push({CANCEL, o.id, o.id, 0, 0})) {
-            o.cancel_sent = true;
-        } else {
-            o.waits = CANCEL;
-            cancels.push_back(k);
-        }
-    }
-    void decide_cancel(int k) {
-        Order& o = orders.at(k);
-        if (o.waits == NEW) {
-            end(k);
-            return;
-        }
-        if (o.cancel_sent || o.waits == CANCEL) {
-            return;
-        }
-        leave_line(k);
-        o.waits = NOTHING;
-        send_cancel(k);
-    }
-    void answered(int k) {
-        if (const Order& o = orders.at(k); o.waits == REPLACE) {
-            replaces.push_back(k);
-        }
-    }
-    void poll(uint64_t now) {
-        for (int k = 0; k < births; ++k) {
-            if (const auto it = orders.find(k); it != orders.end() &&
-                                                (it->second.waits == NEW || it->second.waits == REPLACE) &&
-                                                it->second.wait.deadline <= now) {
-                give_up(k);
-            }
-        }
-        blocked = false;
-        for (int n = 0; n < 8 && !blocked; ++n) {
-            if (!cancels.empty()) {
-                const int k = cancels.front();
-                if (push({CANCEL, orders.at(k).id, orders.at(k).id, 0, 0})) {
-                    cancels.pop_front();
-                    orders.at(k).waits = NOTHING;
-                    orders.at(k).cancel_sent = true;
-                }
-            } else if (!replaces.empty()) {
-                Order& o = orders.at(replaces.front());
-                if (o.wait.px == o.px && o.wait.total == o.total) {
-                    o.waits = NOTHING;
-                    replaces.pop_front();
-                } else if (push({REPLACE, o.wait.id, o.id, o.wait.px, o.wait.total})) {
-                    replaces.pop_front();
-                    o.waits = NOTHING;
-                    o.flying = true;
-                    o.fly = o.wait;
-                }
-            } else if (!news.empty()) {
-                Order& o = orders.at(news.front());
-                if (push({NEW, o.id, 0, o.px, o.total})) {
-                    news.pop_front();
-                    o.waits = NOTHING;
-                }
-            } else {
-                break;
-            }
-        }
-    }
-    void give_up(int k) {
-        if (orders.at(k).waits == NEW) {
-            end(k);
-        } else if (orders.at(k).waits == REPLACE) {
-            leave_line(k);
-            orders.at(k).waits = NOTHING;
-        }
-    }
-    void purge() {
-        for (int k = 0; k < births; ++k) {
-            if (orders.contains(k)) {
-                give_up(k);
-            }
-        }
-    }
-};
-
-bool same(const Rig& r, const Model& m) {
-    const OwnOrderBook<>& book = r.strat.book;
-    if (r.host.live_orders() != m.orders.size() || book.size() != m.orders.size() || book.untracked_reports() != 0 ||
-        r.sink.out.size() != m.sent.size()) {
-        return false;
-    }
-    for (std::size_t i = m.sent.size() < 8 ? 0 : m.sent.size() - 8; i < m.sent.size(); ++i) {
-        const auto& in = r.sink.out[i];
-        const auto a = static_cast<OrderAction>(in.action);
-        const Model::Sent got{a == OrderAction::NEW ? Model::NEW : a == OrderAction::REPLACE ? Model::REPLACE : Model::CANCEL,
-                              in.client_order_id, in.orig_client_order_id, a == OrderAction::CANCEL ? 0 : in.price_ticks,
-                              in.qty};
-        if (!(got == m.sent[i])) {
-            return false;
-        }
-    }
-    for (const auto& [k, o] : m.orders) {
-        const OwnOrderView* const v = book.find(o.id);
-        if (v == nullptr || v->price_ticks != o.px || v->leaves_qty != o.total - o.filled || v->cum_qty != o.filled ||
-            v->new_queued != (o.waits == Model::NEW) || v->cancel_requested() != (o.cancel_sent || o.waits == Model::CANCEL) ||
-            (v->flying == OrderAction::REPLACE) != o.flying || (o.flying && v->flying_id != o.fly.id) ||
-            (v->queued == OrderAction::REPLACE) != (o.waits == Model::REPLACE) ||
-            (o.waits == Model::REPLACE && v->queued_id != o.wait.id)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-struct Seen {
-    std::size_t superseded{0}, expired{0}, purged{0}, released{0}, ring_full{0};
-};
-
-std::size_t run_random(uint64_t seed, std::size_t steps, Seen& seen) {
-    Rig r;
-    Model m;
-    Rng g{seed};
-    for (std::size_t i = 0; i < steps; ++i) {
-        const auto pick = [&](auto&& ok) {
-            std::vector<int> v;
-            for (const auto& [k, o] : m.orders) {
-                if (ok(o)) {
-                    v.push_back(k);
-                }
-            }
-            return v.empty() ? -1 : v[g.below(static_cast<uint32_t>(v.size()))];
-        };
-        const int64_t px = 95 + g.below(8);
-        const int64_t qty = 1 + g.below(12);
-        const uint32_t what = g.below(100);
-        if (what < 14 && m.orders.size() < 12) {
-            const std::size_t n = r.strat.submitted.size();
-            const uint64_t id = r.send_new(px, static_cast<uint32_t>(qty));
-            // The id is spent also when the order is refused; the model then ignores it.
-            m.decide_new(r.strat.submitted.size() > n ? id : 0, px, qty, r.now);
-        } else if (what < 42) {
-            const int k = pick([](const Model::Order&) { return true; });
-            if (k >= 0) {
-                const std::size_t events = r.strat.events.size();
-                const uint64_t orig = m.orders.at(k).id;
-                r.replace(orig, px, static_cast<uint32_t>(qty));
-                uint64_t id = 0;
-                for (std::size_t e = events; e < r.strat.events.size(); ++e) {
-                    if (r.strat.events[e].phase != OrderPhase::SUPERSEDED) {
-                        id = r.strat.events[e].op_clord_id;
-                    }
-                }
-                m.decide_replace(k, id, px, qty, r.now);
-            }
-        } else if (what < 48) {
-            const int k = pick([](const Model::Order&) { return true; });
-            if (k >= 0) {
-                r.cancel(m.orders.at(k).id);
-                m.decide_cancel(k);
-            }
-        } else if (what < 56) {
-            m.room = !m.room;
-            r.sink.full = !m.room;
-            seen.ring_full += m.room ? 0U : 1U;
-        } else if (what < 58) {
-            r.now += g.below(static_cast<uint32_t>(kTtl));
-        } else if (what < 59) {
-            r.host.purge_queue(OrderCause::TRADING_LOCKED, ++r.now);
-            m.purge();
-        } else if (what < 75) {
-            r.poll();
-            m.poll(r.now);
-        } else {  // the venue answers something it has seen
-            const int k = pick([](const Model::Order& o) { return o.waits != Model::NEW; });
-            if (k < 0) {
-                continue;
-            }
-            Model::Order& o = m.orders.at(k);
-            if (!o.acked) {
-                r.report(o.id, ExecType::NEW_ACK, o.px, 0, static_cast<int32_t>(o.total - o.filled));
-                o.acked = true;
-            } else if (g.below(4) == 0) {
-                const int64_t q = 1 + g.below(static_cast<uint32_t>(o.total - o.filled));
-                const bool done = o.filled + q == o.total;
-                r.report(o.id, done ? ExecType::FILL : ExecType::PARTIAL_FILL, o.px, static_cast<int32_t>(q),
-                         static_cast<int32_t>(o.total - o.filled - q));
-                o.filled += q;
-                if (done) {
-                    m.end(k);
-                } else if (o.waits == Model::REPLACE && o.wait.total <= o.filled) {
-                    m.leave_line(k);
-                    o.waits = Model::CANCEL;
-                    m.cancels.push_back(k);
-                }
-            } else if (o.flying) {
-                const uint64_t b = o.fly.id;
-                o.flying = false;
-                if (o.fly.total <= o.filled) {
-                    r.report(o.id, ExecType::CANCELED);
-                    m.end(k);
-                } else if (g.below(4) == 0) {
-                    r.report(o.id, ExecType::CANCEL_REJECTED, 0, 0, 0, b, RejectReason::RISK_LIMIT);
-                    m.answered(k);
-                } else {
-                    r.report(o.id, ExecType::REPLACED, o.fly.px, 0, static_cast<int32_t>(o.fly.total - o.filled), b);
-                    o.id = b;
-                    o.px = o.fly.px;
-                    o.total = o.fly.total;
-                    m.answered(k);
-                }
-            } else if (o.cancel_sent) {
-                if (g.below(5) == 0) {
-                    r.report(o.id, ExecType::CANCEL_REJECTED, 0, 0, 0, 0, RejectReason::UNKNOWN_ORDER);
-                    o.cancel_sent = false;
-                } else {
-                    r.report(o.id, ExecType::CANCELED);
-                    m.end(k);
-                }
-            }
-        }
-        if (!same(r, m)) {
-            return i;
-        }
-    }
-    const HostStats& s = r.host.stats();
-    seen.superseded += s.superseded;
-    seen.expired += s.expired;
-    seen.purged += s.purged;
-    seen.released += s.released;
-
-    // Every submitted order ends exactly once, and nothing is sent for an order after its cancel.
-    std::map<uint64_t, int> ends;
-    std::map<uint64_t, uint64_t> was;
-    for (const auto& rep : r.strat.reports) {
-        const auto root = [&](uint64_t id) { return was.contains(id) ? was.at(id) : id; };
-        if (rep.type == OuchOutboundType::REPLACED) {
-            was[rep.replaced.new_client_order_id] = root(rep.replaced.orig_client_order_id);
-        } else if (rep.type == OuchOutboundType::CANCELED) {
-            ++ends[root(rep.canceled.client_order_id)];
-        } else if (rep.type == OuchOutboundType::EXECUTED && rep.executed.leaves_qty == 0) {
-            ++ends[root(rep.executed.client_order_id)];
-        } else if (rep.type == OuchOutboundType::REJECTED &&
-                   rep.rejected.orig_msg_type == static_cast<uint8_t>(OuchInboundType::ENTER_ORDER)) {
-            ++ends[root(rep.rejected.client_order_id)];
-        }
-    }
-    std::size_t ended = 0;
-    for (const auto& [id, n] : ends) {
-        if (n != 1) {
-            return steps + 1;
-        }
-        ++ended;
-    }
-    return ended + r.host.live_orders() == r.strat.submitted.size() ? steps : steps + 2;
-}
-
-}  // namespace
-
-LLTS_TEST(queue_matches_an_independent_model_on_random_events) {
-    Seen seen{};
-    for (uint64_t seed = 1; seed <= 40; ++seed) {
-        LLTS_EXPECT_EQ(run_random(seed, 3'000, seen), 3'000U);
-    }
-    LLTS_EXPECT_TRUE(seen.superseded > 1'000);
-    LLTS_EXPECT_TRUE(seen.expired > 300);
-    LLTS_EXPECT_TRUE(seen.purged > 300);
-    LLTS_EXPECT_TRUE(seen.released > 3'000);
-}
-
-// ---- backtests and the node ------------------------------------------------------------------------------------
+// ---- a strategy for the backtests ----------------------------------------------------------------------------
 
 namespace {
 
@@ -984,6 +613,704 @@ static_assert(kLegQueue<EagerMaker> && kLegQueue<examples::RiskGuarded<EagerMake
 static_assert(!StrategyHost<Plain>::kQueue && !GroupHost<StrategyGroup<Plain, Plain>>::kQueue);
 
 }  // namespace
+
+// ---- the message rate ------------------------------------------------------------------------------------------
+
+namespace {
+constexpr uint64_t kPerSec = 1'000;  // one message per ms
+constexpr uint64_t kMs = 1'000'000;
+}  // namespace
+
+LLTS_TEST(queue_waits_for_the_next_token_and_not_longer) {
+    Rig r({.enabled = true, .ttl_ns = 100 * kMs, .max_queued_new = 4}, kPerSec, 2);
+    const uint64_t a = r.working(100, 10);
+    const uint64_t t0 = r.now;  // roughly: the first token was taken within the last few ns
+    const uint64_t b = r.send_new(101, 10);  // the burst is used up
+    LLTS_EXPECT_EQ(r.sink.out.size(), 2U);
+    const uint64_t c = r.send_new(102, 10);
+    LLTS_EXPECT_TRUE(is(r.last(), OrderPhase::QUEUED, OrderAction::NEW, OrderCause::RATE_LIMIT));
+    r.replace(a, 99, 10);
+    LLTS_EXPECT_TRUE(is(r.last(), OrderPhase::QUEUED, OrderAction::REPLACE, OrderCause::RATE_LIMIT));
+    LLTS_EXPECT_EQ(r.cancel(b), 1U);  // cancels are free
+    const uint64_t first = r.host.next_wakeup_ns();
+    LLTS_EXPECT_TRUE(first > r.now && first <= t0 + kMs);
+    LLTS_EXPECT_EQ(r.host.poll(first - 1, r.sink), 0U);
+    LLTS_EXPECT_EQ(r.host.poll(first, r.sink), 1U);
+    LLTS_EXPECT_EQ(r.sent().orig_client_order_id, a);  // the replace first, though it came later
+    const uint64_t second = r.host.next_wakeup_ns();
+    LLTS_EXPECT_EQ(second, first + kMs);
+    LLTS_EXPECT_EQ(r.host.poll(second - 1, r.sink), 0U);
+    LLTS_EXPECT_EQ(r.host.poll(second, r.sink), 1U);
+    LLTS_EXPECT_EQ(r.sent().client_order_id, c);
+    LLTS_EXPECT_TRUE(r.strat.refused.empty());
+}
+
+LLTS_TEST(queue_takes_back_what_the_core_refused_as_too_early_in_the_old_order) {
+    Rig r;  // the host itself knows of no limit
+    const uint64_t w = r.working(90, 10);
+    const uint64_t a = r.send_new(100, 10);
+    const uint64_t b = r.send_new(101, 10);
+    r.replace(w, 91, 10);
+    const uint64_t w2 = r.sent().client_order_id;
+    const std::size_t reports = r.strat.reports.size();
+    const uint64_t retry = r.now + kMs;
+    r.too_early(a, retry);
+    LLTS_EXPECT_TRUE(is(r.last(), OrderPhase::QUEUED, OrderAction::NEW, OrderCause::CORE_THROTTLED));
+    const uint64_t c = r.send_new(102, 10);  // comes after them all
+    LLTS_EXPECT_TRUE(is(r.last(), OrderPhase::QUEUED, OrderAction::NEW, OrderCause::RATE_LIMIT));
+    r.too_early(b, retry);
+    r.too_early(w, retry, w2);
+    LLTS_EXPECT_TRUE(is(r.last(), OrderPhase::QUEUED, OrderAction::REPLACE, OrderCause::CORE_THROTTLED));
+    LLTS_EXPECT_EQ(r.strat.reports.size(), reports);  // no refusal for the strategy
+    LLTS_EXPECT_EQ(r.host.next_wakeup_ns(), retry);
+    LLTS_EXPECT_EQ(r.host.poll(retry - 1, r.sink), 0U);
+    const std::size_t before = r.sink.out.size();
+    LLTS_EXPECT_EQ(r.host.poll(retry, r.sink), 4U);
+    LLTS_REQUIRE(r.sink.out.size() == before + 4);
+    const uint64_t want[] = {w2, a, b, c};  // the same ids
+    for (std::size_t i = 0; i < 4; ++i) {
+        LLTS_EXPECT_EQ(r.sink.out[before + i].client_order_id, want[i]);
+    }
+    LLTS_EXPECT_EQ(r.host.stats().bounced, 3U);
+}
+
+LLTS_TEST(queue_never_sends_again_what_the_venue_throttled) {
+    Rig r;
+    const uint64_t a = r.send_new(100, 10);
+    r.report(a, ExecType::REJECTED, 0, 0, 0, 0, RejectReason::THROTTLED);  // no time given: the id is spent
+    LLTS_EXPECT_TRUE(rejected(r.strat.reports.back(), a, OuchInboundType::ENTER_ORDER));
+    LLTS_EXPECT_EQ(r.host.live_orders(), 0U);
+    const uint64_t b = r.working(100, 10);
+    r.replace(b, 101, 10);
+    r.report(b, ExecType::CANCEL_REJECTED, 0, 0, 0, r.sent().client_order_id, RejectReason::THROTTLED);
+    LLTS_EXPECT_TRUE(rejected(r.strat.reports.back(), b, OuchInboundType::REPLACE_ORDER));
+    LLTS_EXPECT_EQ(r.host.next_wakeup_ns(), UINT64_MAX);
+    LLTS_EXPECT_EQ(r.host.stats().bounced, 0U);
+}
+
+LLTS_TEST(queue_does_not_take_back_what_is_no_longer_wanted) {
+    // canceled since, emptied since (even if trading is on again), or never allowed to wait
+    for (const int why : {0, 1, 2}) {
+        Rig r;
+        const uint64_t a = r.send_new(100, 10, why == 2 ? QueuePolicy::NEVER : QueuePolicy::STRATEGY_DEFAULT);
+        if (why == 0) {
+            r.cancel(a);
+        } else if (why == 1) {
+            r.host.purge_queue(OrderCause::TRADING_LOCKED, r.now);
+        }
+        r.too_early(a, r.now + kMs);
+        LLTS_EXPECT_TRUE(rejected(r.strat.reports.back(), a, OuchInboundType::ENTER_ORDER));
+        LLTS_EXPECT_EQ(r.host.live_orders(), 0U);
+    }
+}
+
+LLTS_TEST(queue_prefers_the_newer_replace_over_the_one_that_came_back) {
+    Rig r;
+    const uint64_t a = r.working(100, 10);
+    const uint64_t other = r.working(90, 10);
+    r.replace(a, 101, 10);
+    const uint64_t b = r.sent().client_order_id;
+    r.replace(other, 91, 10);
+    const uint64_t o2 = r.sent().client_order_id;
+    r.replace(a, 102, 10);
+    const uint64_t c = r.last().op_clord_id;
+    const uint64_t retry = r.now + kMs;
+    r.too_early(other, retry, o2);
+    r.too_early(a, retry, b);
+    LLTS_EXPECT_TRUE(is(r.last(), OrderPhase::SUPERSEDED, OrderAction::REPLACE, OrderCause::NEWER_DECISION));
+    LLTS_EXPECT_EQ(r.last().op_clord_id, b);
+    LLTS_EXPECT_EQ(r.strat.book.find(a)->target_price(), 102);
+    LLTS_EXPECT_EQ(r.host.poll(retry, r.sink), 2U);
+    LLTS_EXPECT_EQ(r.sink.out[r.sink.out.size() - 2].client_order_id, c);  // in the place of the older one
+    LLTS_EXPECT_EQ(r.sent().client_order_id, o2);
+}
+
+LLTS_TEST(queue_merges_a_waiting_replace_into_the_new_order_that_came_back) {
+    Rig r({.enabled = true, .ttl_ns = 100 * kMs, .max_queued_new = 4}, kPerSec, 1);
+    const uint64_t a = r.send_new(100, 10);
+    r.replace(a, 101, 12);  // no token left
+    LLTS_EXPECT_TRUE(is(r.last(), OrderPhase::QUEUED, OrderAction::REPLACE, OrderCause::RATE_LIMIT));
+    const uint64_t b = r.last().op_clord_id;
+    const uint64_t retry = r.now + 2 * kMs;
+    r.too_early(a, retry);
+    LLTS_EXPECT_EQ(r.strat.reports.back().type, OuchOutboundType::REPLACED);
+    LLTS_EXPECT_TRUE(r.strat.book.find(b)->new_queued && !r.strat.book.find(b)->changing());
+    LLTS_EXPECT_EQ(r.host.poll(retry, r.sink), 1U);
+    LLTS_EXPECT_EQ(r.sent().action, static_cast<uint8_t>(OrderAction::NEW));  // the core never knew `a`
+    LLTS_EXPECT_TRUE(r.sent().client_order_id == b && r.sent().price_ticks == 101 && r.sent().qty == 12);
+
+    // With the replace already sent, the core refuses both: the order is over.
+    Rig s;
+    const uint64_t c = s.send_new(100, 10);
+    s.replace(c, 101, 10);
+    s.too_early(c, s.now + kMs);
+    LLTS_EXPECT_EQ(s.host.live_orders(), 0U);
+    LLTS_EXPECT_EQ(s.strat.book.size(), 0U);
+}
+
+LLTS_TEST(queue_counts_as_the_core_says_after_a_bounce) {
+    Rig r({.enabled = true, .ttl_ns = 100 * kMs, .max_queued_new = 4}, kPerSec, 10);  // we think: plenty left
+    const uint64_t a = r.send_new(100, 10);
+    const uint64_t b = r.send_new(100, 10);
+    const uint64_t retry = r.now + kMs / 2;
+    r.too_early(a, retry);
+    r.too_early(b, retry);
+    LLTS_EXPECT_EQ(r.host.poll(retry, r.sink), 1U);  // the core has one token then, not nine
+    LLTS_EXPECT_EQ(r.host.next_wakeup_ns(), retry + kMs);
+}
+
+LLTS_TEST(queue_and_the_real_core_agree_on_the_rate) {
+    using namespace backtest;
+    auto pc = phase6_pipeline_config(1);
+    pc.risk.max_msgs_per_sec = 2'000;
+    pc.risk.burst = 3;
+    const auto rec = record_synthetic_market(phase6_recording(20'000, 0x0'0EE3ULL));
+    NodeLockstepConfig nc{};
+    nc.budget = pc.risk;
+    const auto nl = run_node_lockstep(rec, EagerMaker{}, nc);
+    LLTS_EXPECT_TRUE(nl.host.queued > 200);
+    LLTS_EXPECT_EQ(nl.core_rejects, 0U);
+    LLTS_EXPECT_EQ(nl.host.bounced, 0U);
+    const auto cl = run_closed_loop_reference(rec, pc, EagerMaker{});
+    LLTS_REQUIRE(cl.fills.size() == nl.fills.size());
+    LLTS_EXPECT_TRUE(cl.fills.size() > 50);
+    for (std::size_t i = 0; i < cl.fills.size(); ++i) {
+        LLTS_EXPECT_TRUE(cl.fills[i].ts_ns == nl.fills[i].ts_ns && cl.fills[i].price_ticks == nl.fills[i].price_ticks);
+    }
+    std::printf("  %zu fills, queued %llu, released %llu, expired %llu\n", nl.fills.size(),
+                static_cast<unsigned long long>(nl.host.queued), static_cast<unsigned long long>(nl.host.released),
+                static_cast<unsigned long long>(nl.host.expired));
+
+    // A host that does not know the rate is refused, waits as long as the core says, and in the end
+    // trades the same.
+    nc.host_knows_rate = false;
+    const auto blind = run_node_lockstep(rec, EagerMaker{}, nc);
+    LLTS_EXPECT_TRUE(blind.host.bounced > 200);
+    LLTS_EXPECT_EQ(blind.host.bounced, blind.core_rejects);
+    LLTS_EXPECT_EQ(blind.strategy.book.untracked_reports(), 0U);
+    LLTS_EXPECT_EQ(blind.venue_frames, nl.venue_frames);
+    LLTS_REQUIRE(blind.fills.size() == nl.fills.size());
+    for (std::size_t i = 0; i < nl.fills.size(); ++i) {
+        LLTS_EXPECT_TRUE(blind.fills[i].ts_ns == nl.fills[i].ts_ns &&
+                         blind.fills[i].price_ticks == nl.fills[i].price_ticks &&
+                         blind.fills[i].qty == nl.fills[i].qty && blind.fills[i].side == nl.fills[i].side);
+    }
+    std::printf("  without knowing the rate: %llu came back from the core\n",
+                static_cast<unsigned long long>(blind.host.bounced));
+}
+
+// ---- random events against an independent model --------------------------------------------------------------
+
+namespace {
+
+struct Rng {
+    uint64_t s;
+    uint32_t below(uint32_t n) {
+        uint64_t z = (s += 0x9E37'79B9'7F4A'7C15ULL);
+        z = (z ^ (z >> 30U)) * 0xBF58'476D'1CE4'E5B9ULL;
+        z = (z ^ (z >> 27U)) * 0x94D0'49BB'1331'11EBULL;
+        return static_cast<uint32_t>((z ^ (z >> 31U)) % n);
+    }
+};
+
+// The rules again, written with plain containers and nothing shared with the host.
+struct Model {
+    enum Kind : uint8_t { NOTHING, NEW, REPLACE, CANCEL };
+    struct Change {
+        uint64_t id{0};
+        int64_t px{0};
+        int64_t total{0};
+        uint64_t deadline{0};
+        uint64_t turn{0};  // smaller goes first; 0 = not yet given
+    };
+    struct Order {
+        uint64_t id{0};
+        int64_t px{0};
+        int64_t total{0};
+        int64_t filled{0};
+        bool acked{false};
+        bool cancel_sent{false};
+        bool flying{false};
+        bool returnable{false};  // the last NEW / REPLACE sent may still come back
+        Change fly{};
+        Kind waits{NOTHING};
+        Change wait{};
+    };
+    struct Sent {
+        Kind kind;
+        uint64_t id;
+        uint64_t orig;
+        int64_t px;
+        int64_t total;
+        bool operator==(const Sent&) const = default;
+    };
+
+    std::map<int, Order> orders;  // by birth
+    std::list<int> cancels, replaces, news;
+    std::vector<Sent> sent;
+    bool room{true};
+    bool blocked{false};
+    int births{0};
+    // Rate limit as "theoretical arrival time" (GCRA), not as a bucket.
+    uint64_t gap{0}, burst{0}, tat{0}, held_until{0};
+    uint64_t turns{0};
+
+    uint64_t from() const {
+        const uint64_t slack = burst == 0 ? 0 : (burst - 1) * gap;
+        return std::max(held_until, tat > slack ? tat - slack : 0);
+    }
+    bool scarce() const { return gap != 0 || held_until != 0; }
+    void spend(uint64_t now) { tat = std::max(tat, now) + gap; }
+    void join(std::list<int>& line, int k) {
+        Change& c = orders.at(k).wait;
+        if (c.turn == 0) {
+            c.turn = ++turns;
+        }
+        line.push_back(k);
+        line.sort([this](int a, int b) { return orders.at(a).wait.turn < orders.at(b).wait.turn; });
+    }
+
+    bool push(Sent s) {
+        if (!room) {
+            blocked = true;
+            return false;
+        }
+        sent.push_back(s);
+        return true;
+    }
+    void leave_line(int k) {
+        cancels.remove(k);
+        replaces.remove(k);
+        news.remove(k);
+        orders.at(k).waits = NOTHING;
+        unblock();
+    }
+    void unblock() {
+        blocked = blocked && !(cancels.empty() && replaces.empty() && news.empty());
+    }
+    void end(int k) {
+        leave_line(k);
+        orders.erase(k);
+    }
+    int find(uint64_t id) const {
+        for (const auto& [k, o] : orders) {
+            if (o.id == id) {
+                return k;
+            }
+        }
+        return -1;
+    }
+    void decide_new(uint64_t id, int64_t px, int64_t qty, uint64_t now) {
+        const bool must_wait = blocked || !news.empty() || from() > now || (scarce() && !replaces.empty());
+        const Change c{id, px, qty, now + kTtl};
+        if (!must_wait && push({NEW, id, 0, px, qty})) {
+            spend(now);
+            orders[births++] = Order{.id = id, .px = px, .total = qty, .returnable = true, .fly = c};
+            orders.at(births - 1).fly.turn = ++turns;
+        } else if (news.size() < 4) {
+            orders[births] = Order{.id = id, .px = px, .total = qty, .waits = NEW, .wait = c};
+            join(news, births++);
+        }
+    }
+    void decide_replace(int k, uint64_t id, int64_t px, int64_t qty, uint64_t now) {
+        Order& o = orders.at(k);
+        if (o.cancel_sent || o.waits == CANCEL) {
+            return;
+        }
+        Change c{id, px, qty, now + kTtl};
+        const bool others = replaces.size() > (o.waits == REPLACE ? 1U : 0U);
+        if (o.waits == NEW) {
+            c.turn = o.wait.turn;
+            o.id = id;
+            o.px = px;
+            o.total = qty;
+            o.wait = c;
+        } else if (!o.flying && !blocked && from() <= now && !(scarce() && others) &&
+                   push({REPLACE, id, o.id, px, qty})) {
+            leave_line(k);
+            spend(now);
+            o.flying = o.returnable = true;
+            o.fly = c;
+            o.fly.turn = ++turns;
+        } else {
+            const bool stays = o.waits == REPLACE;
+            c.turn = stays ? o.wait.turn : 0;
+            o.waits = REPLACE;
+            o.wait = c;
+            if (!o.flying && !stays) {
+                join(replaces, k);
+            }
+        }
+    }
+    void send_cancel(int k) {
+        Order& o = orders.at(k);
+        if (push({CANCEL, o.id, o.id, 0, 0})) {
+            o.cancel_sent = true;
+        } else {
+            o.waits = CANCEL;
+            cancels.push_back(k);
+        }
+    }
+    void decide_cancel(int k) {
+        Order& o = orders.at(k);
+        if (o.waits == NEW) {
+            end(k);
+            return;
+        }
+        if (o.cancel_sent || o.waits == CANCEL) {
+            return;
+        }
+        leave_line(k);
+        o.waits = NOTHING;
+        send_cancel(k);
+    }
+    void answered(int k) {
+        if (const Order& o = orders.at(k); o.waits == REPLACE) {
+            join(replaces, k);
+        }
+    }
+    void enough(int k) {  // filled at least what the waiting replace asks for
+        Order& o = orders.at(k);
+        if (o.waits == REPLACE && o.wait.total <= o.filled) {
+            leave_line(k);
+            o.waits = CANCEL;
+            cancels.push_back(k);
+        }
+    }
+    // The core returned the last NEW / REPLACE of order k. False: it counts as refused.
+    bool came_back(int k, uint64_t retry) {
+        if (retry > held_until) {
+            held_until = retry;
+            if (gap != 0) {
+                tat = retry + (burst - 1) * gap;
+            }
+        }
+        Order& o = orders.at(k);
+        const bool replace = o.acked;
+        const bool back = o.returnable && !o.cancel_sent && o.waits != CANCEL && o.flying == replace;
+        if (!back) {
+            return false;
+        }
+        o.returnable = false;
+        o.flying = false;
+        if (o.waits == REPLACE) {
+            leave_line(k);
+            o.waits = replace ? REPLACE : NEW;
+            o.wait.turn = o.fly.turn;
+            if (!replace) {  // both become one waiting NEW
+                o.id = o.wait.id;
+                o.px = o.wait.px;
+                o.total = o.wait.total;
+            }
+        } else {
+            o.waits = replace ? REPLACE : NEW;
+            o.wait = o.fly;
+            join(replace ? replaces : news, k);
+            if (replace) {
+                enough(k);
+            }
+            return true;
+        }
+        join(replace ? replaces : news, k);
+        return true;
+    }
+    void poll(uint64_t now) {
+        for (int k = 0; k < births; ++k) {
+            if (const auto it = orders.find(k); it != orders.end() &&
+                                                (it->second.waits == NEW || it->second.waits == REPLACE) &&
+                                                it->second.wait.deadline <= now) {
+                give_up(k);
+            }
+        }
+        // Asleep until the first thing to do: a full ring is not noticed before.
+        uint64_t next = UINT64_MAX;
+        for (const auto& [k, o] : orders) {
+            next = o.waits == NEW || o.waits == REPLACE ? std::min(next, o.wait.deadline) : next;
+        }
+        if (!cancels.empty()) {
+            next = 0;
+        } else if (!replaces.empty() || !news.empty()) {
+            next = std::min(next, from());
+        }
+        if (now < next) {
+            return;
+        }
+        blocked = false;
+        for (int n = 0; n < 8 && !blocked; ++n) {
+            if (cancels.empty() && from() > now) {
+                break;
+            }
+            if (!cancels.empty()) {
+                const int k = cancels.front();
+                if (push({CANCEL, orders.at(k).id, orders.at(k).id, 0, 0})) {
+                    cancels.pop_front();
+                    orders.at(k).waits = NOTHING;
+                    orders.at(k).cancel_sent = true;
+                }
+            } else if (!replaces.empty()) {
+                Order& o = orders.at(replaces.front());
+                if (o.wait.px == o.px && o.wait.total == o.total) {
+                    o.waits = NOTHING;
+                    replaces.pop_front();
+                } else if (push({REPLACE, o.wait.id, o.id, o.wait.px, o.wait.total})) {
+                    replaces.pop_front();
+                    spend(now);
+                    o.waits = NOTHING;
+                    o.flying = o.returnable = true;
+                    o.fly = o.wait;
+                }
+            } else if (!news.empty()) {
+                Order& o = orders.at(news.front());
+                if (push({NEW, o.id, 0, o.px, o.total})) {
+                    news.pop_front();
+                    spend(now);
+                    o.waits = NOTHING;
+                    o.returnable = true;
+                    o.fly = o.wait;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    void give_up(int k) {
+        if (orders.at(k).waits == NEW) {
+            end(k);
+        } else if (orders.at(k).waits == REPLACE) {
+            leave_line(k);
+            orders.at(k).waits = NOTHING;
+        }
+    }
+    void purge() {
+        for (int k = 0; k < births; ++k) {
+            if (orders.contains(k)) {
+                orders.at(k).returnable = false;
+                give_up(k);
+            }
+        }
+    }
+};
+
+bool same(const Rig& r, const Model& m) {
+    const OwnOrderBook<>& book = r.strat.book;
+    if (r.host.live_orders() != m.orders.size() || book.size() != m.orders.size() || book.untracked_reports() != 0 ||
+        r.sink.out.size() != m.sent.size()) {
+        return false;
+    }
+    for (std::size_t i = m.sent.size() < 8 ? 0 : m.sent.size() - 8; i < m.sent.size(); ++i) {
+        const auto& in = r.sink.out[i];
+        const auto a = static_cast<OrderAction>(in.action);
+        const Model::Sent got{a == OrderAction::NEW ? Model::NEW : a == OrderAction::REPLACE ? Model::REPLACE : Model::CANCEL,
+                              in.client_order_id, in.orig_client_order_id, a == OrderAction::CANCEL ? 0 : in.price_ticks,
+                              in.qty};
+        if (!(got == m.sent[i])) {
+            return false;
+        }
+    }
+    int64_t qty = 0;
+    for (const auto& [k, o] : m.orders) {  // each price the order may end up at
+        qty += o.total - o.filled + (o.flying ? std::max<int64_t>(o.fly.total - o.filled, 0) : 0) +
+               (o.waits == Model::REPLACE ? std::max<int64_t>(o.wait.total - o.filled, 0) : 0);
+    }
+    if (book.total(Side::BUY, leg::kAll).qty != qty) {
+        return false;
+    }
+    for (const auto& [k, o] : m.orders) {
+        const OwnOrderView* const v = book.find(o.id);
+        if (v == nullptr || v->price_ticks != o.px || v->leaves_qty != o.total - o.filled || v->cum_qty != o.filled ||
+            v->new_queued != (o.waits == Model::NEW) || v->cancel_requested() != (o.cancel_sent || o.waits == Model::CANCEL) ||
+            (v->flying == OrderAction::REPLACE) != o.flying || (o.flying && v->flying_id != o.fly.id) ||
+            (v->queued == OrderAction::REPLACE) != (o.waits == Model::REPLACE) ||
+            (o.waits == Model::REPLACE && v->queued_id != o.wait.id)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct Seen {
+    std::size_t superseded{0}, expired{0}, purged{0}, released{0}, bounced{0}, ring_full{0};
+};
+
+std::size_t run_random(uint64_t seed, std::size_t steps, uint64_t per_sec, uint64_t burst, Seen& seen) {
+    Rig r(Recorder{}.cfg, per_sec, burst);
+    Model m;
+    m.gap = per_sec == 0 ? 0 : 1'000'000'000 / per_sec;
+    m.burst = burst;
+    const bool bounces = burst != 0;
+    Rng g{seed};
+    for (std::size_t i = 0; i < steps; ++i) {
+        const auto pick = [&](auto&& ok) {
+            std::vector<int> v;
+            for (const auto& [k, o] : m.orders) {
+                if (ok(o)) {
+                    v.push_back(k);
+                }
+            }
+            return v.empty() ? -1 : v[g.below(static_cast<uint32_t>(v.size()))];
+        };
+        const int64_t px = 95 + g.below(8);
+        const int64_t qty = 1 + g.below(12);
+        const uint32_t what = g.below(100);
+        if (what < 14 && m.orders.size() < 12) {
+            const std::size_t n = r.strat.submitted.size();
+            const uint64_t id = r.send_new(px, static_cast<uint32_t>(qty));
+            // The id is spent also when the order is refused; the model then ignores it.
+            m.decide_new(r.strat.submitted.size() > n ? id : 0, px, qty, r.now);
+        } else if (what < 42) {
+            const int k = pick([](const Model::Order&) { return true; });
+            if (k >= 0) {
+                const std::size_t events = r.strat.events.size();
+                const uint64_t orig = m.orders.at(k).id;
+                r.replace(orig, px, static_cast<uint32_t>(qty));
+                uint64_t id = 0;
+                for (std::size_t e = events; e < r.strat.events.size(); ++e) {
+                    if (r.strat.events[e].phase != OrderPhase::SUPERSEDED) {
+                        id = r.strat.events[e].op_clord_id;
+                    }
+                }
+                m.decide_replace(k, id, px, qty, r.now);
+            }
+        } else if (what < 48) {
+            const int k = pick([](const Model::Order&) { return true; });
+            if (k >= 0) {
+                r.cancel(m.orders.at(k).id);
+                m.decide_cancel(k);
+            }
+        } else if (what < 56) {
+            m.room = !m.room;
+            r.sink.full = !m.room;
+            seen.ring_full += m.room ? 0U : 1U;
+        } else if (what < 58) {
+            r.now += g.below(static_cast<uint32_t>(kTtl));
+        } else if (what < 59) {
+            r.host.purge_queue(OrderCause::TRADING_LOCKED, ++r.now);
+            m.purge();
+        } else if (what < 75) {
+            r.poll();
+            m.poll(r.now);
+        } else {  // the venue answers something it has seen
+            const int k = pick([](const Model::Order& o) { return o.waits != Model::NEW; });
+            if (k < 0) {
+                continue;
+            }
+            Model::Order& o = m.orders.at(k);
+            if (bounces && (o.flying || !o.acked) && g.below(4) == 0) {
+                const uint64_t retry = r.now + 1 + g.below(2'000'000);
+                const bool replace = o.acked;
+                r.too_early(o.id, retry, replace ? o.fly.id : 0);
+                if (!m.came_back(k, retry)) {
+                    if (replace) {
+                        o.flying = false;
+                        m.answered(k);
+                    } else {
+                        m.end(k);
+                    }
+                }
+            } else if (!o.acked) {
+                r.report(o.id, ExecType::NEW_ACK, o.px, 0, static_cast<int32_t>(o.total - o.filled));
+                o.acked = true;
+            } else if (g.below(4) == 0) {
+                const int64_t q = 1 + g.below(static_cast<uint32_t>(o.total - o.filled));
+                const bool done = o.filled + q == o.total;
+                r.report(o.id, done ? ExecType::FILL : ExecType::PARTIAL_FILL, o.px, static_cast<int32_t>(q),
+                         static_cast<int32_t>(o.total - o.filled - q));
+                o.filled += q;
+                if (done) {
+                    m.end(k);
+                } else {
+                    m.enough(k);
+                }
+            } else if (o.flying) {
+                const uint64_t b = o.fly.id;
+                o.flying = false;
+                if (o.fly.total <= o.filled) {
+                    r.report(o.id, ExecType::CANCELED);
+                    m.end(k);
+                } else if (g.below(4) == 0) {
+                    r.report(o.id, ExecType::CANCEL_REJECTED, 0, 0, 0, b, RejectReason::RISK_LIMIT);
+                    m.answered(k);
+                } else {
+                    r.report(o.id, ExecType::REPLACED, o.fly.px, 0, static_cast<int32_t>(o.fly.total - o.filled), b);
+                    o.id = b;
+                    o.px = o.fly.px;
+                    o.total = o.fly.total;
+                    m.answered(k);
+                }
+            } else if (o.cancel_sent) {
+                if (g.below(5) == 0) {
+                    r.report(o.id, ExecType::CANCEL_REJECTED, 0, 0, 0, 0, RejectReason::UNKNOWN_ORDER);
+                    o.cancel_sent = false;
+                } else {
+                    r.report(o.id, ExecType::CANCELED);
+                    m.end(k);
+                }
+            }
+        }
+        if (!same(r, m)) {
+            return i;
+        }
+    }
+    const HostStats& s = r.host.stats();
+    seen.superseded += s.superseded;
+    seen.expired += s.expired;
+    seen.purged += s.purged;
+    seen.released += s.released;
+    seen.bounced += s.bounced;
+
+    // Every submitted order ends exactly once, and nothing is sent for an order after its cancel.
+    std::map<uint64_t, int> ends;
+    std::map<uint64_t, uint64_t> was;
+    for (const auto& rep : r.strat.reports) {
+        const auto root = [&](uint64_t id) { return was.contains(id) ? was.at(id) : id; };
+        if (rep.type == OuchOutboundType::REPLACED) {
+            was[rep.replaced.new_client_order_id] = root(rep.replaced.orig_client_order_id);
+        } else if (rep.type == OuchOutboundType::CANCELED) {
+            ++ends[root(rep.canceled.client_order_id)];
+        } else if (rep.type == OuchOutboundType::EXECUTED && rep.executed.leaves_qty == 0) {
+            ++ends[root(rep.executed.client_order_id)];
+        } else if (rep.type == OuchOutboundType::REJECTED &&
+                   rep.rejected.orig_msg_type == static_cast<uint8_t>(OuchInboundType::ENTER_ORDER)) {
+            ++ends[root(rep.rejected.client_order_id)];
+        }
+    }
+    std::size_t ended = 0;
+    for (const auto& [id, n] : ends) {
+        if (n != 1) {
+            return steps + 1;
+        }
+        ++ended;
+    }
+    return ended + r.host.live_orders() == r.strat.submitted.size() ? steps : steps + 2;
+}
+
+}  // namespace
+
+LLTS_TEST(queue_matches_an_independent_model_on_random_events) {
+    Seen seen{};
+    for (uint64_t seed = 1; seed <= 40; ++seed) {
+        LLTS_EXPECT_EQ(run_random(seed, 3'000, 0, 0, seen), 3'000U);
+    }
+    LLTS_EXPECT_EQ(seen.bounced, 0U);
+    LLTS_EXPECT_TRUE(seen.superseded > 1'000);
+    LLTS_EXPECT_TRUE(seen.expired > 300);
+    LLTS_EXPECT_TRUE(seen.purged > 300);
+    LLTS_EXPECT_TRUE(seen.released > 3'000);
+}
+
+LLTS_TEST(queue_matches_the_model_with_a_rate_limit_and_bounces) {
+    for (const uint64_t per_sec : {uint64_t{0}, uint64_t{100'000}, uint64_t{2'000'000}}) {
+        Seen seen{};
+        for (uint64_t seed = 1; seed <= 30; ++seed) {
+            LLTS_EXPECT_EQ(run_random(1'000 + seed, 3'000, per_sec, 1 + seed % 5, seen), 3'000U);
+        }
+        std::printf("  %7llu/s: bounced %zu, superseded %zu, released %zu, expired %zu\n",
+                    static_cast<unsigned long long>(per_sec), seen.bounced, seen.superseded, seen.released, seen.expired);
+        LLTS_EXPECT_TRUE(seen.bounced > 100 && seen.superseded > 100 && seen.released > 300 && seen.expired > 100);
+    }
+}
+
+// ---- backtests and the node ------------------------------------------------------------------------------------
 
 LLTS_TEST(queue_gives_the_same_fills_in_the_backtest_and_on_the_node) {
     using namespace backtest;

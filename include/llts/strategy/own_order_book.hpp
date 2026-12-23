@@ -521,7 +521,11 @@ private:
         o.price_ticks = r.price_ticks;
         const int64_t old_leaves = o.leaves_qty;
         o.leaves_qty = r.leaves_qty;
-        if (!o.new_queued) {  // a waiting NEW changed in place is still waiting
+        if (o.new_queued) {  // a waiting NEW changed in place is still waiting
+            if (o.queued == protocol::OrderAction::REPLACE && o.queued_id == r.new_client_order_id) {
+                clear_queued(o);  // it waited behind the NEW, which the core returned
+            }
+        } else {
             o.acked = true;
             if (o.flying == protocol::OrderAction::REPLACE) {
                 clear_flying(o);

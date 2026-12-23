@@ -39,7 +39,9 @@ using Ring = ipc::ShmSpscRing;
 //   v3: same record layouts; order change races decided differently (a refused replace names its
 //       successor in STRATEGY_OUTPUT exec_id; a replacement core re-derives the cancels its
 //       predecessor had decided and sends them after reconciliation)
-constexpr uint64_t kVersion = 3;
+//   v4: a NEW / REPLACE over the core's rate limit is refused with the time to try again
+//       (STRATEGY_OUTPUT last_price_ticks, 0 before); UPDATE_PARAM target 2, the strategies' rate
+constexpr uint64_t kVersion = 4;
 
 // Back-pressure policy, as fractions of the ring's frame capacity.
 constexpr uint64_t kAlertNum = 1, kAlertDen = 2;      // >= 50 %: alert (counted, logged)
