@@ -3,7 +3,7 @@
 本章規定 `llts_node` 多程序節點的**持久化與重播契約**：core 的單一寫入者 WAL 如何在 journald 變慢、停止或被殺時維持「不丟失、不覆寫、可驗證」，行情如何由 md-gw 獨立記錄，以及離線重播到底驗證了什麼、沒驗證什麼。
 
 ::: info 適用範圍與版本
-本章描述的是**目前已實作**的行為（`include/llts/persistence/node_wal.hpp`、`node_market.hpp`、`node_decisions.hpp`、`node_replay.hpp`、`apps/llts_node.cpp`），capture 格式版本 `kVersion = 2`（組 C 決議 5：`CORE_START` 增加 fencing epoch；版本 1 的 capture 以 `VERSION` 拒絕重播）、分段格式 `kSegFormatVersion = 2`。標示「規劃」的段落尚未實作。
+本章描述的是**目前已實作**的行為（`include/llts/persistence/node_wal.hpp`、`node_market.hpp`、`node_decisions.hpp`、`node_replay.hpp`、`apps/llts_node.cpp`），capture 格式版本 `kVersion = 3`（較舊版本的 capture 以 `VERSION` 拒絕重播，見[版本與相容性](#capture-version)）、分段格式 `kSegFormatVersion = 2`。標示「規劃」的段落尚未實作。
 :::
 
 ---
@@ -132,12 +132,22 @@ supervisor 看到 `journal_recovery_ready` 後每 100 ms 最多請求一次 ARM�
 
 ---
 
-## 五、記錄內容（capture v2）
+## 五、記錄內容（capture v3）
+
+### 版本與相容性 {#capture-version}
+
+重播會重算每一筆輸出並與紀錄逐位元組比較，所以**決策改變也要換版本**，即使紀錄的欄位配置沒有變。
+
+| 版本 | 改變 | 相容性 |
+| :--- | :--- | :--- |
+| 1 | 初版 | — |
+| 2 | `CORE_START` 增加 fencing epoch（組 C 決議 5） | 不讀版本 1 |
+| 3 | 紀錄配置與版本 2 相同；撤單與改單交錯時的決策改變：改單被拒的 `STRATEGY_OUTPUT` 以 `exec_id` 帶後繼 ID | 版本 2 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`，不會誤判成 `MISMATCH`。每次冷啟動都建立新 capture，升級不需轉檔 |
 
 每次 supervisor 冷啟動（`boot_epoch` 遞增）建立一個**不可重用**的 capture 目錄：
 
 ```text
-<run-dir>/capture-<boot_epoch>/manifest   llts-capture version=1 capture_id=… boot_epoch=… ring_frames=…
+<run-dir>/capture-<boot_epoch>/manifest   llts-capture version=3 capture_id=… boot_epoch=… ring_frames=…
 <run-dir>/capture-<boot_epoch>/journal/   core WAL（journald 寫）
 <run-dir>/capture-<boot_epoch>/market/    md-gw 原始輸入（md-gw 自己寫）
 <run-dir>/journal、<run-dir>/market        相容用 symlink，指向目前的 capture

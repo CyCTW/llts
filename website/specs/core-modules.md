@@ -188,6 +188,7 @@ stateDiagram-v2
 - **冪等去重**：每筆委託記錄已處理之 `exec_id` 集合，重送回報絕不重複加計成交量。
 - **撤單與改單交錯**（`tests/test_order_change_races.cpp` 逐一驗證）：
   - 撤單一律送給「還活著的那張單」：以已被 `REPLACED` 的舊 ID 撤單，core 沿改單鏈轉送給最後的後繼單；以尚未確認的後繼 ID 撤單，記在原單上，等改單有結果再送。只有整條鏈都已終結時才不送。
+  - `CANCEL_REJECTED` 可能回答撤單，也可能回答改單。core 送給策略時，改單被拒一律以 `exec_id` 帶後繼 ID，撤單被拒則為 0；宿主只在後繼 ID 相符時才清掉改單在途標記，因此 core 自己發的撤單（批撤、急停、STP）被拒不會被誤認成改單失敗。
 - **跨場 SOR（`SmartOrderRouter`，GW-03）**：目前實作為**跨場路由**（在 OUCH 場與 FIX 場之間依延遲、手續費與連線健康度選擇被動／主動路徑）；同交易所多條 Session 的 **Session Striping** 尚未實作，列為待辦。
 
 ---
@@ -235,7 +236,7 @@ stateDiagram-v2
 - **角色與 epoch**：
   - 開機時 slot 7 的 core 以 CAS 取得 fencing epoch 1，成為主 core。之後啟動的任何 core（standby slot，或崩潰後重啟的 slot 7）都是熱備。
   - 主 core 每次 `heartbeat()` 都刷新 `ha.primary_hb_ns`。熱備發現心跳超過 **500 ms** 未更新時，以 CAS 取下一個 epoch（`HaNode::maybe_take_over`）；同時有多台熱備時只有一台會成功。熱備只會接管自己**已連續觀察滿一個逾時（500 ms）未改變**的 epoch：若另一台熱備剛完成 CAS、但新主的第一次心跳尚未寫入，第二台熱備看到的仍是舊主過期的心跳；有了此規則，epoch 一變就重新計時，新主一定有一整個逾時可以開始送心跳，不會被第二台熱備再 fencing（組 C 決策 8 回歸於 TSan 下抓到此競態，`test_ha_failover` 有對應單元測試）。
-  - 主 core 送出的每筆委託，`header.seq` 都是 `make_fenced_seq(epoch, local_seq)`；`cmd_id` 也帶 epoch。WAL 的 `CORE_START` 記錄該實例的 epoch（WAL 版本 2），重播時逐段套回。
+  - 主 core 送出的每筆委託，`header.seq` 都是 `make_fenced_seq(epoch, local_seq)`；`cmd_id` 也帶 epoch。WAL 的 `CORE_START` 記錄該實例的 epoch（capture 版本 2 起），重播時逐段套回。
 - **熱備如何保持同步**：
   1. **Snapshot**：先載入最新的 core 狀態快照（`capture-<epoch>/snapshot/core-<wal_seq>.snap`，標頭含 capture id、WAL 序號、FNV 與狀態 CRC），只接受 `wal_seq ≤ journal_durable` 的快照。毀損的快照會被略過，改用前一份。
   2. **磁碟 WAL**：從快照位置套用已持久化的 WAL 到 `journal_durable`。

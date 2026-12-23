@@ -381,8 +381,10 @@ public:
         }
         auto reject = [&](protocol::RejectReason why) {
             const bool change = x.action == static_cast<uint8_t>(protocol::OrderAction::REPLACE);
-            // A refused REPLACE leaves the original untouched: report it like a refused cancel.
-            auto r = exec::make_exec_report(change ? x.orig_client_order_id : x.client_order_id, 0,
+            // A refused REPLACE leaves the original untouched: report it like a refused cancel, with
+            // the successor id in exec_id (see report()).
+            auto r = exec::make_exec_report(change ? x.orig_client_order_id : x.client_order_id,
+                                            change ? x.client_order_id : 0,
                                             change ? protocol::ExecType::CANCEL_REJECTED : protocol::ExecType::REJECTED,
                                             change ? protocol::OrderStatus::NONE : protocol::OrderStatus::REJECTED, 0,
                                             0, 0, x.instrument_id, x.side, now, x.header.src_id);
@@ -434,9 +436,20 @@ public:
         // passed to the strategy a second time.
         const bool dup_fill = (et0 == protocol::ExecType::FILL || et0 == protocol::ExecType::PARTIAL_FILL) &&
                               eng.seen_exec(r.exec_id);
+        // CANCEL_REJECTED answers a cancel or a replace; the wire often does not say which. Only the
+        // core knows (one change per order in flight), and the strategy side cannot guess: the
+        // core also cancels on its own. So a refused replace leaves here naming its successor in
+        // exec_id, like REPLACED does; a refused cancel keeps exec_id 0.
+        const uint64_t refused = et0 == protocol::ExecType::CANCEL_REJECTED ? eng.pending_replacement(r.client_order_id) : 0;
         const bool applied = eng.on_exec(r, dispatcher(s));
         if (!dup_fill && (applied || !terminal)) {
-            notify(s, r, owner);
+            if (applied && refused != 0) {
+                auto named = r;
+                named.exec_id = refused;
+                notify(s, named, owner);
+            } else {
+                notify(s, r, owner);
+            }
         }
         if (applied && o && !terminal && is_terminal(o->state) && o->state != CoreOrderState::REPLACED) {
             auto& count = sor.venue(venue).outstanding;

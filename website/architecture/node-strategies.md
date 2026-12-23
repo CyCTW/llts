@@ -87,7 +87,7 @@ flowchart LR
 - **崩潰**：策略程序崩潰時 supervisor 通知 core 批撤該槽位的委託，並遞增 ring 的 `producer_epoch`；寫到一半的 slot 不會被讀到。重啟後的策略程序從空的委託表開始，第一次進入可交易狀態且沒有在場單時，以 core 發布的 `core_strategy_position[sid]` 作為起始 `net_pos`。
 - **core 端處理**：`FairIntentScheduler` 以 deficit round robin 輪流讀各槽位（每輪每槽最多 4 筆），每筆連同來源 ring、venue 健康與准入決策一起寫入 WAL（`STRATEGY_INPUT`），可被 `llts_node replay` 重算。
 
-**fill ring**（`/l<tag>_fl<sid>`，8,192 slot，core → 策略）每個 slot 是一筆 `protocol::ExecutionReport`，只含該槽位擁有的委託。`exec_type` 對應：`NEW_ACK` → `ACCEPTED`；`PARTIAL_FILL` / `FILL` → `EXECUTED`（方向由 `StrategyHost` 的委託表補上，規範化回報不帶方向）；`CANCELED` / `EXPIRED` → `CANCELED`；`REJECTED` → `REJECTED 'O'`（`reject_reason` 為 0 代表 SOR 找不到可用 venue，轉成 `NO_ROUTE`）；`CANCEL_REJECTED` → `REJECTED 'X'`（改單被拒則為 `REJECTED 'U'`）；`REPLACED`（以原單為鍵、`exec_id` 為新 ID）→ `REPLACED{orig → 新 ID}`；新 ID 的回報若比 `REPLACED` 先到，宿主會先補一筆 `REPLACED`。
+**fill ring**（`/l<tag>_fl<sid>`，8,192 slot，core → 策略）每個 slot 是一筆 `protocol::ExecutionReport`，只含該槽位擁有的委託。`exec_type` 對應：`NEW_ACK` → `ACCEPTED`；`PARTIAL_FILL` / `FILL` → `EXECUTED`（方向由 `StrategyHost` 的委託表補上，規範化回報不帶方向）；`CANCELED` / `EXPIRED` → `CANCELED`；`REJECTED` → `REJECTED 'O'`（`reject_reason` 為 0 代表 SOR 找不到可用 venue，轉成 `NO_ROUTE`）；`CANCEL_REJECTED` → `REJECTED 'X'`；`exec_id` 不為 0 時是改單被拒（`exec_id` = 後繼 ID）→ `REJECTED 'U'`。core 自己發的撤單被拒時若策略的改單正在途中，宿主不轉送，改單仍算在途；`REPLACED`（以原單為鍵、`exec_id` 為新 ID）→ `REPLACED{orig → 新 ID}`；新 ID 的回報若比 `REPLACED` 先到，宿主會先補一筆 `REPLACED`。
 
 ## 四、回測與節點的差異
 

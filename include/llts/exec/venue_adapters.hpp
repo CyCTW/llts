@@ -28,8 +28,9 @@ namespace llts::exec {
 //                    de-duplicated), last_price_ticks = new price, last_qty = new total qty,
 //                    leaves_qty = successor leaves;
 //   CANCEL_REJECTED  the replace was refused (OUCH Rejected with orig type 'U', FIX 35=9 with
-//                    CxlRejResponseTo=2), exactly like a refused cancel; the core knows which
-//                    change was pending.
+//                    CxlRejResponseTo=2), exactly like a refused cancel. The core knows which
+//                    change was pending and passes a refused replace on to the strategy with the
+//                    successor id in exec_id (0 = a refused cancel).
 
 using WireSendFn = void (*)(void* ctx, const char* data, std::size_t len);
 

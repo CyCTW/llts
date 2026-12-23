@@ -197,11 +197,13 @@ LLTS_TEST(node_host_native_replace) {
     LLTS_EXPECT_EQ(host.stats().replaces_done, 1U);
     LLTS_EXPECT_EQ(host.live_orders(), 1U);
 
-    // a refused replace (CANCEL_REJECTED on the original): REJECTED 'U', the order keeps working
+    // a refused replace (CANCEL_REJECTED on the original, exec_id = successor): REJECTED 'U', the
+    // order keeps working
     s.next.push({.action = Kind::REPLACE_ORDER, .orig_clord_id = b, .price_ticks = 105, .qty = 6});
     (void)host.on_snapshot(snap(3, 101, 103), sink);
-    (void)ref.next();
-    host.on_report(report(b, protocol::ExecType::CANCEL_REJECTED, 0, 0, 0, protocol::RejectReason::RISK_LIMIT), sink);
+    auto no = report(b, protocol::ExecType::CANCEL_REJECTED, 0, 0, 0, protocol::RejectReason::RISK_LIMIT);
+    no.exec_id = ref.next();
+    host.on_report(no, sink);
     LLTS_EXPECT_TRUE(s.reports.back().type == exec::OuchOutboundType::REJECTED);
     LLTS_EXPECT_EQ(s.reports.back().rejected.orig_msg_type, static_cast<uint8_t>(exec::OuchInboundType::REPLACE_ORDER));
     LLTS_EXPECT_TRUE(s.reports.back().rejected.reason == protocol::RejectReason::RISK_LIMIT);

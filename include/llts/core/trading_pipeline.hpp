@@ -1069,10 +1069,12 @@ private:
     }
 
     // A refusal the strategy stage receives like a core refusal (REJECTED for a NEW,
-    // CANCEL_REJECTED on the original for a CANCEL / REPLACE).
+    // CANCEL_REJECTED on the original for a CANCEL / REPLACE, the latter naming the successor).
     void refuse_to_host(const protocol::OrderIntent& x, protocol::RejectReason why) noexcept {
         const bool change = x.action != static_cast<uint8_t>(protocol::OrderAction::NEW);
-        auto r = exec::make_exec_report(change ? x.orig_client_order_id : x.client_order_id, 0,
+        const bool replace = x.action == static_cast<uint8_t>(protocol::OrderAction::REPLACE);
+        auto r = exec::make_exec_report(change ? x.orig_client_order_id : x.client_order_id,
+                                        replace ? x.client_order_id : 0,
                                         change ? protocol::ExecType::CANCEL_REJECTED : protocol::ExecType::REJECTED,
                                         change ? protocol::OrderStatus::NONE : protocol::OrderStatus::REJECTED, 0, 0, 0,
                                         x.instrument_id, x.side, now_, 0);

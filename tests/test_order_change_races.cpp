@@ -6,7 +6,8 @@
 //   strategy decision -> StrategyHost -> [intent ring] -> TradingCore -> [order ring] -> venue
 //                              ^------- [fill ring] <-------'    ^---- venue report ----'
 //
-//   * a cancel that crosses the REPLACED of the same order reaches the successor.
+//   * a cancel that crosses the REPLACED of the same order reaches the successor;
+//   * a refused cancel the core sent on its own is not mistaken for a refused replace.
 
 #include "tests/test_framework.hpp"
 
@@ -213,6 +214,60 @@ LLTS_TEST(cancel_of_an_acknowledged_successor_waits_for_replaced) {
     w.host_reads_reports();
     LLTS_EXPECT_EQ(w.host.live_orders(), 0U);
     LLTS_EXPECT_EQ(w.core->eng.live_orders(), 0U);
+}
+
+// The core cancels A on its own (mass cancel, kill, self-trade prevention) and the venue refuses.
+// The host has a replace of A in the intent ring, which the core accepts afterwards. The host used
+// to read the refusal as "replace refused" and lost track of the successor.
+LLTS_TEST(refused_core_cancel_is_not_a_refused_replace) {
+    World w;
+    const uint64_t a = w.live_order();
+    LLTS_REQUIRE(w.core->eng.cancel_strategy(0, w.core->dispatcher(w.sink)) == 1U);
+    const uint64_t b = w.decide(Decide::REPLACE_ORDER, a, 101);  // still in the intent ring
+    w.from_venue(venue(a, ExecType::CANCEL_REJECTED));
+    w.host_reads_reports();
+    LLTS_EXPECT_EQ(w.strat.rejected(exec::OuchInboundType::REPLACE_ORDER), 0U);
+    LLTS_EXPECT_EQ(w.strat.rejected(exec::OuchInboundType::CANCEL_ORDER), 0U);  // it never asked for one
+    LLTS_EXPECT_EQ(w.host.stats().replaces_refused, 0U);
+    // the replace is still in flight: a second change waits
+    LLTS_EXPECT_EQ(w.decide(Decide::REPLACE_ORDER, a, 102), 0U);
+    w.core_reads_intents();
+    LLTS_REQUIRE(w.state(b) == CoreOrderState::PENDING_SUCCESSOR);
+    w.from_venue(venue(a, ExecType::REPLACED, 101, 10, 10, b));
+    w.host_reads_reports();
+    LLTS_EXPECT_EQ(w.host.stats().replaces_done, 1U);
+    LLTS_EXPECT_EQ(w.host.stats().untracked_reports, 0U);
+    // both sides work with B: the strategy can still cancel it
+    LLTS_EXPECT_EQ(w.decide(Decide::CANCEL_ORDER, b), b);
+    w.core_reads_intents();
+    LLTS_EXPECT_EQ(w.cancels_on_wire(b), 1U);
+}
+
+// Every refusal of a replace names the successor id in exec_id: the core's own refusal, the
+// venue's (which has only the original's id on the wire) and that of an order the core holds.
+LLTS_TEST(refused_replace_names_its_successor) {
+    World w;
+    const uint64_t a = w.live_order();
+    // venue refusal
+    const uint64_t b = w.decide(Decide::REPLACE_ORDER, a, 101);
+    w.core_reads_intents();
+    w.from_venue(venue(a, ExecType::CANCEL_REJECTED));
+    LLTS_EXPECT_EQ(w.sink.up.back().exec_id, b);
+    w.host_reads_reports();
+    LLTS_EXPECT_EQ(w.strat.rejected(exec::OuchInboundType::REPLACE_ORDER), 1U);
+    // core refusal while its own cancel is pending
+    LLTS_REQUIRE(w.core->eng.cancel_strategy(0, w.core->dispatcher(w.sink)) == 1U);
+    const uint64_t c = w.decide(Decide::REPLACE_ORDER, a, 102);
+    LLTS_REQUIRE(c != 0U);
+    w.core_reads_intents();
+    LLTS_EXPECT_EQ(w.sink.up.back().exec_id, c);
+    LLTS_EXPECT_EQ(w.sink.up.back().reject_reason, static_cast<uint8_t>(RejectReason::THROTTLED));
+    w.host_reads_reports();
+    LLTS_EXPECT_EQ(w.strat.rejected(exec::OuchInboundType::REPLACE_ORDER), 2U);
+    // the refused cancel that follows names nothing
+    w.from_venue(venue(a, ExecType::CANCEL_REJECTED));
+    LLTS_EXPECT_EQ(w.sink.up.back().exec_id, 0U);
+    LLTS_EXPECT_EQ(w.host.live_orders(), 1U);
 }
 
 LLTS_TEST_MAIN()

@@ -23,8 +23,8 @@
 // Translations (the same in the node and in TradingPipeline / backtests, which run this host):
 //   * REPLACE_ORDER is a native replace (Group C, RSK-10): OrderIntent{REPLACE, orig -> new id,
 //     price, qty = new TOTAL quantity}. The core answers REPLACED (forwarded as
-//     OuchReplaced{orig -> new}) or CANCEL_REJECTED (forwarded as OuchRejected{orig, reason,
-//     orig type 'U'}). If orig fills completely first, the strategy gets the fill and then
+//     OuchReplaced{orig -> new}) or CANCEL_REJECTED with exec_id = new id (forwarded as
+//     OuchRejected{orig, reason, orig type 'U'}; exec_id 0 is a refused cancel). If orig fills completely first, the strategy gets the fill and then
 //     OuchRejected{orig, 'U'} - what a refused native replace looks like.
 //   * OuchOrderType::MARKET becomes a marketable limit with protection: IOC (or FOK) at the
 //     worst visible opposite level of the last snapshot +/- market_protection_ticks. With no
@@ -308,15 +308,23 @@ public:
                 return;
             }
             case protocol::ExecType::CANCEL_REJECTED: {
-                const bool was_replace = o->replace_pending;
-                o->cancel_pending = false;
-                o->replace_pending = false;
-                if (was_replace) {
+                if (r.exec_id != 0) {  // a refused replace names its successor
+                    if (!o->replace_pending || r.exec_id != o->repl_clord) {
+                        ++stats_.untracked_reports;
+                        return;
+                    }
+                    o->replace_pending = false;
                     ++stats_.replaces_refused;
+                    deliver_rejected(o->clord, reason_of(r), exec::OuchInboundType::REPLACE_ORDER, r);
+                    return;
                 }
-                deliver_rejected(o->clord, reason_of(r),
-                                 was_replace ? exec::OuchInboundType::REPLACE_ORDER : exec::OuchInboundType::CANCEL_ORDER,
-                                 r);
+                // A refused cancel - ours, or one the core sent on its own while our replace was on
+                // its way: that replace is still in flight and there is nothing to tell.
+                const bool asked = o->cancel_pending;
+                o->cancel_pending = false;
+                if (asked || !o->replace_pending) {
+                    deliver_rejected(o->clord, reason_of(r), exec::OuchInboundType::CANCEL_ORDER, r);
+                }
                 return;
             }
             case protocol::ExecType::NONE:
