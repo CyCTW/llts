@@ -364,6 +364,11 @@ public:
         };
     }
 
+    // Reason of a replace undone by reconciliation. restore() recognises the undo by it, together
+    // with a successor that is still in flight there: a replace the gateway refused for the same
+    // reason (view full) was already closed by the recorded report.
+    static constexpr protocol::RejectReason kUndoneByRecon = protocol::RejectReason::NO_ROUTE;
+
     // The core undid a replace the venue never got. The strategy still waits for an answer.
     template <class Sink>
     void replace_undone(uint64_t orig, uint64_t successor, protocol::RejectReason why, uint64_t now, Sink& s) {
@@ -750,7 +755,7 @@ public:
             if (const uint64_t succ = eng.pending_replacement(clord);
                 succ != 0 && succ == rc.candidate_successors[ci] && !rc.has_gw(succ) &&
                 eng.revert_unsent_replace(clord, dispatcher(s))) {
-                replace_undone(clord, succ, protocol::RejectReason::NO_ROUTE, now, s);
+                replace_undone(clord, succ, kUndoneByRecon, now, s);
             }
             if (const auto* row = rc.gw_report(clord); row != nullptr) {
                 // As of the snapshot the core has applied every report the venue sent before it, so
@@ -952,8 +957,21 @@ public:
                 }
                 return true;
             }
-            case Kind::STRATEGY_OUTPUT:
-                return n == sizeof(CoreOutput);
+            case Kind::STRATEGY_OUTPUT: {
+                CoreOutput out{};
+                if (!decode_record(p, n, out)) {
+                    return false;
+                }
+                // The reconciliation itself is not applied again (its table is transient); the replace it
+                // undid is known from the answer the strategy got.
+                const auto& x = out.report;
+                if (x.exec_type == static_cast<uint8_t>(protocol::ExecType::CANCEL_REJECTED) &&
+                    x.reject_reason == static_cast<uint8_t>(kUndoneByRecon) && x.exec_id != 0 &&
+                    eng.pending_replacement(x.client_order_id) == x.exec_id) {
+                    (void)eng.revert_unsent_replace(x.client_order_id, [](const CoreAction&) {});
+                }
+                return true;
+            }
             case Kind::MARKET_READ:
                 return n == 32;
             case Kind::RECON_REQUEST:

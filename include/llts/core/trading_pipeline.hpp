@@ -1065,7 +1065,8 @@ private:
     }
 
     // An intent refused before the core sees it. The strategy stage receives it like a core
-    // refusal (REJECTED for a NEW, CANCEL_REJECTED on the original for a CANCEL / REPLACE, the latter naming the successor).
+    // refusal (REJECTED for a NEW, CANCEL_REJECTED on the original for a CANCEL / REPLACE, the
+    // latter naming the successor).
     void refuse_to_host(const protocol::OrderIntent& x, protocol::RejectReason why) noexcept {
         const bool change = x.action != static_cast<uint8_t>(protocol::OrderAction::NEW);
         const bool replace = x.action == static_cast<uint8_t>(protocol::OrderAction::REPLACE);

@@ -655,4 +655,35 @@ LLTS_TEST(unrecorded_new_is_answered_to_the_strategy) {
     LLTS_EXPECT_EQ(w.strat.rejected(exec::OuchInboundType::ENTER_ORDER), 1U);
 }
 
+// The live core undid A -> B (the gateway never saw it) and replaced A again. The replacement core
+// has to forget the first replace too, or B's reserve stays on the books for good.
+LLTS_TEST(replace_undone_by_reconciliation_stays_undone_after_a_restart) {
+    auto live = replacing_node();
+    live->reconcile({kA, kOther});
+    LLTS_REQUIRE(live->core->eng.pending_replacement(kA) == 0U);
+    {
+        auto next = live->replacement(live->wal.size());
+        LLTS_EXPECT_EQ(next->core->eng.pending_replacement(kA), 0U);
+        LLTS_EXPECT_EQ(next->core->eng.account_pending_buy(1), live->core->eng.account_pending_buy(1));
+    }
+    live->intent(OrderAction::REPLACE, 13, kA, 102, 0);
+    live->report(venue(kA, ExecType::REPLACED, 102, 10, 10, 13));
+    live->report(venue(13, ExecType::CANCELED, 0, 10, 0));
+    auto next = live->replacement(live->wal.size());
+    LLTS_EXPECT_EQ(live->core->eng.account_pending_buy(1), 10);  // the other order
+    LLTS_EXPECT_EQ(next->core->eng.account_pending_buy(1), 10);
+    LLTS_EXPECT_EQ(next->core->eng.strategy_pending_buy(0, 1), 0);
+    LLTS_EXPECT_EQ(next->core->eng.live_orders(), 1U);
+}
+
+// Killed right after the reconciliation input, before its effects were recorded: the replace is
+// still open and the next reconciliation undoes it.
+LLTS_TEST(replace_undone_but_not_recorded_is_undone_again_after_a_restart) {
+    auto live = replacing_node();
+    auto next = live->replacement(live->wal.size());
+    next->reconcile({kA, kOther});
+    LLTS_EXPECT_EQ(next->core->eng.pending_replacement(kA), 0U);
+    LLTS_EXPECT_EQ(next->core->eng.account_pending_buy(1), 20);
+}
+
 LLTS_TEST_MAIN()

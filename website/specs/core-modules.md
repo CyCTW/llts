@@ -255,6 +255,7 @@ stateDiagram-v2
   - 還原時重新套用每一筆「會決定撤單」的輸入，但不送出：策略的 `CANCEL`、`STRATEGY_FAULTED`（含同一程序的所有策略群組成員）、`CANCEL_ALL`、讓連續拒單熔斷觸發的 `REJECTED`（熔斷門檻與 kill flag 也一併還原）。
   - `mark_all_unknown()` 把這些單標為 `cancel_owed`；對帳確認單子仍在交易所時補送一次撤單。改單在途的單則在改單有結果時撤掉存活的那張。
   - 重送撤單是安全的：交易所若已撤掉，只會回 `CANCEL_REJECTED`。`NEW` / `REPLACE` 仍然絕不重送。
+  - 對帳還原的改單，還原時由對應的 `STRATEGY_OUTPUT`（改單被拒、原因 `NO_ROUTE`）得知並再還原一次，因此預扣曝險與舊主一致。
   - 不需要新的 WAL 紀錄種類。唯一無法推回的是由行情觸發的虧損上限（`MARKET_READ` 只存 CRC）；節點設定 `max_loss_ticks = 0`，未啟用此功能。
 - **閘道端 fencing**：`ord-gw` 在每筆 `ORDER_INTENT` 送上線前用 `ha::FencingGate` 檢查 `fence_epoch_of(header.seq)`。舊 epoch 的 NEW 回 `REJECTED`，CANCEL/REPLACE 回 `CANCEL_REJECTED`，計入 `gw_stale_epoch_rejects[v]`。`ord-gw` 先讀取目前 epoch、再確認 `orq` 已清空，才公布 `gw_fenced_epoch[v]`。
 - **舊主自我隔離**：主 core 每圈都檢查 `HaNode::still_primary()`。epoch 已被取走時立即退出，不再寫任何 ring。
