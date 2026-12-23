@@ -773,6 +773,7 @@ public:
             const protocol::ExecutionReport& r = slot.report;
             if (eng.order(clord) != nullptr) {
                 (void)eng.resolve_unknown_live(clord);  // the gateway holds it live: no longer UNKNOWN
+                (void)eng.send_owed_cancel(clord, dispatcher(s));  // decided before a core restart
                 continue;
             }
             if (r.leaves_qty <= 0) {
@@ -838,8 +839,12 @@ public:
         return false;
     }
 
-    // Hot restart restores committed actions only. Never re-send an intent observed just
+    // Hot restart restores committed actions only. Never re-send a NEW / REPLACE observed just
     // before a crash. Live orders are reconciled with the gateways afterwards.
+    // Cancels are different: one that was decided must happen, and sending it twice is harmless.
+    // Every input that decides cancels (a strategy's CANCEL, a fault, CANCEL_ALL, a rejection that
+    // trips the breaker) is therefore applied again, without sending anything; mark_all_unknown()
+    // and the reconciliation then send what is still owed.
     bool restore(Kind k, const uint8_t* p, uint16_t n, uint64_t id, uint64_t version) {
         struct Start {
             uint64_t version, capture_id, generation, epoch;
@@ -914,24 +919,29 @@ public:
                 if (!decode_record(p, n, c)) {
                     return false;
                 }
-                {
-                    const auto t = static_cast<protocol::ControlCmdType>(c.cmd_type);
-                    if (c.scope == static_cast<uint8_t>(protocol::ControlScope::STRATEGY) &&
-                        c.target_id < Traits::kStrategies) {
-                        if (t == protocol::ControlCmdType::STRATEGY_FAULTED) {
-                            eng.set_strategy_state(static_cast<uint16_t>(c.target_id), StrategyState::FAULTED);
-                        } else if (t == protocol::ControlCmdType::ARM_TRADING) {
-                            eng.set_strategy_state(static_cast<uint16_t>(c.target_id), StrategyState::ACTIVE);
-                            eng.clear_strategy_kill(static_cast<uint16_t>(c.target_id));
-                        }
-                    }
-                    if (t == protocol::ControlCmdType::KILL_SWITCH) {
-                        apply_kill_gate(c);
-                    }
+                // A replacement core starts DISARMED whatever the last global ARM / DISARM was.
+                if (c.cmd_type != static_cast<uint16_t>(protocol::ControlCmdType::ARM_TRADING) ||
+                    c.scope == static_cast<uint8_t>(protocol::ControlScope::STRATEGY)) {
+                    restoring_ = true;
+                    control(c, null);
+                    restoring_ = false;
                 }
                 return true;
-            case Kind::STRATEGY_INPUT:
-                return n == sizeof(CoreInput);
+            case Kind::STRATEGY_INPUT: {
+                CoreInput in{};
+                if (!decode_record(p, n, in)) {
+                    return false;
+                }
+                const auto& x = in.order;
+                if (x.action == static_cast<uint8_t>(protocol::OrderAction::CANCEL) &&
+                    x.strategy_id < Traits::kStrategies &&
+                    (cfg_.rings == 0 || x.strategy_id % cfg_.rings == in.ring)) {
+                    (void)eng.request_cancel(
+                        x.orig_client_order_id != 0 ? x.orig_client_order_id : x.client_order_id, x.strategy_id,
+                        [](const CoreAction&) {});
+                }
+                return true;
+            }
             case Kind::STRATEGY_OUTPUT:
                 return n == sizeof(CoreOutput);
             case Kind::MARKET_READ:

@@ -191,6 +191,7 @@ stateDiagram-v2
   - `CANCEL_REJECTED` 可能回答撤單，也可能回答改單。core 送給策略時，改單被拒一律以 `exec_id` 帶後繼 ID，撤單被拒則為 0；宿主只在後繼 ID 相符時才清掉改單在途標記，因此 core 自己發的撤單（批撤、急停、STP）被拒不會被誤認成改單失敗。
   - 交易所以後繼 ID 回 `REJECTED`（或 `CANCEL_REJECTED`）等於拒絕這次改單：core 先轉成「原單的改單被拒」再記帳與通知策略，原單在 core 與宿主兩邊都保持在場。連續拒單熔斷仍依交易所原始回報計數。
   - core 自己取消沒送成的改單時，一定回覆策略一筆改單被拒：WAL 沒有空間而不送出（`TRADING_LOCKED`），或對帳發現閘道從未收到（`NO_ROUTE`）。策略因此可以再次異動原單。
+  - 看門狗隔離策略時（`StrategyHost::cancel_all`），改單在途的單也送出撤單；core 依上述規則送給改單後存活的那張單。
 - **跨場 SOR（`SmartOrderRouter`，GW-03）**：目前實作為**跨場路由**（在 OUCH 場與 FIX 場之間依延遲、手續費與連線健康度選擇被動／主動路徑）；同交易所多條 Session 的 **Session Striping** 尚未實作，列為待辦。
 
 ---
@@ -249,6 +250,11 @@ stateDiagram-v2
   2. 等 supervisor 回收舊主並 fence core 的輸出 ring（`orq`/`fl`/`jtp` 的 `producer_epoch` 遞增、`TRADING=LOCKED`、寫入 `ha_fenced_pid`）後，才 bind ring。
   3. 補上 `jtp` 中尚未持久化的尾端（`restore(..., from_seq)`），把所有未終結的單轉為 `UNKNOWN`，寫入帶新 epoch 的 `CORE_START`。
   4. 等兩個 `ord-gw` 都公布 `gw_fenced_epoch[v] ≥` 新 epoch，再走 Stage 4 對帳，然後由 supervisor 重新上膛。
+- **接手後補送撤單**：舊主已決定的撤單可能還沒寫進 WAL、還在委託 ring（會被 `FencingGate` 拒絕），或因改單在途而延後（只記在 `cancel_after_change`）。新主因此這樣處理：
+  - 還原時重新套用每一筆「會決定撤單」的輸入，但不送出：策略的 `CANCEL`、`STRATEGY_FAULTED`（含同一程序的所有策略群組成員）、`CANCEL_ALL`、讓連續拒單熔斷觸發的 `REJECTED`（熔斷門檻與 kill flag 也一併還原）。
+  - `mark_all_unknown()` 把這些單標為 `cancel_owed`；對帳確認單子仍在交易所時補送一次撤單。改單在途的單則在改單有結果時撤掉存活的那張。
+  - 重送撤單是安全的：交易所若已撤掉，只會回 `CANCEL_REJECTED`。`NEW` / `REPLACE` 仍然絕不重送。
+  - 不需要新的 WAL 紀錄種類。唯一無法推回的是由行情觸發的虧損上限（`MARKET_READ` 只存 CRC）；節點設定 `max_loss_ticks = 0`，未啟用此功能。
 - **閘道端 fencing**：`ord-gw` 在每筆 `ORDER_INTENT` 送上線前用 `ha::FencingGate` 檢查 `fence_epoch_of(header.seq)`。舊 epoch 的 NEW 回 `REJECTED`，CANCEL/REPLACE 回 `CANCEL_REJECTED`，計入 `gw_stale_epoch_rejects[v]`。`ord-gw` 先讀取目前 epoch、再確認 `orq` 已清空，才公布 `gw_fenced_epoch[v]`。
 - **舊主自我隔離**：主 core 每圈都檢查 `HaNode::still_primary()`。epoch 已被取走時立即退出，不再寫任何 ring。
 - **崩潰處理**：supervisor 只把「已綁定的主 core」（`ha_primary_pid`）或「尚未綁定的 epoch 持有者」的死亡當成主 core 崩潰並 fence ring。熱備崩潰只會重啟，交易不受影響；重啟後的熱備會從快照開始。

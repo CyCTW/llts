@@ -37,7 +37,8 @@ using Ring = ipc::ShmSpscRing;
 // even when no record layout changes.
 //   v2: CORE_START carries the HA fencing epoch (Group C decision 5)
 //   v3: same record layouts; order change races decided differently (a refused replace names its
-//       successor in STRATEGY_OUTPUT exec_id)
+//       successor in STRATEGY_OUTPUT exec_id; a replacement core re-derives the cancels its
+//       predecessor had decided and sends them after reconciliation)
 constexpr uint64_t kVersion = 3;
 
 // Back-pressure policy, as fractions of the ring's frame capacity.

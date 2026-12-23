@@ -10,11 +10,14 @@
 //   * a refused cancel the core sent on its own is not mistaken for a refused replace;
 //   * a venue rejection keyed by the successor id leaves the original working on both sides;
 //   * a replace the core undoes on its own (not recorded, or never seen by the gateway) is
-//     answered to the strategy.
+//     answered to the strategy;
+//   * a watchdog / fault / kill cancel reaches an order with a replace in flight, also when the
+//     core is restarted (or a standby takes over) before the cancel went out.
 
 #include "tests/test_framework.hpp"
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -362,6 +365,247 @@ LLTS_TEST(replace_undone_by_reconciliation_is_answered_to_the_strategy) {
     w.host_reads_reports();
     LLTS_EXPECT_EQ(w.strat.rejected(exec::OuchInboundType::REPLACE_ORDER), 1U);
     LLTS_EXPECT_TRUE(w.decide(Decide::REPLACE_ORDER, a, 102) != 0U);
+}
+
+// Watchdog isolation while a replace is in flight: the strategy is muted, so nobody else will
+// ever cancel what the replace leaves behind.
+LLTS_TEST(watchdog_cancel_reaches_an_order_being_replaced) {
+    enum class Race { CORE_SEES_CANCEL_FIRST, CORE_SEES_REPLACED_FIRST, REPLACE_STILL_IN_RING, REPLACE_REFUSED };
+    for (const Race race : {Race::CORE_SEES_CANCEL_FIRST, Race::CORE_SEES_REPLACED_FIRST, Race::REPLACE_STILL_IN_RING,
+                            Race::REPLACE_REFUSED}) {
+        World w;
+        const uint64_t a = w.live_order();
+        const uint64_t b = w.decide(Decide::REPLACE_ORDER, a, 101);
+        const auto replaced = venue(a, ExecType::REPLACED, 101, 10, 10, b);
+        if (race != Race::REPLACE_STILL_IN_RING) {
+            w.core_reads_intents();
+        }
+        if (race == Race::CORE_SEES_REPLACED_FIRST) {
+            w.from_venue(replaced);
+        }
+        w.host.set_muted(true);
+        LLTS_EXPECT_EQ(w.host.cancel_all(++w.t, w.intents), 1U);
+        LLTS_EXPECT_EQ(w.host.cancel_all(++w.t, w.intents), 0U);  // once per order
+        w.core_reads_intents();
+        if (race == Race::REPLACE_REFUSED) {
+            w.from_venue(venue(a, ExecType::CANCEL_REJECTED));
+        } else if (race != Race::CORE_SEES_REPLACED_FIRST) {
+            w.from_venue(replaced);
+        }
+        const uint64_t survivor = race == Race::REPLACE_REFUSED ? a : b;
+        LLTS_EXPECT_EQ(w.cancels_on_wire(survivor), 1U);
+        w.host_reads_reports();
+        LLTS_EXPECT_EQ(w.host.live_orders(), 1U);
+        w.from_venue(venue(survivor, ExecType::CANCELED, 0, 10, 0));
+        w.host_reads_reports();
+        LLTS_EXPECT_EQ(w.host.live_orders(), 0U);
+        LLTS_EXPECT_EQ(w.core->eng.live_orders(), 0U);
+        LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 0);
+    }
+}
+
+// ---- core restart / HA takeover ----------------------------------------------------------------
+namespace {
+
+using CoreKind = core::CoreRecordKind;
+using SmallCore = core::TradingCore<core::TradingCoreTraits<4, 1024, 4, 2, 1024, 512>>;
+
+struct WalRecord {
+    CoreKind kind;
+    std::vector<uint8_t> data;
+};
+
+// The live core with its WAL, as llts_node runs it: every input is recorded, then applied; every
+// output is recorded, then routed.
+struct Journaled {
+    std::vector<WalRecord> wal;
+    std::vector<protocol::OrderIntent> wire;
+    std::unique_ptr<SmallCore> core{std::make_unique<SmallCore>(config())};
+    uint64_t t{10};
+
+    static core::TradingCoreConfig config() {
+        core::TradingCoreConfig c{};
+        c.strategy_slots = 4;
+        c.rings = 2;  // process 0 runs strategies 0 and 2
+        c.ack_timeout_ns = 0;
+        return c;
+    }
+    template <class T>
+    void put(CoreKind k, const T& v) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&v);
+        wal.push_back({k, std::vector<uint8_t>(p, p + sizeof(v))});
+    }
+    // core sink
+    bool order(const protocol::OrderIntent& o, bool) {
+        put(CoreKind::ORDER_INTENT_WAL, o);
+        wire.push_back(o);
+        return true;
+    }
+    void notify(const protocol::ExecutionReport& r, int32_t owner) {
+        put(CoreKind::STRATEGY_OUTPUT, core::CoreOutput{r, owner});
+    }
+    template <class T>
+    void record(CoreKind k, const T& v) {
+        put(k, v);
+    }
+
+    void intent(OrderAction a, uint64_t id, uint64_t orig, int64_t px, uint8_t sid) {
+        protocol::OrderIntent o{};
+        o.header = protocol::make_header<protocol::OrderIntent>(1, ++t, 0);
+        o.client_order_id = id;
+        o.orig_client_order_id = orig;
+        o.price_ticks = px;
+        o.qty = 10;
+        o.instrument_id = 1;
+        o.side = static_cast<uint8_t>(Side::BUY);
+        o.action = static_cast<uint8_t>(a);
+        o.strategy_id = sid;
+        const core::CoreInput in{o, 1U, static_cast<uint16_t>(sid % 2U), 1U};
+        put(CoreKind::STRATEGY_INPUT, in);
+        core->intent(in, t, *this);
+    }
+    void report(const protocol::ExecutionReport& r) {
+        put(CoreKind::ORDER_EXEC_APPLIED, r);
+        core->report(r, *this);
+    }
+    void control(protocol::ControlCmdType type, protocol::ControlScope scope, uint32_t target, int64_t value = 0) {
+        protocol::ControlCommand c{};
+        c.header = protocol::make_header<protocol::ControlCommand>(1, ++t, 0);
+        c.cmd_type = static_cast<uint16_t>(type);
+        c.scope = static_cast<uint8_t>(scope);
+        c.target_id = target;
+        c.value_ticks = value;
+        put(CoreKind::CONTROL_APPLIED, c);
+        core->control(c, *this);
+    }
+    void reconcile(const std::vector<uint64_t>& live_at_venue) {
+        protocol::ControlCommand c{};
+        c.command_id = ++t;
+        core->start_recon(c);
+        for (const uint64_t id : live_at_venue) {
+            core->recon_row(0, venue(id, ExecType::NONE, 100, 0, 10));
+        }
+        LLTS_EXPECT_TRUE(core->recon_end(0, c, ++t, *this));
+    }
+    [[nodiscard]] std::size_t cancels(uint64_t clord) const {
+        std::size_t n = 0;
+        for (const auto& o : wire) {
+            n += o.action == static_cast<uint8_t>(OrderAction::CANCEL) && o.client_order_id == clord;
+        }
+        return n;
+    }
+    // Killed after `n` WAL records; the replacement (restart or standby) applies exactly those.
+    [[nodiscard]] std::unique_ptr<Journaled> replacement(std::size_t n) const {
+        auto r = std::make_unique<Journaled>();
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto& rec = wal[i];
+            LLTS_EXPECT_TRUE(r->core->restore(rec.kind, rec.data.data(), static_cast<uint16_t>(rec.data.size()), 0, 0));
+        }
+        r->core->set_epoch(2);
+        (void)r->core->eng.mark_all_unknown();
+        r->t = t + 100;
+        return r;
+    }
+};
+
+// Orders 11 (strategy 0) and 21 (strategy 2) are live, 11 is being replaced by 12.
+constexpr uint64_t kA = 11, kB = 12, kOther = 21;
+std::unique_ptr<Journaled> replacing_node() {
+    auto n = std::make_unique<Journaled>();
+    n->core->eng.set_trading_armed(true);
+    n->control(protocol::ControlCmdType::UPDATE_PARAM, protocol::ControlScope::GLOBAL, core::kParamRejectBreaker, 2);
+    n->intent(OrderAction::NEW, kA, 0, 100, 0);
+    n->intent(OrderAction::NEW, kOther, 0, 99, 2);
+    n->report(venue(kA, ExecType::NEW_ACK, 100, 0, 10));
+    n->report(venue(kOther, ExecType::NEW_ACK, 99, 0, 10));
+    n->intent(OrderAction::REPLACE, kB, kA, 101, 0);
+    LLTS_EXPECT_EQ(n->core->eng.pending_replacement(kA), kB);
+    return n;
+}
+
+enum class Trigger { STRATEGY_FAULT, CANCEL_ALL, REJECT_BREAKER, HOST_CANCEL };
+enum class Outcome {
+    REPLACED,        // the venue replaced A by B
+    REFUSED_STALE,   // the gateway refused everything the dead core still had in the order ring
+    NEVER_SENT,      // the gateway never saw the REPLACE nor a cancel
+};
+
+void pull(Journaled& n, Trigger t) {
+    using protocol::ControlCmdType;
+    using protocol::ControlScope;
+    switch (t) {
+        case Trigger::STRATEGY_FAULT:
+            n.control(ControlCmdType::STRATEGY_FAULTED, ControlScope::STRATEGY, 0);
+            break;
+        case Trigger::CANCEL_ALL:
+            n.control(ControlCmdType::CANCEL_ALL, ControlScope::GLOBAL, 0);
+            break;
+        case Trigger::REJECT_BREAKER:
+            n.report(venue(31, ExecType::REJECTED));  // the 2nd in a row (see below): strategy 0 killed
+            break;
+        case Trigger::HOST_CANCEL:
+            n.intent(OrderAction::CANCEL, kA, kA, 0, 0);
+            n.intent(OrderAction::CANCEL, kOther, kOther, 0, 2);
+            break;
+    }
+}
+
+}  // namespace
+
+// Kill -9 at every WAL position from the recorded trigger on, whatever became of the messages the
+// dead core had already queued: the replacement cancels everything the trigger was meant to
+// cancel, exactly once.
+LLTS_TEST(kill_and_fault_cancels_survive_a_core_restart) {
+    for (const Trigger trig :
+         {Trigger::STRATEGY_FAULT, Trigger::CANCEL_ALL, Trigger::REJECT_BREAKER, Trigger::HOST_CANCEL}) {
+        const bool all = trig != Trigger::REJECT_BREAKER;  // the breaker kills strategy 0 only
+        auto live = replacing_node();
+        if (trig == Trigger::REJECT_BREAKER) {
+            live->intent(OrderAction::NEW, 30, 0, 98, 0);
+            live->intent(OrderAction::NEW, 31, 0, 98, 0);
+            live->report(venue(30, ExecType::REJECTED));
+        }
+        const std::size_t before = live->wal.size();
+        pull(*live, trig);
+        // HOST_CANCEL is two inputs; both must be on record
+        const std::size_t first = trig == Trigger::HOST_CANCEL ? live->wal.size() - 1U : before + 1U;
+        for (std::size_t cut = first; cut <= live->wal.size(); ++cut) {
+            for (const Outcome how : {Outcome::REPLACED, Outcome::REFUSED_STALE, Outcome::NEVER_SENT}) {
+                auto next = live->replacement(cut);
+                if (trig == Trigger::STRATEGY_FAULT) {
+                    LLTS_EXPECT_TRUE(next->core->eng.strategy_state(0) == core::StrategyState::FAULTED);
+                    LLTS_EXPECT_TRUE(next->core->eng.strategy_state(2) == core::StrategyState::FAULTED);
+                }
+                LLTS_EXPECT_EQ(next->core->eng.strategy_killed(0), trig == Trigger::REJECT_BREAKER);
+                uint64_t survivor = kA;
+                if (how == Outcome::REPLACED) {
+                    next->report(venue(kA, ExecType::REPLACED, 101, 10, 10, kB));
+                    survivor = kB;
+                } else if (how == Outcome::REFUSED_STALE) {
+                    next->report(venue(kA, ExecType::CANCEL_REJECTED));      // the REPLACE
+                    next->report(venue(kOther, ExecType::CANCEL_REJECTED));  // its CANCEL, if any
+                }
+                next->reconcile({survivor, kOther});
+                LLTS_EXPECT_EQ(next->cancels(survivor), 1U);
+                LLTS_EXPECT_EQ(next->cancels(kOther), all ? 1U : 0U);
+                LLTS_EXPECT_EQ(next->core->eng.unknown_orders(), 0U);
+                // a later reconciliation does not repeat them
+                next->reconcile({survivor, kOther});
+                LLTS_EXPECT_EQ(next->cancels(survivor), 1U);
+                LLTS_EXPECT_EQ(next->cancels(kOther), all ? 1U : 0U);
+            }
+        }
+    }
+}
+
+// Nothing was to be canceled: a restart alone cancels nothing.
+LLTS_TEST(core_restart_does_not_cancel_healthy_orders) {
+    auto live = replacing_node();
+    auto next = live->replacement(live->wal.size());
+    next->report(venue(kA, ExecType::REPLACED, 101, 10, 10, kB));
+    next->reconcile({kB, kOther});
+    LLTS_EXPECT_TRUE(next->wire.empty());
+    LLTS_EXPECT_EQ(next->core->eng.live_orders(), 2U);
 }
 
 LLTS_TEST_MAIN()

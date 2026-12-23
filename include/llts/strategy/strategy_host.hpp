@@ -343,15 +343,16 @@ public:
     void set_muted(bool m) noexcept { muted_ = m; }
     [[nodiscard]] bool muted() const noexcept { return muted_; }
 
-    // Cancel every live order without asking the strategy (watchdog isolation). Orders with a
-    // change in flight are skipped: the core defers / resolves those. Returns intents pushed.
+    // Cancel every live order without asking the strategy (watchdog isolation). An order being
+    // replaced is canceled too, by the id we know: the core sends the cancel to whichever order
+    // the replace leaves alive. Returns intents pushed.
     template <IntentSink Sink>
     std::size_t cancel_all(uint64_t now_ns, Sink& sink) noexcept {
         protocol::EventHeader trig = trigger_;
         trig.ts_ns = now_ns;
         std::size_t n = 0;
         for (auto& o : slots_) {
-            if (!o.used || o.cancel_pending || o.replace_pending) {
+            if (!o.used || o.cancel_pending) {
                 continue;
             }
             if (push(sink, make_intent(trig, protocol::OrderAction::CANCEL, o.clord, o.clord, o.side, o.price, 0, o.tif))) {
