@@ -82,7 +82,7 @@ LLTS 的委託簿核心同時支援全逐筆 L3（Order-by-Order）與聚合價�
 2. **同價位時間優先（Price-Time FIFO）**：`PriceLevel` 透過**侵入式雙向鏈表（Intrusive Doubly-Linked List）**串接同價位所有 `OrderNode`，任意委託取消或部分成交皆為 `O(1)` 指標摘除。
 3. **最佳價位定位（Best Bid / Best Ask）**：採用 **4,096 tick 固定價梯視窗 + 兩層 64-bit 階層式位元圖（Hierarchical 64-bit Bitmap）**。
    - **視窗內嚴格 `O(1)`**：直接對應單條硬體指令 `std::countl_zero` / `std::countr_zero`；
-   - **視窗外退化邊界**：超出 4,096 tick 視窗的極端掛單落入有界 overflow 陣列，必要時觸發零配置原地 `reanchor`（`O(窗大小)`）以維持視窗居中。
+   - **視窗外退化邊界**：超出 4,096 tick 視窗的極端掛單落入有界 overflow 陣列，必要時觸發零配置原地 `reanchor`（`O(窗大小)`）以維持視窗居中。`reanchor` 不是全搬就是不搬：任一側留在新視窗外的價位多於 overflow 容量（每側 256 檔）時回傳 `false`，簿子維持原狀，新價位先放 overflow，等舊價位減少後再搬。overflow 也滿時 `add_order` 回傳 `false`，該筆委託不進簿。
 4. **差分驗證器（Differential Oracle）**：測試套件內建 `std::map` 參考委託簿，對大量隨機事件逐筆比對最優五檔價量與訂單數，要求 **100% 逐筆零差異**。
 
 ---

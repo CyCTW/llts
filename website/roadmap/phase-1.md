@@ -84,7 +84,7 @@ flowchart LR
 - **兩層 64-bit 階層位元圖（4,096 Ticks）**：
   - 查 Best Bid：`w = 63 - std::countl_zero(l1_mask)` → `b = 63 - std::countl_zero(l2_masks[w])` → `idx = (w << 6) | b`；
   - 查 Best Ask：`w = std::countr_zero(l1_mask)` → `b = std::countr_zero(l2_masks[w])` → `idx = (w << 6) | b`；
-  - 遇極端報價或行情大幅漂移超過 ±2,048 ticks 時，由預分配溢出陣列無縫承接並自動執行原地零配置 `reanchor()`（完整保留 FIFO 順位）。
+  - 遇極端報價或行情大幅漂移超過 ±2,048 ticks 時，由預分配溢出陣列無縫承接並自動執行原地零配置 `reanchor()`（完整保留 FIFO 順位）。搬移前先確認兩側留在新視窗外的價位都放得進溢出陣列（每側 256 檔），放不下就不搬、簿子完全不變，不會遺失價位。
 - **1,000 萬筆差分一致性驗證**：與 `std::map` 黃金參考簿 `ReferenceOrderBook` 跑滿 **10,000,000 筆**隨機混合流（含兩次整簿清空、大量穿價與非簿成交），累計完成 **1,000 萬次 BBO 逐筆核對 + 100,001 次前五檔雜湊核對，100% 完全一致**！
 
 ---
