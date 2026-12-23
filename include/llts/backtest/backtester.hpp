@@ -212,10 +212,11 @@ public:
             const uint64_t t_ex = exec_q_.empty() ? kInf : exec_q_.front().ts;
             const uint64_t t_venue = std::min(t_mkt, t_ord);
             const uint64_t t_strat = std::min(t_md, t_ex);
-            if (t_venue == kInf && t_strat == kInf) {
+            const uint64_t t_wake = wakeup_at(*pipe_, clock_);
+            if (t_venue == kInf && t_strat == kInf && t_wake == kInf) {
                 break;
             }
-            const uint64_t t_now = std::min(t_venue, t_strat);
+            const uint64_t t_now = std::min({t_venue, t_strat, t_wake});
             if (t_now > ts_ns) {
                 if (ts_ns > clock_.now_ns()) {
                     clock_.set_ns(ts_ns);
@@ -234,6 +235,11 @@ public:
             } else {
                 last_event_ts_ = t_now;
                 same_ts_events_ = 0;
+            }
+            if (t_wake < std::min(t_venue, t_strat)) {  // after everything else of this instant
+                clock_.set_ns(t_wake);
+                (void)pipe_->on_wakeup();
+                continue;
             }
             if (t_venue <= t_strat) {  // class 0 wins ties
                 if (t_mkt <= t_ord) {

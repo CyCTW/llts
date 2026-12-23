@@ -1177,6 +1177,20 @@ int run_hosted(WorkerCtx& w, unsigned sid, sup::StrategyMain main) {
         const auto* n = static_cast<Node*>(p);
         return sup::strategy_order_ids(n->w->nc->boot_epoch, n->w->slot->generation.load(), member_sid);
     };
+    io.era = [](void* p) {
+        const NodeControl& nc = *static_cast<Node*>(p)->w->nc;
+        sup::TradingEra e{};
+        e.arms = nc.arm_count.load(std::memory_order_relaxed);
+        e.core_epoch = nc.ha.fencing_epoch.load(std::memory_order_relaxed);
+        for (const auto& d : nc.session_drops) {
+            e.session_drops += d.load(std::memory_order_relaxed);
+        }
+        for (const std::size_t gw : {sup::kSlotOrdGw0, sup::kSlotOrdGw1}) {
+            e.session_drops += nc.procs[gw].restarts.load(std::memory_order_relaxed);  // the session died with it
+        }
+        e.killed_mask = nc.core_strategy_killed_mask.load(std::memory_order_relaxed);
+        return e;
+    };
     io.idle = [](void* p, bool did_work) { static_cast<Node*>(p)->w->idle(did_work); };
     io.stat = [](void* p, std::size_t i, uint64_t v) { static_cast<Node*>(p)->w->stat(i, v); };
     io.loop_begin = [](void* p) {

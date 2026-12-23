@@ -25,11 +25,13 @@
 //
 // Setup / test code: allocates (std::deque / std::vector).
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -158,7 +160,7 @@ template <typename StrategyT>
     decisions->control(arm, core_sink);
 
     auto pump = [&] {
-        while (!intent_ring.empty() || !fill_ring.empty()) {
+        while (!intent_ring.empty() || !fill_ring.empty() || host->poll(now, intent_sink) != 0) {
             while (!intent_ring.empty()) {
                 const protocol::OrderIntent in = intent_ring.front();
                 intent_ring.pop_front();
@@ -173,9 +175,26 @@ template <typename StrategyT>
         }
     };
 
+    auto send_out = [&] {
+        for (auto& o : outbox) {
+            tap.begin_client_op(o.data(), o.size());
+            (void)ex.on_client_wire_bytes(o.data(), o.size(), now);
+            tap.end_client_op();
+        }
+        outbox.clear();
+    };
     std::size_t i = 0;
-    while (i < rec.tape.size()) {
-        now = rec.tape[i].ts_ns;
+    for (;;) {
+        const uint64_t next_ts = i < rec.tape.size() ? rec.tape[i].ts_ns : std::numeric_limits<uint64_t>::max();
+        const uint64_t wake = std::max(now, host->next_wakeup_ns());  // held-back actions
+        now = std::min(next_ts, wake);
+        if (now == std::numeric_limits<uint64_t>::max()) {
+            break;
+        }
+        if (wake < next_ts) {
+            pump();
+            send_out();
+        }
         while (i < rec.tape.size() && rec.tape[i].ts_ns == now) {
             apply_flow_op(ex, rec.tape[i], rec.instrument_id);
             ++i;
@@ -202,12 +221,7 @@ template <typename StrategyT>
                                     });
             }
             pump();
-            for (auto& o : outbox) {
-                tap.begin_client_op(o.data(), o.size());
-                (void)ex.on_client_wire_bytes(o.data(), o.size(), now);
-                tap.end_client_op();
-            }
-            outbox.clear();
+            send_out();
         }
     }
     const auto& book = host->book();

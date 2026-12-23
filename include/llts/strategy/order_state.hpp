@@ -16,8 +16,8 @@ namespace llts::strategy {
 // Orders one strategy can have open: the slots of its StrategyHost and of its OwnOrderBook.
 inline constexpr std::size_t kMaxOwnOrders = 256;
 
-// What the host did with an action. The host sends everything at once today and emits only SENT;
-// the other phases are for actions it holds back, and OwnOrderBook already understands them.
+// What the host did with an action. Only SENT unless the strategy lets the host hold actions back
+// (strategy/order_queue.hpp).
 enum class OrderPhase : uint8_t {
     SENT = 1,        // handed to the core (intent ring). The core may still refuse it: OuchRejected
     QUEUED = 2,      // waiting in the host; also: refused by the core for its rate, waiting again
@@ -28,6 +28,21 @@ enum class OrderPhase : uint8_t {
 enum class OrderCause : uint8_t {
     NONE = 0,
     CORE_THROTTLED = 1,  // QUEUED: was SENT, the core refused it for its rate (keeps its turn)
+    // QUEUED: why it waits
+    CHANGE_IN_FLIGHT = 2,  // another change of this order is not answered yet
+    RING_FULL = 3,         // the core does not keep up
+    // SUPERSEDED / DROPPED: why it is not sent
+    NEWER_DECISION = 4,
+    CANCELED_BY_STRATEGY = 5,
+    ALREADY_AT_TARGET = 6,  // the order already has this price, quantity and time in force
+    FILLED_PAST_TOTAL = 7,  // the order filled at least the new total meanwhile: canceled instead
+    ORDER_DONE = 8,         // the order finished meanwhile
+    EXPIRED = 9,            // waited longer than QueueConfig::ttl_ns
+    PRICE_DRIFT = 10,       // the market moved more than QueueConfig::max_drift_ticks; MARKET: no opposite side
+    TRADING_LOCKED = 11,
+    KILLED = 12,
+    SESSION_DROPPED = 13,
+    CORE_CHANGED = 14,  // also QUEUED: a cancel sent again to the new core
 };
 
 struct OrderStateEvent {

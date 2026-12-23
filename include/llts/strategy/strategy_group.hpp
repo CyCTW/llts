@@ -19,6 +19,7 @@
 // it as StrategyT = StrategyGroup<...> (member i gets PipelineConfig::strategy_id + i). The
 // watchdog is OFF by default (budget_ns = 0) so backtests stay deterministic; the node turns it on.
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -81,6 +82,7 @@ template <typename WatchClock, StrategyConcept... S>
 class GroupHost<StrategyGroup<S...>, WatchClock> {
 public:
     static constexpr std::size_t kSize = sizeof...(S);
+    static constexpr bool kQueue = (HasQueueConfig<S> || ...);
     using Hosts = std::tuple<StrategyHost<S>...>;
 
     // Member i: strategy id base.strategy_id + i * sid_stride, client order ids from ids[i].
@@ -129,6 +131,25 @@ public:
             }
         });
         return n;
+    }
+
+    // Held-back actions of the members (StrategyHost, order_queue.hpp). A faulted member still
+    // sends the cancels that are waiting.
+    template <IntentSink Sink>
+    std::size_t poll(uint64_t now_ns, Sink& sink, bool hold_openings = false) noexcept {
+        return std::apply([&](auto&... h) noexcept { return (h.poll(now_ns, sink, hold_openings) + ...); }, hosts_);
+    }
+    [[nodiscard]] uint64_t next_wakeup_ns() const noexcept {
+        return std::apply([](const auto&... h) noexcept { return std::min({h.next_wakeup_ns()...}); }, hosts_);
+    }
+    void purge_queue(OrderCause why, uint64_t now_ns) noexcept {
+        std::apply([&](auto&... h) noexcept { (h.purge_queue(why, now_ns), ...); }, hosts_);
+    }
+    void purge_if_killed(uint32_t killed_mask, uint64_t now_ns) noexcept {
+        std::apply([&](auto&... h) noexcept { (h.purge_if_killed(killed_mask, now_ns), ...); }, hosts_);
+    }
+    void on_core_changed(uint64_t now_ns) noexcept {
+        std::apply([&](auto&... h) noexcept { (h.on_core_changed(now_ns), ...); }, hosts_);
     }
 
     // Decisions produced outside a market callback, for member I.
@@ -195,7 +216,9 @@ public:
                   t.replaces_refused += h.stats().replaces_refused,
                   t.markets_converted += h.stats().markets_converted,
                   t.untracked_reports += h.stats().untracked_reports, t.timer_calls += h.stats().timer_calls,
-                  t.changes_throttled += h.stats().changes_throttled, t.out_of_order += h.stats().out_of_order),
+                  t.changes_throttled += h.stats().changes_throttled, t.out_of_order += h.stats().out_of_order,
+                  t.queued += h.stats().queued, t.released += h.stats().released,
+                  t.superseded += h.stats().superseded, t.expired += h.stats().expired, t.purged += h.stats().purged),
                  ...);
             },
             hosts_);

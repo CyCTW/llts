@@ -17,6 +17,7 @@
 #include <cstdint>
 
 #include "llts/strategy/market_maker_mvp.hpp"
+#include "llts/strategy/order_queue.hpp"
 #include "llts/strategy/order_state.hpp"
 #include "llts/strategy/own_order_book.hpp"
 
@@ -86,6 +87,13 @@ public:
         if constexpr (strategy::HasOrderStateHook<Inner>) {
             inner_.on_order_state(e);
         }
+    }
+
+    // Preserve HasQueueConfig of the inner strategy.
+    [[nodiscard]] strategy::QueueConfig queue_config() const noexcept
+        requires strategy::HasQueueConfig<Inner>
+    {
+        return inner_.queue_config();
     }
 
     struct Stats {

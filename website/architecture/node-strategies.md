@@ -62,6 +62,13 @@ flowchart LR
 
 策略程序迴圈（`run_hosted_strategy`）每一圈：先排空 fill ring（決策前一定已看到所有已送達的回報），再依發布順序處理每一筆新行情（**不合併**，與回測每個封包呼叫一次相同），最後是選用的計時器。行情帶 `FLAG_STALE`、出口閘門未開（`sup::exit_gate_open()`，即未 `ARMED`）或節點 quiesce 時只更新本地簿，不呼叫策略。讀到 20 筆行情後回報 READY（與示範策略相同）。節點 `ARMED` 後，迴圈與示範策略一樣在熱路徑 `AllocationGuard` 下執行，策略在熱路徑配置記憶體會讓程序中止（`hot_allocs` 必須為 0）。
 
+策略開啟[宿主排隊](../guide/strategy-dev.md#order-queue)時，迴圈多兩個步驟（其他策略不編譯這段程式）：
+
+- **每圈開頭**先看條件有沒有改變（`io.era`）。未 `ARMED`、重新 `ARMED`、交易所連線中斷、此策略被 core 停止時，清空等待中的新單與改單；等待中的撤單保留。core 重啟或 HA 接手時，另外對所有還沒收到回應的動作補送撤單：舊 core 可能讀走了意圖卻沒寫進 WAL，新 core 不認得的單會回拒絕，策略端才能釋放。
+- **每圈最後**才放行等待中的動作，讓策略先看到所有新回報與新行情。行情帶 `FLAG_STALE` 時只放行撤單。每圈最多 8 個。
+
+佇列只存在策略程序內，不寫入 WAL、capture 或共享記憶體；策略程序重啟時，等待中的動作就消失，core 從未見過它們。
+
 ## 三、意圖環（intent ring）格式 {#intent-ring}
 
 每個策略槽位一條 SPSC ring（`/l<tag>_in<sid>`，4,096 個 64B slot），策略程序是唯一 producer、core 是唯一 consumer。每個 slot 是一筆 `protocol::OrderIntent`（`schema/canonical_events.yaml`，`SCHEMA_HASH` 未變）：
