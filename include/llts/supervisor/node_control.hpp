@@ -291,6 +291,12 @@ struct GwOrderView {
     }
 };
 
+[[nodiscard]] constexpr bool gw_terminal(uint8_t status) noexcept {
+    const auto st = static_cast<protocol::OrderStatus>(status);
+    return st == protocol::OrderStatus::FILLED || st == protocol::OrderStatus::CANCELED ||
+           st == protocol::OrderStatus::REJECTED;
+}
+
 // ord-gw admission of one NEW order against its SHM order view (GW-02). The view is what
 // duplicate detection, reconciliation and retirement see, so an order that cannot be recorded
 // there is never sent: it is rejected back to core instead.
@@ -328,6 +334,13 @@ enum class GwAdmit : uint8_t {
 // CANCEL_REJECTED on the original (the canonical refused replace).
 [[nodiscard]] inline GwAdmit gw_admit_replace(GwOrderView& view, const protocol::OrderIntent& o, bool gate_open) noexcept {
     GwOrderEntry* orig = view.find(o.orig_client_order_id);
+    if (orig != nullptr && orig->repl != 0) {
+        // A venue may refuse a replace under the successor's id, which does not name the original:
+        // a successor that is dead (or already retired) is no longer in flight.
+        if (const GwOrderEntry* s = view.find(orig->repl); s == nullptr || gw_terminal(s->status)) {
+            orig->repl = 0;
+        }
+    }
     const auto st = orig != nullptr ? static_cast<protocol::OrderStatus>(orig->status) : protocol::OrderStatus::NONE;
     if (orig == nullptr || orig->repl != 0 || st == protocol::OrderStatus::FILLED ||
         st == protocol::OrderStatus::CANCELED || st == protocol::OrderStatus::REJECTED) {
@@ -350,6 +363,87 @@ enum class GwAdmit : uint8_t {
         again->repl = o.client_order_id;
     }
     return GwAdmit::SEND;
+}
+
+// RSK-10: the successor of a replace that will never happen leaves the view.
+template <typename OnTerminal>
+void gw_drop_successor(GwOrderView& view, GwOrderEntry& orig, OnTerminal&& on_terminal) noexcept {
+    if (orig.repl == 0) {
+        return;
+    }
+    if (GwOrderEntry* s = view.find(orig.repl); s != nullptr && !gw_terminal(s->status)) {
+        s->status = static_cast<uint8_t>(protocol::OrderStatus::REJECTED);
+        s->leaves = 0;
+        on_terminal(s->clord);
+    }
+    orig.repl = 0;
+}
+
+// ord-gw: one venue report applied to the order view. `on_terminal(clord)` is called for every
+// entry that became terminal (it is retired later).
+template <typename OnTerminal>
+void gw_apply_report(GwOrderView& view, const protocol::ExecutionReport& r, OnTerminal&& on_terminal) noexcept {
+    GwOrderEntry* e = view.find(r.client_order_id);
+    if (e == nullptr) {
+        return;
+    }
+    const bool was_terminal = gw_terminal(e->status);
+    auto type = static_cast<protocol::ExecType>(r.exec_type);
+    if (type == protocol::ExecType::CANCEL_REJECTED &&
+        e->status == static_cast<uint8_t>(protocol::OrderStatus::PENDING_REPLACE)) {
+        type = protocol::ExecType::REJECTED;  // the replace refused under the successor's id: it never existed
+    }
+    switch (type) {
+        case protocol::ExecType::REPLACED:
+            // keyed by the original; exec_id = successor, which now carries the order
+            if (GwOrderEntry* s = view.find(r.exec_id); s != nullptr) {
+                s->price = r.last_price_ticks;
+                s->qty = r.last_qty;
+                s->leaves = r.leaves_qty;
+                s->status = static_cast<uint8_t>(r.leaves_qty > 0 ? protocol::OrderStatus::WORKING
+                                                                  : protocol::OrderStatus::FILLED);
+                if (r.leaves_qty <= 0) {
+                    on_terminal(s->clord);
+                }
+            }
+            e->repl = 0;
+            e->leaves = 0;
+            e->status = static_cast<uint8_t>(protocol::OrderStatus::CANCELED);
+            break;
+        case protocol::ExecType::CANCEL_REJECTED:
+            gw_drop_successor(view, *e, on_terminal);  // a refused replace (or cancel): the original keeps working
+            break;
+        case protocol::ExecType::NEW_ACK:
+            if (e->status == static_cast<uint8_t>(protocol::OrderStatus::PENDING_NEW)) {
+                e->status = static_cast<uint8_t>(protocol::OrderStatus::WORKING);
+            }
+            break;
+        case protocol::ExecType::PARTIAL_FILL:
+            e->leaves = r.leaves_qty;
+            e->status = static_cast<uint8_t>(protocol::OrderStatus::PARTIALLY_FILLED);
+            break;
+        case protocol::ExecType::FILL:
+            e->leaves = 0;
+            e->status = static_cast<uint8_t>(protocol::OrderStatus::FILLED);
+            break;
+        case protocol::ExecType::CANCELED:
+        case protocol::ExecType::EXPIRED:
+            e->leaves = 0;
+            e->status = static_cast<uint8_t>(protocol::OrderStatus::CANCELED);
+            break;
+        case protocol::ExecType::REJECTED:
+            e->leaves = 0;
+            e->status = static_cast<uint8_t>(protocol::OrderStatus::REJECTED);
+            break;
+        default:
+            break;
+    }
+    if (gw_terminal(e->status)) {
+        gw_drop_successor(view, *e, on_terminal);
+    }
+    if (!was_terminal && gw_terminal(e->status)) {
+        on_terminal(r.client_order_id);
+    }
 }
 
 inline constexpr uint64_t kNodeMagic = 0x4C4C54534E4F4445ULL;  // "LLTSNODE"

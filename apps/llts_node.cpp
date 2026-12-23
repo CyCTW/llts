@@ -2140,79 +2140,11 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
     };
     w.slot->stat[sup::stat::kGwLogons].fetch_add(1, std::memory_order_relaxed);
 
-    auto is_terminal_status = [](uint8_t s) {
-        const auto st = static_cast<protocol::OrderStatus>(s);
-        return st == protocol::OrderStatus::FILLED || st == protocol::OrderStatus::CANCELED ||
-               st == protocol::OrderStatus::REJECTED;
-    };
+    constexpr auto is_terminal_status = sup::gw_terminal;
     auto push_exec = [&](const protocol::ExecutionReport& r) { push_blocking(ex, r, w); };
-    // RSK-10: the successor of a replace that will never happen leaves the view.
-    auto drop_successor = [&](sup::GwOrderEntry& orig) noexcept {
-        if (orig.repl == 0) {
-            return;
-        }
-        if (sup::GwOrderEntry* s = view.find(orig.repl); s != nullptr && !is_terminal_status(s->status)) {
-            s->status = static_cast<uint8_t>(protocol::OrderStatus::REJECTED);
-            s->leaves = 0;
-            schedule_retire(s->clord, xproc_now_ns());
-        }
-        orig.repl = 0;
-    };
+    auto on_terminal = [&](uint64_t clord) noexcept { schedule_retire(clord, xproc_now_ns()); };
     auto on_exec = [&](const protocol::ExecutionReport& r) noexcept {
-        if (sup::GwOrderEntry* e = view.find(r.client_order_id); e != nullptr) {
-            const bool was_terminal = is_terminal_status(e->status);
-            switch (static_cast<protocol::ExecType>(r.exec_type)) {
-                case protocol::ExecType::REPLACED:
-                    // keyed by the original; exec_id = successor, which now carries the order
-                    if (sup::GwOrderEntry* s = view.find(r.exec_id); s != nullptr) {
-                        s->price = r.last_price_ticks;
-                        s->qty = r.last_qty;
-                        s->leaves = r.leaves_qty;
-                        s->status = static_cast<uint8_t>(r.leaves_qty > 0 ? protocol::OrderStatus::WORKING
-                                                                          : protocol::OrderStatus::FILLED);
-                        if (r.leaves_qty <= 0) {
-                            schedule_retire(s->clord, xproc_now_ns());
-                        }
-                    }
-                    e->repl = 0;
-                    e->leaves = 0;
-                    e->status = static_cast<uint8_t>(protocol::OrderStatus::CANCELED);
-                    break;
-                case protocol::ExecType::CANCEL_REJECTED:
-                    drop_successor(*e);  // a refused replace (or cancel): the original keeps working
-                    break;
-                case protocol::ExecType::NEW_ACK:
-                    if (e->status == static_cast<uint8_t>(protocol::OrderStatus::PENDING_NEW)) {
-                        e->status = static_cast<uint8_t>(protocol::OrderStatus::WORKING);
-                    }
-                    break;
-                case protocol::ExecType::PARTIAL_FILL:
-                    e->leaves = r.leaves_qty;
-                    e->status = static_cast<uint8_t>(protocol::OrderStatus::PARTIALLY_FILLED);
-                    break;
-                case protocol::ExecType::FILL:
-                    e->leaves = 0;
-                    e->status = static_cast<uint8_t>(protocol::OrderStatus::FILLED);
-                    break;
-                case protocol::ExecType::CANCELED:
-                case protocol::ExecType::EXPIRED:
-                    e->leaves = 0;
-                    e->status = static_cast<uint8_t>(protocol::OrderStatus::CANCELED);
-                    break;
-                case protocol::ExecType::REJECTED:
-                    e->leaves = 0;
-                    e->status = static_cast<uint8_t>(protocol::OrderStatus::REJECTED);
-                    break;
-                default:
-                    break;
-            }
-            if (is_terminal_status(e->status)) {
-                drop_successor(*e);
-            }
-            if (!was_terminal && is_terminal_status(e->status)) {
-                schedule_retire(r.client_order_id, xproc_now_ns());
-            }
-        }
+        sup::gw_apply_report(view, r, on_terminal);
         push_exec(r);
     };
     // Terminal entries inherited from a previous incarnation start their horizon now.
@@ -2269,7 +2201,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                 ++view_only;
                 e.status = static_cast<uint8_t>(protocol::OrderStatus::REJECTED);
                 e.leaves = 0;
-                drop_successor(e);
+                sup::gw_drop_successor(view, e, on_terminal);
                 schedule_retire(e.clord, now);
             }
         }

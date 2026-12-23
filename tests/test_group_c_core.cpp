@@ -400,6 +400,40 @@ LLTS_TEST(pipeline_runs_a_strategy_group_as_separate_core_strategies) {
     LLTS_EXPECT_EQ(pipe->mass_cancel_frames(), 1U);  // member 1's 3 lots left
 }
 
+// N6: the venue may refuse a replace under the successor's id. The original is alive and must
+// stay changeable; the successor must leave the view.
+LLTS_TEST(ord_gw_refused_successor_id_frees_the_original) {
+    for (const auto refusal : {protocol::ExecType::REJECTED, protocol::ExecType::CANCEL_REJECTED}) {
+        auto view = std::make_unique<sup::GwOrderView>();
+        LLTS_REQUIRE(sup::gw_admit_new(*view, intent(protocol::OrderAction::NEW, 1, 0, Side::BUY, 100, 10, 1), true) ==
+                     sup::GwAdmit::SEND);
+        LLTS_REQUIRE(sup::gw_admit_replace(*view, intent(protocol::OrderAction::REPLACE, 2, 1, Side::NONE, 101, 12, 1),
+                                           true) == sup::GwAdmit::SEND);
+        std::vector<uint64_t> retired;
+        const auto on_terminal = [&](uint64_t c) noexcept { retired.push_back(c); };
+        const auto apply = [&](uint64_t clord, protocol::ExecType t, protocol::OrderStatus st) {
+            sup::gw_apply_report(*view, exec::make_exec_report(clord, 0, t, st, 0, 0, 0, 1,
+                                                              static_cast<uint8_t>(Side::BUY), 1, 0),
+                                 on_terminal);
+        };
+        apply(1, protocol::ExecType::NEW_ACK, protocol::OrderStatus::WORKING);
+        apply(2, refusal, protocol::OrderStatus::REJECTED);
+        LLTS_EXPECT_TRUE(sup::gw_terminal(view->find(2)->status));
+        LLTS_REQUIRE(retired.size() == 1U);
+        LLTS_EXPECT_EQ(retired[0], 2ULL);
+        LLTS_EXPECT_EQ(view->find(1)->status, static_cast<uint8_t>(protocol::OrderStatus::WORKING));
+        // before and after the refused successor was retired from the view
+        LLTS_EXPECT_TRUE(sup::gw_admit_replace(*view, intent(protocol::OrderAction::REPLACE, 3, 1, Side::NONE, 102, 12, 1),
+                                               true) == sup::GwAdmit::SEND);
+        apply(3, refusal, protocol::OrderStatus::REJECTED);
+        (void)view->erase(2);
+        (void)view->erase(3);
+        LLTS_EXPECT_TRUE(sup::gw_admit_replace(*view, intent(protocol::OrderAction::REPLACE, 4, 1, Side::NONE, 102, 12, 1),
+                                               true) == sup::GwAdmit::SEND);
+        LLTS_EXPECT_EQ(view->find(1)->repl, 4ULL);
+    }
+}
+
 LLTS_TEST(ord_gw_admits_replace_into_the_order_view) {
     auto view = std::make_unique<sup::GwOrderView>();
     auto in = intent(protocol::OrderAction::NEW, 1, 0, Side::BUY, 100, 10, 1);
