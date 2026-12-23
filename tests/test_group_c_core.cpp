@@ -648,4 +648,38 @@ LLTS_TEST(core_hw_credit_partition_fire_and_reclaim) {
     LLTS_EXPECT_EQ(back->hw.bank_version, 3U);
 }
 
+// An order ord-gw refused because it was too old (FLAG_STALE on the report) never reached the
+// venue, so it is not one of the venue's consecutive rejects - and does not end a run of them.
+LLTS_TEST(orders_refused_as_too_old_do_not_trip_the_reject_breaker) {
+    core::TradingCoreConfig cfg{};
+    cfg.strategy_slots = 4;
+    cfg.rings = 2;
+    cfg.strategy_limits = loose_limits();
+    cfg.ack_timeout_ns = 0;
+    cfg.max_consecutive_rejects = 3;
+    auto tc = std::make_unique<core::TradingCore<core::NodeCoreTraits>>(cfg);
+    tc->eng.set_trading_armed(true);
+    RecSink s;
+    uint64_t id = 100;
+    const auto refused = [&](uint16_t flags) {
+        ++id;
+        tc->intent(core::CoreInput{intent(protocol::OrderAction::NEW, id, 0, Side::BUY, 100, 1, 0), 1U, 0, 1U}, id, s);
+        auto r = rep(id, ExecType::REJECTED);
+        r.reject_reason = static_cast<uint8_t>(RejectReason::RISK_LIMIT);
+        r.header.flags = flags;
+        tc->report(r, s);
+        LLTS_EXPECT_TRUE(tc->eng.order(id) == nullptr || tc->eng.open_orders(0) == 0U);  // closed either way
+    };
+    refused(protocol::FLAG_NONE);
+    refused(protocol::FLAG_NONE);
+    for (int i = 0; i < 10; ++i) {
+        refused(protocol::FLAG_STALE);
+    }
+    LLTS_EXPECT_EQ(tc->reject_breaker_trips, 0U);
+    LLTS_EXPECT_FALSE(tc->eng.strategy_killed(0));
+    refused(protocol::FLAG_NONE);  // the venue's third in a row
+    LLTS_EXPECT_EQ(tc->reject_breaker_trips, 1U);
+    LLTS_EXPECT_TRUE(tc->eng.strategy_killed(0));
+}
+
 LLTS_TEST_MAIN()

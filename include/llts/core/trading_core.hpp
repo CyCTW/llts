@@ -452,7 +452,9 @@ public:
             static_cast<std::size_t>(owner) < Traits::kStrategies && venue < Traits::kVenues) {
             const auto sid = static_cast<uint16_t>(owner);
             auto& run = consec_rejects[static_cast<std::size_t>(sid) * Traits::kVenues + venue];
-            if (et == protocol::ExecType::REJECTED) {
+            if ((r.header.flags & protocol::FLAG_STALE) != 0) {
+                // ord-gw refused it as too old: it never reached the venue, which rejected nothing
+            } else if (et == protocol::ExecType::REJECTED) {
                 if (++run >= cfg_.max_consecutive_rejects) {
                     run = 0;
                     if (!eng.strategy_killed(sid)) {

@@ -775,7 +775,11 @@ struct NodeFixture {
         tag = tag_hex;
         run_dir = std::string("/tmp/llts-chaos-node-") + tag_hex;
         (void)std::system(("rm -rf " + run_dir).c_str());
-        std::vector<std::string> args{"supervisor", "--tag", tag_hex, "--run-dir", run_dir};
+        // Under a sanitizer on a loaded runner most orders are older than the default order-age limit
+        // when ord-gw reads them, and the scenarios would starve. The limit has its own tests, with
+        // the default (test_node_safety).
+        std::vector<std::string> args{"supervisor", "--tag", tag_hex, "--run-dir", run_dir,
+                                      "--max-order-age-us", "1000000"};
         args.insert(args.end(), extra.begin(), extra.end());
         sup = test::spawn_exe(LLTS_NODE_PATH, args);
         if (sup <= 0) {
