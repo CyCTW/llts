@@ -191,6 +191,9 @@ public:
         // Orders live at the moment RECONCILE_REQUEST was queued. Only these can be ghosts:
         // anything dispatched later sits behind the request in the order ring.
         std::array<uint64_t, kReconCandCap> candidates{};
+        // The successor each candidate was being replaced by at that moment (0 = none). A replace
+        // decided later is behind the request too: its absence from the snapshot means nothing.
+        std::array<uint64_t, kReconCandCap> candidate_successors{};
         std::size_t candidate_count{0};
 
         [[nodiscard]] static std::size_t hash_key(uint64_t k) noexcept {
@@ -714,7 +717,8 @@ public:
         rc.clear();
         eng.for_each_live([&](const CoreOrder& o) {
             if (o.venue == req.target_id && rc.candidate_count < kReconCandCap) {
-                rc.candidates[rc.candidate_count++] = o.clord;
+                rc.candidates[rc.candidate_count] = o.clord;
+                rc.candidate_successors[rc.candidate_count++] = eng.pending_replacement(o.clord);
             }
         });
     }
@@ -739,7 +743,8 @@ public:
             }
             // RSK-10: a replace the gateway never saw (successor absent from its view) is undone.
             if (const uint64_t succ = eng.pending_replacement(clord);
-                succ != 0 && !rc.has_gw(succ) && eng.revert_unsent_replace(clord, dispatcher(s))) {
+                succ != 0 && succ == rc.candidate_successors[ci] && !rc.has_gw(succ) &&
+                eng.revert_unsent_replace(clord, dispatcher(s))) {
                 replace_undone(clord, succ, protocol::RejectReason::NO_ROUTE, now, s);
             }
             if (const auto* row = rc.gw_report(clord); row != nullptr) {

@@ -12,7 +12,8 @@
 //   * a replace the core undoes on its own (not recorded, or never seen by the gateway) is
 //     answered to the strategy;
 //   * a watchdog / fault / kill cancel reaches an order with a replace in flight, also when the
-//     core is restarted (or a standby takes over) before the cancel went out.
+//     core is restarted (or a standby takes over) before the cancel went out;
+//   * a reconciliation only undoes replaces that were in flight when it started.
 
 #include "tests/test_framework.hpp"
 
@@ -606,6 +607,34 @@ LLTS_TEST(core_restart_does_not_cancel_healthy_orders) {
     next->reconcile({kB, kOther});
     LLTS_EXPECT_TRUE(next->wire.empty());
     LLTS_EXPECT_EQ(next->core->eng.live_orders(), 2U);
+}
+
+// The strategy replaces A while an online reconciliation is running: the REPLACE sits behind the
+// request in the order ring and is sent once the snapshot is done. The snapshot cannot contain the
+// successor, which says nothing about whether the gateway will see it.
+LLTS_TEST(replace_sent_during_reconciliation_is_not_undone) {
+    World w;
+    const uint64_t a = w.live_order();
+    protocol::ControlCommand c{};
+    c.command_id = 78;
+    w.core->start_recon(c);
+    const uint64_t b = w.decide(Decide::REPLACE_ORDER, a, 101);
+    w.core_reads_intents();
+    LLTS_REQUIRE(w.sink.wire.back().action == static_cast<uint8_t>(OrderAction::REPLACE));
+    w.core->recon_row(0, venue(a, ExecType::NONE, 100, 0, 10));
+    LLTS_REQUIRE(w.core->recon_end(0, c, 500, w.sink));
+    LLTS_EXPECT_EQ(w.core->eng.pending_replacement(a), b);
+    w.host_reads_reports();
+    LLTS_EXPECT_EQ(w.host.stats().replaces_refused, 0U);
+    // the venue confirms it: both sides work with B
+    w.from_venue(venue(a, ExecType::REPLACED, 101, 10, 10, b));
+    w.host_reads_reports();
+    LLTS_EXPECT_TRUE(w.state(b) == CoreOrderState::LIVE);
+    LLTS_EXPECT_EQ(w.core->eng.unknown_reports(), 0U);
+    LLTS_EXPECT_EQ(w.host.stats().replaces_done, 1U);
+    LLTS_EXPECT_EQ(w.decide(Decide::CANCEL_ORDER, b), b);
+    w.core_reads_intents();
+    LLTS_EXPECT_EQ(w.cancels_on_wire(b), 1U);
 }
 
 LLTS_TEST_MAIN()
