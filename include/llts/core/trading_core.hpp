@@ -526,8 +526,14 @@ public:
         // core also cancels on its own. So a refused replace leaves here naming its successor in
         // exec_id, like REPLACED does; a refused cancel keeps exec_id 0.
         const uint64_t refused = et0 == protocol::ExecType::CANCEL_REJECTED ? eng.pending_replacement(r.client_order_id) : 0;
-        const bool applied = eng.on_exec(r, dispatcher(s));
-        if (!dup_fill && (applied || !terminal)) {
+        // DUPLICATE_ORDER refuses a second NEW (e.g. one a restarted gateway read again), not the order
+        // that already has the id: that one goes on. Never answered itself -> its ack timeout reconciles it.
+        const bool unanswered = o != nullptr && o->state == CoreOrderState::PENDING_NEW;
+        const bool second = et0 == protocol::ExecType::REJECTED && o != nullptr && !terminal &&
+                            r.reject_reason == static_cast<uint8_t>(protocol::RejectReason::DUPLICATE_ORDER) &&
+                            (!unanswered || cfg_.ack_timeout_ns != 0);
+        const bool applied = !second && eng.on_exec(r, dispatcher(s));
+        if (!second && !dup_fill && (applied || !terminal)) {
             if (applied && refused != 0) {
                 auto named = r;
                 named.exec_id = refused;
@@ -546,7 +552,7 @@ public:
         if (applied && (et == protocol::ExecType::FILL || et == protocol::ExecType::PARTIAL_FILL)) {
             (void)eng.recheck_loss(dispatcher(s));  // loss limit at the last mark, after the fill
         }
-        if (applied && cfg_.max_consecutive_rejects != 0 && owner >= 0 &&
+        if ((applied || (second && unanswered)) && cfg_.max_consecutive_rejects != 0 && owner >= 0 &&
             static_cast<std::size_t>(owner) < Traits::kStrategies && venue < Traits::kVenues) {
             const auto sid = static_cast<uint16_t>(owner);
             auto& run = consec_rejects[static_cast<std::size_t>(sid) * Traits::kVenues + venue];

@@ -1353,6 +1353,145 @@ LLTS_TEST(reconciled_successor_is_the_same_after_a_restart_and_on_the_standby) {
     }
 }
 
+// ---- a refused duplicate of an order the venue holds -----------------------------------------------
+
+namespace {
+protocol::ExecutionReport refused_duplicate(uint64_t clord) {
+    auto r = venue(clord, ExecType::REJECTED);
+    r.reject_reason = static_cast<uint8_t>(RejectReason::DUPLICATE_ORDER);
+    return r;
+}
+}  // namespace
+
+// The venue refuses a second NEW with an id it already has. That says nothing against the first one.
+LLTS_TEST(refused_duplicate_does_not_close_the_working_order) {
+    World w;
+    const uint64_t a = w.live_order();
+    w.from_venue(refused_duplicate(a));
+    w.host_reads_reports();
+    LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::LIVE);
+    LLTS_EXPECT_EQ(w.core->eng.live_orders(), 1U);
+    LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 10);
+    LLTS_EXPECT_EQ(w.core->sor.venue(0).outstanding, 1U);
+    LLTS_EXPECT_EQ(w.host.live_orders(), 1U);
+    LLTS_EXPECT_EQ(w.decide(Decide::CANCEL_ORDER, a), a);
+    w.core_reads_intents();
+    LLTS_EXPECT_EQ(w.cancels_on_wire(a), 1U);
+    w.from_venue(fill_of(a, 10, 0, 0x601));  // the fill that crosses the cancel is counted
+    LLTS_EXPECT_EQ(w.core->eng.account_position(1), 10);
+}
+
+// A change in flight still waits for its own answer.
+LLTS_TEST(refused_duplicate_leaves_a_change_in_flight_alone) {
+    for (const Decide change : {Decide::CANCEL_ORDER, Decide::REPLACE_ORDER}) {
+        World w(kTimeout);
+        const uint64_t a = w.live_order();
+        const uint64_t id = w.decide(change, a, 101);
+        w.core_reads_intents();
+        const auto before = w.state(a);
+        const int64_t reserved = w.core->eng.account_pending_buy(1);
+        w.from_venue(refused_duplicate(a));
+        LLTS_EXPECT_TRUE(w.state(a) == before);
+        LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), reserved);
+        w.from_venue(change == Decide::CANCEL_ORDER ? venue(a, ExecType::CANCELED, 0, 10, 0)
+                                                    : venue(a, ExecType::REPLACED, 101, 10, 10, id));
+        w.host_reads_reports();
+        LLTS_EXPECT_EQ(w.core->eng.live_orders(), change == Decide::CANCEL_ORDER ? 0U : 1U);
+        LLTS_EXPECT_EQ(w.host.live_orders(), change == Decide::CANCEL_ORDER ? 0U : 1U);
+    }
+}
+
+// The NEW itself was never answered: the core cannot know whether the venue has it. It neither closes
+// the order nor trusts it, the ack timeout has it reconciled.
+LLTS_TEST(refused_duplicate_of_an_unanswered_new_is_reconciled) {
+    for (const bool at_venue : {true, false}) {
+        World w(kTimeout);
+        const uint64_t a = w.decide(Decide::NEW_ORDER, 0, 100);
+        w.core_reads_intents();
+        w.from_venue(refused_duplicate(a));
+        LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::PENDING_NEW);
+        LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 10);
+        LLTS_EXPECT_TRUE(w.clock(60 * kSec));
+        LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::UNKNOWN);
+        w.from_venue(refused_duplicate(a));  // no answer to the first one either
+        LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::UNKNOWN);
+        w.reconcile(61 * kSec, at_venue ? std::vector<uint64_t>{a} : std::vector<uint64_t>{});
+        w.host_reads_reports();
+        LLTS_EXPECT_EQ(w.core->eng.unknown_orders(), 0U);
+        LLTS_EXPECT_EQ(w.core->eng.live_orders(), at_venue ? 1U : 0U);
+        LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), at_venue ? 10 : 0);
+        LLTS_EXPECT_EQ(w.core->sor.venue(0).outstanding, at_venue ? 1U : 0U);
+        LLTS_EXPECT_EQ(w.host.live_orders(), at_venue ? 1U : 0U);
+    }
+    World w;  // no timeouts, so nothing would ever reconcile it: refused as before
+    const uint64_t a = w.decide(Decide::NEW_ORDER, 0, 100);
+    w.core_reads_intents();
+    w.from_venue(refused_duplicate(a));
+    w.host_reads_reports();
+    LLTS_EXPECT_EQ(w.core->eng.live_orders(), 0U);
+    LLTS_EXPECT_EQ(w.host.live_orders(), 0U);
+}
+
+// NEWs that are only ever refused as duplicates still trip the reject breaker; refusals of a second NEW
+// for an order that was acknowledged do not.
+LLTS_TEST(refused_duplicates_of_unanswered_news_count_for_the_breaker) {
+    for (const bool acknowledged : {true, false}) {
+        World w;
+        auto c = core_config();
+        c.ack_timeout_ns = kTimeout;
+        c.max_consecutive_rejects = 3;
+        w.core = std::make_unique<Core>(c);
+        w.core->eng.set_trading_armed(true);
+        for (int i = 0; i < 3; ++i) {
+            LLTS_EXPECT_FALSE(w.core->eng.strategy_killed(0));
+            uint64_t a = 0;
+            if (acknowledged) {
+                a = w.live_order(100 - i);
+            } else {
+                a = w.decide(Decide::NEW_ORDER, 0, 100 - i);
+                w.core_reads_intents();
+            }
+            LLTS_REQUIRE(a != 0);
+            w.from_venue(refused_duplicate(a));
+        }
+        LLTS_EXPECT_EQ(w.core->eng.strategy_killed(0), !acknowledged);
+        LLTS_EXPECT_EQ(w.core->reject_breaker_trips, acknowledged ? 0U : 1U);
+    }
+}
+
+// ord-gw's own view: the order stays there, so its cancel is still sent.
+LLTS_TEST(refused_duplicate_stays_in_the_gateway_view) {
+    auto view = std::make_unique<sup::GwOrderView>();
+    std::size_t retired = 0;
+    const auto on_terminal = [&](uint64_t) { ++retired; };
+    protocol::OrderIntent o{};
+    o.client_order_id = 7;
+    o.price_ticks = 100;
+    o.qty = 10;
+    o.side = static_cast<uint8_t>(Side::BUY);
+    LLTS_REQUIRE(sup::gw_admit_new(*view, o, true, true) == sup::GwAdmit::SEND);
+    sup::gw_apply_report(*view, refused_duplicate(7), on_terminal);
+    LLTS_EXPECT_FALSE(sup::gw_terminal(view->find(7)->status));
+    sup::gw_apply_report(*view, venue(7, ExecType::NEW_ACK, 100, 0, 10), on_terminal);
+    sup::gw_apply_report(*view, refused_duplicate(7), on_terminal);
+    LLTS_EXPECT_EQ(view->find(7)->status, static_cast<uint8_t>(protocol::OrderStatus::WORKING));
+    LLTS_EXPECT_EQ(view->find(7)->leaves, 10);
+    LLTS_EXPECT_EQ(retired, 0U);
+    // any other reason does close it
+    sup::gw_apply_report(*view, venue(7, ExecType::REJECTED), on_terminal);
+    LLTS_EXPECT_TRUE(sup::gw_terminal(view->find(7)->status));
+    LLTS_EXPECT_EQ(retired, 1U);
+}
+
+LLTS_TEST(refused_duplicate_is_ignored_after_a_restart_too) {
+    auto live = replacing_node();
+    live->report(refused_duplicate(kOther));
+    auto next = live->replacement(live->wal.size());
+    next->reconcile({kA, kOther});
+    LLTS_EXPECT_TRUE(live->core->eng.order(kOther)->state == CoreOrderState::LIVE);
+    LLTS_EXPECT_TRUE(next->core->eng.order(kOther)->state == CoreOrderState::LIVE);
+}
+
 // ---- loss-limit kill ------------------------------------------------------------------------------
 namespace {
 
