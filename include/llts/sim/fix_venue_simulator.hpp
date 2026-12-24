@@ -187,6 +187,7 @@ private:
                         w.add_u64(tag::ClOrdID, r.client_order_id | 0x8000'0000'0000'0000ULL);
                         w.add_char(tag::OrdStatus, '8');
                         w.add_char(tag::CxlRejResponseTo, rpl ? '2' : '1');
+                        w.add_u64(tag::CxlRejReason, exec::fixmap::cancel_reject_to_fix(r.reason));
                     });
                 } else {
                     (void)session_.send_app(msg_type::ExecutionReport, now, [&](FixWriter& w) noexcept {
@@ -196,7 +197,7 @@ private:
                         w.add_char(tag::OrdStatus, '8');
                         w.add_u64(tag::Symbol, r.instrument_id);
                         w.add_u64(tag::LeavesQty, 0);
-                        w.add_u64(tag::OrdRejReason, static_cast<uint64_t>(r.reason));
+                        w.add_u64(tag::OrdRejReason, exec::fixmap::order_reject_to_fix(r.reason));
                     });
                 }
                 break;

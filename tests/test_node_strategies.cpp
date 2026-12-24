@@ -483,6 +483,98 @@ LLTS_TEST(node_runs_registry_strategies_end_to_end) {
 }
 
 // ord-gw loses REPLACED reports: the originals time out and the venue only lists their successors.
+namespace {
+
+// ord-gw `venue` dies after it sent a message of `action` and before the intent left the ring, while the
+// venue has not answered: the restarted gateway reads the intent again. Nothing may be left working at
+// the venue that the core does not manage.
+void gateway_reads_an_intent_again(protocol::OrderAction action, unsigned venue, bool limited = false) {
+    char dir[] = "/tmp/llts-node-strat-XXXXXX";
+    LLTS_REQUIRE(::mkdtemp(dir) != nullptr);
+    sup::ShmNames names;
+    names.set(static_cast<uint32_t>(::getpid()) ^ 0x5E0000U);
+    // On a busy sanitizer runner the default limits leave hardly any order to send. With this age limit the
+    // only reason to refuse what is read again is that the restarted session is not reconciled yet.
+    std::vector<std::string> args{"supervisor", "--run-dir", dir, "--tag", names.tag, "--duration-ms", "60000",
+                                  "--strategy", "0=join_touch_mm", "--strategy-leash-ms", "5000",
+                                  "--max-order-age-us", "2000000"};
+    if (limited) {
+        args.insert(args.end(), {"--venue-rate", "300"});
+    }
+    const pid_t pid = test::spawn_exe(LLTS_NODE_PATH, args);
+    LLTS_REQUIRE(pid > 0);
+    using namespace std::chrono_literals;
+    auto wait_until = [](auto pred) {
+        const auto deadline = std::chrono::steady_clock::now() + 45s;
+        while (!pred()) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                return false;
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+        return true;
+    };
+    char name[32];
+    names.make(name, sizeof(name), sup::kShmControl);
+    ipc::ShmRegion ctl;
+    const bool attached = wait_until([&] {
+        if (!ctl.valid() && !ctl.attach(name, sizeof(sup::NodeControl), false)) {
+            return false;
+        }
+        return reinterpret_cast<sup::NodeControl*>(ctl.header())->magic.load() == sup::kNodeMagic;
+    });
+    LLTS_EXPECT_TRUE(attached);
+    if (attached) {
+        auto* nc = reinterpret_cast<sup::NodeControl*>(ctl.header());
+        LLTS_EXPECT_TRUE(wait_until([&] { return nc->core_strategy_accepted[0].load() >= 50; }));
+        const uint64_t runs0 = nc->core_recon_runs.load();
+        nc->fault_gw_crash_before_consume[venue].store(1U << static_cast<unsigned>(action));
+        LLTS_EXPECT_TRUE(wait_until([&] {
+            return nc->fault_gw_crash_before_consume[venue].load() == 0 && nc->core_recon_runs.load() > runs0 &&
+                   nc->core_unknown_orders.load() == 0;
+        }));
+        const uint64_t more = nc->core_strategy_accepted[0].load() + 50;
+        LLTS_EXPECT_TRUE(wait_until([&] { return nc->core_strategy_accepted[0].load() >= more; }));
+        nc->trading_state.store(static_cast<uint32_t>(sup::TradingState::LOCKED));
+        nc->quiesce.store(1);
+        LLTS_EXPECT_TRUE(wait_until([&] {
+            return nc->procs[sup::kSlotCore].stat[sup::stat::kCoreLiveOrders].load() == 0 &&
+                   nc->venue_live_client_orders[0].load() == 0 && nc->venue_live_client_orders[1].load() == 0 &&
+                   nc->core_position.load() == nc->venue_net_fill[0].load() + nc->venue_net_fill[1].load();
+        }));
+        const auto u = [](const std::atomic<uint64_t>& a) { return static_cast<unsigned long long>(a.load()); };
+        const auto& core = nc->procs[sup::kSlotCore].stat;
+        const auto& duplicates = nc->procs[sup::kSlotOrdGw0 + venue].stat[sup::stat::kGwDupRejected];
+        std::printf("  venue %u: position %lld, at the venues %lld, ghosts %llu, taken back %llu, late fills %llu, "
+                    "read again: NEW %llu, REPLACE %llu\n",
+                    venue, static_cast<long long>(nc->core_position.load()),
+                    static_cast<long long>(nc->venue_net_fill[0].load() + nc->venue_net_fill[1].load()),
+                    u(core[sup::stat::kCoreReconGhosts]), u(nc->core_recon_taken_back), u(nc->core_late_fills),
+                    u(duplicates), u(nc->gw_reread_replaces[venue]));
+        LLTS_EXPECT_EQ(nc->gw_reread_replaces[venue].load(), action == protocol::OrderAction::REPLACE ? 1U : 0U);
+        LLTS_EXPECT_TRUE(action != protocol::OrderAction::NEW || duplicates.load() == 1U);
+        LLTS_EXPECT_EQ(core[sup::stat::kCoreReconGhosts].load(), 0U);
+        LLTS_EXPECT_EQ(nc->core_recon_taken_back.load(), 0U);
+        LLTS_EXPECT_EQ(nc->venue_duplicate_orders[0].load() + nc->venue_duplicate_orders[1].load(), 0U);
+        nc->shutdown.store(1);
+    }
+    LLTS_EXPECT_EQ(test::wait_exit(pid), 0);
+    const pid_t rp = test::spawn_exe(LLTS_NODE_PATH, {"replay", std::string(dir) + "/capture-1"});
+    LLTS_REQUIRE(rp > 0);
+    LLTS_EXPECT_EQ(test::wait_exit(rp), 0);
+    std::filesystem::remove_all(dir);
+}
+
+}  // namespace
+
+LLTS_TEST(node_reread_replace_ouch) { gateway_reads_an_intent_again(protocol::OrderAction::REPLACE, 0); }
+LLTS_TEST(node_reread_replace_limited) { gateway_reads_an_intent_again(protocol::OrderAction::REPLACE, 0, true); }
+LLTS_TEST(node_reread_replace_fix) { gateway_reads_an_intent_again(protocol::OrderAction::REPLACE, 1); }
+LLTS_TEST(node_reread_new_ouch) { gateway_reads_an_intent_again(protocol::OrderAction::NEW, 0); }
+LLTS_TEST(node_reread_new_fix) { gateway_reads_an_intent_again(protocol::OrderAction::NEW, 1); }
+LLTS_TEST(node_reread_cancel_ouch) { gateway_reads_an_intent_again(protocol::OrderAction::CANCEL, 0); }
+LLTS_TEST(node_reread_cancel_fix) { gateway_reads_an_intent_again(protocol::OrderAction::CANCEL, 1); }
+
 LLTS_TEST(node_keeps_the_successor_of_a_replace_whose_report_was_lost) {
     char dir[] = "/tmp/llts-node-strat-XXXXXX";
     LLTS_REQUIRE(::mkdtemp(dir) != nullptr);
@@ -490,7 +582,8 @@ LLTS_TEST(node_keeps_the_successor_of_a_replace_whose_report_was_lost) {
     names.set(static_cast<uint32_t>(::getpid()) ^ 0x5D0000U);
     const pid_t pid =
         test::spawn_exe(LLTS_NODE_PATH, {"supervisor", "--run-dir", dir, "--tag", names.tag, "--duration-ms", "60000",
-                                         "--strategy", "0=join_touch_mm"});
+                                         "--strategy", "0=join_touch_mm", "--strategy-leash-ms", "5000",
+                                         "--max-order-age-us", "2000000"});  // (as above: a busy sanitizer runner)
     LLTS_REQUIRE(pid > 0);
     using namespace std::chrono_literals;
     auto wait_until = [](auto pred) {
@@ -524,11 +617,24 @@ LLTS_TEST(node_keeps_the_successor_of_a_replace_whose_report_was_lost) {
         nc->fault_gw_lost_replaced[0].store(4);
         nc->fault_gw_lost_replaced[1].store(4);
         // A successor that trades first completes its replace without the report. The others time out
-        // (5 s) and are reconciled.
+        // (5 s) and are reconciled: reports are lost until that has happened. Not all of them need to be
+        // used up, a strategy at its position limit may have orders at one venue only.
         LLTS_EXPECT_TRUE(wait_until([&] {
-            return nc->core_recon_runs.load() > runs0 && nc->core_unknown_orders.load() == 0 &&
-                   nc->fault_gw_lost_replaced[0].load() + nc->fault_gw_lost_replaced[1].load() == 0;
+            if (nc->core_recon_runs.load() > runs0) {
+                return nc->core_unknown_orders.load() == 0;
+            }
+            for (auto& left : nc->fault_gw_lost_replaced) {
+                if (left.load() == 0) {
+                    left.store(4);
+                }
+            }
+            return false;
         }));
+        std::printf("  reconciliations %llu, unknown %llu, reports still to lose %u and %u, live %llu\n",
+                    static_cast<unsigned long long>(nc->core_recon_runs.load() - runs0),
+                    static_cast<unsigned long long>(nc->core_unknown_orders.load()), nc->fault_gw_lost_replaced[0].load(),
+                    nc->fault_gw_lost_replaced[1].load(),
+                    static_cast<unsigned long long>(nc->procs[sup::kSlotCore].stat[sup::stat::kCoreLiveOrders].load()));
         const uint64_t more = nc->core_strategy_accepted[0].load() + 50;
         LLTS_EXPECT_TRUE(wait_until([&] { return nc->core_strategy_accepted[0].load() >= more; }));
         LLTS_EXPECT_EQ(ghosts(), ghosts0);  // the originals were replaced, not lost

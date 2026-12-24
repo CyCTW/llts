@@ -53,7 +53,10 @@ using Ring = ipc::ShmSpscRing;
 //   v8: same record layouts; a STRATEGY_INPUT with ring 0xFFFF carries the time only (ack timeouts
 //       while the strategies are silent); reconciliation hands a replace whose REPLACED was lost to
 //       its successor; DUPLICATE_ORDER no longer closes the order that has the id
-constexpr uint64_t kVersion = 8;
+//   v9: same record layouts; a RECON_ROW names the request it answers in exec_id; ADOPT_ORDER of an id the
+//       core has closed takes the order back; a fill of a closed order moves the position; STRATEGY_OUTPUT
+//       reports carry the side of the order
+constexpr uint64_t kVersion = 9;
 
 // Back-pressure policy, as fractions of the ring's frame capacity.
 constexpr uint64_t kAlertNum = 1, kAlertDen = 2;      // >= 50 %: alert (counted, logged)

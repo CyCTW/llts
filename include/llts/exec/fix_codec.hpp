@@ -61,6 +61,7 @@ inline constexpr uint32_t TestReqID = 112;
 inline constexpr uint32_t ResetSeqNumFlag = 141;
 inline constexpr uint32_t ExecType = 150;
 inline constexpr uint32_t LeavesQty = 151;
+inline constexpr uint32_t CxlRejReason = 102;
 inline constexpr uint32_t OrdRejReason = 103;
 inline constexpr uint32_t CxlRejResponseTo = 434;
 }  // namespace tag

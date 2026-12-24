@@ -623,7 +623,10 @@ private:
             (req.side != protocol::Side::BUY && req.side != protocol::Side::SELL) ||
             (req.order_type == exec::OuchOrderType::LIMIT && req.price_ticks <= 0)) {
             if (is_client) {
-                emit_ouch_rejected(now_ns, req.client_order_id, protocol::RejectReason::INVALID_QTY,
+                const bool price = req.order_type == exec::OuchOrderType::LIMIT && req.price_ticks <= 0;
+                emit_ouch_rejected(now_ns, req.client_order_id,
+                                   req.qty != 0 && price ? protocol::RejectReason::INVALID_PRICE
+                                                         : protocol::RejectReason::INVALID_QTY,
                                    static_cast<uint8_t>(exec::OuchInboundType::ENTER_ORDER));
             }
             return;
@@ -878,7 +881,10 @@ private:
             req.price_ticks <= 0 || req.qty == 0) {
             if (is_client) {
                 emit_ouch_rejected(now_ns, req.orig_client_order_id,
-                                   protocol::RejectReason::UNKNOWN_ORDER,
+                                   ref_it == clord_to_ref_.end() ? protocol::RejectReason::UNKNOWN_ORDER
+                                   : req.price_ticks <= 0        ? protocol::RejectReason::INVALID_PRICE
+                                   : req.qty == 0                ? protocol::RejectReason::INVALID_QTY
+                                                                 : protocol::RejectReason::DUPLICATE_ORDER,
                                    static_cast<uint8_t>(exec::OuchInboundType::REPLACE_ORDER));
             }
             return;

@@ -320,6 +320,7 @@ enum class GwAdmit : uint8_t {
     REJECT_CAPACITY = 3,   // view full: cannot be tracked -> not sent
     REJECT_UNKNOWN = 4,    // REPLACE of an order the view does not hold live (or already changing)
     REJECT_TOO_OLD = 5,    // decided too long ago (left in the ring over a disconnect)
+    HANDLED = 6,           // REPLACE this gateway already sent, read again after a crash: say nothing
 };
 
 // header.ts_ns is the event the strategy decided on (md-gw receive time, or the timer).
@@ -362,6 +363,12 @@ inline constexpr uint64_t kGwMaxOrderAgeNs = 20'000'000ULL;
 // CANCEL_REJECTED on the original (the canonical refused replace).
 [[nodiscard]] inline GwAdmit gw_admit_replace(GwOrderView& view, const protocol::OrderIntent& o, bool gate_open,
                                               bool fresh = true) noexcept {
+    // An id is used once, so the successor is in the view only if this intent was sent before. The venue
+    // may have replaced the order: a refusal now would be taken for its answer. So this comes before every
+    // reason to refuse, `fresh` included (false until core has reconciled the restarted gateway's session).
+    if (view.find(o.client_order_id) != nullptr) {
+        return GwAdmit::HANDLED;
+    }
     GwOrderEntry* orig = view.find(o.orig_client_order_id);
     if (orig != nullptr && orig->repl != 0) {
         // A venue may refuse a replace under the successor's id, which does not name the original:
@@ -377,9 +384,6 @@ inline constexpr uint64_t kGwMaxOrderAgeNs = 20'000'000ULL;
     }
     if (!gate_open) {
         return GwAdmit::REJECT_LOCKED;
-    }
-    if (view.find(o.client_order_id) != nullptr) {
-        return GwAdmit::REJECT_DUPLICATE;
     }
     if (!fresh) {
         return GwAdmit::REJECT_TOO_OLD;
@@ -803,6 +807,10 @@ struct NodeControl {
     std::atomic<uint64_t> core_dropcopy_seen{0};      // drop-copy fills already applied via the gateway
     std::atomic<uint64_t> core_dropcopy_deferred{0};  // drop-copy fills left to the gateway path
     std::atomic<uint64_t> core_recon_leaves_breaks{0};  // venue shows fewer leaves than the core
+    std::atomic<uint64_t> core_late_fills{0};          // fills of an order the core had already closed
+    std::atomic<uint64_t> core_recon_taken_back{0};    // live at the venue although closed by the core
+    std::atomic<uint64_t> core_recon_unseen_qty{0};    // traded by those before, not seen by the core then
+    std::atomic<uint64_t> gw_reread_replaces[kNumVenues]{};  // REPLACE read again after a crash, not answered
     std::atomic<uint64_t> sim_dropcopy_published[kNumVenues]{};
     std::atomic<uint64_t> sim_dropcopy_overflow[kNumVenues]{};  // drop-copy ring full: record dropped
     // Fault injection (tests): ord-gw records the next N NEWs in its view but never sends them
@@ -813,6 +821,11 @@ struct NodeControl {
     std::atomic<uint32_t> fault_gw_lost_replaced[kNumVenues]{};  // ord-gw loses the next N REPLACED reports
     std::atomic<uint32_t> fault_gw_lost_cancels[kNumVenues]{};   // the next N cancels never reach the wire
     std::atomic<uint32_t> fault_sim_mute_queries_ms[kNumVenues]{};  // no answer to open-order queries for N ms
+    // ord-gw kills itself once, after it has sent an intent of an action in the mask (1 << OrderAction)
+    // and before the intent leaves the ring; venue 0 matches nothing for N ms while its session
+    // still answers.
+    std::atomic<uint32_t> fault_gw_crash_before_consume[kNumVenues]{};
+    std::atomic<uint32_t> fault_sim_hold_orders_ms{0};
 
     ProcSlot procs[kMaxProcs]{};
     GwOrderView gw_orders[kNumVenues];

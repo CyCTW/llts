@@ -1424,6 +1424,11 @@ private:
         const auto et = static_cast<protocol::ExecType>(r.exec_type);
         if (et == protocol::ExecType::REJECTED) {
             deliver_rejected(r.client_order_id, reason_of(r), exec::OuchInboundType::ENTER_ORDER, r);
+        } else if (et == protocol::ExecType::FILL || et == protocol::ExecType::PARTIAL_FILL) {
+            // An order that ended here, but not at the venue. The core counted the fill (once).
+            position_ += r.side == static_cast<uint8_t>(protocol::Side::BUY)    ? r.last_qty
+                         : r.side == static_cast<uint8_t>(protocol::Side::SELL) ? -r.last_qty
+                                                                                : 0;
         }
     }
 

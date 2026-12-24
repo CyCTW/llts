@@ -57,6 +57,24 @@ inline protocol::ExecutionReport make_exec_report(uint64_t clord, uint64_t exec_
     return r;
 }
 
+// Why a venue refused, in our terms. RejectReason also has reasons only this system can have (KILL_SWITCH,
+// TRADING_LOCKED, ...), and the core and the strategies act on them: a venue must not be able to say those.
+// NO_ROUTE: refused, no reason we know.
+[[nodiscard]] constexpr protocol::RejectReason venue_reason(protocol::RejectReason r) noexcept {
+    switch (r) {
+        case protocol::RejectReason::RISK_LIMIT:
+        case protocol::RejectReason::INVALID_PRICE:
+        case protocol::RejectReason::INVALID_QTY:
+        case protocol::RejectReason::UNKNOWN_ORDER:
+        case protocol::RejectReason::DUPLICATE_ORDER:
+        case protocol::RejectReason::SELF_TRADE:
+        case protocol::RejectReason::THROTTLED:
+            return r;
+        default:
+            return protocol::RejectReason::NO_ROUTE;
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // OUCH 4.2-style binary venue over SoupBinTCP
 // ---------------------------------------------------------------------------------------------
@@ -210,7 +228,7 @@ public:
                                      cxl ? protocol::ExecType::CANCEL_REJECTED : protocol::ExecType::REJECTED,
                                      cxl ? protocol::OrderStatus::NONE : protocol::OrderStatus::REJECTED, 0, 0, 0,
                                      d.rejected.instrument_id, 0, now_ns, src);
-                r.reject_reason = static_cast<uint8_t>(d.rejected.reason);
+                r.reject_reason = static_cast<uint8_t>(venue_reason(d.rejected.reason));
                 return true;
             }
             case OuchOutboundType::REPLACED:
@@ -278,6 +296,58 @@ namespace fixmap {
             return static_cast<uint8_t>(protocol::TimeInForce::GTC);
         default:
             return static_cast<uint8_t>(protocol::TimeInForce::DAY);
+    }
+}
+
+// OrdRejReason (103) and CxlRejReason (102), FIX 4.4. Their numbers have nothing to do with ours. A value
+// without an equivalent, or not in the standard, is NO_ROUTE / 99 (other).
+[[nodiscard]] constexpr protocol::RejectReason order_reject_from_fix(int64_t code) noexcept {
+    switch (code) {
+        case 3:  // order exceeds limit
+            return protocol::RejectReason::RISK_LIMIT;
+        case 5:  // unknown order
+            return protocol::RejectReason::UNKNOWN_ORDER;
+        case 6:  // duplicate order (7, duplicate of a verbally communicated order, refuses this one)
+            return protocol::RejectReason::DUPLICATE_ORDER;
+        case 13:  // incorrect quantity
+            return protocol::RejectReason::INVALID_QTY;
+        default:
+            return protocol::RejectReason::NO_ROUTE;
+    }
+}
+[[nodiscard]] constexpr uint64_t order_reject_to_fix(protocol::RejectReason r) noexcept {
+    switch (r) {
+        case protocol::RejectReason::RISK_LIMIT:
+            return 3;
+        case protocol::RejectReason::UNKNOWN_ORDER:
+            return 5;
+        case protocol::RejectReason::DUPLICATE_ORDER:
+            return 6;
+        case protocol::RejectReason::INVALID_QTY:
+            return 13;
+        default:
+            return 99;
+    }
+}
+[[nodiscard]] constexpr protocol::RejectReason cancel_reject_from_fix(int64_t code) noexcept {
+    switch (code) {
+        case 0:  // too late to cancel
+        case 1:  // unknown order
+            return protocol::RejectReason::UNKNOWN_ORDER;
+        case 6:  // duplicate ClOrdID
+            return protocol::RejectReason::DUPLICATE_ORDER;
+        default:
+            return protocol::RejectReason::NO_ROUTE;
+    }
+}
+[[nodiscard]] constexpr uint64_t cancel_reject_to_fix(protocol::RejectReason r) noexcept {
+    switch (r) {
+        case protocol::RejectReason::UNKNOWN_ORDER:
+            return 1;
+        case protocol::RejectReason::DUPLICATE_ORDER:
+            return 6;
+        default:
+            return 99;
     }
 }
 
@@ -364,6 +434,10 @@ public:
             }
             r = make_exec_report(orig, 0, protocol::ExecType::CANCEL_REJECTED, protocol::OrderStatus::NONE, 0, 0, 0,
                                  0, 0, now_ns, src);
+            int64_t reason = 0;
+            r.reject_reason = static_cast<uint8_t>(m.get_i64(fix::tag::CxlRejReason, reason)
+                                                       ? fixmap::cancel_reject_from_fix(reason)
+                                                       : protocol::RejectReason::NO_ROUTE);
             return true;
         }
         if (m.msg_type != fix::msg_type::ExecutionReport) {
@@ -429,10 +503,11 @@ public:
             }
             case '8': {
                 int64_t reason = 0;
-                (void)m.get_i64(fix::tag::OrdRejReason, reason);
                 r = make_exec_report(clord, 0, protocol::ExecType::REJECTED, protocol::OrderStatus::REJECTED, 0, 0, 0,
                                      static_cast<uint32_t>(instrument), side, now_ns, src);
-                r.reject_reason = static_cast<uint8_t>(reason);
+                r.reject_reason = static_cast<uint8_t>(m.get_i64(fix::tag::OrdRejReason, reason)
+                                                           ? fixmap::order_reject_from_fix(reason)
+                                                           : protocol::RejectReason::NO_ROUTE);
                 return true;
             }
             default:

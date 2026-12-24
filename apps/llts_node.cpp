@@ -594,7 +594,8 @@ int run_exchange_sim(WorkerCtx& w) {
             fix_unreconciled = true;
         }
     };
-    uint64_t queries_mute_until[sup::kNumVenues]{};
+    uint64_t queries_mute_until[sup::kNumVenues]{}, orders_held_until{};
+    std::vector<std::vector<uint8_t>> held_orders;
     std::size_t len = 0;
     uint32_t tag = 0;
     std::vector<uint8_t> snapbuf;
@@ -641,7 +642,9 @@ int run_exchange_sim(WorkerCtx& w) {
                 work = true;
             }
         } else if (now >= next_flow) {
-            flow0.step(*v0, now);
+            if (now >= orders_held_until) {
+                flow0.step(*v0, now);
+            }
             if ((++flow_steps & 3U) == 0 && !silent[1]) {
                 flow1.step(v1->engine(), now);
             }
@@ -679,6 +682,16 @@ int run_exchange_sim(WorkerCtx& w) {
             v0->emit_md_heartbeat();
             next_idle_hb = now + 1'000'000;
         }
+        // Fault injection: venue 0 matches nothing for N ms while its session still answers.
+        if (const uint32_t ms = w.nc->fault_sim_hold_orders_ms.exchange(0); ms != 0) {
+            orders_held_until = now + ms * 1'000'000ULL;
+        }
+        if (now >= orders_held_until && !held_orders.empty()) {
+            for (const auto& m : held_orders) {
+                (void)v0->on_client_wire_bytes(m.data(), m.size(), now);
+            }
+            held_orders.clear();
+        }
         for (unsigned v = 0; v < 2 && !frozen; ++v) {
             for (int k = 0; k < 64 && !silent[v]; ++k) {
                 const uint64_t looked_ns = arrivals.on() ? xproc_now_ns() : 0;
@@ -694,7 +707,9 @@ int run_exchange_sim(WorkerCtx& w) {
                     w.nc->gw_sent_while_down[0].fetch_add(1, std::memory_order_relaxed);  // must stay 0
                 }
                 arrived(v, p, len);
-                if (v == 0) {
+                if (v == 0 && now < orders_held_until && sup::is_order_message(0, p, len)) {
+                    held_orders.emplace_back(p, p + len);
+                } else if (v == 0) {
                     (void)v0->on_client_wire_bytes(p, len, now);
                 } else {
                     read_fix_client(p, len);
@@ -724,7 +739,7 @@ int run_exchange_sim(WorkerCtx& w) {
         // first (the gateway wrote them earlier), so the snapshot covers every order it sent.
         for (unsigned v = 0; v < 2; ++v) {
             const uint8_t* q = silent[v] ? nullptr : vq[v].peek(len, tag);
-            if (q == nullptr) {
+            if (q == nullptr || (v == 0 && now < orders_held_until)) {
                 continue;
             }
             VenueQueryWire req{};
@@ -1757,6 +1772,7 @@ int run_core(WorkerCtx& w) {
     };
 
     // ---------------- Stage 4: reconcile with every ord-gw ----------------
+    uint64_t taken_back_logged = decisions->taken_back;
     uint64_t cmd_id = (epoch << 48) | ((generation & 0xFFFFULL) << 32) | 1;
     auto start_recon = [&](unsigned v, uint64_t now) {
         const auto c = make_cmd(protocol::ControlCmdType::RECONCILE_REQUEST, v,
@@ -2295,6 +2311,16 @@ int run_core(WorkerCtx& w) {
             w.nc->core_dropcopy_seen.store(decisions->dropcopy_seen, std::memory_order_relaxed);
             w.nc->core_dropcopy_deferred.store(decisions->dropcopy_deferred, std::memory_order_relaxed);
             w.nc->core_recon_leaves_breaks.store(decisions->recon_leaves_breaks, std::memory_order_relaxed);
+            w.nc->core_late_fills.store(decisions->late_fills, std::memory_order_relaxed);
+            w.nc->core_recon_taken_back.store(decisions->taken_back, std::memory_order_relaxed);
+            w.nc->core_recon_unseen_qty.store(decisions->taken_back_unseen, std::memory_order_relaxed);
+            for (; taken_back_logged < decisions->taken_back; ++taken_back_logged) {
+                const auto& b = decisions->last_taken_back[taken_back_logged % decisions->last_taken_back.size()];
+                std::fprintf(stderr, "[core] order %llu is closed here but open at the venue: taken back and canceled "
+                             "(leaves: ledger %lld, venue %lld)\n",
+                             static_cast<unsigned long long>(b.clord), static_cast<long long>(b.ledger),
+                             static_cast<long long>(b.at_venue));
+            }
             w.nc->core_stp_rejects.store(stp, std::memory_order_relaxed);
             w.nc->core_stale_md_rejects.store(stale_rej, std::memory_order_relaxed);
             w.nc->core_collar_rejects.store(collar_rej, std::memory_order_relaxed);
@@ -2491,7 +2517,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
             if (recon.own) {
                 continue;
             }
-            auto r = exec::make_exec_report(q.clord, 0, protocol::ExecType::NONE,
+            auto r = exec::make_exec_report(q.clord, recon.cmd.command_id, protocol::ExecType::NONE,
                                             e != nullptr ? static_cast<protocol::OrderStatus>(e->status)
                                                          : protocol::OrderStatus::WORKING,
                                             q.price, 0, static_cast<int32_t>(q.leaves), sup::kInstrument, q.side, now,
@@ -2719,13 +2745,14 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
             note_age(o, read_ns);
             (void)ad.send_replace(o, now);
             ++replaces;
+        } else if (adm == sup::GwAdmit::HANDLED) {
+            w.nc->gw_reread_replaces[v].fetch_add(1, std::memory_order_relaxed);
         } else {
             auto r = exec::make_exec_report(o.orig_client_order_id, 0, protocol::ExecType::CANCEL_REJECTED,
                                             protocol::OrderStatus::NONE, 0, 0, 0, o.instrument_id, o.side,
                                             now, static_cast<uint16_t>(v));
             r.reject_reason = static_cast<uint8_t>(
                 adm == sup::GwAdmit::REJECT_LOCKED      ? protocol::RejectReason::TRADING_LOCKED
-                : adm == sup::GwAdmit::REJECT_DUPLICATE ? protocol::RejectReason::DUPLICATE_ORDER
                 : adm == sup::GwAdmit::REJECT_UNKNOWN   ? protocol::RejectReason::UNKNOWN_ORDER
                 : adm == sup::GwAdmit::REJECT_TOO_OLD   ? protocol::RejectReason::RISK_LIMIT
                                                         : protocol::RejectReason::NO_ROUTE);
@@ -3020,6 +3047,14 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
             } else if (h->type == static_cast<uint16_t>(protocol::EventType::ORDER_INTENT)) {
                 protocol::OrderIntent o{};
                 std::memcpy(&o, h, sizeof(o));
+                const bool crash = LLTS_UNLIKELY(
+                    (w.nc->fault_gw_crash_before_consume[v].load(std::memory_order_relaxed) >> o.action & 1U) != 0);
+                if (crash && v == 0) {  // fault injection: the venue must not answer before the crash
+                    w.nc->fault_sim_hold_orders_ms.store(1000);
+                    while (w.nc->fault_sim_hold_orders_ms.load() != 0 && !w.stop()) {
+                        cpu_relax();
+                    }
+                }
                 if (limits.on()) {
                     if (o.action != static_cast<uint8_t>(protocol::OrderAction::CANCEL)) {
                         limits.opening(o, limited);
@@ -3046,6 +3081,10 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                     } else {
                         unknown_cancel(o, now);
                     }
+                }
+                if (crash && view.find(o.client_order_id) != nullptr) {  // (it was sent)
+                    w.nc->fault_gw_crash_before_consume[v].store(0);
+                    (void)::kill(::getpid(), SIGKILL);
                 }
             }
             orq.consume(h->slot_count);

@@ -216,8 +216,17 @@ public:
     std::array<uint32_t, Traits::kStrategies * Traits::kVenues> consec_rejects{};
     uint64_t reject_breaker_trips{0};
     uint64_t dropcopy_seen{0};      // fill already applied through the gateway
-    uint64_t dropcopy_deferred{0};  // order unknown / terminal / other venue: gateway decides
+    uint64_t dropcopy_deferred{0};  // order unknown / nothing left / other venue: gateway decides
     uint64_t recon_leaves_breaks{0};  // live in both, but leaves differ (counted; the venue's fills settle it)
+    uint64_t late_fills{0};           // fills of an order that was already closed here
+    // Orders the venue still had although the core had closed them (they are also in `orphans`), and how
+    // much of them it had traded without the core seeing it by then.
+    uint64_t taken_back{0}, taken_back_unseen{0};
+    struct TakenBack {
+        uint64_t clord;
+        int64_t ledger, at_venue;  // leaves
+    };
+    std::array<TakenBack, 8> last_taken_back{};  // number n (from 0) at [n % 8]; to be logged, not state
     uint64_t foreign_intents{0};
     int64_t last_quote_mid{0};
     uint64_t last_quote_ns{0};
@@ -255,6 +264,21 @@ public:
         // decided later is behind the request too: its absence from the snapshot means nothing.
         std::array<uint64_t, kReconCandCap> candidate_successors{};
         std::size_t candidate_count{0};
+        uint64_t closed_before{0};  // Engine::closed_count() when it started
+        // Fills of closed orders since then: the venue's list may not know them yet.
+        struct LateFill {
+            uint64_t clord;
+            int64_t qty;
+        };
+        std::array<LateFill, 64> late{};
+        std::size_t late_count{0};
+        [[nodiscard]] int64_t late_qty(uint64_t clord) const noexcept {
+            int64_t q = 0;
+            for (std::size_t i = 0; i < late_count && i < late.size(); ++i) {
+                q += late[i].clord == clord ? late[i].qty : 0;
+            }
+            return late_count > late.size() ? INT32_MAX : q;  // too many to tell: any fill may be newer
+        }
 
         [[nodiscard]] static std::size_t hash_key(uint64_t k) noexcept {
             k ^= k >> 31;
@@ -264,6 +288,7 @@ public:
         void clear() noexcept {
             gw_active_count = 0;
             candidate_count = 0;
+            late_count = 0;
             if (++gen == 0) {
                 for (auto& s : gw_slots) {
                     s.gen = 0;
@@ -349,6 +374,9 @@ public:
         dropcopy_seen = 0;
         dropcopy_deferred = 0;
         recon_leaves_breaks = 0;
+        late_fills = 0;
+        taken_back = 0;
+        taken_back_unseen = 0;
         foreign_intents = 0;
         last_quote_mid = 0;
         last_quote_ns = 0;
@@ -593,7 +621,7 @@ public:
     template <class Sink>
     void report(const protocol::ExecutionReport& raw, Sink& s) {
         eng.set_now(raw.header.ts_ns);
-        const protocol::ExecutionReport r = canonical_report(raw);
+        protocol::ExecutionReport r = canonical_report(raw);
         const auto* o = eng.order(r.client_order_id);
         const auto owner = eng.owner_of(r.client_order_id);
         const bool terminal = o && is_terminal(o->state);
@@ -615,6 +643,15 @@ public:
                             r.reject_reason == static_cast<uint8_t>(protocol::RejectReason::DUPLICATE_ORDER) &&
                             (!unanswered || cfg_.ack_timeout_ns != 0);
         const bool applied = !second && eng.on_exec(r, dispatcher(s));
+        if (LLTS_UNLIKELY(applied && terminal)) {
+            ++late_fills;
+            if (Recon& rc = recon[venue < kVenues ? venue : 0U]; rc.active && rc.late_count++ < rc.late.size()) {
+                rc.late[rc.late_count - 1U] = {r.client_order_id, r.last_qty};
+            }
+        }
+        if (o != nullptr && r.side == 0) {
+            r.side = o->side;  // OUCH does not say; the strategy side may no longer have the order
+        }
         if (!second && !dup_fill && (applied || !terminal)) {
             if (applied && refused != 0) {
                 auto named = r;
@@ -661,8 +698,9 @@ public:
     // whose REPLACED has not arrived: a fill of it proves the replace, so on_exec() completes the
     // replace first. REPLACED may never arrive (the session died), and reconciliation, which finds
     // neither order open, would then close the original without the fill. Only a fill gets here;
-    // a refused successor never completes anything. Anything the core cannot attribute safely
-    // (unknown / terminal order, another venue) is left to the gateway path and to reconciliation.
+    // a refused successor never completes anything. A closed order takes a fill as long as it had
+    // something left. Anything the core cannot attribute safely (unknown order, another venue) is left
+    // to the gateway path and to reconciliation.
     template <class Sink>
     bool drop_copy(unsigned v, const protocol::ExecutionReport& r, Sink& s) {
         const auto et = static_cast<protocol::ExecType>(r.exec_type);
@@ -675,7 +713,9 @@ public:
         }
         const CoreOrder* o = eng.order(r.client_order_id);
         const bool unproven = o != nullptr && o->state == CoreOrderState::PENDING_SUCCESSOR && r.last_qty <= 0;
-        if (o == nullptr || is_terminal(o->state) || unproven || o->venue != v) {
+        const bool closed = o != nullptr && is_terminal(o->state) &&
+                            (r.exec_id == 0 || r.last_qty <= 0 || eng.closed_leaves(r.client_order_id) <= 0);
+        if (o == nullptr || closed || unproven || o->venue != v) {
             ++dropcopy_deferred;
             return false;
         }
@@ -898,6 +938,7 @@ public:
         rc.request = req.command_id;
         last_ack_timeout_venues &= ~(1U << req.target_id);  // what timed out so far is part of this one
         rc.clear();
+        rc.closed_before = eng.closed_count();
         eng.for_each_live([&](const CoreOrder& o) {
             if (o.venue == req.target_id && rc.candidate_count < kReconCandCap) {
                 rc.candidates[rc.candidate_count] = o.clord;
@@ -907,7 +948,8 @@ public:
     }
 
     void recon_row(unsigned v, const protocol::ExecutionReport& r) {
-        if (v < kVenues && recon[v].active) {
+        // exec_id: the request it answers. What is left of an earlier answer describes the past.
+        if (v < kVenues && recon[v].active && r.exec_id == recon[v].request) {
             recon[v].insert_gw(r.client_order_id, r);
         }
     }
@@ -972,7 +1014,11 @@ public:
             const auto& slot = rc.gw_slots[rc.gw_active[gi]];
             const uint64_t clord = slot.clord;
             const protocol::ExecutionReport& r = slot.report;
-            if (eng.order(clord) != nullptr) {
+            if (const CoreOrder* known = eng.order(clord); known != nullptr) {
+                if (is_terminal(known->state)) {
+                    take_back(*known, rc, r, now, s);
+                    continue;
+                }
                 (void)eng.resolve_unknown_live(clord);  // the gateway holds it live: no longer UNKNOWN
                 (void)eng.send_owed_cancel(clord, dispatcher(s));  // decided before a core restart
                 continue;
@@ -999,6 +1045,45 @@ public:
         }
         rc.active = false;
         rc.clear();
+        return true;
+    }
+
+    // The venue lists `o`, which is closed here. If it was closed since the reconciliation started, by a
+    // fill or a cancel, the list is just older. Otherwise the core was wrong: like an orphan, the order is
+    // managed again and canceled. (An order with a replace in flight is not closed: see adopt_successor.)
+    template <class Sink>
+    void take_back(const CoreOrder& o, const Recon& rc, const protocol::ExecutionReport& held, uint64_t now, Sink& s) {
+        const uint64_t clord = o.clord;
+        const int64_t ledger = eng.closed_leaves(clord);
+        // Less in the ledger than at the venue: either fills since the list was made, or a real difference.
+        const int64_t open = std::max<int64_t>(held.leaves_qty - rc.late_qty(clord), std::min<int64_t>(ledger, held.leaves_qty));
+        if (open <= 0 || (o.state != CoreOrderState::REJECTED && eng.closed_since(clord, rc.closed_before))) {
+            return;
+        }
+        protocol::OrderIntent oi{};
+        oi.header = protocol::make_header<protocol::OrderIntent>(0, now, o.venue);
+        oi.client_order_id = clord;
+        oi.price_ticks = o.price;
+        oi.qty = open;
+        oi.instrument_id = o.instrument;
+        oi.side = o.side;
+        oi.action = static_cast<uint8_t>(protocol::OrderAction::NEW);
+        oi.strategy_id = static_cast<uint8_t>(o.strategy);
+        last_taken_back[taken_back % last_taken_back.size()] = TakenBack{clord, ledger, held.leaves_qty};
+        if (adopt_closed(oi)) {
+            s.record(Kind::ADOPT_ORDER, oi);
+            (void)eng.request_cancel(clord, 0xFFFF, dispatcher(s));
+        }
+    }
+    bool adopt_closed(const protocol::OrderIntent& oi) noexcept {
+        const int64_t unseen = eng.closed_leaves(oi.client_order_id) - oi.qty;
+        if (!eng.take_back(oi.client_order_id, oi.qty)) {
+            return false;
+        }
+        ++orphans;
+        ++taken_back;
+        taken_back_unseen += unseen > 0 ? static_cast<uint64_t>(unseen) : 0U;
+        ++sor.venue(oi.header.src_id).outstanding;
         return true;
     }
 
@@ -1034,7 +1119,7 @@ public:
         }
         eng.save_state(w);
         Engine::put_all(w, sor, local_seq, ghosts, orphans, dropcopy_applied, consec_rejects, reject_breaker_trips,
-                        dropcopy_seen, dropcopy_deferred,
+                        dropcopy_seen, dropcopy_deferred, late_fills, taken_back, taken_back_unseen,
                         recon_leaves_breaks, foreign_intents, last_quote_mid, last_quote_ns, prev_venue_healthy,
                         next_ack_scan_ns, last_ack_timeout_venues, cfg_, epoch_, hw, account_rate, venue_rate, limited_,
                         clock_ns_);
@@ -1048,7 +1133,7 @@ public:
         }
         return eng.load_state(r) &&
                Engine::get_all(r, sor, local_seq, ghosts, orphans, dropcopy_applied, consec_rejects, reject_breaker_trips,
-                               dropcopy_seen, dropcopy_deferred,
+                               dropcopy_seen, dropcopy_deferred, late_fills, taken_back, taken_back_unseen,
                                recon_leaves_breaks, foreign_intents, last_quote_mid, last_quote_ns, prev_venue_healthy,
                                next_ack_scan_ns, last_ack_timeout_venues, cfg_, epoch_, hw, account_rate, venue_rate,
                                limited_, clock_ns_);
@@ -1096,6 +1181,13 @@ public:
                     if ((o.header.seq & ha::kLocalSeqMask) != ++local_seq || e == 0) {
                         return false;
                     }
+                }
+                if (k == Kind::ADOPT_ORDER && eng.order(o.client_order_id) != nullptr) {
+                    if (!adopt_closed(o)) {
+                        return false;
+                    }
+                    eng.restore_cancel(o.client_order_id);  // it was taken back to be canceled
+                    return true;
                 }
                 if (o.action == static_cast<uint8_t>(protocol::OrderAction::NEW)) {
                     if (!eng.restore_order(o)) {
@@ -1274,6 +1366,9 @@ public:
         mix(dropcopy_seen);
         mix(dropcopy_deferred);
         mix(recon_leaves_breaks);
+        mix(late_fills);
+        mix(taken_back);
+        mix(taken_back_unseen);
         if (rate_limited()) {
             mix(account_rate.open_from());
             for (const auto& v : venue_rate) {
