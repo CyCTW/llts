@@ -525,6 +525,69 @@ LLTS_TEST(RefusedReplaceKeepsTheOriginalOpenInTheDropCopy) {
     }
 }
 
+// A NEW refused while its client order id already works at the venue says nothing about the working
+// order. The drop copy names orders by that id, so a REJECTED record would close the valid original.
+LLTS_TEST(RefusedDuplicateNewKeepsTheOriginalOpenInTheDropCopy) {
+    struct Case {
+        const char* why;
+        uint32_t qty;
+        bool storm;  // the venue refuses every NEW (chaos S05)
+        RejectReason reason;
+    };
+    const Case cases[] = {
+        {"duplicate id", 3, false, RejectReason::DUPLICATE_ORDER},
+        {"duplicate id without quantity", 0, false, RejectReason::INVALID_QTY},
+        {"duplicate id in a reject storm", 3, true, RejectReason::THROTTLED},
+    };
+    const auto enter = [](uint64_t id, Side side, uint32_t qty, int64_t px, uint32_t firm) {
+        return OuchEnterOrder{id, side, qty, 1, px, OuchTif::DAY, OuchOrderType::LIMIT, StpMode::NONE, 1, firm, 1};
+    };
+    for (const Case& c : cases) {
+        ExchangeSimulator ex(1);
+        ex.set_record_drop_copy(true);
+        std::vector<uint8_t> wire;
+        ex.set_sinks([](const uint8_t*, std::size_t) {}, [&](const uint8_t* p, std::size_t n) { wire.assign(p, p + n); });
+        const auto open_by_drop_copy = [&] {
+            std::vector<uint64_t> open;
+            for (const auto& r : ex.drop_copy_log()) {
+                if (r.exec_type == ExecType::NEW_ACK) {
+                    open.push_back(r.client_order_id);
+                } else if (r.leaves_qty == 0 && r.exec_type != ExecType::CANCEL_REJECTED) {
+                    std::erase(open, r.client_order_id);
+                }
+            }
+            return open;
+        };
+        ex.submit_enter(enter(1, Side::BUY, 10, 100, 1), 1, true);
+        ex.set_reject_new(c.storm);
+        wire.clear();
+        ex.submit_enter(enter(1, Side::BUY, c.qty, 101, 1), 2, true);
+        ex.set_reject_new(false);
+        // the sender still gets the refusal on its own session
+        OuchOutboundDecoded r{};
+        LLTS_REQUIRE(wire.size() > kSoupHeaderSize);
+        LLTS_REQUIRE(OuchCodec::decode_outbound(wire.data() + kSoupHeaderSize, wire.size() - kSoupHeaderSize, r) ==
+                     OuchDecodeStatus::OK);
+        LLTS_REQUIRE(r.type == OuchOutboundType::REJECTED);
+        LLTS_EXPECT_EQ(r.rejected.client_order_id, 1ULL);
+        LLTS_EXPECT_TRUE(r.rejected.reason == c.reason);
+        LLTS_EXPECT_EQ(ex.query_open_orders().orders.size(), 1U);
+        const bool same = open_by_drop_copy() == std::vector<uint64_t>{1};
+        if (!same) {
+            std::printf("  %s: the drop copy closed the original\n", c.why);
+        }
+        LLTS_EXPECT_TRUE(same);
+        // the original still trades, and once it is done its id is an ordinary id again
+        ex.submit_enter(enter(91, Side::SELL, 10, 100, ExchangeSimulator::kBackgroundFirmId), 3, false);
+        LLTS_EXPECT_TRUE(ex.drop_copy_log().back().exec_type == ExecType::FILL);
+        LLTS_EXPECT_EQ(ex.drop_copy_log().back().client_order_id, 1ULL);
+        const std::size_t before = ex.drop_copy_log().size();
+        ex.submit_enter(enter(1, Side::BUY, 0, 100, 1), 4, true);
+        LLTS_REQUIRE(ex.drop_copy_log().size() == before + 1U);
+        LLTS_EXPECT_TRUE(ex.drop_copy_log().back().exec_type == ExecType::REJECTED);
+    }
+}
+
 LLTS_TEST(oms_link_down_and_ack_timeout_mark_unknown) {
     PreTradeRiskConfig rcfg{};
     rcfg.trading_armed = true;

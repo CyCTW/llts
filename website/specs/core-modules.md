@@ -68,6 +68,16 @@ sequenceDiagram
     Note over GW: "1. 清空舊委託簿並載入 Snapshot<br/>2. 丟棄緩衝中 seq <= 102 的增量<br/>3. 依序套用 seq = 103, 104...<br/>4. 驗證無缺口後切換至 BOOK_SYNCED"
 ```
 
+### 委託簿放不下時（不完整的簿）{#incomplete-book}
+
+`L3OrderBook` 的儲存空間固定：每側最多 256 個價位在 4,096 tick 價格視窗之外，總共 65,536 筆委託。放不下的委託不會進簿，之後的最佳價就可能是錯的，而且單靠增量行情無法補回。因此：
+
+- `add_order`（含改單與 `apply_delta`）放不下時，簿標為 `incomplete()`，直到 `clear()`；`orders_left_out()` 累計筆數。參數不合法或 ID 重複不算，簿仍然正確。
+- **`md-gw`**：`GapRecoveryManager` 把它當成缺口處理：立即離開 `BOOK_VALID`、不發布這個封包的結果，走同一條快照補包流程；期間發布 `FLAG_STALE`，core 不接受新單與改單，撤單照常。快照載入後仍放不下就維持 `STALE`，每 200 ms 再要一次快照（每份都是整本簿，不連續要求），等交易所的簿放得下時自動恢復。
+- 比已套用行情更舊的快照（在途太久的回應）一律拒收，避免把簿退回過去。
+- **單程序管線**（`TradingPipeline`）沒有快照來源：簿不完整後不再呼叫策略，新單與改單以 `RISK_LIMIT` 拒絕，撤單照常，直到 `reset()`。計數為 `incomplete_book_packets()` 與 `incomplete_book_refusals()`。
+- 計數：`NodeControl::md_orders_left_out`（放不下的委託）、`md_incomplete_books`（因此重建的次數）、`md_snapshots_not_fitting`（仍放不下的快照），節點結束時的 `summary: md book` 會印出。
+
 ::: warning 接合點錯誤 = 靜默錯簿（Silent Book Corruption）
 實務上最危險的 Bug 不是程式崩潰，而是「漏套用一筆刪除單」或「重覆套用一筆新增單」，導致本地委託簿出現永遠不會消失的「幽靈掛單（Phantom Liquidity）」。因此接合點演算法必須嚴格保證：**在開始接收 Snapshot 之前就必須先開啟 Incremental 緩衝，且 Snapshot 的 `as_of_seq` 必須落於緩衝區涵蓋範圍之內**，否則必須丟棄並重新發起補包。
 :::
@@ -189,9 +199,10 @@ stateDiagram-v2
 - **撤單與改單交錯**（`tests/test_order_change_races.cpp` 逐一驗證）：
   - 撤單一律送給「還活著的那張單」：以已被 `REPLACED` 的舊 ID 撤單，core 沿改單鏈轉送給最後的後繼單；以尚未確認的後繼 ID 撤單，記在原單上，等改單有結果再送。只有整條鏈都已終結時才不送。
   - `CANCEL_REJECTED` 可能回答撤單，也可能回答改單。core 送給策略時，改單被拒一律以 `exec_id` 帶後繼 ID，撤單被拒則為 0；宿主只在後繼 ID 相符時才清掉改單在途標記，因此 core 自己發的撤單（批撤、急停、STP）被拒不會被誤認成改單失敗。
-  - 交易所以後繼 ID 回 `REJECTED`（或 `CANCEL_REJECTED`）等於拒絕這次改單：core 先轉成「原單的改單被拒」再記帳與通知策略，原單在 core 與宿主兩邊都保持在場。連續拒單熔斷仍依交易所原始回報計數。 ord-gw 的訂單檢視同樣處理：被拒的後繼單離場，原單可以再改單。
+  - 交易所以後繼 ID 回 `REJECTED`（或 `CANCEL_REJECTED`）等於拒絕這次改單：core 先轉成「原單的改單被拒」再記帳與通知策略，原單在 core 與宿主兩邊都保持在場。連續拒單熔斷仍依交易所原始回報計數。交易所先確認後繼 ID（`NEW_ACK`）不算改單完成，因為之後仍可能拒絕：core 與宿主都繼續等 `REPLACED`，或能證明改單已完成的回報（後繼單的成交、撤單）。ord-gw 的訂單檢視同樣處理：被拒的後繼單離場，原單可以再改單。
   - core 自己取消沒送成的改單時，一定回覆策略一筆改單被拒：WAL 沒有空間而不送出（`TRADING_LOCKED`），或對帳發現閘道從未收到（`NO_ROUTE`）。策略因此可以再次異動原單。WAL 沒有空間而不送出的新單同樣回覆 `REJECTED`（`TRADING_LOCKED`）。
   - 對帳只還原「對帳請求送出時就已在途」的改單。對帳期間送出的改單排在請求後面，快照裡沒有後繼單是正常的，仍視為在途。
+  - 送出後 5 秒沒有任何回應的新單、改單、撤單都轉為 `UNKNOWN` 並觸發對帳。撤單從 core 實際送出的那一刻計時：排在改單後面的撤單，從改單有結果、真正送出時起算；委託先前或稍後收到的 `NEW_ACK` 不會停掉撤單的計時。逾時的撤單可能已遺失，對帳確認委託仍在交易所時再送一次；交易所已經撤掉則直接結案。所有撤單都經由 `MultiStrategyCore::send_cancel` 送出，計時起點只在該處設定。
   - 看門狗隔離策略時（`StrategyHost::cancel_all`），改單在途的單也送出撤單；core 依上述規則送給改單後存活的那張單。
 - **跨場 SOR（`SmartOrderRouter`，GW-03）**：目前實作為**跨場路由**（在 OUCH 場與 FIX 場之間依延遲、手續費與連線健康度選擇被動／主動路徑）；同交易所多條 Session 的 **Session Striping** 尚未實作，列為待辦。
 
@@ -262,11 +273,14 @@ session 斷線、對帳中或 ord-gw 重啟時沒有人讀訂單環，環裡的�
   3. 補上 `jtp` 中尚未持久化的尾端（`restore(..., from_seq)`），把所有未終結的單轉為 `UNKNOWN`，寫入帶新 epoch 的 `CORE_START`。
   4. 等兩個 `ord-gw` 都公布 `gw_fenced_epoch[v] ≥` 新 epoch，再走 Stage 4 對帳，然後由 supervisor 重新上膛。
 - **接手後補送撤單**：舊主已決定的撤單可能還沒寫進 WAL、還在委託 ring（會被 `FencingGate` 拒絕），或因改單在途而延後（只記在 `cancel_after_change`）。新主因此這樣處理：
-  - 還原時重新套用每一筆「會決定撤單」的輸入，但不送出：策略的 `CANCEL`、`STRATEGY_FAULTED`（含同一程序的所有策略群組成員）、`CANCEL_ALL`、讓連續拒單熔斷觸發的 `REJECTED`（熔斷門檻與 kill flag 也一併還原）。
+  - 還原時重新套用每一筆「會決定撤單」的輸入，但不送出：策略的 `CANCEL`、`STRATEGY_FAULTED`（含同一程序的所有策略群組成員）、`CANCEL_ALL`、讓連續拒單熔斷觸發的 `REJECTED`、讓虧損上限觸發的 `MARKET_READ`（門檻與 kill flag 也一併還原）。
   - `mark_all_unknown()` 把這些單標為 `cancel_owed`；對帳確認單子仍在交易所時補送一次撤單。改單在途的單則在改單有結果時撤掉存活的那張。
   - 重送撤單是安全的：交易所若已撤掉，只會回 `CANCEL_REJECTED`。`NEW` / `REPLACE` 仍然絕不重送。
   - 對帳還原的改單，還原時由對應的 `STRATEGY_OUTPUT`（改單被拒、原因 `NO_ROUTE`）得知並再還原一次，因此預扣曝險與舊主一致。
-  - 不需要新的 WAL 紀錄種類。唯一無法推回的是由行情觸發的虧損上限（`MARKET_READ` 只存 CRC）；節點設定 `max_loss_ticks = 0`，未啟用此功能。
+  - 不需要新的 WAL 紀錄種類。`MARKET_READ` 帶有當時計價用的中價（`mark`，0 = 該筆行情過期或沒有雙邊報價，未計價），還原時以同一個價格重新計算損益，所以虧損上限在同一筆行情觸發，已觸發的急停在 core 重啟、熱備接管與離線重播後都還在。
+- **策略急停只有操作員能解除** {#strategy-kill}：虧損上限（`--max-loss-ticks`）或連續拒單熔斷觸發後，該策略不能再下新單或改單，撤單照常。只有 `llts_node ctl arm --strategy N` 能解除。supervisor 在程序重啟後自動送的策略 ARM 只結束 `STRATEGY_FAULTED`，不會解除急停；解除過的急停在重啟後也不會再出現。
+  - 解除時持倉與損益不歸零。若虧損仍超過上限，下一筆雙邊行情會立即再次觸發，需先處理部位或以較高的上限重新啟動節點。
+  - 整個節點冷啟動會建立新的 capture，不帶入前一次的部位與急停。
 - **閘道端 fencing**：`ord-gw` 在每筆 `ORDER_INTENT` 送上線前用 `ha::FencingGate` 檢查 `fence_epoch_of(header.seq)`。舊 epoch 的 NEW 回 `REJECTED`，CANCEL/REPLACE 回 `CANCEL_REJECTED`，計入 `gw_stale_epoch_rejects[v]`。`ord-gw` 先讀取目前 epoch、再確認 `orq` 已清空，才公布 `gw_fenced_epoch[v]`。
 - **舊主自我隔離**：主 core 每圈都檢查 `HaNode::still_primary()`。epoch 已被取走時立即退出，不再寫任何 ring。
 - **崩潰處理**：supervisor 只把「已綁定的主 core」（`ha_primary_pid`）或「尚未綁定的 epoch 持有者」的死亡當成主 core 崩潰並 fence ring。熱備崩潰只會重啟，交易不受影響；重啟後的熱備會從快照開始。

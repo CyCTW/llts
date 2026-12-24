@@ -162,7 +162,7 @@ flowchart LR
 
 ### 7.1 確定性重播 SHA-256 證據
 - **Live 與 Replay 閉環**（`exchange_sim_demo`）處理 6,403 個 MoldUDP64 封包、7,164 筆 ITCH、1,241 筆下單、1,348 筆回報及 2,088 筆撮合成交。最終持倉 −30，MTM −3,439 ticks。兩者 SHA-256 均為 `9d4ded7dce2dc0218f94da0d0ae8b22052320dc76d577dd07384a61db499da97`。示範程式每步先排空輸入再送單，避免改價引發的 ITCH 回音讓虛擬時間停住。
-- **1,000 萬筆 ITCH × 10 輪**（`test_pipeline_replay_and_sockets`）只重播行情，完全沒有委託回報。買賣各一次新單與一次改單後，OMS 仍在等回報，後續 993,246 次異動不會上線。每輪均送 4 筆，SHA-256 均為 `2d5c6180b966b8401eb608908e9fc7ca6a2eee111735149542a52db743b620da`。有回報的高流量驗證見 [Phase 4](/roadmap/phase-4)，前後差異見 [Phase 6](/roadmap/phase-6)。
+- **1,000 萬筆 ITCH × 10 輪**（`test_pipeline_replay_and_sockets`）只重播行情，完全沒有委託回報。買賣各一次新單與一次改單後，OMS 仍在等回報，後續異動不會上線。這份合成行情新增的委託多於移除，約 1 萬個封包後就用完委託簿的 65,536 筆容量；簿從此[不完整](/specs/core-modules#incomplete-book)，策略不再被呼叫，所以留在本地的異動是 14,972 次（之前在錯誤的簿上持續決策，為 993,246 次）。每輪均送 4 筆，SHA-256 均為 `2d5c6180b966b8401eb608908e9fc7ca6a2eee111735149542a52db743b620da`。有回報的高流量驗證見 [Phase 4](/roadmap/phase-4)，前後差異見 [Phase 6](/roadmap/phase-6)。
 
 ### 7.2 多組態編譯與 Sanitizer 驗證矩陣
 

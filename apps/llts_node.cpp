@@ -38,6 +38,9 @@
 //   --hw-wd-us N           HAL-01: hardware watchdog timeout in microseconds (default 5000).
 //   --strategy-rate N[:B]  the core admits at most N NEW / REPLACE per second from each strategy, B at
 //                          once (default 0 = no limit, B = 1). Cancels are not counted.
+//   --max-loss-ticks N     kill a strategy whose cash + position at the mid falls to -N ticks or below
+//                          (default 0 = off). Stays killed, also across core restarts and takeovers,
+//                          until `llts_node ctl arm --strategy SID`.
 //   --replay               replay this boot's capture offline after shutdown and print the verdict.
 //
 // The supervisor creates every SHM segment (Stage 0), starts the workers in Stage 1..5 order,
@@ -445,6 +448,7 @@ int run_exchange_sim(WorkerCtx& w) {
     uint64_t sim_msgs = 0, lost_both_msgs = 0, pipe_full = 0;
     bool foreign_entry = false;  // fault injection: an order entered outside every gateway session
     uint32_t foreign_seq = 0;
+    uint64_t far_levels = 0;
     v0->set_sinks(
         [&](const uint8_t* d, std::size_t n) {
             ++md_packets;
@@ -704,6 +708,27 @@ int run_exchange_sim(WorkerCtx& w) {
             pipe_write_blocking(vr[v], &h, sizeof(h), 3);
             work = true;
         }
+        // Fault injection: more price levels than a book holds outside its window (venue 0).
+        if (const uint32_t n = w.nc->fault_sim_far_levels.exchange(0); n != 0) {
+            constexpr uint64_t kFirstId = 0x7F00'0000'0000'0000ULL;
+            const bool enter = n != UINT32_MAX;
+            for (uint32_t i = 0; enter && i < n; ++i) {
+                exec::OuchEnterOrder e{};
+                e.client_order_id = kFirstId + far_levels++;
+                e.side = protocol::Side::BUY;
+                e.qty = 1;
+                e.price_ticks = 10'000 + 200 * static_cast<int64_t>(i);
+                e.instrument_id = sup::kInstrument;
+                e.order_type = exec::OuchOrderType::LIMIT;
+                e.tif = exec::OuchTif::DAY;
+                e.firm_id = sim::ExchangeSimulator::kBackgroundFirmId;
+                v0->submit_enter(e, now, false);
+            }
+            for (; !enter && far_levels != 0; --far_levels) {
+                v0->submit_cancel(exec::OuchCancelOrder{kFirstId + far_levels - 1, 0, sup::kInstrument}, now, false);
+            }
+            work = true;
+        }
         // Fault injection: resting client orders entered outside every gateway session (venue 0).
         // Far from the touch so they stay live; ids decode to strategy 0 with a foreign generation.
         if (const uint32_t n = w.nc->fault_sim_foreign_orders[0].exchange(0); n != 0) {
@@ -877,8 +902,11 @@ int run_md_gw(WorkerCtx& w) {
         // Polling with the earlier time would underflow the unsigned elapsed time.
         if (arb.gap_open()) input(Kind::MD_POLL, xproc_now_ns());
 
-        // Snapshot recovery (both lines missed the same range, or fresh start mid-stream).
-        if (gap.needs_snapshot() && (!snap_inflight || now - snap_req_ns > 200'000'000ULL)) {
+        // Snapshot recovery (both lines missed the same range, or fresh start mid-stream, or the book
+        // had no room for an order). In the last case the snapshot may not fit either: no faster than
+        // every 200 ms, each one is the venue's whole book.
+        if (gap.needs_snapshot() &&
+            ((!snap_inflight && !gap.book_incomplete()) || now - snap_req_ns > 200'000'000ULL)) {
             const uint8_t req = 1;
             if (snq.write(&req, 1, 0)) {
                 snap_inflight = true;
@@ -925,6 +953,9 @@ int run_md_gw(WorkerCtx& w) {
             w.nc->md_snap_skipped_msgs.store(st.snapshot_skipped_msgs, std::memory_order_relaxed);
             w.nc->md_dup_msgs.store(st.line[0].msgs_duplicate + st.line[1].msgs_duplicate, std::memory_order_relaxed);
             w.nc->md_stale_published.store(stale_published, std::memory_order_relaxed);
+            w.nc->md_orders_left_out.store(market->orders_left_out(), std::memory_order_relaxed);
+            w.nc->md_incomplete_books.store(gap.incomplete_books(), std::memory_order_relaxed);
+            w.nc->md_snapshots_not_fitting.store(gap.snapshots_not_fitting(), std::memory_order_relaxed);
             alloc_guard.publish(w);
             if ((++md_pub_ticks & 15U) == 0) {
                 w.nc->md_lat_count.store(md_lat->count(), std::memory_order_relaxed);
@@ -1668,6 +1699,16 @@ int run_core(WorkerCtx& w) {
         decisions->control(c, sink);
     }
 
+    // The strategies' loss limit: recorded in the same way.
+    if (w.nc->max_loss_ticks != decisions->eng.strategy_limits(0).max_loss_ticks) {
+        auto c = make_cmd(protocol::ControlCmdType::UPDATE_PARAM, core::kParamMaxLoss,
+                          static_cast<uint8_t>(protocol::ControlScope::GLOBAL), cmd_id++);
+        c.header.src_id = 2;
+        c.value_ticks = w.nc->max_loss_ticks;
+        (void)wal.put(Kind::CONTROL_APPLIED, c, xproc_now_ns());
+        decisions->control(c, sink);
+    }
+
     // Wait for both gateways' sessions (Stage 3), then reconcile (Stage 4).
     while (!w.stop()) {
         w.heartbeat();
@@ -2069,7 +2110,7 @@ int run_core(WorkerCtx& w) {
         }
 
         if (now >= next_pub || last_pass) {
-            uint64_t acc = 0, rej = 0, stp = 0, mc = 0, stale_rej = 0, collar_rej = 0, kill_rej = 0;
+            uint64_t acc = 0, rej = 0, stp = 0, mc = 0, stale_rej = 0, collar_rej = 0, kill_rej = 0, loss_kills = 0;
             uint32_t killed = 0;
             for (uint16_t s = 0; s < sup::kCoreStrategySlots; ++s) {
                 const auto& st = eng->stats(s);
@@ -2083,9 +2124,11 @@ int run_core(WorkerCtx& w) {
                 w.nc->core_strategy_position[s].store(eng->strategy_position(s, sup::kInstrument), std::memory_order_relaxed);
                 w.nc->core_strategy_live[s].store(eng->open_orders(s), std::memory_order_relaxed);
                 w.nc->core_strategy_accepted[s].store(st.accepted, std::memory_order_relaxed);
+                loss_kills += st.loss_kills;
                 killed |= eng->strategy_killed(static_cast<uint16_t>(s)) ? (1U << s) : 0U;
             }
             w.nc->core_strategy_killed_mask.store(killed, std::memory_order_relaxed);
+            w.nc->core_loss_kills.store(loss_kills, std::memory_order_relaxed);
             w.stat(sup::stat::kCoreAccepted, acc);
             w.stat(sup::stat::kCoreRejected, rej);
             w.stat(sup::stat::kCoreStpRejects, stp);
@@ -3200,6 +3243,7 @@ struct Supervisor {
     uint64_t max_order_age_us{sup::kGwMaxOrderAgeNs / 1000U};  // --max-order-age-us N (0 = off)
     uint64_t strategy_msgs_per_sec{capture::Decisions::kStrategyLimits.max_msgs_per_sec};  // --strategy-rate
     uint64_t strategy_burst{capture::Decisions::kStrategyLimits.burst};
+    int64_t max_loss_ticks{capture::Decisions::kStrategyLimits.max_loss_ticks};  // --max-loss-ticks N (0 = off)
     uint64_t cmd_id{1};
     uint64_t t0{0};
     uint64_t arm_token{0};  // RSK-06: per-boot random token, handed to core + ctrl only
@@ -3268,6 +3312,7 @@ struct Supervisor {
         nc->gw_max_order_age_ns = max_order_age_us * 1000U;
         nc->strategy_msgs_per_sec = strategy_msgs_per_sec;
         nc->strategy_burst = strategy_burst;
+        nc->max_loss_ticks = max_loss_ticks;
         nc->strat_quote_interval_ns = quote_interval_us * 1'000ULL;
         for (unsigned s = 0; s < sup::kNumStrategies; ++s) {
             std::snprintf(nc->strategy_name[s], sizeof(nc->strategy_name[s]), "%s",
@@ -4023,6 +4068,9 @@ struct Supervisor {
             static_cast<unsigned long long>(nc->hw_rules_reclaimed.load()),
             static_cast<unsigned long long>(nc->hw_orders_adopted.load()), static_cast<long long>(nc->hw_reserved.load()),
             nc->hw_status_flags.load());
+        log("summary: strategies killed=0x%x, by the loss limit=%llu, by the reject breaker=%llu",
+            nc->core_strategy_killed_mask.load(), static_cast<unsigned long long>(nc->core_loss_kills.load()),
+            static_cast<unsigned long long>(nc->core_reject_breaker_trips.load()));
         log("summary: arm_rejects=%llu last_arm_reject_mask=0x%x oob_kill=%u",
             static_cast<unsigned long long>(nc->arm_rejects.load()), nc->last_arm_reject_mask.load(), nc->oob_kill.load());
         log("summary: crashes=%llu hangs=%llu arms=%llu core_pos=%lld venue_net=%lld (not quiesced: fills in flight at "
@@ -4040,6 +4088,10 @@ struct Supervisor {
             static_cast<unsigned long long>(md.stat[sup::stat::kMdGapsFilled].load()),
             static_cast<unsigned long long>(md.stat[sup::stat::kMdGapsDeclared].load()),
             static_cast<unsigned long long>(md.stat[sup::stat::kMdSnapshotsApplied].load()));
+        log("summary: md book: orders without room=%llu, books rebuilt for it=%llu, snapshots that did not fit=%llu",
+            static_cast<unsigned long long>(nc->md_orders_left_out.load()),
+            static_cast<unsigned long long>(nc->md_incomplete_books.load()),
+            static_cast<unsigned long long>(nc->md_snapshots_not_fitting.load()));
         log("summary: OUCH sent=%llu FIX sent=%llu | multi-process T2T (md-gw rx -> ord-gw tx) OUCH P50=%llu P99=%llu "
             "P99.9=%llu ns",
             static_cast<unsigned long long>(gw0.stat[sup::stat::kGwOrdersSent].load()),
@@ -4162,6 +4214,14 @@ int supervisor_main(int argc, char** argv) {
             }
             s.strategy_msgs_per_sec = rate;
             s.strategy_burst = rate != 0 ? burst : 0;
+        } else if (a == "--max-loss-ticks" && i + 1 < argc) {
+            char* end = nullptr;
+            const long long n = std::strtoll(argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0' || n < 0) {
+                std::fprintf(stderr, "bad --max-loss-ticks '%s' (N >= 0, 0 = off)\n", argv[i]);
+                return 1;
+            }
+            s.max_loss_ticks = n;
         } else if (a == "--replay") {
             s.replay_after = true;
         } else if (a == "--strategy" && i + 1 < argc) {
@@ -4497,7 +4557,8 @@ int main(int argc, char** argv) {
                  "              [--strategy-kill-drill K] [--strategy-leash-ms MS]\n"
                  "              [--jtp-slots N] [--journal-delay-us N] [--journal-stall-ms N]\n"
                  "              [--journal-stall-at-ms T] [--journal-flood N] [--snapshot-every N] [--hw-rule SPEC] [--hw-wd-us N]\n"
-                 "              [--reject-breaker N] [--max-order-age-us N] [--strategy-rate N[:BURST]] [--replay]\n"
+                 "              [--reject-breaker N] [--max-order-age-us N] [--strategy-rate N[:BURST]]\n"
+                 "              [--max-loss-ticks N] [--replay]\n"
                  "              [--strategy SID=NAME]...\n"
                  "  %s strategies\n"
                  "  %s replay <run-dir>/capture-<boot-epoch>\n"

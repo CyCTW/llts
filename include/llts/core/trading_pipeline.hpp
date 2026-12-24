@@ -700,6 +700,8 @@ public:
         mass_cancel_frames_ = 0;
         late_change_rejects_ = 0;
         locked_refusals_ = 0;
+        incomplete_book_packets_ = 0;
+        incomplete_book_refusals_ = 0;
         in_mass_cancel_ = false;
     }
 
@@ -799,7 +801,9 @@ public:
     void refresh_quote() noexcept {
         now_ = clock_.now_ns();
         ++md_seq_;
-        const auto snap = book_.to_book5_snapshot(md_seq_, now_);
+        const auto snap = book_.to_book5_snapshot(
+            md_seq_, now_, 0,
+            static_cast<uint16_t>(protocol::FLAG_END_OF_PACKET | (book_.incomplete() ? protocol::FLAG_STALE : 0U)));
         auto sink = core_sink();
         core_.quote(snap, now_, sink);
         host_->observe(snap);
@@ -971,6 +975,9 @@ public:
     [[nodiscard]] uint64_t send_failures() const noexcept { return send_failures_; }
     // Intents refused before the core because the transport could not send (TRADING_LOCKED).
     [[nodiscard]] uint64_t locked_refusals() const noexcept { return locked_refusals_; }
+    // Packets not shown to the strategy, and NEW / REPLACE refused, because the book misses an order.
+    [[nodiscard]] uint64_t incomplete_book_packets() const noexcept { return incomplete_book_packets_; }
+    [[nodiscard]] uint64_t incomplete_book_refusals() const noexcept { return incomplete_book_refusals_; }
     // Core refusals of the hosted strategies other than rate throttling and change-in-flight.
     [[nodiscard]] uint64_t risk_rejects() const noexcept {
         return stat(&StrategyStats::rejected) - stat(&StrategyStats::rejected_throttle) -
@@ -1128,13 +1135,19 @@ private:
                     refuse_to_host(in, protocol::RejectReason::TRADING_LOCKED);
                     continue;
                 }
+                if (LLTS_UNLIKELY(book_.incomplete()) &&
+                    in.action != static_cast<uint8_t>(protocol::OrderAction::CANCEL)) {
+                    ++incomplete_book_refusals_;
+                    refuse_to_host(in, protocol::RejectReason::RISK_LIMIT);  // as the core refuses on stale data
+                    continue;
+                }
                 core_.intent(CoreInput{in, 1U, in.strategy_id, 1U}, now_, sink);
             }
             while (reports_.pop(r)) {
                 work = true;
                 host_->on_report(r, intents_);
             }
-            if (!work && host_->poll(now_, intents_) == 0) {  // channels empty: what may go now?
+            if (!work && host_->poll(now_, intents_, book_.incomplete()) == 0) {  // channels empty: what may go now?
                 break;
             }
         }
@@ -1146,6 +1159,13 @@ private:
         now_ = now_ns;
         ++md_seq_;
         auto sink = core_sink();
+        if (LLTS_UNLIKELY(book_.incomplete())) {
+            // An order did not fit and this pipeline has no snapshot to rebuild from: stale until reset().
+            ++incomplete_book_packets_;
+            core_.quote(book_.to_book5_snapshot(md_seq_, now_ns, 0, protocol::FLAG_END_OF_PACKET | protocol::FLAG_STALE),
+                        now_ns, sink);
+            return pump();
+        }
         core_.quote(book_.to_book5_snapshot(md_seq_, now_ns), now_ns, sink);
         const auto depth = book_.template top_depth<5>();
         const protocol::EventHeader trig =
@@ -1327,6 +1347,8 @@ private:
     uint64_t mass_cancel_frames_{0};
     uint64_t late_change_rejects_{0};
     uint64_t locked_refusals_{0};
+    uint64_t incomplete_book_packets_{0};
+    uint64_t incomplete_book_refusals_{0};
 };
 
 }  // namespace llts::core

@@ -525,8 +525,7 @@ public:
         } else {
             o.state = CoreOrderState::PENDING_CANCEL;
         }
-        o.cancel_owed = false;
-        emit(make_cancel_action(o));
+        send_cancel(o, emit);
         return protocol::RejectReason::NONE;
     }
 
@@ -684,7 +683,7 @@ public:
         for (std::size_t i = 0; i < MaxOrders; ++i) {
             CoreOrder& o = orders_[i];
             if (o.strategy == sid && mark_cancel_sent(o)) {
-                emit(make_cancel_action(o));
+                send_cancel(o, emit);
                 ++n;
             }
         }
@@ -715,7 +714,7 @@ public:
         for (std::size_t i = 0; i < MaxOrders; ++i) {
             CoreOrder& o = orders_[i];
             if (o.strategy == sid && mark_cancel_sent(o)) {
-                emit(make_cancel_action(o));
+                send_cancel(o, emit);
                 ++n;
             }
         }
@@ -739,7 +738,7 @@ public:
         for (std::size_t i = 0; i < MaxOrders; ++i) {
             CoreOrder& o = orders_[i];
             if (mark_cancel_sent(o)) {
-                emit(make_cancel_action(o));
+                send_cancel(o, emit);
                 ++n;
             }
         }
@@ -785,14 +784,20 @@ public:
         if (!o.cancel_owed || is_terminal(o.state) || o.state == CoreOrderState::PENDING_SUCCESSOR) {
             return false;
         }
-        o.cancel_owed = false;
         o.state = CoreOrderState::PENDING_CANCEL;
-        emit(make_cancel_action(o));
+        send_cancel(o, emit);
         return true;
     }
-    // PENDING_NEW / PENDING_CANCEL older than `timeout_ns` without any venue answer. Returns a
-    // bit set of the venues that got new UNKNOWN orders (bit v = venue v), so the caller can
-    // reconcile exactly those.
+    // Time of the input being applied (recorded, so a replay sees the same). 0 = unknown, ignored.
+    void set_now(uint64_t now_ns) noexcept {
+        if (now_ns != 0) {
+            now_ns_ = now_ns;
+        }
+    }
+    // PENDING_NEW / PENDING_CANCEL / PENDING_REPLACE without any venue answer for `timeout_ns`. A
+    // cancel that times out may be lost: it is owed again if reconciliation finds the order live.
+    // Returns a bit set of the venues that got new UNKNOWN orders (bit v = venue v), so the caller
+    // can reconcile exactly those.
     uint32_t mark_ack_timeouts(uint64_t now_ns, uint64_t timeout_ns) noexcept {
         uint32_t venues = 0;
         for (std::size_t i = 0; i < MaxOrders; ++i) {
@@ -801,6 +806,7 @@ public:
                  o.state == CoreOrderState::PENDING_REPLACE) &&
                 o.sent_ns != 0 &&
                 now_ns > o.sent_ns && now_ns - o.sent_ns > timeout_ns && to_unknown(o)) {
+                o.cancel_owed |= o.prev_state == CoreOrderState::PENDING_CANCEL;
                 venues |= 1U << (o.venue & 31U);
             }
         }
@@ -881,8 +887,8 @@ public:
                 if (o.state == CoreOrderState::PENDING_NEW) {
                     o.state = CoreOrderState::LIVE;
                 }
-                if (o.state != CoreOrderState::PENDING_REPLACE) {
-                    o.sent_ns = 0;
+                if (o.state == CoreOrderState::LIVE) {
+                    o.sent_ns = 0;  // (a cancel or replace sent since then still waits for its own answer)
                 }
                 return true;
             case protocol::ExecType::PARTIAL_FILL:
@@ -1200,6 +1206,16 @@ private:
         return r;
     }
 
+    // The only way a cancel leaves the engine, and the only place that starts its ack clock: at the
+    // input that sends it, whether it was asked for just now, waited for a replace to be answered,
+    // or is sent again. Whoever delays cancels on the way out moves the start here.
+    template <typename Emit>
+    void send_cancel(CoreOrder& o, Emit&& emit) noexcept {
+        o.cancel_owed = false;
+        o.sent_ns = now_ns_;
+        emit(make_cancel_action(o));
+    }
+
     static CoreAction make_cancel_action(const CoreOrder& o) noexcept {
         CoreAction a{};
         a.kind = CoreAction::Kind::SEND_CANCEL;
@@ -1251,7 +1267,6 @@ private:
     bool mark_cancel_sent(CoreOrder& o) noexcept {
         if (o.state == CoreOrderState::PENDING_NEW || o.state == CoreOrderState::LIVE) {
             o.state = CoreOrderState::PENDING_CANCEL;
-            o.cancel_owed = false;
             return true;
         }
         if (o.state == CoreOrderState::PENDING_REPLACE ||
@@ -1280,7 +1295,8 @@ private:
     void leave_unknown(CoreOrder& o, CoreOrderState to) noexcept {
         if (o.state == CoreOrderState::UNKNOWN) {
             o.state = to;
-            o.sent_ns = 0;
+            // a change that is still open gets a full timeout from here
+            o.sent_ns = to == CoreOrderState::PENDING_CANCEL || to == CoreOrderState::PENDING_REPLACE ? now_ns_ : 0;
             if (unknown_orders_ > 0) {
                 --unknown_orders_;
             }
@@ -1384,7 +1400,7 @@ private:
         o.sent_ns = 0;
         ++s.stats.replace_refused;
         if (cancel && mark_cancel_sent(o)) {
-            emit(make_cancel_action(o));
+            send_cancel(o, emit);
         }
         return true;
     }
@@ -1432,7 +1448,7 @@ private:
             return true;
         }
         if (cancel && mark_cancel_sent(succ)) {
-            emit(make_cancel_action(succ));  // the cancel deferred while the replace was pending
+            send_cancel(succ, emit);  // the cancel deferred while the replace was pending
         }
         return true;
     }
@@ -1451,7 +1467,7 @@ private:
         for (std::size_t i = 0; i < MaxOrders; ++i) {
             CoreOrder& o = orders_[i];
             if (o.strategy == sid && mark_cancel_sent(o)) {
-                emit(make_cancel_action(o));
+                send_cancel(o, emit);
                 ++s.stats.mass_canceled;
             }
         }
@@ -1487,7 +1503,7 @@ private:
             }
             if ((side == protocol::Side::BUY ? o.price <= px : o.price >= px) && mark_cancel_sent(o)) {
                 ++strat_[o.strategy].stats.stp_cancels;
-                emit(make_cancel_action(o));
+                send_cancel(o, emit);
             }
         }
     }
@@ -1660,6 +1676,7 @@ private:
     uint64_t unknown_reports_{0};
     uint64_t live_orders_{0};
     uint64_t unknown_orders_{0};
+    uint64_t now_ns_{0};  // set by every input before it decides anything: not part of a snapshot
 };
 
 // Deficit round robin over N strategy intent queues: each round every strategy may dequeue at

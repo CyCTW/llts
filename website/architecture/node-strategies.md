@@ -34,6 +34,7 @@ inline constexpr std::array kNodeStrategies{
 - 未指定的槽位跑 `demo`，也就是原本的示範策略，**程式碼與行為完全不變**；既有節點測試、混沌套件與黃金 hash 都不受影響。
 - 槽位名稱由 supervisor 在 Stage 0 寫進 `NodeControl::strategy_name`（策略程序唯讀）。名稱不在註冊表內時 supervisor 直接以結束碼 1 拒絕啟動。
 - `--strategy-rate N[:BURST]` 限制每個策略每秒最多 N 筆新單與改單，各策略分開計算；撤單不計入，預設 0（不限）。設定以 `UPDATE_PARAM` 寫入 WAL，重播、快照與熱備接管用的是同一個值。沒有開啟[宿主排隊](/guide/strategy-dev#order-queue)的策略，超過時收到 `THROTTLED`；開啟的則等到有額度再送。
+- `--max-loss-ticks N` 是每個策略的虧損上限：以 BBO 中價計算已實現加未實現損益，低於或等於 −N 就急停該策略並撤掉它的委託，預設 0（關閉）。設定以 `UPDATE_PARAM` 寫入 WAL。急停在策略重啟、core 重啟與熱備接管後都維持，[只有操作員能解除](/specs/core-modules#strategy-kill)。
 - 不想改本 repo 的註冊表時，可用 `cmake -DLLTS_NODE_STRATEGIES_HEADER=/abs/path/my_registry.hpp` 換成自己的註冊表標頭（同樣定義 `llts::node_registry::kNodeStrategies`）。
 
 **為什麼不用 runtime `dlopen`**：`StrategyConcept` 是樣板 concept，策略要被內聯進迴圈才有意義；`dlopen` 需要穩定的 C ABI 與虛擬介面，會把每個回呼變成間接呼叫，也要處理符號版本、載入失敗與熱替換時的狀態遷移。策略程序本來就能被單獨重啟（supervisor 會批撤該策略殘單再重拉），重新編譯 `llts_node` 換策略的成本很低。因此選擇編譯期註冊表，不實作 `dlopen`。

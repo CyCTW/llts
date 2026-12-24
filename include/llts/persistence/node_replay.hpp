@@ -294,7 +294,8 @@ inline ReplayReport replay_capture(const std::string& dir) {
                     return fail(ReplayStatus::MISMATCH, "MARKET_READ seq " + std::to_string(r.seq) +
                                                             ": publication not reproducible from market capture");
                 }
-                if (reference(it->second).crc != rd.crc || it->second.exchange_seq != rd.exchange_seq) {
+                if (reference(it->second).crc != rd.crc || it->second.exchange_seq != rd.exchange_seq ||
+                    core::mark_of(it->second) != rd.mark) {
                     return fail(ReplayStatus::MISMATCH, "MARKET_READ seq " + std::to_string(r.seq) +
                                                             ": rebuilt snapshot differs from what the core read");
                 }

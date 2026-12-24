@@ -45,6 +45,8 @@ public:
         const auto t = public_book_->top_of_book();
         return t.has_both() ? t.bid_price + t.ask_price : 0;
     }
+    // The public book had no room for an order: mids and mark-to-market of this run are not reliable.
+    [[nodiscard]] bool book_incomplete() const noexcept { return public_book_->incomplete(); }
     [[nodiscard]] uint64_t md_datagrams() const noexcept { return md_seen_; }
 
     template <typename Sink>

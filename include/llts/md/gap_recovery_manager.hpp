@@ -33,6 +33,9 @@ enum class BookSyncState : uint8_t {
 //       3. Discards buffered messages with seq <= S.
 //       4. Sorts, deduplicates, and seamlessly applies contiguous buffered messages seq >= S + 1.
 //       5. Verifies book sanity & transitions back to BOOK_VALID + Risk MdHealthState::VALID!
+//   - An order the book has no room for (L3OrderBook::incomplete()) is handled like a gap: the
+//     book is not valid until a snapshot has rebuilt all of it. A snapshot that does not fit
+//     either leaves the book STALE; ask again later, the venue's book may have thinned out.
 template <std::size_t MaxBufferedMsgs = 4096>
 class GapRecoveryManager {
 public:
@@ -58,6 +61,9 @@ public:
         duplicates_dropped_ = 0;
         buffer_evictions_ = 0;
         out_of_order_packets_ = 0;
+        incomplete_books_ = 0;
+        snapshots_not_fitting_ = 0;
+        book_incomplete_ = false;
     }
 
     // Apply one decoded ITCH message to an L3OrderBook.
@@ -144,6 +150,10 @@ public:
                     apply_itch_msg(book, pkt_msgs[i].msg);
                 }
                 expected_seq_ = end_seq;
+                if (LLTS_UNLIKELY(book.incomplete())) {
+                    rebuild_incomplete(risk_eng);
+                    return false;
+                }
                 state_ = BookSyncState::BOOK_VALID;
                 const auto tob = book.top_of_book();
                 risk_eng.on_market_data(instrument_id_, tob.mid_price_ticks(), now_ns,
@@ -193,6 +203,10 @@ public:
                 ++duplicates_dropped_;
             }
         }
+        if (LLTS_UNLIKELY(book.incomplete())) {
+            rebuild_incomplete(risk_eng);
+            return false;
+        }
 
         const auto tob = book.top_of_book();
         risk_eng.on_market_data(instrument_id_, tob.mid_price_ticks(), now_ns,
@@ -209,6 +223,13 @@ public:
                                             L3OrderBook<MaxOrders, HashCap>& book,
                                             risk::InlinePreTradeRisk<RI, RA, RS, RStp>& risk_eng) {
         const uint64_t S = snap.as_of_seq;
+
+        // Older than what was applied already (a response that was on its way for long): it would
+        // take the book back in time.
+        if (S + 1ULL < expected_seq_) {
+            ++snapshots_rejected_stale_;
+            return false;
+        }
 
         // Collect all buffered incremental messages strictly newer than S (seq > S)
         // into the pre-allocated member scratch buffer (ARC-04: zero heap allocation).
@@ -264,6 +285,15 @@ public:
             last_applied = tail_buf_[i].seq;
         }
 
+        // All of it must have fitted, or the best price may be wrong. The buffered deltas are kept.
+        if (LLTS_UNLIKELY(book.incomplete())) {
+            ++snapshots_not_fitting_;
+            book_incomplete_ = true;
+            state_ = BookSyncState::STALE;
+            risk_eng.set_md_health(instrument_id_, risk::MdHealthState::STALE);
+            return false;
+        }
+
         // Sanity verify: two-sided book must not be crossed!
         const auto tob = book.top_of_book();
         if (tob.has_both() && tob.bid_price >= tob.ask_price) {
@@ -276,6 +306,7 @@ public:
         buf_count_ = 0;
         buf_head_ = 0;
         state_ = BookSyncState::BOOK_VALID;
+        book_incomplete_ = false;
         ++recoveries_completed_;
 
         risk_eng.on_market_data(instrument_id_, tob.mid_price_ticks(), now_ns,
@@ -304,8 +335,23 @@ public:
     [[nodiscard]] uint64_t duplicates_dropped() const noexcept { return duplicates_dropped_; }
     [[nodiscard]] uint64_t buffer_evictions() const noexcept { return buffer_evictions_; }
     [[nodiscard]] uint64_t out_of_order_packets() const noexcept { return out_of_order_packets_; }
+    // Not valid because orders did not fit (not because of a gap). Asking for the next snapshot at
+    // once may not help: the requester should pace itself.
+    [[nodiscard]] bool book_incomplete() const noexcept { return book_incomplete_; }
+    // Valid books that lost an order / snapshots that did not fit either.
+    [[nodiscard]] uint64_t incomplete_books() const noexcept { return incomplete_books_; }
+    [[nodiscard]] uint64_t snapshots_not_fitting() const noexcept { return snapshots_not_fitting_; }
 
 private:
+    // The feed had an order the book could not store. Everything up to expected_seq_ was applied.
+    template <std::size_t RI, std::size_t RA, std::size_t RS, std::size_t RStp>
+    void rebuild_incomplete(risk::InlinePreTradeRisk<RI, RA, RS, RStp>& risk_eng) noexcept {
+        ++incomplete_books_;
+        book_incomplete_ = true;
+        state_ = BookSyncState::RECOVERING;
+        risk_eng.set_md_health(instrument_id_, risk::MdHealthState::RECOVERING);
+    }
+
     template <std::size_t RI, std::size_t RA, std::size_t RS, std::size_t RStp>
     void enter_recovering(risk::InlinePreTradeRisk<RI, RA, RS, RStp>& risk_eng) noexcept {
         if (state_ != BookSyncState::RECOVERING) {
@@ -342,6 +388,9 @@ private:
     uint64_t duplicates_dropped_{0};
     uint64_t buffer_evictions_{0};
     uint64_t out_of_order_packets_{0};
+    uint64_t incomplete_books_{0};
+    uint64_t snapshots_not_fitting_{0};
+    bool book_incomplete_{false};
 };
 
 }  // namespace llts::md

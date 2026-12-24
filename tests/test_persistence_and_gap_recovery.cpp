@@ -562,4 +562,112 @@ LLTS_TEST(GapRecoveryManager_220PlusRandomDropsOutOfOrderAndLargeGaps_100PctBook
     LLTS_EXPECT_GT(stale_snapshots_rejected_tested, 0ULL);
 }
 
+namespace {
+
+// A venue whose bids need more price levels than the book holds outside its window (256 per side):
+// 257 levels from 10'000 up, then 256 far above them. The window cannot move (257 levels would be
+// left out) and the overflow is full, so the next new best bid has no place.
+struct CrowdedVenue {
+    ExchangeSimulator ex{1};
+    std::vector<std::vector<uint8_t>> pkts;
+    uint64_t id{0};
+    CrowdedVenue() {
+        ex.set_sinks([this](const uint8_t* d, std::size_t n) { pkts.emplace_back(d, d + n); },
+                     [](const uint8_t*, std::size_t) {});
+        for (int64_t px = 10'000; px <= 10'256; ++px) {
+            bid(px);
+        }
+        for (int64_t px = 20'000; px <= 20'255; ++px) {
+            bid(px);
+        }
+    }
+    uint64_t bid(int64_t px) {
+        ++id;
+        ex.submit_enter(exec::OuchEnterOrder{id, protocol::Side::BUY, 5, 1, px, exec::OuchTif::DAY,
+                                             exec::OuchOrderType::LIMIT, exec::StpMode::NONE, 0,
+                                             ExchangeSimulator::kBackgroundFirmId, 9999},
+                        1'000 + id, false);
+        return id;
+    }
+    void cancel(uint64_t which) { ex.submit_cancel(exec::OuchCancelOrder{which, 0}, 5'000, false); }
+};
+
+}  // namespace
+
+// The book could not store an order: its best price is wrong from there on. It used to be reported
+// as valid, packet after packet. It must stop being valid, like after a sequence gap, until a
+// snapshot has rebuilt all of it.
+LLTS_TEST(GapRecovery_BookThatMissesAnOrderIsRebuiltBeforeItIsUsed) {
+    CrowdedVenue v;
+    auto book = std::make_unique<L3OrderBook<>>();
+    book->clear(1, 1);
+    auto risk = std::make_unique<InlinePreTradeRisk<>>();
+    auto gap = std::make_unique<GapRecoveryManager<4096>>(1);
+    std::size_t next = 0;
+    uint64_t now = 1'000'000;
+    const auto feed = [&] {
+        bool valid = false;
+        for (; next < v.pkts.size(); ++next) {
+            valid = gap->on_mold_datagram(v.pkts[next].data(), v.pkts[next].size(), ++now, *book, *risk);
+        }
+        return valid;
+    };
+    LLTS_REQUIRE(feed());
+    LLTS_REQUIRE(book->best_bid().price_ticks == 20'255);
+    const auto before = v.ex.capture_l3_snapshot();
+
+    (void)v.bid(20'256);  // the new best bid does not fit
+    LLTS_EXPECT_FALSE(feed());
+    LLTS_EXPECT_FALSE(gap->is_book_valid());
+    LLTS_EXPECT_TRUE(gap->needs_snapshot());
+    LLTS_EXPECT_TRUE(risk->slot(1).md_state != MdHealthState::VALID);
+    // later packets do not make it valid again
+    (void)v.bid(20'255);
+    LLTS_EXPECT_FALSE(feed());
+    // a snapshot that was on its way since before the order would drop it again
+    LLTS_EXPECT_FALSE(gap->apply_venue_snapshot(before, ++now, *book, *risk));
+
+    // Once the venue's book fits, the snapshot repairs it.
+    v.cancel(1);
+    LLTS_EXPECT_FALSE(feed());
+    LLTS_REQUIRE(gap->apply_venue_snapshot(v.ex.capture_l3_snapshot(), ++now, *book, *risk));
+    LLTS_EXPECT_TRUE(gap->is_book_valid());
+    LLTS_EXPECT_EQ(book->best_bid().price_ticks, 20'256);
+    LLTS_EXPECT_EQ(book->order_count(), v.ex.resting_order_count());
+    LLTS_EXPECT_TRUE(risk->slot(1).md_state == MdHealthState::VALID);
+    // and the feed goes on from there
+    (void)v.bid(20'257);
+    LLTS_EXPECT_TRUE(feed());
+    LLTS_EXPECT_EQ(book->best_bid().price_ticks, 20'257);
+}
+
+// The venue's book itself has more far levels than ours can hold: a snapshot cannot repair that. The
+// book stays stale (and keeps asking) instead of being declared valid with orders missing.
+LLTS_TEST(GapRecovery_SnapshotThatDoesNotFitStaysStale) {
+    CrowdedVenue v;
+    for (int64_t px = 10'257; px < 10'300; ++px) {
+        (void)v.bid(px);
+    }
+    (void)v.bid(20'256);
+    auto book = std::make_unique<L3OrderBook<>>();
+    book->clear(1, 1);
+    auto risk = std::make_unique<InlinePreTradeRisk<>>();
+    auto gap = std::make_unique<GapRecoveryManager<4096>>(1);
+    uint64_t now = 1'000'000;
+    // joined mid-stream: starts with a snapshot
+    (void)gap->on_mold_datagram(v.pkts.back().data(), v.pkts.back().size(), ++now, *book, *risk);
+    LLTS_REQUIRE(gap->needs_snapshot());
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        LLTS_EXPECT_FALSE(gap->apply_venue_snapshot(v.ex.capture_l3_snapshot(), ++now, *book, *risk));
+        LLTS_EXPECT_TRUE(gap->state() == BookSyncState::STALE);
+        LLTS_EXPECT_TRUE(gap->needs_snapshot());
+        LLTS_EXPECT_TRUE(risk->slot(1).md_state == MdHealthState::STALE);
+    }
+    for (uint64_t id = 1; id <= 60; ++id) {
+        v.cancel(id);
+    }
+    LLTS_EXPECT_TRUE(gap->apply_venue_snapshot(v.ex.capture_l3_snapshot(), ++now, *book, *risk));
+    LLTS_EXPECT_EQ(book->best_bid().price_ticks, 20'256);
+}
+
 LLTS_TEST_MAIN()

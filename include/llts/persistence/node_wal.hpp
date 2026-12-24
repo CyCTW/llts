@@ -43,7 +43,11 @@ using Ring = ipc::ShmSpscRing;
 //       (STRATEGY_OUTPUT last_price_ticks, 0 before); UPDATE_PARAM target 2, the strategies' rate
 //   v5: same record layouts; a DROP_COPY fill of a replace successor is applied before its REPLACED
 //       arrived (v4 left it to the gateway)
-constexpr uint64_t kVersion = 5;
+//   v6: a cancel has its own ack clock, so a lost one times out (UNKNOWN, reconciliation) and is sent
+//       again; md-gw does not publish a book that had no room for an order; MARKET_READ holds the price
+//       positions were marked at (40 bytes, was 32), so that a loss-limit kill is restored; an ARM of
+//       a strategy by the supervisor no longer lifts its kill; UPDATE_PARAM target 3, the loss limit
+constexpr uint64_t kVersion = 6;
 
 // Back-pressure policy, as fractions of the ring's frame capacity.
 constexpr uint64_t kAlertNum = 1, kAlertDen = 2;      // >= 50 %: alert (counted, logged)

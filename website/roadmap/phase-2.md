@@ -27,7 +27,7 @@
 | **Snapshot** | `include/llts/persistence/snapshot_manager.hpp` | 一致切點全狀態快照（水位、委託簿、在途單、持倉帳本、參數版本、Kill 狀態），`tmp → fsync → rename` 原子替換。 |
 | **行情補包** | `include/llts/md/gap_recovery_manager.hpp` | MoldUDP64 斷號偵測 → `RECOVERING` 封鎖風控 → 有界緩存 → Snapshot `S` 接合 → 套用 `seq ≥ S+1` → `BOOK_VALID`。 |
 | **三方對帳** | `include/llts/persistence/reconciler.hpp` | Warm Restart：Snapshot + Journal 重播（封鎖對外送單）→ 本地 OMS × 交易所 Open Orders × Drop Copy 三方比對。 |
-| **模擬交易所擴充** | `include/llts/sim/exchange_simulator.hpp` | 新增 L3 Snapshot 查詢、Open Orders 查詢、Drop Copy 獨立成交副本、Cancel-on-Disconnect。撤單或改單被拒時，Drop Copy 記為 `CANCEL_REJECTED`，原單仍然有效。 |
+| **模擬交易所擴充** | `include/llts/sim/exchange_simulator.hpp` | 新增 L3 Snapshot 查詢、Open Orders 查詢、Drop Copy 獨立成交副本、Cancel-on-Disconnect。撤單或改單被拒時，Drop Copy 記為 `CANCEL_REJECTED`，原單仍然有效。新單因 ID 與在場委託重複而被拒時，不寫入 Drop Copy（紀錄只以 ID 辨識委託，寫成 `REJECTED` 會讓有效的原單看似結束）；送單端仍在自己的 session 收到 `REJECTED`。 |
 
 ---
 

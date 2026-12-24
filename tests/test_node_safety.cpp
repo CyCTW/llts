@@ -19,6 +19,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -812,6 +813,62 @@ int stop_and_replay(Node& n) {
 }
 }  // namespace
 
+// ---------------------------------------------------------------------------------------------
+// The venue has more far price levels than the L3 book can hold. md-gw used to leave the orders out
+// and go on publishing the book as valid. Now it is stale (no new orders) for as long as the venue's
+// book does not fit, and recovers by itself through the snapshot path afterwards.
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(NodeMdGwDoesNotPublishABookThatMissesOrders) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0xDU));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 50; }));
+    LLTS_EXPECT_EQ(n.nc->md_orders_left_out.load(), 0ULL);
+    n.nc->fault_sim_far_levels.store(400);
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->md_snapshots_not_fitting.load() >= 3; }));
+    LLTS_EXPECT_GT(n.nc->md_orders_left_out.load(), 0ULL);
+    // (md_incomplete_books is not checked: on a slow machine the orders can arrive while md-gw rebuilds
+    // the book after an ordinary gap, and then no valid book lost one. The unit tests count it.)
+    LLTS_EXPECT_EQ(n.nc->md_synced.load(), 0U);
+    // No order is accepted meanwhile. The core publishes its counters once per ms, a starved one later:
+    // first let it finish a loop that began after the book was stale. A core that hangs is replaced by
+    // the standby, which then publishes what the old one had not: look again in that case.
+    const auto core_beat = [&] { return n.nc->procs[n.nc->ha_primary_slot.load()].heartbeat_ns.load(); };
+    const auto accepted = [&] {
+        return n.nc->core_strategy_accepted[0].load() + n.nc->core_strategy_accepted[1].load();
+    };
+    bool looked = false;
+    for (int i = 0; i < 10 && !looked; ++i) {
+        const uint64_t takeovers = n.nc->ha_takeovers.load();
+        const uint64_t t = sup::xproc_now_ns() + 5'000'000;
+        LLTS_REQUIRE(wait_for(20'000, [&] { return core_beat() > t; }));
+        const uint64_t beat = core_beat();
+        LLTS_REQUIRE(wait_for(20'000, [&] { return core_beat() > beat; }));
+        const uint64_t before = accepted();
+        const uint64_t stale = n.nc->md_stale_published.load();
+        const uint64_t asked = n.nc->md_snapshots_not_fitting.load();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1'000));
+        const uint64_t after = accepted();
+        LLTS_EXPECT_GT(n.nc->md_stale_published.load(), stale);
+        LLTS_EXPECT_LE(n.nc->md_snapshots_not_fitting.load(), asked + 6);  // paced, not in a loop
+        if (n.nc->ha_takeovers.load() == takeovers) {
+            LLTS_EXPECT_EQ(after, before);
+            looked = true;
+        }
+    }
+    LLTS_EXPECT_TRUE(looked);
+
+    n.nc->fault_sim_far_levels.store(UINT32_MAX);
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->md_synced.load() != 0; }));
+    const uint64_t sent = n.sent();
+    LLTS_EXPECT_TRUE(wait_for(20'000, [&] { return n.sent() > sent + 10; }));
+    std::printf("  far levels: orders left out=%llu books=%llu snapshots not fitting=%llu stale published=%llu\n",
+                static_cast<unsigned long long>(n.nc->md_orders_left_out.load()),
+                static_cast<unsigned long long>(n.nc->md_incomplete_books.load()),
+                static_cast<unsigned long long>(n.nc->md_snapshots_not_fitting.load()),
+                static_cast<unsigned long long>(n.nc->md_stale_published.load()));
+    LLTS_EXPECT_EQ(stop_and_replay(n), 0);  // the capture holds the raw feed: replay leaves out the same orders
+}
+
 LLTS_TEST(NodeHotStandbyTakesOverWithANewFencingEpoch) {
     Node n;
     LLTS_REQUIRE(n.boot(0xEU, {"--snapshot-every", "2000"}));
@@ -876,6 +933,71 @@ LLTS_TEST(NodeHotStandbyTakesOverWithANewFencingEpoch) {
     sent = n.sent();
     LLTS_EXPECT_TRUE(wait_for(20'000, [&] { return n.sent() > sent + 20; }));
     LLTS_EXPECT_EQ(n.nc->core_unknown_orders.load(), 0ULL);
+    LLTS_EXPECT_EQ(stop_and_replay(n), 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// --max-loss-ticks: a strategy the loss limit stopped stays stopped over a standby takeover and a
+// restart of its own process (the supervisor arms every strategy again after both), until the
+// operator releases it. The capture replays, i.e. an offline core comes to the same kills.
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(NodeLossLimitKillOutlivesTakeoverAndStrategyRestart) {
+    // The first loss at all stops a strategy, mostly within a second. About one boot in ten both gain
+    // from the start and may never lose: then take another node.
+    std::unique_ptr<Node> node;
+    const auto killed = [&] { return node->nc->core_strategy_killed_mask.load() & 0x3U; };
+    for (int i = 0; i < 6 && (node == nullptr || killed() == 0); ++i) {
+        node.reset();
+        node = std::make_unique<Node>();
+        LLTS_REQUIRE(node->boot(0x9U, {"--max-loss-ticks", "1"}));
+        (void)wait_for(10'000, [&] { return killed() != 0; });
+    }
+    LLTS_REQUIRE(killed() != 0);
+    Node& n = *node;
+    const unsigned k = (killed() & 1U) != 0 ? 0U : 1U;  // the other one may follow at any time
+    const auto stays_stopped = [&] {
+        const auto refused = [&] { return n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreRejected].load(); };
+        const uint64_t accepted = n.nc->core_strategy_accepted[k].load();
+        const uint64_t r0 = refused();
+        const bool tried = wait_for(10'000, [&] { return refused() > r0 + 50; });  // it does ask
+        // Killed once each: a kill that somebody lifted would trip again with the next quote.
+        const bool once = wait_for(2'000, [&] {
+            return n.nc->core_loss_kills.load() == static_cast<uint64_t>(std::popcount(killed()));
+        });
+        return tried && once && (killed() & (1U << k)) != 0 && n.nc->core_strategy_accepted[k].load() == accepted;
+    };
+    LLTS_EXPECT_TRUE(stays_stopped());
+
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->ha_standby_warm.load() == 1; }));
+    const uint64_t takeovers = n.nc->ha_takeovers.load();  // (a starved primary may have been replaced before)
+    const pid_t p1 = n.nc->ha_primary_pid.load();
+    ::kill(p1, SIGKILL);
+    LLTS_REQUIRE(wait_for(20'000, [&] {
+        return n.nc->ha_takeovers.load() > takeovers && n.nc->ha_primary_pid.load() != p1 &&
+               n.nc->core_reconciled.load() != 0;
+    }));
+    // armed again: the supervisor's ARMs of the single strategies came before the global one
+    LLTS_REQUIRE(wait_for(30'000, [&] { return n.armed(); }));
+    LLTS_EXPECT_TRUE(stays_stopped());
+
+    auto& slot = n.nc->procs[sup::kSlotStrategy0 + k];
+    const uint32_t restarts = slot.restarts.load();
+    ::kill(slot.pid.load(), SIGKILL);
+    LLTS_REQUIRE(wait_for(20'000, [&] {
+        return slot.restarts.load() > restarts && slot.state.load() == static_cast<uint32_t>(sup::ProcState::READY);
+    }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));  // the supervisor arms it again
+    LLTS_EXPECT_TRUE(stays_stopped());
+
+    // The operator's release. With this limit the next loss stops the strategy again.
+    const uint64_t kills = n.nc->core_loss_kills.load();
+    const uint64_t accepted = n.nc->core_strategy_accepted[k].load();
+    const pid_t cli = test::spawn_exe(LLTS_NODE_PATH, {"ctl", n.tag_hex, "arm", "--strategy", std::to_string(k)});
+    LLTS_REQUIRE(cli > 0);
+    LLTS_EXPECT_EQ(test::wait_exit(cli), 0);
+    LLTS_EXPECT_TRUE(wait_for(10'000, [&] {
+        return n.nc->core_loss_kills.load() > kills || n.nc->core_strategy_accepted[k].load() > accepted;
+    }));
     LLTS_EXPECT_EQ(stop_and_replay(n), 0);
 }
 

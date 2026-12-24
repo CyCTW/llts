@@ -334,6 +334,10 @@ private:
                 return;
             }
         } else if (o == nullptr && et != protocol::ExecType::REPLACED) {
+            if ((et == protocol::ExecType::NEW_ACK || et == protocol::ExecType::NONE) &&
+                replacing(r.client_order_id) != nullptr) {
+                return;  // proves nothing: the venue may still refuse the replacement (the core waits too)
+            }
             o = adopt_successor(r);  // a successor's report that overtook the REPLACED
         }
         if (o == nullptr) {
@@ -638,7 +642,7 @@ private:
         change_answered(o, r.header.ts_ns);
     }
 
-    // The venue reported on the successor of an in-flight replace before (or instead of) the
+    // The venue filled or closed the successor of an in-flight replace before (or instead of) the
     // REPLACED: the replace evidently happened. Switch the slot to the successor and tell the
     // strategy OuchReplaced first, so it sees the same sequence as in order; the late REPLACED
     // is then ignored. Leaves before this report: leaves + last for a fill, leaves otherwise.

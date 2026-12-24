@@ -224,6 +224,69 @@ LLTS_TEST(L3ReanchorThatDoesNotFitIsRefused) {
     LLTS_EXPECT_EQ(l3->best_bid().price_ticks, 10'257);
 }
 
+// Every way an order can fail to find a place marks the book, until clear(); what is merely invalid
+// or already known does not.
+LLTS_TEST(L3OrderThatDoesNotFitMakesTheBookIncomplete) {
+    enum class Via { ADD, REPLACE, DELTA_ADD, DELTA_MODIFY, POOL };
+    for (const Via via : {Via::ADD, Via::REPLACE, Via::DELTA_ADD, Via::DELTA_MODIFY, Via::POOL}) {
+        auto l3 = std::make_unique<L3OrderBook<64, 128, 4096, 8>>();
+        l3->clear(1, 1);
+        uint64_t id = 0;
+        if (via == Via::POOL) {
+            while (id < 64) {
+                LLTS_REQUIRE(l3->add_order(++id, Side::BUY, 10'000, 1));
+            }
+        } else {
+            for (int64_t px = 10'000; px < 10'010; ++px) {  // the window cannot leave 9 of them behind
+                LLTS_REQUIRE(l3->add_order(++id, Side::BUY, px, 1));
+            }
+            for (int64_t px = 20'000; px < 20'008; ++px) {  // the overflow is full
+                LLTS_REQUIRE(l3->add_order(++id, Side::BUY, px, 1));
+            }
+        }
+        LLTS_EXPECT_FALSE(l3->add_order(1, Side::BUY, 10'000, 1));   // known
+        LLTS_EXPECT_FALSE(l3->add_order(999, Side::BUY, 0, 1));      // invalid
+        LLTS_EXPECT_FALSE(l3->add_order(999, Side::NONE, 10'000, 1));
+        LLTS_EXPECT_FALSE(l3->delete_order(999));
+        LLTS_EXPECT_FALSE(l3->incomplete());
+        LLTS_EXPECT_EQ(l3->orders_left_out(), 0ULL);
+
+        llts::memory::ScopedNoAlloc no_alloc(true);
+        MarketDeltaEvent d{};
+        d.order_ref = via == Via::DELTA_MODIFY ? 2 : 100;
+        d.price_ticks = 20'008;
+        d.qty = 1;
+        d.side = static_cast<uint8_t>(Side::BUY);
+        switch (via) {
+            case Via::ADD:
+                LLTS_EXPECT_FALSE(l3->add_order(100, Side::BUY, 20'008, 1));
+                break;
+            case Via::REPLACE:
+                LLTS_EXPECT_FALSE(l3->replace_order(1, 100, 20'008, 1));
+                break;
+            case Via::DELTA_ADD:
+                d.action = static_cast<uint8_t>(MarketDeltaAction::ADD);
+                l3->apply_delta(d);
+                break;
+            case Via::DELTA_MODIFY:
+                d.action = static_cast<uint8_t>(MarketDeltaAction::MODIFY);
+                l3->apply_delta(d);
+                break;
+            case Via::POOL:
+                LLTS_EXPECT_FALSE(l3->add_order(100, Side::BUY, 10'000, 1));
+                break;
+        }
+        LLTS_EXPECT_TRUE(l3->incomplete());
+        LLTS_EXPECT_EQ(l3->orders_left_out(), 1ULL);
+        // room again does not bring the order back
+        LLTS_EXPECT_TRUE(l3->delete_order(3));
+        LLTS_EXPECT_TRUE(l3->incomplete());
+        l3->clear(1, 1);
+        LLTS_EXPECT_FALSE(l3->incomplete());
+        LLTS_EXPECT_EQ(l3->orders_left_out(), 1ULL);
+    }
+}
+
 LLTS_TEST(TenMillionEventDifferentialVsReferenceOrderBook) {
     // 10,000,000 realistic L3 market events (adds, crossing sweeps, partial/full executes,
     // replaces, reduces, deletes, non-book trades, side-emptying, price drift).
