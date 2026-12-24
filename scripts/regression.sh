@@ -13,6 +13,10 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIGS="${CONFIGS:-Debug TSan Release}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc)}"
+# Tests at a time: half the cores. A node test starts about 12 processes of its own. With one job per
+# core (8 cores, TSan) healthy processes missed the 250 ms heartbeat and the watchdog killed them, up
+# to 69 times in one run: that tests the machine, not the node.
+CTEST_JOBS="${CTEST_JOBS:-$((JOBS > 1 ? JOBS / 2 : 1))}"
 SUMMARY="$ROOT/regression_summary.md"
 overall=0
 rows=()
@@ -45,10 +49,10 @@ for cfg in $CONFIGS; do
   if [ "$cfg" = "TSan" ]; then export TSAN_OPTIONS="halt_on_error=1"; else unset TSAN_OPTIONS; fi
   ctest_log="$bdir/regression_ctest.log"
   if [ "$build_ok" = 1 ]; then
-    # parallel (one job per core): every multi-process test uses its own SHM tag namespace and run
-    # directory, and the node drills wait on events (md drain handshake, gate observations), not
-    # on fixed sleeps, so they hold under sanitizer slow-down + 8 neighbours. CTEST_JOBS=1 = serial.
-    ctest --test-dir "$bdir" --output-on-failure -j "${CTEST_JOBS:-$JOBS}" >"$ctest_log" 2>&1
+    # parallel: every multi-process test uses its own SHM tag namespace and run directory, and the
+    # node drills wait on events (md drain handshake, gate observations), not on fixed sleeps, so
+    # they hold under sanitizer slow-down next to each other. CTEST_JOBS=1 = serial.
+    ctest --test-dir "$bdir" --output-on-failure -j "$CTEST_JOBS" >"$ctest_log" 2>&1
     ctest_rc=$?
   else
     ctest_rc=1; echo "build failed" >"$ctest_log"

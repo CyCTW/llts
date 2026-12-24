@@ -1,4 +1,5 @@
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -80,7 +81,8 @@ LLTS_TEST(RcuParamStore_100kConcurrentHotUpdates_ZeroTornReads) {
     constexpr uint64_t kUpdates = 100'000ULL;
     std::atomic<bool> writer_done{false};
     std::atomic<bool> reader_ready{false};
-    std::atomic<uint64_t> total_reads{0};
+    std::atomic<uint64_t> last_update{kUpdates + 1ULL};
+    std::atomic<uint64_t> total_reads{0};  // published every 1,024 reads
     std::atomic<uint64_t> torn_reads{0};
     std::atomic<uint64_t> non_monotonic_reads{0};
 
@@ -94,7 +96,7 @@ LLTS_TEST(RcuParamStore_100kConcurrentHotUpdates_ZeroTornReads) {
         uint64_t torn = 0;
         uint64_t non_mono = 0;
 
-        while (!writer_done.load(std::memory_order_acquire) || last_seq < kUpdates + 1ULL) {
+        while (true) {
             const StrategyParamTable& cur = store->active();
             if (!cur.is_consistent()) {
                 ++torn;
@@ -104,8 +106,11 @@ LLTS_TEST(RcuParamStore_100kConcurrentHotUpdates_ZeroTornReads) {
             }
             last_seq = cur.seq;
             ++reads;
+            if ((reads & 1023U) == 0) {
+                total_reads.store(reads, std::memory_order_relaxed);
+            }
             store->quiescent_state();
-            if (writer_done.load(std::memory_order_acquire) && last_seq >= kUpdates + 1ULL) {
+            if (writer_done.load(std::memory_order_acquire) && last_seq >= last_update.load(std::memory_order_relaxed)) {
                 break;
             }
         }
@@ -121,8 +126,15 @@ LLTS_TEST(RcuParamStore_100kConcurrentHotUpdates_ZeroTornReads) {
     }
 
     // Control-plane writer thread: 100,000 hot parameter updates with pre-publish validation!
+    // They are concurrent only while the reader runs too. On a busy host it can be off the CPU for most
+    // of them, so the updates go on until it has read as often as well.
     uint64_t invalid_rejected = 0;
-    for (uint64_t i = 2; i <= kUpdates + 1ULL; ++i) {
+    uint64_t last = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    for (uint64_t i = 2; i <= kUpdates + 1ULL || (total_reads.load(std::memory_order_relaxed) <= kUpdates + 1024ULL &&
+                                                  std::chrono::steady_clock::now() < deadline);
+         ++i) {
+        last = i;
         if ((i & 0x3FFFU) == 0) {
             // Test pre-publish validator rejecting a bad candidate table
             StrategyParamTable bad = make_param_table(i);
@@ -142,12 +154,13 @@ LLTS_TEST(RcuParamStore_100kConcurrentHotUpdates_ZeroTornReads) {
             });
         LLTS_EXPECT_GT(ver, 0ULL);
     }
+    last_update.store(last, std::memory_order_relaxed);
 
     writer_done.store(true, std::memory_order_release);
     reader.join();
 
     std::printf("  [RCU 100k] Updates=%llu Reads=%llu TornReads=%llu NonMono=%llu BadRejected=%llu\n",
-                static_cast<unsigned long long>(kUpdates),
+                static_cast<unsigned long long>(last - 1ULL),
                 static_cast<unsigned long long>(total_reads.load()),
                 static_cast<unsigned long long>(torn_reads.load()),
                 static_cast<unsigned long long>(non_monotonic_reads.load()),
@@ -157,7 +170,8 @@ LLTS_TEST(RcuParamStore_100kConcurrentHotUpdates_ZeroTornReads) {
     LLTS_EXPECT_EQ(non_monotonic_reads.load(), 0ULL);
     LLTS_EXPECT_GT(total_reads.load(), 100'000ULL);
     LLTS_EXPECT_GT(invalid_rejected, 0ULL);
-    LLTS_EXPECT_EQ(store->active().seq, kUpdates + 1ULL);
+    LLTS_EXPECT_GE(last, kUpdates + 1ULL);
+    LLTS_EXPECT_EQ(store->active().seq, last);
 }
 
 LLTS_TEST(ControlPlane_Idempotency_VersionCheck_And_DeterministicJournal) {

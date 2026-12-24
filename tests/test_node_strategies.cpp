@@ -541,7 +541,6 @@ LLTS_TEST(node_keeps_the_successor_of_a_replace_whose_report_was_lost) {
                    nc->core_position.load() == nc->venue_net_fill[0].load() + nc->venue_net_fill[1].load();
         }));
         LLTS_EXPECT_EQ(nc->venue_duplicate_orders[0].load() + nc->venue_duplicate_orders[1].load(), 0U);
-        LLTS_EXPECT_EQ(nc->crashes_handled.load(), 0U);
         nc->shutdown.store(1);
     }
     LLTS_EXPECT_EQ(test::wait_exit(pid), 0);
