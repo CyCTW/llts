@@ -203,9 +203,11 @@ struct Node {
         std::snprintf(hex, sizeof(hex), "%06x", tag);
         run_dir = std::string("/tmp/llts-queued-") + hex;
         std::filesystem::remove_all(run_dir);
+        // A long leash: on a busy sanitizer runner the default 250 ms makes the watchdog kill the
+        // strategies over and over, and this test injects its own faults.
         sup = test::spawn_exe(LLTS_NODE_PATH,
                               {"supervisor", "--tag", hex, "--run-dir", run_dir, "--strategy", "0=queued_touch_mm",
-                               "--strategy", "1=queued_touch_mm", "--strategy-rate", "300:4"});
+                               "--strategy", "1=queued_touch_mm", "--strategy-rate", "300:4", "--strategy-leash-ms", "5000"});
         char ctl_name[32];
         std::snprintf(ctl_name, sizeof(ctl_name), "/l%s_ctl", hex);
         if (sup <= 0 || !wait_for(30'000, [&] {
