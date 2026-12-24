@@ -146,6 +146,9 @@ struct TradingCoreConfig {
     std::array<uint64_t, 2> venue_latency_ns{0, 0};
     bool atomic_replace{false};                    // false = non-atomic worst-case replace reserve
     uint64_t ack_timeout_ns{5'000'000'000ULL};     // RSK-03 PENDING_* -> UNKNOWN; 0 = off
+    // A cancel refused as "unknown order" of an order that is open here: how long the report that ended it
+    // may take, before the venue is reconciled. 0 = off (the order works on), as without ack timeouts.
+    uint64_t refused_cancel_wait_ns{200'000'000ULL};
     // llts_node: number of strategy processes (intent rings). Strategy id s belongs to the
     // process on ring s % rings (a StrategyGroup hosts several ids in one process); an intent
     // whose strategy id is not owned by its ring is dropped, and STRATEGY-scoped commands
@@ -192,6 +195,8 @@ inline constexpr uint32_t kParamMaxLoss = 3;
 // param1 = cancel reserve, param0 = window in ns
 inline constexpr uint32_t kParamAccountRate = 4;
 inline constexpr uint32_t kParamVenueRate = 5;
+// --refused-cancel-wait-ms: TradingCoreConfig::refused_cancel_wait_ns (value_ticks = ns; 0 = off)
+inline constexpr uint32_t kParamRefusedCancelWait = 6;
 
 template <typename Traits>
 class TradingCore {
@@ -235,6 +240,11 @@ public:
     uint32_t prev_venue_healthy{3U};
     uint64_t next_ack_scan_ns{0};
     uint32_t last_ack_timeout_venues{0};  // venues with timed-out orders and no reconciliation since
+    // Reconciliations for refused cancels: at least this far from the last one of the venue. Those refused
+    // in between share the next.
+    static constexpr uint64_t kRefusedCancelGapNs = 1'000'000'000ULL;
+    std::array<uint64_t, Traits::kVenues> last_recon_ns{};
+    uint64_t doubted_cancels{0};
     // HAL-01 (Group C decision 6): credit handed to the hardware fast path.
     HwCreditLedger hw{};
     // Message limits of the account and of each connection. Every message the core causes counts, its
@@ -383,6 +393,8 @@ public:
         prev_venue_healthy = 3U;
         next_ack_scan_ns = 0;
         last_ack_timeout_venues = 0;
+        last_recon_ns = {};
+        doubted_cancels = 0;
         hw = HwCreditLedger{};
         account_rate = {};
         venue_rate = {};
@@ -642,7 +654,8 @@ public:
         const bool second = et0 == protocol::ExecType::REJECTED && o != nullptr && !terminal &&
                             r.reject_reason == static_cast<uint8_t>(protocol::RejectReason::DUPLICATE_ORDER) &&
                             (!unanswered || cfg_.ack_timeout_ns != 0);
-        const bool applied = !second && eng.on_exec(r, dispatcher(s));
+        const bool doubted = et0 == protocol::ExecType::CANCEL_REJECTED && doubt_cancel(r, venue);
+        const bool applied = !second && !doubted && eng.on_exec(r, dispatcher(s));
         if (LLTS_UNLIKELY(applied && terminal)) {
             ++late_fills;
             if (Recon& rc = recon[venue < kVenues ? venue : 0U]; rc.active && rc.late_count++ < rc.late.size()) {
@@ -692,6 +705,21 @@ public:
         }
     }
 
+    bool doubt_cancel(const protocol::ExecutionReport& r, uint8_t venue) noexcept {
+        if (r.reject_reason != static_cast<uint8_t>(protocol::RejectReason::UNKNOWN_ORDER) ||
+            cfg_.refused_cancel_wait_ns == 0 || cfg_.ack_timeout_ns == 0 || venue >= kVenues) {
+            return false;
+        }
+        const uint64_t now = eng.now();
+        const uint64_t next = last_recon_ns[venue] == 0 ? 0 : last_recon_ns[venue] + kRefusedCancelGapNs;
+        const uint64_t due = std::min(std::max(now + cfg_.refused_cancel_wait_ns, next), now + cfg_.ack_timeout_ns);
+        if (!eng.doubt_cancel(r.client_order_id, due, cfg_.ack_timeout_ns)) {
+            return false;
+        }
+        ++doubted_cancels;
+        return true;
+    }
+
     // GW-01: one fill from venue v's drop copy (exchange truth, independent of the gateway). It is
     // applied exactly like a gateway report when the order is a live order of that venue and the
     // fill id is new; the gateway's copy then de-duplicates. That includes a replace successor
@@ -725,6 +753,7 @@ public:
     }
 
     [[nodiscard]] uint32_t reject_breaker() const noexcept { return cfg_.max_consecutive_rejects; }
+    [[nodiscard]] uint64_t refused_cancel_wait_ns() const noexcept { return cfg_.refused_cancel_wait_ns; }
 
     // ---- HAL-01 (Group C decision 6): hardware credit (see hw_credit.hpp) ------------------
     // Free headroom for a new hardware instance under the account limit, counting live orders
@@ -871,6 +900,8 @@ public:
                 // Recorded parameters (replay and snapshots see the same value as the live core).
                 if (c.target_id == kParamRejectBreaker && c.value_ticks >= 0) {
                     cfg_.max_consecutive_rejects = static_cast<uint32_t>(c.value_ticks);
+                } else if (c.target_id == kParamRefusedCancelWait && c.value_ticks >= 0) {
+                    cfg_.refused_cancel_wait_ns = static_cast<uint64_t>(c.value_ticks);
                 } else if (c.target_id == kParamMaxLoss && c.value_ticks >= 0) {
                     for (uint16_t sid = 0; sid < cfg_.strategy_slots && sid < Traits::kStrategies; ++sid) {
                         risk::RiskLimits l = eng.strategy_limits(sid);
@@ -937,6 +968,7 @@ public:
         rc.active = true;
         rc.request = req.command_id;
         last_ack_timeout_venues &= ~(1U << req.target_id);  // what timed out so far is part of this one
+        last_recon_ns[req.target_id] = eng.now();
         rc.clear();
         rc.closed_before = eng.closed_count();
         eng.for_each_live([&](const CoreOrder& o) {
@@ -1121,7 +1153,7 @@ public:
         Engine::put_all(w, sor, local_seq, ghosts, orphans, dropcopy_applied, consec_rejects, reject_breaker_trips,
                         dropcopy_seen, dropcopy_deferred, late_fills, taken_back, taken_back_unseen,
                         recon_leaves_breaks, foreign_intents, last_quote_mid, last_quote_ns, prev_venue_healthy,
-                        next_ack_scan_ns, last_ack_timeout_venues, cfg_, epoch_, hw, account_rate, venue_rate, limited_,
+                        next_ack_scan_ns, last_ack_timeout_venues, last_recon_ns, doubted_cancels, cfg_, epoch_, hw, account_rate, venue_rate, limited_,
                         clock_ns_);
         return true;
     }
@@ -1135,7 +1167,7 @@ public:
                Engine::get_all(r, sor, local_seq, ghosts, orphans, dropcopy_applied, consec_rejects, reject_breaker_trips,
                                dropcopy_seen, dropcopy_deferred, late_fills, taken_back, taken_back_unseen,
                                recon_leaves_breaks, foreign_intents, last_quote_mid, last_quote_ns, prev_venue_healthy,
-                               next_ack_scan_ns, last_ack_timeout_venues, cfg_, epoch_, hw, account_rate, venue_rate,
+                               next_ack_scan_ns, last_ack_timeout_venues, last_recon_ns, doubted_cancels, cfg_, epoch_, hw, account_rate, venue_rate,
                                limited_, clock_ns_);
     }
 

@@ -344,6 +344,25 @@ limits: account=100/s connection=100/s  cancels unsent=422 (OUCH=422 FIX=0) all_
   - Drop copy 是 SHM ring，不是獨立的 FIX drop-copy session；ring 滿時丟棄該筆並計數，閘道路徑與對帳仍會帶到該成交。
   - FIX venue 的視圖外殘單撤單依賴 FIX adapter 能否以未知 `ClOrdID` 送出撤單。
 
+### 撤單被回「沒有這張單」 {#refused-cancel}
+
+交易所以 `UNKNOWN_ORDER` 拒絕撤單，而 core 仍認為單子在場，有兩種可能，單看這則回報分不出來：
+
+- 單子剛成交或結束，回報還在路上。這是撤單與成交交錯的正常情況。
+- 新單從來沒有到達交易所。
+
+處理方式：
+
+1. 撤單維持未回覆，等 `--refused-cancel-wait-ms`（預設 200 ms，0 = 關閉）。這段時間內收到成交或撤單回報就照常結束，不需要對帳。
+2. 沒有等到，才把單子標為 `UNKNOWN` 並要求該交易所對帳。不在交易所就以 ghost 結案；仍在場就補送一次撤單。
+3. 同一張單只處理一次。第二次再被同樣拒絕，單子恢復在場並通知策略，不會一直對帳。
+
+- 等待與 `UNKNOWN` 期間，保留的曝險都不釋放。結案後才到的成交仍計入部位。
+- 同一個交易所因此而起的對帳，距離上一次對帳至少 1 秒，這段時間內的單子共用下一次。
+- 對帳期間，該交易所的閘道暫停送出新單、改單與撤單，收到清單後依序送出；另一個交易所不受影響。暫停的時間計入 `gw_recon_hold_ns[v]`（累計）與 `gw_recon_hold_max_ns[v]`（最長）。
+- 目前兩個模擬交易所對「已成交」與「從來沒有」回的代碼相同（OUCH `UNKNOWN_ORDER`、FIX `CxlRejReason = 1`）。標準 FIX 對已結束的單可能回 0（太晚），兩者都對應到 `UNKNOWN_ORDER`，處理方式相同。
+- 次數計入 `core_doubted_cancels`。ack 逾時關閉時（回測管線），維持原本的行為：單子恢復在場。
+
 ### 交易所拒絕代碼對照 {#reject-codes}
 
 交易所的拒絕代碼和內部的 `RejectReason` 是兩套編號，由 `venue_adapters.hpp` 的對照表轉換。`KILL_SWITCH`、`TRADING_LOCKED`、`STRATEGY_FAULTED`、`FENCED` 等只有本系統會產生，core 與策略宿主會據此動作（例如清空排隊的委託），所以不接受交易所送來這些值。

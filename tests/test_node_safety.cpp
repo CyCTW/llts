@@ -846,6 +846,41 @@ int stop_and_replay(Node& n) {
 }
 }  // namespace
 
+// ---------------------------------------------------------------------------------------------
+// Orders that never reached the venue (recorded by ord-gw, lost before the wire), then canceled: the
+// venue answers "unknown order". That refusal alone proves nothing, but the core must not keep such an
+// order, and the exposure it reserves, until something else happens to start a reconciliation.
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(NodeSettlesCanceledOrdersTheVenueNeverGot) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0x7U));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 50; }));
+    const auto live = [&] { return n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreLiveOrders].load(); };
+    const uint64_t runs0 = n.nc->core_recon_runs.load();
+    n.nc->fault_gw_unsent_news[0].store(4);
+    n.nc->fault_gw_unsent_news[1].store(4);
+    LLTS_REQUIRE(wait_for(20'000, [&] {
+        return n.nc->fault_gw_unsent_news[0].load() + n.nc->fault_gw_unsent_news[1].load() == 0;
+    }));
+    n.nc->trading_state.store(static_cast<uint32_t>(sup::TradingState::LOCKED));
+    n.nc->quiesce.store(1);
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool settled = wait_for(15'000, [&] {
+        return live() == 0 && n.nc->core_pending_buy.load() == 0 && n.nc->core_pending_sell.load() == 0;
+    });
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
+    std::printf("  settled=%d after %lld ms, live %llu, pending buy %lld sell %lld, reconciliations %llu, position %lld, "
+                "at the venues %lld\n",
+                settled ? 1 : 0, static_cast<long long>(ms.count()), static_cast<unsigned long long>(live()),
+                static_cast<long long>(n.nc->core_pending_buy.load()), static_cast<long long>(n.nc->core_pending_sell.load()),
+                static_cast<unsigned long long>(n.nc->core_recon_runs.load() - runs0),
+                static_cast<long long>(n.nc->core_position.load()),
+                static_cast<long long>(n.nc->venue_net_fill[0].load() + n.nc->venue_net_fill[1].load()));
+    LLTS_EXPECT_TRUE(settled);
+    LLTS_EXPECT_EQ(n.nc->core_position.load(), n.nc->venue_net_fill[0].load() + n.nc->venue_net_fill[1].load());
+    LLTS_EXPECT_EQ(stop_and_replay(n), 0);
+}
+
 // After an emergency stop no strategy sends anything (the exit gate is closed), and that is when the
 // cancels matter. Here an order never reached the venue and its cancel is lost as well: nobody will ever
 // answer, so the core has to notice by itself.

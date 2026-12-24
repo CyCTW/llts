@@ -594,6 +594,8 @@ struct NodeControl {
     // ---- Group C decision 8: chaos scenarios S04 / S05 / S10 / S14 against the real node ----
     std::atomic<uint32_t> core_reject_breaker{0};          // --reject-breaker N (recorded UPDATE_PARAM)
     std::atomic<uint64_t> core_reject_breaker_trips{0};
+    std::atomic<uint64_t> core_refused_cancel_wait_ns{200'000'000};  // --refused-cancel-wait-ms (recorded)
+    std::atomic<uint64_t> core_doubted_cancels{0};  // cancels refused although the core has the order open
     // --strategy-rate per core strategy id, set in Stage 0: the core's limit (recorded UPDATE_PARAM);
     // a strategy that queues counts it as well.
     uint64_t strategy_msgs_per_sec[kCoreStrategySlots]{};
@@ -786,6 +788,8 @@ struct NodeControl {
     std::atomic<uint64_t> gw_recon_venue_rows[kNumVenues]{};      // live orders the venue reported
     std::atomic<uint64_t> gw_recon_view_only[kNumVenues]{};       // live in the view, unknown to the venue
     std::atomic<uint64_t> gw_recon_venue_only[kNumVenues]{};      // live at the venue, missing from the view
+    std::atomic<uint64_t> gw_recon_hold_ns[kNumVenues]{};      // time orders and cancels waited for reconciliations
+    std::atomic<uint64_t> gw_recon_hold_max_ns[kNumVenues]{};  // the longest one
     std::atomic<uint64_t> core_dropcopy_applied{0};   // fills the core took from the drop copy first
     std::atomic<uint64_t> core_dropcopy_seen{0};      // drop-copy fills already applied via the gateway
     std::atomic<uint64_t> core_dropcopy_deferred{0};  // drop-copy fills left to the gateway path

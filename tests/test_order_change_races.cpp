@@ -781,12 +781,13 @@ struct Journaled {
     std::vector<protocol::OrderIntent> wire;
     std::unique_ptr<SmallCore> core{std::make_unique<SmallCore>(config())};
     uint64_t t{10};
+    static inline uint64_t ack_timeout_ns = 0;
 
     static core::TradingCoreConfig config() {
         core::TradingCoreConfig c{};
         c.strategy_slots = 4;
         c.rings = 2;  // process 0 runs strategies 0 and 2
-        c.ack_timeout_ns = 0;
+        c.ack_timeout_ns = ack_timeout_ns;
         return c;
     }
     template <class T>
@@ -1732,6 +1733,152 @@ LLTS_TEST(order_taken_back_is_the_same_after_a_restart_and_on_the_standby) {
         next->report(venue(kB, ExecType::CANCELED));
         LLTS_EXPECT_EQ(next->core->eng.live_orders(), 1U);  // 21
     }
+}
+
+// ---- a cancel refused because the venue does not know the order ------------------------------------
+
+namespace {
+protocol::ExecutionReport refused_cancel(uint64_t clord, RejectReason why = RejectReason::UNKNOWN_ORDER) {
+    auto r = venue(clord, ExecType::CANCEL_REJECTED);
+    r.reject_reason = static_cast<uint8_t>(why);
+    return r;
+}
+constexpr uint64_t kWait = core::TradingCoreConfig{}.refused_cancel_wait_ns, kScan = 100'000'000;
+constexpr uint64_t kGap = Core::kRefusedCancelGapNs;
+
+// A canceled order; the venue answers at `t`.
+uint64_t canceled_order(World& w, uint64_t t, int64_t px = 100) {
+    const uint64_t id = w.decide(Decide::NEW_ORDER, 0, px, 10);
+    w.core->intent(core::CoreInput{w.intents.v.back(), 1U, 0, 1U}, t, w.sink);
+    w.core_at = w.intents.v.size();
+    w.core->intent(core::CoreInput{cancel_of(id), 1U, 0, 1U}, t, w.sink);
+    LLTS_EXPECT_TRUE(w.state(id) == CoreOrderState::PENDING_CANCEL);
+    return id;
+}
+void venue_at(World& w, uint64_t t, protocol::ExecutionReport r) {
+    r.header.ts_ns = t;
+    w.from_venue(r);
+}
+}  // namespace
+
+// It never got there, or it has just been filled: the refusal does not say. The core waits a moment for
+// the fill, then asks the venue. Until then nothing that was reserved is released.
+LLTS_TEST(refused_cancel_of_an_unknown_order_is_reconciled) {
+    World w(kTimeout);
+    const uint64_t a = canceled_order(w, 60 * kSec);
+    venue_at(w, 60 * kSec, refused_cancel(a));
+    LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::PENDING_CANCEL);
+    LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 10);
+    LLTS_EXPECT_FALSE(w.core->clock_due(3U, 60 * kSec + kWait - 1));
+    LLTS_EXPECT_FALSE(w.clock(60 * kSec + kWait - 1));
+    LLTS_EXPECT_TRUE(w.core->clock_due(3U, 60 * kSec + kWait + 2 * kScan));  // also while the strategies are silent
+    LLTS_EXPECT_TRUE(w.clock(60 * kSec + kWait + 2 * kScan));
+    LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::UNKNOWN);
+    LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 10);
+    w.reconcile(61 * kSec, {});
+    w.host_reads_reports();
+    LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::REJECTED);
+    LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 0);
+    LLTS_EXPECT_EQ(w.core->eng.unknown_orders(), 0U);
+    LLTS_EXPECT_EQ(w.host.live_orders(), 0U);
+    // it was filled after all, and the report was slow
+    w.from_venue(fill_of(a, 10, 0, 0x751));
+    LLTS_EXPECT_FALSE(w.core->drop_copy(0, fill_of(a, 10, 0, 0x751), w.sink));
+    LLTS_EXPECT_EQ(w.core->eng.account_position(1), 10);
+}
+
+// The usual case: the fill crossed the cancel. It arrives within the wait and nothing is reconciled.
+LLTS_TEST(refused_cancel_that_crossed_a_fill_needs_no_reconciliation) {
+    for (const ExecType end : {ExecType::FILL, ExecType::CANCELED}) {
+        World w(kTimeout);
+        const uint64_t a = canceled_order(w, 60 * kSec);
+        venue_at(w, 60 * kSec, refused_cancel(a));
+        venue_at(w, 60 * kSec + kWait / 2, end == ExecType::FILL ? fill_of(a, 10, 0, 0x761) : venue(a, end));
+        LLTS_EXPECT_EQ(w.core->eng.account_position(1), end == ExecType::FILL ? 10 : 0);
+        LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 0);
+        LLTS_EXPECT_FALSE(w.clock(70 * kSec));
+        LLTS_EXPECT_EQ(w.core->eng.unknown_orders(), 0U);
+    }
+}
+
+// The venue does have it (it answered too soon, or wrongly). The cancel is sent again, once: a venue
+// that keeps saying so must not keep the core reconciling.
+LLTS_TEST(refused_cancel_of_an_order_the_venue_has_is_sent_again_once) {
+    World w(kTimeout);
+    const uint64_t a = canceled_order(w, 60 * kSec);
+    venue_at(w, 60 * kSec, refused_cancel(a));
+    LLTS_EXPECT_TRUE(w.clock(61 * kSec));
+    w.reconcile(61 * kSec, {a});
+    LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::PENDING_CANCEL);
+    LLTS_EXPECT_EQ(w.cancels_on_wire(a), 2U);
+    venue_at(w, 62 * kSec, refused_cancel(a));
+    LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::LIVE);
+    LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 10);
+    LLTS_EXPECT_FALSE(w.clock(80 * kSec));
+    LLTS_EXPECT_EQ(w.cancels_on_wire(a), 2U);
+}
+
+// Many at once are one reconciliation, and a stream of them is one per kRefusedCancelGapNs.
+LLTS_TEST(refused_cancels_share_a_reconciliation) {
+    World w(kTimeout);
+    unsigned runs = 0;
+    uint64_t now = 60 * kSec, last = 0;
+    std::size_t refused = 0;
+    for (unsigned step = 0; step < 450; ++step, now += 10'000'000) {  // 4.5 s, one more every 20 ms for 3 s
+        if (step < 300 && step % 2 == 0) {
+            venue_at(w, now, refused_cancel(canceled_order(w, now, 50 + static_cast<int64_t>(step % 40))));
+            ++refused;
+        } else {
+            w.core->intent(core::CoreInput{cancel_of(999'999), 1U, 0, 1U}, now, w.sink);
+        }
+        w.host_reads_reports();
+        if (w.core->last_ack_timeout_venues != 0) {
+            LLTS_EXPECT_TRUE(last == 0 || now - last >= kGap);
+            last = now;
+            ++runs;
+            w.reconcile(now, {});
+        }
+    }
+    std::printf("  %zu refused cancels in 3 s, %u reconciliations\n", refused, runs);
+    LLTS_EXPECT_TRUE(runs >= 3U && runs <= 5U);
+    LLTS_EXPECT_EQ(w.core->eng.live_orders(), 0U);
+    LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 0);
+}
+
+// Any other refusal means the order works on. So does this one where nobody can reconcile.
+LLTS_TEST(refused_cancel_for_another_reason_leaves_the_order_working) {
+    for (const RejectReason why : {RejectReason::NONE, RejectReason::NO_ROUTE, RejectReason::THROTTLED,
+                                   RejectReason::UNKNOWN_ORDER}) {
+        World w(why == RejectReason::UNKNOWN_ORDER ? 0 : kTimeout);
+        const uint64_t a = canceled_order(w, 60 * kSec);
+        venue_at(w, 60 * kSec, refused_cancel(a, why));
+        LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::LIVE);
+        LLTS_EXPECT_FALSE(w.clock(80 * kSec));
+    }
+}
+
+// The core dies anywhere between the refusal and the end: the next one reconciles first and asks again.
+LLTS_TEST(refused_cancel_is_settled_after_a_core_restart_too) {
+    Journaled::ack_timeout_ns = kTimeout;
+    for (const bool at_venue : {false, true}) {
+        auto live = replacing_node();
+        live->report(venue(kA, ExecType::REPLACED, 101, 10, 10, kB));
+        live->t = 60 * kSec;
+        live->intent(OrderAction::CANCEL, kB, kB, 0, 0);
+        const std::size_t before = live->wal.size();
+        auto refused = refused_cancel(kB);
+        refused.header.ts_ns = 60 * kSec;
+        live->report(refused);
+        LLTS_EXPECT_EQ(live->core->doubted_cancels, 1U);
+        for (std::size_t cut = before; cut <= live->wal.size(); ++cut) {
+            auto next = live->replacement(cut);
+            next->reconcile(at_venue ? std::vector<uint64_t>{kB, kOther} : std::vector<uint64_t>{kOther});
+            LLTS_EXPECT_EQ(next->cancels(kB), at_venue ? 1U : 0U);
+            LLTS_EXPECT_EQ(next->core->eng.live_orders(), at_venue ? 2U : 1U);
+            LLTS_EXPECT_EQ(next->core->eng.account_pending_buy(1), at_venue ? 20 : 10);
+        }
+    }
+    Journaled::ack_timeout_ns = 0;
 }
 
 // ---- a refused duplicate of an order the venue holds -----------------------------------------------
