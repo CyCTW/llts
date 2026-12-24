@@ -16,6 +16,7 @@
 #include "llts/ipc/shm_region.hpp"
 #include "llts/ha/ha_fencing.hpp"
 #include "llts/protocol/canonical_events.hpp"
+#include "llts/risk/rate_window.hpp"
 
 namespace llts::sup {
 
@@ -211,6 +212,8 @@ struct alignas(kProcSlotPage) ProcSlot {
 };
 static_assert(sizeof(ProcSlot) == kProcSlotPage);
 
+enum class GwCancel : uint8_t { NONE = 0, WAITING = 1, SENT = 2 };
+
 // Order view kept by each ord-gw in SHM so that it survives an ord-gw restart.
 struct GwOrderEntry {
     uint64_t clord{0};
@@ -223,6 +226,11 @@ struct GwOrderEntry {
     uint8_t strategy{0};
     uint8_t used{0};
     uint64_t repl{0};  // RSK-10: successor id of a replace in flight (0 = none)
+    // Message limits (gw_send_gate.hpp): a cancel waiting for a permit is remembered here, so it
+    // outlives the gateway process. cancel_seq = its place in line.
+    GwCancel cancel{GwCancel::NONE};
+    uint32_t cancel_seq{0};
+    uint64_t cancel_ns{0};  // when the core decided it
 };
 
 inline constexpr std::size_t kGwOrderCap = 1U << 15;
@@ -579,8 +587,27 @@ struct NodeControl {
     // ---- Group C decision 8: chaos scenarios S04 / S05 / S10 / S14 against the real node ----
     std::atomic<uint32_t> core_reject_breaker{0};          // --reject-breaker N (recorded UPDATE_PARAM)
     std::atomic<uint64_t> core_reject_breaker_trips{0};
-    uint64_t strategy_msgs_per_sec{0};  // --strategy-rate, set in Stage 0: the core's limit (recorded
-    uint64_t strategy_burst{0};         // UPDATE_PARAM); a strategy that queues counts it as well
+    // --strategy-rate per core strategy id, set in Stage 0: the core's limit (recorded UPDATE_PARAM);
+    // a strategy that queues counts it as well.
+    uint64_t strategy_msgs_per_sec[kCoreStrategySlots]{};
+    uint64_t strategy_burst[kCoreStrategySlots]{};
+    // --account-rate / --venue-rate: what each ord-gw claims right before it writes a message, shared by
+    // both gateways and the core's hardware rules. Set in Stage 0; never reset while the node runs.
+    risk::RatePermits account_permits{};
+    risk::RatePermits venue_permits[kNumVenues]{};
+    uint64_t cancel_drain_ns{0};                               // longest a shutdown waits for cancels
+    std::atomic<uint64_t> gw_cancels_waiting[kNumVenues]{};    // cancels not sent yet, over the limit
+    std::atomic<uint64_t> gw_cancels_since_ns[kNumVenues]{};   // when the oldest of them was decided; 0: none
+    std::atomic<uint32_t> gw_cancels_need_account[kNumVenues]{};  // 1: they wait for the account's limit
+    std::atomic<uint64_t> gw_openings_waiting[kNumVenues]{};   // NEW / REPLACE held back
+    std::atomic<uint64_t> gw_cancels_delayed[kNumVenues]{};    // had to wait (total)
+    std::atomic<uint64_t> gw_openings_delayed[kNumVenues]{};
+    std::atomic<uint64_t> gw_openings_withdrawn[kNumVenues]{}; // held back, then canceled: never sent
+    std::atomic<uint64_t> gw_cancels_pruned[kNumVenues]{};     // the order ended before its cancel went
+    // exchange-sim's own count of what arrived, only with a limit: most messages within one second.
+    std::atomic<uint64_t> venue_peak_msgs_per_s[kNumVenues]{};
+    std::atomic<uint64_t> venue_peak_msgs_per_s_account{0};
+    std::atomic<uint64_t> venue_msgs[kNumVenues]{};
     int64_t max_loss_ticks{0};          // --max-loss-ticks, set in Stage 0 (recorded UPDATE_PARAM); 0 = off
     std::atomic<uint64_t> core_loss_kills{0};              // strategies killed by it
     std::atomic<uint32_t> core_strategy_killed_mask{0};    // bit s: core strategy slot s killed

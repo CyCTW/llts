@@ -29,6 +29,10 @@ struct FixSessionConfig {
     // A ResendRequest (or part of the resent range) can itself be lost. If the gap has not
     // closed after this long, the request is re-issued from the current next_in.
     uint64_t resend_timeout_ns{200'000'000ULL};
+    // false: a ResendRequest is answered with SequenceReset-GapFill only. Resent orders would be
+    // messages outside a message limit, and late ones; the owner of the session sends what is still
+    // needed again (FixSessionStats::app_not_resent counts what was skipped).
+    bool resend_app{true};
 };
 
 // Sequence numbers that survive a process restart (lives in SHM or an mmap'd file owned by
@@ -47,6 +51,7 @@ struct FixSessionStats {
     uint64_t resend_requests_received{0};
     uint64_t messages_resent{0};
     uint64_t gap_fills_sent{0};
+    uint64_t app_not_resent{0};
     uint64_t gap_fills_received{0};
     uint64_t possdup_ignored{0};
     uint64_t gapped_ignored{0};
@@ -63,7 +68,7 @@ struct FixSessionStats {
 //     (the request or the resent messages may have been lost as well).
 //   - ResendRequest from the peer: stored application messages are re-sent with
 //     PossDupFlag=Y + OrigSendingTime; admin messages and evicted entries become
-//     SequenceReset-GapFill.
+//     SequenceReset-GapFill (so do application messages with FixSessionConfig::resend_app off).
 //   - SequenceReset (GapFill and Reset modes), Heartbeat / TestRequest liveness, Logout.
 //   - Optional FixSeqPersist so a restarted gateway resumes its sequence numbers.
 //
@@ -303,7 +308,8 @@ private:
         uint64_t gap_start = 0;
         for (uint64_t s = begin; s <= end; ++s) {
             const StoredMsg& m = store_[s & (StoreCapacity - 1U)];
-            if (m.seq == s) {
+            stats_.app_not_resent += m.seq == s && !cfg_.resend_app ? 1U : 0U;
+            if (m.seq == s && cfg_.resend_app) {
                 if (gap_start != 0) {
                     send_gap_fill(gap_start, s, now_ns);
                     gap_start = 0;

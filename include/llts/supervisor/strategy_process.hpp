@@ -47,6 +47,11 @@ struct TradingEra {
     uint32_t killed_mask{0};  // bit = core strategy id
 };
 
+struct MessageRate {
+    uint64_t per_sec{0};  // 0 = no limit
+    uint64_t burst{0};
+};
+
 struct StrategyProcessIo {
     ipc::ShmSpmcRing* market{nullptr};   // md-gw -> every strategy (MarketBook5Snapshot)
     ipc::ShmSpscRing* intents{nullptr};  // this strategy -> core (OrderIntent), producer bound
@@ -60,6 +65,7 @@ struct StrategyProcessIo {
     bool (*may_trade)(void* node){nullptr};          // exit gate open (ARMED) && !quiesce
     int64_t (*core_position)(void* node, uint8_t sid){nullptr};  // the core's ledger for one strategy id
     exec::OrderIdGenerator (*ids_for)(void* node, uint8_t sid){nullptr};  // group member id spaces
+    MessageRate (*rate_for)(void* node, uint8_t sid){nullptr};             // group member rates
     TradingEra (*era)(void* node){nullptr};                      // only read for strategies with a queue
     void (*idle)(void* node, bool did_work){nullptr};
     void (*stat)(void* node, std::size_t idx, uint64_t v){nullptr};
@@ -82,6 +88,7 @@ struct StrategyRegistration {
     std::string_view name;
     std::string_view summary;
     StrategyMain main{nullptr};  // nullptr = the node's built-in legacy demo loop
+    std::size_t members{1};      // strategy ids it trades (a group: one each)
 };
 
 namespace detail {
@@ -232,6 +239,10 @@ int run_hosted_group(StrategyProcessIo& io, strategy::StrategyGroup<S...> proto,
     }
     auto host = std::make_unique<strategy::GroupHost<G>>(*group, io.host, ids, static_cast<uint8_t>(kNumStrategies),
                                                           kNodeGroupWatchdog);
+    for (std::size_t i = 0; i < G::kSize && io.rate_for != nullptr; ++i) {
+        const MessageRate r = io.rate_for(io.node, host->member_strategy_id(i));
+        host->set_rate_limit(i, r.per_sec, r.burst);
+    }
     return run_host_loop(
         io, *host,
         [&] {
@@ -269,7 +280,7 @@ int hosted_group_main(StrategyProcessIo& io) {
 template <typename G, G (*Make)() = &default_make<G>>
     requires strategy::is_strategy_group_v<G>
 constexpr StrategyRegistration hosted_group(std::string_view name, std::string_view summary) noexcept {
-    return StrategyRegistration{name, summary, &hosted_group_main<G, Make>};
+    return StrategyRegistration{name, summary, &hosted_group_main<G, Make>, G::kSize};
 }
 
 constexpr StrategyRegistration demo_strategy(std::string_view name, std::string_view summary) noexcept {

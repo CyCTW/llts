@@ -93,7 +93,7 @@ flowchart TB
 
 | 指令 | 路徑 | 說明 |
 | :--- | :--- | :--- |
-| `status` | 唯讀 | 階段、`TRADING`、`oob_kill`、`operator_hold`、ARM 次數／拒絕遮罩、journal、core 部位、硬體快路徑與各槽位 pid／狀態／重啟次數 |
+| `status` | 唯讀 | 階段、`TRADING`、`oob_kill`、`operator_hold`、ARM 次數／拒絕遮罩、journal、core 部位、硬體快路徑與各槽位 pid／狀態／重啟次數；有設[訊息上限](/specs/core-modules#message-limits)時，另有一行顯示未送出的撤單數與預計送完的時間 |
 | `stats` | 唯讀 | telemetryd 遙測快照：行情延遲、各 venue T2T、下單／行情速率、journal lag 與快照年齡 |
 | `arm` / `disarm` | CLI 信箱 → ctrl → `cc` → core | 全域 ARM 經 `CoreArmAuthority` 完整檢核；`arm --strategy N` 為策略層 ARM，也是解除該策略急停（虧損上限、連續拒單熔斷）的唯一方法 |
 | `kill` / `restore` | 同上 | `KILL_SWITCH`，`--strategy N` / `--instrument N` / 預設全域；`restore` 需授權 |

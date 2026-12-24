@@ -33,7 +33,7 @@ inline constexpr std::array kNodeStrategies{
 - `sup::hosted<S, Make>()` 在編譯期實例化 `run_hosted_strategy<S>()`，註冊表只存名稱與函式指標。策略本身在自己的迴圈內被內聯，熱路徑上沒有虛擬呼叫，和 `TradingPipeline` 內一樣。
 - 未指定的槽位跑 `demo`，也就是原本的示範策略，**程式碼與行為完全不變**；既有節點測試、混沌套件與黃金 hash 都不受影響。
 - 槽位名稱由 supervisor 在 Stage 0 寫進 `NodeControl::strategy_name`（策略程序唯讀）。名稱不在註冊表內時 supervisor 直接以結束碼 1 拒絕啟動。
-- `--strategy-rate N[:BURST]` 限制每個策略每秒最多 N 筆新單與改單，各策略分開計算；撤單不計入，預設 0（不限）。設定以 `UPDATE_PARAM` 寫入 WAL，重播、快照與熱備接管用的是同一個值。沒有開啟[宿主排隊](/guide/strategy-dev#order-queue)的策略，超過時收到 `THROTTLED`；開啟的則等到有額度再送。
+- `--strategy-rate [SID=]N[:BURST]` 限制每個策略每秒最多 N 筆新單與改單，各策略分開計算；撤單不計入，預設 0（不限）。不加 `SID=` 是所有策略的預設值，加上則只設定一個策略，可以重複使用。有設[帳戶或連線上限](/specs/core-modules#message-limits)時，各策略的總和必須放得進上限，否則拒絕啟動。設定以 `UPDATE_PARAM` 寫入 WAL，重播、快照與熱備接管用的是同一個值。沒有開啟[宿主排隊](/guide/strategy-dev#order-queue)的策略，超過時收到 `THROTTLED`；開啟的則等到有額度再送。
 - `--max-loss-ticks N` 是每個策略的虧損上限：以 BBO 中價計算已實現加未實現損益，低於或等於 −N 就急停該策略並撤掉它的委託，預設 0（關閉）。設定以 `UPDATE_PARAM` 寫入 WAL。急停在策略重啟、core 重啟與熱備接管後都維持，[只有操作員能解除](/specs/core-modules#strategy-kill)。
 - 不想改本 repo 的註冊表時，可用 `cmake -DLLTS_NODE_STRATEGIES_HEADER=/abs/path/my_registry.hpp` 換成自己的註冊表標頭（同樣定義 `llts::node_registry::kNodeStrategies`）。
 
