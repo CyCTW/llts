@@ -3,7 +3,7 @@
 本章規定 `llts_node` 多程序節點的**持久化與重播契約**：core 的單一寫入者 WAL 如何在 journald 變慢、停止或被殺時維持「不丟失、不覆寫、可驗證」，行情如何由 md-gw 獨立記錄，以及離線重播到底驗證了什麼、沒驗證什麼。
 
 ::: info 適用範圍與版本
-本章描述的是**目前已實作**的行為（`include/llts/persistence/node_wal.hpp`、`node_market.hpp`、`node_decisions.hpp`、`node_replay.hpp`、`apps/llts_node.cpp`），capture 格式版本 `kVersion = 6`（較舊版本的 capture 以 `VERSION` 拒絕重播，見[版本與相容性](#capture-version)）、分段格式 `kSegFormatVersion = 2`。標示「規劃」的段落尚未實作。
+本章描述的是**目前已實作**的行為（`include/llts/persistence/node_wal.hpp`、`node_market.hpp`、`node_decisions.hpp`、`node_replay.hpp`、`apps/llts_node.cpp`），capture 格式版本 `kVersion = 7`（較舊版本的 capture 以 `VERSION` 拒絕重播，見[版本與相容性](#capture-version)）、分段格式 `kSegFormatVersion = 2`。標示「規劃」的段落尚未實作。
 :::
 
 ---
@@ -129,12 +129,12 @@ supervisor 看到 `journal_recovery_ready` 後每 100 ms 最多請求一次 ARM�
 ### journald 複寫與 core 快照（SUP-04，組 C 決議 5）
 
 - **複寫**：每次 group commit 成功、公布 `journal_durable` 之後，journald 把剛持久化的 frame 推給每個**非主 core** slot 的複寫 ring（`rpl0` 給 slot 7、`rpl1` 給 slot 10），再釋放 `jtp` 槽位。複寫不阻塞：ring 滿時丟棄並計入 `ha_repl_dropped`。熱備發現序號跳號時，用 `apply_durable(dir, from, through)` 從磁碟補讀（最多每 20 ms 一次）。因為先公布持久化序號才推送，熱備收到的任何 frame 都已經在磁碟上。
-- **快照**：熱備每 `--snapshot-every N` 筆（預設 200,000）把整個 core 狀態（`MultiStrategyCore` 全部表、SOR、ghost/orphan、drop copy 計數、`local_seq`、epoch 等）寫成 `snapshot/core-<wal_seq>.snap`。寫入順序是暫存檔、`fsync`、`rename`、目錄 `fsync`，只保留 2 份。標頭帶 capture id、WAL 序號、payload FNV-1a 與 core 狀態 CRC；載入時任一項不符就改用前一份。快照格式版本為 2（委託多一個 `cancel_owed` 旗標），其他版本的快照會被略過、改從完整 WAL 還原。對帳進行中的狀態不寫快照。
+- **快照**：熱備每 `--snapshot-every N` 筆（預設 200,000）把整個 core 狀態（`MultiStrategyCore` 全部表、SOR、ghost/orphan、drop copy 計數、`local_seq`、epoch 等）寫成 `snapshot/core-<wal_seq>.snap`。寫入順序是暫存檔、`fsync`、`rename`、目錄 `fsync`，只保留 2 份。標頭帶 capture id、WAL 序號、payload FNV-1a 與 core 狀態 CRC；載入時任一項不符就改用前一份。快照格式版本為 3（版本 2 的委託多一個 `cancel_owed` 旗標；版本 3 加上帳戶與連線的訊息名額，以及委託的撤單決定時間），其他版本的快照會被略過、改從完整 WAL 還原。對帳進行中的狀態不寫快照。
 - **等價性**：`core_snapshot_plus_suffix_equals_full_history` 驗證「載入快照 + 套用其後紀錄」與「從頭套用」得到逐位元組相同的狀態與相同的輸出。
 
 ---
 
-## 五、記錄內容（capture v6）
+## 五、記錄內容（capture v7）
 
 ### 版本與相容性 {#capture-version}
 
@@ -148,11 +148,12 @@ supervisor 看到 `journal_recovery_ready` 後每 100 ms 最多請求一次 ARM�
 | 4 | 紀錄配置與版本 3 相同；新單、改單因 core 的速率限制被拒時，`STRATEGY_OUTPUT` 的 `last_price_ticks` 帶可以重試的時間（之前為 0）；`UPDATE_PARAM` 新增目標 2（`--strategy-rate`，每個策略的訊息速率） | 版本 3 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION` |
 | 5 | 紀錄配置與版本 4 相同；改單的後繼單還沒收到 `REPLACED` 時，`DROP_COPY` 裡它的成交會直接套用（先完成改單，再記成交），之前留給閘道路徑 | 版本 4 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`。每次冷啟動都建立新 capture，升級不需轉檔 |
 | 6 | 撤單有自己的 ACK 計時：交易所一直沒有回應時，委託轉為 `UNKNOWN` 並觸發對帳，仍在場就再送一次撤單；L3 委託簿放不下委託時，`md-gw` 改為標記行情失效並重新要快照，不再發布不完整的簿；`MARKET_READ` 由 32 B 增為 40 B，多了計價用的中價，虧損上限的急停因此能在重啟後還原；supervisor 自動送的策略 ARM 不再解除急停；`UPDATE_PARAM` 新增目標 3（`--max-loss-ticks`） | 版本 5 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`。每次冷啟動都建立新 capture，升級不需轉檔 |
+| 7 | 紀錄配置與版本 6 相同；`UPDATE_PARAM` 新增目標 4、5（帳戶與連線的[訊息上限](/specs/core-modules#message-limits)），目標 2 的 `param0` 可指定單一策略；`CANCEL` 帶旗標 `0x0100` 代表收回還留在閘道的改單；`STRATEGY_INPUT` 的健康欄位以第 18–31 位元記錄兩個閘道的撤單已經等了多久 | 版本 6 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`。沒有設上限時，決策與版本 6 相同 |
 
 每次 supervisor 冷啟動（`boot_epoch` 遞增）建立一個**不可重用**的 capture 目錄：
 
 ```text
-<run-dir>/capture-<boot_epoch>/manifest   llts-capture version=6 capture_id=… boot_epoch=… ring_frames=…
+<run-dir>/capture-<boot_epoch>/manifest   llts-capture version=7 capture_id=… boot_epoch=… ring_frames=…
 <run-dir>/capture-<boot_epoch>/journal/   core WAL（journald 寫）
 <run-dir>/capture-<boot_epoch>/market/    md-gw 原始輸入（md-gw 自己寫）
 <run-dir>/journal、<run-dir>/market        相容用 symlink，指向目前的 capture

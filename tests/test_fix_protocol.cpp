@@ -342,6 +342,35 @@ LLTS_TEST(fix_session_restart_with_lost_outbound_store_gap_fills) {
     LLTS_EXPECT_EQ(p.acc->next_in_seq(), p.ini->next_out_seq());
 }
 
+// With a message limit the gateway does not repeat old orders on request: the missing numbers are
+// closed with GapFill only, and the session goes on.
+LLTS_TEST(fix_session_without_resending_only_gap_fills) {
+    SessionPair p;
+    FixSessionConfig cfg{"LLTS", "VENUE", 1'000'000'000ULL, true, 5'000'000ULL};
+    cfg.resend_app = false;
+    p.ini = std::make_unique<FixSession<>>(cfg);
+    p.ini->set_transport(&p.to_acc, &Link::send);
+    p.ini->logon(p.now);
+    p.pump();
+    p.to_acc.down = true;
+    for (uint64_t i = 1; i <= 5; ++i) {
+        (void)p.ini->send_app(msg_type::NewOrderSingle, p.now, [&](FixWriter& w) { SessionPair::add_clord(w, i); });
+    }
+    p.to_acc.down = false;
+    // #6 shows the gap and is dropped with it; it is not repeated either.
+    (void)p.ini->send_app(msg_type::NewOrderSingle, p.now, [&](FixWriter& w) { SessionPair::add_clord(w, 6); });
+    p.pump();
+    LLTS_EXPECT_EQ(p.acc->stats().resend_requests_sent, 1ULL);
+    LLTS_EXPECT_EQ(p.ini->stats().messages_resent, 0ULL);
+    LLTS_EXPECT_EQ(p.ini->stats().app_not_resent, 6ULL);
+    LLTS_EXPECT_TRUE(p.acc_got.empty());
+    LLTS_EXPECT_EQ(p.acc->next_in_seq(), p.ini->next_out_seq());
+    (void)p.ini->send_app(msg_type::NewOrderSingle, p.now, [&](FixWriter& w) { SessionPair::add_clord(w, 7); });
+    p.pump();
+    LLTS_REQUIRE(p.acc_got.size() == 1);
+    LLTS_EXPECT_EQ(p.acc_got[0], 7ULL);
+}
+
 LLTS_TEST(fix_session_test_request_timeout) {
     SessionPair p;
     p.ini->logon(p.now);

@@ -130,6 +130,11 @@ struct StrategyStats {
     uint64_t rejected_change{0};    // CANCEL / REPLACE of an order with a change in flight (THROTTLED)
 };
 
+// Core -> ord-gw only, in header.flags of a CANCEL: the order has a replace in flight. If the gateway
+// still holds that replace back (message limit), it must refuse it now; otherwise this is no message to
+// the venue. The cancel itself follows once the replace is answered.
+inline constexpr uint16_t kFlagRecallReplace = 0x0100;
+
 // Output actions produced by the core for the order gateways.
 struct CoreAction {
     enum class Kind : uint8_t { SEND_NEW = 1, SEND_CANCEL = 2, SEND_REPLACE = 3 };
@@ -151,6 +156,7 @@ public:
     MultiStrategyCore()
         : tier1_(std::make_unique<Tier1Risk>()),
           orders_(std::make_unique<CoreOrder[]>(MaxOrders)),
+          cancel_ns_(std::make_unique<uint64_t[]>(MaxOrders)),
           index_(std::make_unique<int32_t[]>(kHashCap)),
           index_keys_(std::make_unique<uint64_t[]>(kHashCap)),
           dedup_(std::make_unique<uint64_t[]>(kDedupCap)) {
@@ -160,6 +166,7 @@ public:
     void reset() noexcept {
         for (std::size_t i = 0; i < MaxOrders; ++i) {
             orders_[i] = CoreOrder{};
+            cancel_ns_[i] = 0;
         }
         for (std::size_t i = 0; i < kHashCap; ++i) {
             index_[i] = -1;
@@ -191,6 +198,8 @@ public:
         unknown_reports_ = 0;
         live_orders_ = 0;
         unknown_orders_ = 0;
+        rate_ready_ns_ = 0;
+        recall_replaces_ = false;
     }
 
     void configure_strategy(uint16_t sid, const StrategyBudget& b) noexcept {
@@ -215,8 +224,13 @@ public:
     [[nodiscard]] const StrategyBudget& strategy_limits(uint16_t sid) const noexcept {
         return strat_[sid].risk.limits();
     }
-    // Valid right after on_intent() refused a NEW / REPLACE with THROTTLED: when the strategy's rate
-    // limit admits the next message. 0: refused because the order has a change in flight.
+    // Message limits above the strategies' own (account, connection): no NEW / REPLACE before `ns`.
+    // 0 = no limit. Set by the owner of those limits before on_intent().
+    void set_rate_gate(uint64_t ns) noexcept { rate_ready_ns_ = ns; }
+    // The gateway may hold a REPLACE back: an order that must be canceled meanwhile asks for it back.
+    void set_recall_replaces(bool on) noexcept { recall_replaces_ = on; }
+    // Valid right after on_intent() refused a NEW / REPLACE with THROTTLED: when the rate limits
+    // admit the next message. 0: refused because the order has a change in flight.
     [[nodiscard]] uint64_t throttled_until_ns() const noexcept { return throttled_until_ns_; }
 
     [[nodiscard]] bool strategy_killed(uint16_t sid) const noexcept {
@@ -370,10 +384,13 @@ public:
         auto crosses = [&]() noexcept {
             return stp_policy_ == StpPolicy::REJECT_INCOMING && crosses_own(in.instrument_id, side, in.price_ticks);
         };
-        const protocol::RejectReason rej = s.risk.template check_order<BranchlessRisk>(
+        protocol::RejectReason rej = s.risk.template check_order<BranchlessRisk>(
             c, risk::Exposure{sp.pos, sp.pending_buy, sp.pending_sell}, now_ns, crosses);
+        if (rej == protocol::RejectReason::NONE && now_ns < rate_ready_ns_) [[unlikely]] {
+            rej = protocol::RejectReason::THROTTLED;
+        }
         if (rej != protocol::RejectReason::NONE) {
-            throttled_until_ns_ = rej == protocol::RejectReason::THROTTLED ? s.risk.next_token_ns() : 0;
+            throttled_until_ns_ = rej == protocol::RejectReason::THROTTLED ? next_message_ns(s) : 0;
             return reject(s, rej,
                           rej == protocol::RejectReason::THROTTLED    ? s.stats.rejected_throttle
                           : rej == protocol::RejectReason::SELF_TRADE ? s.stats.rejected_stp
@@ -517,7 +534,7 @@ public:
         }
         if (o.state == CoreOrderState::PENDING_REPLACE ||
             (o.state == CoreOrderState::UNKNOWN && o.prev_state == CoreOrderState::PENDING_REPLACE)) {
-            o.cancel_after_change = true;  // sent to whichever order survives the replace
+            defer_cancel(o, emit);
             return protocol::RejectReason::NONE;
         }
         if (o.state == CoreOrderState::UNKNOWN) {
@@ -587,10 +604,13 @@ public:
         auto crosses = [&]() noexcept {
             return stp_policy_ == StpPolicy::REJECT_INCOMING && crosses_own(o.instrument, side, in.price_ticks);
         };
-        const protocol::RejectReason rej = s.risk.template check_order<BranchlessRisk>(
+        protocol::RejectReason rej = s.risk.template check_order<BranchlessRisk>(
             c, risk::Exposure{sp.pos, sp.pending_buy, sp.pending_sell}, now_ns, crosses);
+        if (rej == protocol::RejectReason::NONE && now_ns < rate_ready_ns_) [[unlikely]] {
+            rej = protocol::RejectReason::THROTTLED;
+        }
         if (rej != protocol::RejectReason::NONE) {
-            throttled_until_ns_ = rej == protocol::RejectReason::THROTTLED ? s.risk.next_token_ns() : 0;
+            throttled_until_ns_ = rej == protocol::RejectReason::THROTTLED ? next_message_ns(s) : 0;
             return reject(s, rej,
                           rej == protocol::RejectReason::THROTTLED    ? s.stats.rejected_throttle
                           : rej == protocol::RejectReason::SELF_TRADE ? s.stats.rejected_stp
@@ -682,7 +702,7 @@ public:
         uint32_t n = 0;
         for (std::size_t i = 0; i < MaxOrders; ++i) {
             CoreOrder& o = orders_[i];
-            if (o.strategy == sid && mark_cancel_sent(o)) {
+            if (o.strategy == sid && mark_cancel_sent(o, emit)) {
                 send_cancel(o, emit);
                 ++n;
             }
@@ -713,7 +733,7 @@ public:
         uint32_t n = 0;
         for (std::size_t i = 0; i < MaxOrders; ++i) {
             CoreOrder& o = orders_[i];
-            if (o.strategy == sid && mark_cancel_sent(o)) {
+            if (o.strategy == sid && mark_cancel_sent(o, emit)) {
                 send_cancel(o, emit);
                 ++n;
             }
@@ -737,7 +757,7 @@ public:
         uint32_t n = 0;
         for (std::size_t i = 0; i < MaxOrders; ++i) {
             CoreOrder& o = orders_[i];
-            if (mark_cancel_sent(o)) {
+            if (mark_cancel_sent(o, emit)) {
                 send_cancel(o, emit);
                 ++n;
             }
@@ -798,10 +818,19 @@ public:
     // cancel that times out may be lost: it is owed again if reconciliation finds the order live.
     // Returns a bit set of the venues that got new UNKNOWN orders (bit v = venue v), so the caller
     // can reconcile exactly those.
-    uint32_t mark_ack_timeouts(uint64_t now_ns, uint64_t timeout_ns) noexcept {
+    // `held_since[v]`: a cancel decided at that time or later may still wait in the gateway of venue v
+    // for a message limit. It has not been sent, so its answer is not late.
+    static constexpr std::array<uint64_t, 2> kNoneHeld{~0ULL, ~0ULL};
+    uint32_t mark_ack_timeouts(uint64_t now_ns, uint64_t timeout_ns,
+                               const std::array<uint64_t, 2>& held_since = kNoneHeld) noexcept {
         uint32_t venues = 0;
         for (std::size_t i = 0; i < MaxOrders; ++i) {
             CoreOrder& o = orders_[i];
+            if (o.state == CoreOrderState::PENDING_CANCEL && cancel_ns_[i] != 0 && o.venue < held_since.size() &&
+                cancel_ns_[i] >= held_since[o.venue]) {
+                o.sent_ns = std::max(o.sent_ns, now_ns);
+                continue;
+            }
             if ((o.state == CoreOrderState::PENDING_NEW || o.state == CoreOrderState::PENDING_CANCEL ||
                  o.state == CoreOrderState::PENDING_REPLACE) &&
                 o.sent_ns != 0 &&
@@ -811,6 +840,13 @@ public:
             }
         }
         return venues;
+    }
+    // A cancel just sent is held to a message limit: decided at `decided_ns`, it can go at `due_ns`.
+    void cancel_delayed(uint64_t clord, uint64_t decided_ns, uint64_t due_ns) noexcept {
+        if (const int32_t idx = find(clord); idx >= 0) {
+            cancel_ns_[static_cast<std::size_t>(idx)] = decided_ns;
+            orders_[static_cast<std::size_t>(idx)].sent_ns = due_ns;
+        }
     }
     // Reconciliation found the order in the gateway's live view: it exists, restore the state it
     // had before it became UNKNOWN. Returns true if it was UNKNOWN.
@@ -1144,21 +1180,23 @@ public:
         w.put(tier1_.get(), sizeof(Tier1Risk));
         w.put(&tier1_on_, sizeof(tier1_on_));
         w.put(orders_.get(), sizeof(CoreOrder) * MaxOrders);
+        w.put(cancel_ns_.get(), sizeof(uint64_t) * MaxOrders);
         w.put(index_.get(), sizeof(int32_t) * kHashCap);
         w.put(index_keys_.get(), sizeof(uint64_t) * kHashCap);
         w.put(dedup_.get(), sizeof(uint64_t) * kDedupCap);
         put_all(w, free_list_, free_top_, retired_, retired_head_, retired_tail_, strat_, acct_, book_heads_, acct_limits_,
                 ref_px_, mark_px_, stp_policy_, atomic_replace_, armed_, duplicate_execs_, unknown_reports_,
-                live_orders_, unknown_orders_);
+                live_orders_, unknown_orders_, recall_replaces_);
     }
     template <class R>
     bool load_state(R& r) {
         return r.get(tier1_.get(), sizeof(Tier1Risk)) && r.get(&tier1_on_, sizeof(tier1_on_)) &&
-               r.get(orders_.get(), sizeof(CoreOrder) * MaxOrders) && r.get(index_.get(), sizeof(int32_t) * kHashCap) &&
+               r.get(orders_.get(), sizeof(CoreOrder) * MaxOrders) &&
+               r.get(cancel_ns_.get(), sizeof(uint64_t) * MaxOrders) && r.get(index_.get(), sizeof(int32_t) * kHashCap) &&
                r.get(index_keys_.get(), sizeof(uint64_t) * kHashCap) && r.get(dedup_.get(), sizeof(uint64_t) * kDedupCap) &&
                get_all(r, free_list_, free_top_, retired_, retired_head_, retired_tail_, strat_, acct_, book_heads_,
                        acct_limits_, ref_px_, mark_px_, stp_policy_, atomic_replace_, armed_, duplicate_execs_,
-                       unknown_reports_, live_orders_, unknown_orders_);
+                       unknown_reports_, live_orders_, unknown_orders_, recall_replaces_);
     }
     template <class W, class... T>
     static void put_all(W& w, const T&... v) {
@@ -1208,7 +1246,7 @@ private:
 
     // The only way a cancel leaves the engine, and the only place that starts its ack clock: at the
     // input that sends it, whether it was asked for just now, waited for a replace to be answered,
-    // or is sent again. Whoever delays cancels on the way out moves the start here.
+    // or is sent again. A message limit that delays it moves the start: see cancel_delayed().
     template <typename Emit>
     void send_cancel(CoreOrder& o, Emit&& emit) noexcept {
         o.cancel_owed = false;
@@ -1229,6 +1267,11 @@ private:
         a.order.action = static_cast<uint8_t>(protocol::OrderAction::CANCEL);
         a.order.strategy_id = static_cast<uint8_t>(o.strategy);
         return a;
+    }
+
+    [[nodiscard]] uint64_t next_message_ns(const StrategySlot& s) const noexcept {
+        const uint64_t own = s.risk.next_token_ns();
+        return rate_ready_ns_ > own ? rate_ready_ns_ : own;
     }
 
     void release(CoreOrder& o, PosState& sp, PosState& ap, bool buy) noexcept {
@@ -1264,14 +1307,15 @@ private:
 
     // Cancel requested for a live order: PENDING_NEW / LIVE -> PENDING_CANCEL; UNKNOWN stays
     // UNKNOWN (remembering the cancel). Returns true if a cancel must be emitted.
-    bool mark_cancel_sent(CoreOrder& o) noexcept {
+    template <typename Emit>
+    bool mark_cancel_sent(CoreOrder& o, Emit& emit) noexcept {
         if (o.state == CoreOrderState::PENDING_NEW || o.state == CoreOrderState::LIVE) {
             o.state = CoreOrderState::PENDING_CANCEL;
             return true;
         }
         if (o.state == CoreOrderState::PENDING_REPLACE ||
             (o.state == CoreOrderState::UNKNOWN && o.prev_state == CoreOrderState::PENDING_REPLACE)) {
-            o.cancel_after_change = true;  // deferred until the replace resolves
+            defer_cancel(o, emit);
             return false;
         }
         if (o.state == CoreOrderState::UNKNOWN && o.prev_state != CoreOrderState::PENDING_CANCEL) {
@@ -1279,6 +1323,17 @@ private:
             return true;
         }
         return false;
+    }
+
+    // A replace is in flight: the cancel goes to whichever order survives it.
+    template <typename Emit>
+    void defer_cancel(CoreOrder& o, Emit& emit) noexcept {
+        if (recall_replaces_ && !o.cancel_after_change) {
+            CoreAction a = make_cancel_action(o);
+            a.order.header.flags |= kFlagRecallReplace;
+            emit(a);
+        }
+        o.cancel_after_change = true;
     }
 
     bool to_unknown(CoreOrder& o) noexcept {
@@ -1399,7 +1454,7 @@ private:
         o.state = CoreOrderState::LIVE;
         o.sent_ns = 0;
         ++s.stats.replace_refused;
-        if (cancel && mark_cancel_sent(o)) {
+        if (cancel && mark_cancel_sent(o, emit)) {
             send_cancel(o, emit);
         }
         return true;
@@ -1447,7 +1502,7 @@ private:
             close(sidx, CoreOrderState::FILLED);
             return true;
         }
-        if (cancel && mark_cancel_sent(succ)) {
+        if (cancel && mark_cancel_sent(succ, emit)) {
             send_cancel(succ, emit);  // the cancel deferred while the replace was pending
         }
         return true;
@@ -1466,7 +1521,7 @@ private:
         ++s.stats.loss_kills;
         for (std::size_t i = 0; i < MaxOrders; ++i) {
             CoreOrder& o = orders_[i];
-            if (o.strategy == sid && mark_cancel_sent(o)) {
+            if (o.strategy == sid && mark_cancel_sent(o, emit)) {
                 send_cancel(o, emit);
                 ++s.stats.mass_canceled;
             }
@@ -1501,7 +1556,7 @@ private:
             if (o.state == CoreOrderState::PENDING_CANCEL) {
                 continue;
             }
-            if ((side == protocol::Side::BUY ? o.price <= px : o.price >= px) && mark_cancel_sent(o)) {
+            if ((side == protocol::Side::BUY ? o.price <= px : o.price >= px) && mark_cancel_sent(o, emit)) {
                 ++strat_[o.strategy].stats.stp_cancels;
                 send_cancel(o, emit);
             }
@@ -1544,6 +1599,13 @@ private:
 
     // ---- order slot allocation ----
     int32_t alloc() noexcept {
+        const int32_t idx = alloc_slot();
+        if (recall_replaces_ && idx >= 0) {
+            cancel_ns_[static_cast<std::size_t>(idx)] = 0;
+        }
+        return idx;
+    }
+    int32_t alloc_slot() noexcept {
         if (free_top_ == 0) {
             // Recycle the oldest retired (terminal) slot.
             while (retired_tail_ < retired_head_) {
@@ -1654,6 +1716,9 @@ private:
     std::unique_ptr<Tier1Risk> tier1_;
     bool tier1_on_{false};
     std::unique_ptr<CoreOrder[]> orders_;
+    // Message limits, by slot: when the order's cancel was decided (sent_ns: when it can go). Kept out of
+    // CoreOrder, which is on the hot path and fits a cache line.
+    std::unique_ptr<uint64_t[]> cancel_ns_;
     std::unique_ptr<int32_t[]> index_;
     std::unique_ptr<uint64_t[]> index_keys_;
     std::unique_ptr<uint64_t[]> dedup_;
@@ -1672,6 +1737,8 @@ private:
     bool atomic_replace_{false};
     bool armed_{false};
     uint64_t throttled_until_ns_{0};
+    uint64_t rate_ready_ns_{0};
+    bool recall_replaces_{false};
     uint64_t duplicate_execs_{0};
     uint64_t unknown_reports_{0};
     uint64_t live_orders_{0};

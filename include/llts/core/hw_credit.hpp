@@ -126,6 +126,14 @@ struct HwCreditLedger {
         }
         return false;
     }
+    // Rules that can still fire: published and neither fired nor reclaimed.
+    [[nodiscard]] uint32_t used() const noexcept {
+        uint32_t n = 0;
+        for (const auto& i : inst) {
+            n += i.used != 0 ? 1U : 0U;
+        }
+        return n;
+    }
     [[nodiscard]] bool has_free() const noexcept {
         for (const auto& i : inst) {
             if (i.used == 0) {
