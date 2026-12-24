@@ -624,8 +624,11 @@ LLTS_TEST(NodeSlowJournaldNeverLosesRecords) {
 }
 
 LLTS_TEST(NodeHungJournaldIsRestartedAndResumesWithoutHoles) {
-    const NodeRun r = run_node("--duration-ms 4000 --journal-stall-ms 3000 --journal-stall-at-ms 300 --replay");
-    const bool ok = r.status == 0 && field(r.out, "summary: crashes", "hangs") >= 1 &&
+    // The watchdog declares journald hung 2 s after it stops, so 4 s of run time left only 1.7 s to
+    // restart it, drain the backlog, reconcile, go flat and re-arm: too short on a slow sanitizer
+    // runner.
+    const NodeRun r = run_node("--duration-ms 10000 --journal-stall-ms 3000 --journal-stall-at-ms 300 --replay");
+    const bool ok = r.status == 0 && field(r.out, "summary: crashes", "hangs") >= 1 && jf(r, "recoveries") >= 1 &&
                     r.out.find("replay: status=OK") != std::string::npos;
     dump_on_failure(r, ok);
     LLTS_EXPECT_TRUE(ok);

@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <thread>
@@ -77,6 +78,7 @@ struct Node {
     ipc::ShmRegion ctl;
     NodeControl* nc{nullptr};
     std::string run_dir;
+    std::string log_path{};  // set before boot(): the node's output goes to this file, printed by stop()
 
     bool boot(unsigned family, const std::vector<std::string>& extra = {}) {
         const unsigned tag = (family << 20U) | (static_cast<unsigned>(::getpid()) & 0xFFFFFU);
@@ -86,7 +88,13 @@ struct Node {
         (void)std::system(("rm -rf " + run_dir).c_str());
         std::vector<std::string> args{"supervisor", "--tag", tag_hex, "--run-dir", run_dir};
         args.insert(args.end(), extra.begin(), extra.end());
-        sup = test::spawn_exe(LLTS_NODE_PATH, args);
+        if (log_path.empty()) {
+            sup = test::spawn_exe(LLTS_NODE_PATH, args);
+        } else {
+            // `exec` keeps the pid: the shell only redirects the output.
+            args.insert(args.begin(), {"-c", "exec \"$0\" \"$@\" > " + log_path + " 2>&1", LLTS_NODE_PATH});
+            sup = test::spawn_exe("/bin/sh", args);
+        }
         if (sup <= 0) {
             return false;
         }
@@ -118,6 +126,10 @@ struct Node {
         }
         const int rc = sup > 0 ? test::wait_exit(sup) : -1;
         sup = -1;
+        if (!log_path.empty()) {
+            std::fflush(stdout);
+            (void)std::system(("cat " + log_path).c_str());
+        }
         (void)std::system(("rm -rf " + run_dir).c_str());
         return rc;
     }
@@ -529,6 +541,7 @@ LLTS_TEST(GwViewFullRejectsInsteadOfSendingUntracked) {
 // ---------------------------------------------------------------------------------------------
 LLTS_TEST(NodeHotRolesZeroAllocAfterArm) {
     Node n;
+    n.log_path = "/tmp/llts-safety-alloc-" + std::to_string(::getpid()) + ".log";
     LLTS_REQUIRE(n.boot(0xBU));
     // Wait until every hot role has armed its AllocationGuard and processed some live flow.
     const std::size_t hot_slots[] = {sup::kSlotMdGw, sup::kSlotOrdGw0, sup::kSlotOrdGw1,
@@ -562,22 +575,46 @@ LLTS_TEST(NodeHotRolesZeroAllocAfterArm) {
                n.nc->md_snapshots.load(std::memory_order_relaxed) > snaps_before &&
                n.nc->procs[sup::kSlotMdGw].alloc_guard_armed.load(std::memory_order_acquire) != 0;
     }));
-    // Give all roles a brief moment of live traffic after recovery, then verify zero allocs.
+    // Live traffic after recovery with the guard armed in every hot role, then verify zero allocs.
+    // On a starved sanitizer runner the watchdog may restart a strategy and the hot standby may
+    // fence and replace the core meanwhile: a restarted role arms its guard again shortly after it
+    // is back, and the core to check is the current primary (a warm standby does not arm one).
     const uint64_t acc_after = n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreAccepted].load();
-    LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreAccepted].load() >= acc_after + 10; }));
-
+    const auto current = [&](std::size_t s) -> const sup::ProcSlot& {
+        return n.nc->procs[s == sup::kSlotCore ? n.nc->ha_primary_slot.load(std::memory_order_acquire) : s];
+    };
+    LLTS_EXPECT_TRUE(wait_for(20'000, [&] {
+        for (std::size_t s : hot_slots) {
+            if (current(s).alloc_guard_armed.load(std::memory_order_acquire) != 1U) {
+                return false;
+            }
+        }
+        return n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreAccepted].load() >= acc_after + 10;
+    }));
     for (std::size_t s : hot_slots) {
-        LLTS_EXPECT_EQ(n.nc->procs[s].alloc_guard_armed.load(std::memory_order_acquire), 1U);
-        LLTS_EXPECT_EQ(n.nc->procs[s].hot_allocs.load(std::memory_order_relaxed), 0ULL);
+        LLTS_EXPECT_EQ(current(s).hot_allocs.load(std::memory_order_relaxed), 0ULL);
     }
-    // Only the 2 injected SIGKILL crashes (ord-gw0 + md-gw) plus any watchdog hang-kill (a loaded
-    // sanitizer runner can starve a strategy past its leash; each such SIGKILL is also reaped as a
-    // crash); no SIGABRT from AllocationGuard.
+    // Only the 2 injected crashes (ord-gw0 + md-gw), plus one per watchdog hang-kill and one per
+    // core fenced by the standby.
     LLTS_EXPECT_TRUE(wait_for(5'000, [&] {
         return n.nc->crashes_handled.load(std::memory_order_relaxed) ==
-               2ULL + n.nc->hangs_detected.load(std::memory_order_relaxed);
+               2ULL + n.nc->hangs_detected.load(std::memory_order_relaxed) +
+                   n.nc->ha_takeovers.load(std::memory_order_relaxed);
     }));
     LLTS_EXPECT_EQ(n.stop(), 0);
+    // All of them are SIGKILLs. AllocationGuard aborts (SIGABRT), and an aborted core is replaced
+    // by the standby too, so the counters alone would not tell the two apart.
+    std::ifstream log(n.log_path);
+    int crashes = 0, by_sigkill = 0;
+    for (std::string line; std::getline(log, line);) {
+        if (line.find("CRASH ") != std::string::npos) {
+            ++crashes;
+            by_sigkill += line.find(", signal 9)") != std::string::npos ? 1 : 0;
+        }
+    }
+    LLTS_EXPECT_GE(crashes, 2);
+    LLTS_EXPECT_EQ(by_sigkill, crashes);
+    (void)std::remove(n.log_path.c_str());
 }
 
 // ---------------------------------------------------------------------------------------------
