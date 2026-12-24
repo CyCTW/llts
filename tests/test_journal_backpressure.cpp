@@ -391,6 +391,14 @@ long long field(const std::string& out, const char* anchor, const char* key) {
     return std::strtoll(ln.c_str() + p + k.size(), nullptr, 0);
 }
 
+long long count_of(const std::string& out, const std::string& what) {
+    long long n = 0;
+    for (std::size_t p = out.find(what); p != std::string::npos; p = out.find(what, p + what.size())) {
+        ++n;
+    }
+    return n;
+}
+
 long long jf(const NodeRun& r, const char* key) { return field(r.out, "summary: journal", key); }
 
 void dump_on_failure(const NodeRun& r, bool ok) {
@@ -666,10 +674,16 @@ LLTS_TEST(NodeExhaustedReserveIsAnExplicitGapAndStaysFlat) {
 LLTS_TEST(NodeKillNineChaosReplaysAcrossCoreAndMdRestarts) {
     // strategy0, core, md-gw, ord-gw1, journald killed in turn (1.5 s apart).
     const NodeRun r = run_node("--duration-ms 8500 --chaos --replay");
-    const bool ok = r.status == 0 && r.out.find("replay: status=OK") != std::string::npos;
+    const long long crashes = field(r.out, "summary: crashes", "crashes");
+    // The five injected kills, plus one per watchdog hang-kill: a starved sanitizer runner can keep
+    // a strategy from its 250 ms heartbeat. Nothing died in any other way (exit, SIGABRT, SIGSEGV).
+    const bool crashes_ok = count_of(r.out, "CHAOS: kill -9 ") == 5 &&
+                            crashes == 5 + field(r.out, "summary: crashes", "hangs") &&
+                            count_of(r.out, " CRASH ") == crashes && count_of(r.out, ", signal 9) -> ") == crashes;
+    const bool ok = r.status == 0 && crashes_ok && r.out.find("replay: status=OK") != std::string::npos;
     dump_on_failure(r, ok);
+    LLTS_EXPECT_TRUE(crashes_ok);
     LLTS_EXPECT_TRUE(ok);
-    LLTS_EXPECT_EQ(field(r.out, "summary: crashes", "crashes"), 5LL);
     LLTS_EXPECT_EQ(field(r.out, "summary: crashes", "dup_orders"), 0LL);
     LLTS_EXPECT_EQ(jf(r, "gap_first"), 0LL);
     const auto rep = capture::replay_capture(r.capture);
