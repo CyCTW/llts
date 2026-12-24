@@ -583,6 +583,17 @@ int run_exchange_sim(WorkerCtx& w) {
     uint64_t max_lag = 0, late_steps = 0;
     uint64_t next_idle_hb = 0;
     uint64_t reject_until = 0, cod_seen = 0, lost_in_flight = 0;  // Group C decision 8 chaos faults
+    uint64_t silent_until[2]{};
+    uint64_t fix_logons = 0, fix_orders_at_logon = 0;
+    bool fix_unreconciled = false;
+    const auto read_fix_client = [&](const uint8_t* p, std::size_t n) {
+        v1->on_client_bytes(p, n, now);
+        if (const uint64_t l = v1->session().stats().logons_received; l != fix_logons) {
+            fix_logons = l;
+            fix_orders_at_logon = v1->orders_received() + v1->replaces_received();
+            fix_unreconciled = true;
+        }
+    };
     uint64_t queries_mute_until[sup::kNumVenues]{}, orders_held_until{};
     std::vector<std::vector<uint8_t>> held_orders;
     std::size_t len = 0;
@@ -602,6 +613,20 @@ int run_exchange_sim(WorkerCtx& w) {
         bool work = false;
         now = xproc_now_ns();
         w.heartbeat();
+        for (unsigned v = 0; v < 2; ++v) {
+            if (const uint32_t ms = w.nc->fault_sim_silent_ms[v].exchange(0, std::memory_order_acq_rel); ms != 0) {
+                silent_until[v] = now + ms * 1'000'000ULL;
+            }
+        }
+        const bool silent[2] = {now < silent_until[0], now < silent_until[1]};
+        if (w.nc->fault_sim_end_session[0].exchange(0) != 0) {
+            uint8_t f[exec::kSoupHeaderSize];
+            const std::size_t n = exec::SoupBinTcpCodec::encode_frame(exec::SoupPacketType::END_OF_SESSION, nullptr, 0, f, sizeof(f));
+            pipe_write_blocking(vo[0], f, n);
+        }
+        if (w.nc->fault_sim_end_session[1].exchange(0) != 0) {
+            v1->session().logout(now);
+        }
         if (md_rate > 0) {
             // True open loop: every due step runs (catch-up bursts allowed), stamped with its
             // scheduled time, so any generator/consumer backlog shows up as latency downstream.
@@ -610,7 +635,7 @@ int run_exchange_sim(WorkerCtx& w) {
                 max_lag = lag > max_lag ? lag : max_lag;
                 late_steps += lag > 10'000 ? 1U : 0U;
                 flow0.step(*v0, next_sched);
-                if ((++flow_steps & 31U) == 0) {
+                if ((++flow_steps & 31U) == 0 && !silent[1]) {
                     flow1.step(v1->engine(), next_sched);
                 }
                 next_sched = sched.next();
@@ -620,7 +645,7 @@ int run_exchange_sim(WorkerCtx& w) {
             if (now >= orders_held_until) {
                 flow0.step(*v0, now);
             }
-            if ((++flow_steps & 3U) == 0) {
+            if ((++flow_steps & 3U) == 0 && !silent[1]) {
                 flow1.step(v1->engine(), now);
             }
             next_flow += kFlowIntervalNs;
@@ -668,7 +693,7 @@ int run_exchange_sim(WorkerCtx& w) {
             held_orders.clear();
         }
         for (unsigned v = 0; v < 2 && !frozen; ++v) {
-            for (int k = 0; k < 64; ++k) {
+            for (int k = 0; k < 64 && !silent[v]; ++k) {
                 const uint64_t looked_ns = arrivals.on() ? xproc_now_ns() : 0;
                 const uint8_t* p = vi[v].peek(len, tag);
                 if (p == nullptr) {
@@ -687,7 +712,7 @@ int run_exchange_sim(WorkerCtx& w) {
                 } else if (v == 0) {
                     (void)v0->on_client_wire_bytes(p, len, now);
                 } else {
-                    v1->on_client_bytes(p, len, now);
+                    read_fix_client(p, len);
                 }
                 vi[v].consume(len);
                 work = true;
@@ -713,7 +738,7 @@ int run_exchange_sim(WorkerCtx& w) {
         // GW-01: open-order queries. Client bytes already written before the query are processed
         // first (the gateway wrote them earlier), so the snapshot covers every order it sent.
         for (unsigned v = 0; v < 2; ++v) {
-            const uint8_t* q = vq[v].peek(len, tag);
+            const uint8_t* q = silent[v] ? nullptr : vq[v].peek(len, tag);
             if (q == nullptr || (v == 0 && now < orders_held_until)) {
                 continue;
             }
@@ -731,9 +756,14 @@ int run_exchange_sim(WorkerCtx& w) {
                 if (v == 0) {
                     (void)v0->on_client_wire_bytes(p, len, now);
                 } else {
-                    v1->on_client_bytes(p, len, now);
+                    read_fix_client(p, len);
                 }
                 vi[v].consume(len);
+            }
+            if (v == 1 && fix_unreconciled) {
+                fix_unreconciled = false;
+                w.nc->venue_new_before_recon.fetch_add(v1->orders_received() + v1->replaces_received() - fix_orders_at_logon,
+                                                       std::memory_order_relaxed);
             }
             const Truth& t = truth[v];
             const VenueQueryHdrWire h{req.request, vo[v].write_pos(), t.net, static_cast<uint32_t>(t.live.size()), v};
@@ -817,7 +847,7 @@ int run_exchange_sim(WorkerCtx& w) {
             ++snaps;
             work = true;
         }
-        if (now >= next_fix_timer) {
+        if (now >= next_fix_timer && !silent[1]) {
             v1->on_timer(now);
             next_fix_timer = now + 100'000'000;
         }
@@ -2362,7 +2392,6 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
         }
         (*retire_q)[rq_tail++ & (kRetireCap - 1U)] = Retire{clord, at};
     };
-    w.slot->stat[sup::stat::kGwLogons].fetch_add(1, std::memory_order_relaxed);
 
     constexpr auto is_terminal_status = sup::gw_terminal;
     // --account-rate / --venue-rate: what may go out now and what waits (nothing without a limit).
@@ -2406,12 +2435,23 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
     //   view-only live  -> closed in the view as REJECTED and not reported (core closes its ghost)
     //   venue-only live -> added to the view so the core's cancel can be sent
     // No answer within 1 s -> the query is re-sent (fail closed: core stays reconciling).
+    // A session that has just logged on again carries no NEW / REPLACE before core has reconciled it:
+    // core routes to it as soon as it is up, a moment before it asks for the reconciliation.
+    uint64_t session_no = 0;
+    bool unreconciled = false;
+    sup::GwSession& session = w.nc->gw_session[v];
+    const auto new_session = [&] {
+        ++session_no;
+        unreconciled = true;
+        session.unreconciled.store(1, std::memory_order_relaxed);
+    };
     struct ReconState {
         bool active{false};
         bool own{false};  // asked by this gateway for itself: nothing goes to core
         bool have_hdr{false};
         bool complete{false};
         protocol::ControlCommand cmd{};
+        uint64_t session{0};
         uint64_t request{0};
         uint64_t sent_ns{0};
         VenueQueryHdrWire hdr{};
@@ -2487,6 +2527,10 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
         }
         if (!recon.own) {
             push_blocking(ex, recon.cmd, w);  // end-of-snapshot marker
+            if (recon.session == session_no) {
+                unreconciled = false;
+                session.unreconciled.store(0, std::memory_order_relaxed);
+            }
         }
         w.nc->gw_recon_venue_rows[v].fetch_add(recon.rows, std::memory_order_relaxed);
         w.nc->gw_recon_view_only[v].fetch_add(view_only, std::memory_order_relaxed);
@@ -2533,6 +2577,9 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
         if (vo.read_pos() < recon.hdr.out_pos) {
             return did;  // reports from before the snapshot still to be processed
         }
+        if (ad.gap_open()) {
+            return did;  // some of them were lost and are being resent
+        }
         finish_recon(now);
         return true;
     };
@@ -2576,9 +2623,25 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
     }
     // ARC-04: pre-size FIX scratch buffer so receiving a frame while ARMED never allocates.
     std::vector<uint8_t> fix_scratch(rx ? 0 : 65536);
-    ad.on_connect();
-    ad.logon(xproc_now_ns());
-    bool ready = false;
+    exec::ReloginTimer relogin;
+    const auto log_on = [&](uint64_t t) {
+        ad.on_connect();
+        ad.logon(t);
+        relogin.logon_sent(t);
+        session.logons.fetch_add(1, std::memory_order_relaxed);
+        w.slot->stat[sup::stat::kGwLogons].fetch_add(1, std::memory_order_relaxed);
+    };
+    const auto set_down = [&](exec::SessionDown why, uint64_t t) {
+        session.logons_at_loss.store(session.logons.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        session.since_ns.store(t, std::memory_order_relaxed);
+        session.down_reason.store(static_cast<uint32_t>(why), std::memory_order_release);
+    };
+    if (session.down_reason.load() == 0) {  // else: the previous process ended because the session was lost
+        set_down(exec::SessionDown::STARTING, xproc_now_ns());
+    }
+    log_on(xproc_now_ns());
+    bool ready = false, up = false;
+    uint64_t last_rx = session.last_rx_ns.load(std::memory_order_relaxed);
     uint64_t next_pub = 0, next_timer = 0;
     // Orphan shutdown: carry core's cancels to the venue and the answers back until core left.
     w.drain_budget_ns = 3'000'000'000ULL + w.nc->cancel_drain_ns;
@@ -2590,8 +2653,9 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
     // have been blocked since `now` was taken.
     const uint64_t max_order_age_ns = w.nc->gw_max_order_age_ns;
     uint64_t too_old = w.nc->gw_too_old_rejects[v].load(std::memory_order_relaxed);  // goes on after a restart
+    // What is in the ring before the reconciliation of a new session is refused as too old as well.
     auto order_fresh = [&](const protocol::OrderIntent& o, uint64_t t) noexcept {
-        return sup::gw_fresh(o.header.ts_ns, t, max_order_age_ns);
+        return !unreconciled && sup::gw_fresh(o.header.ts_ns, t, max_order_age_ns);
     };
     auto note_age = [&](const protocol::OrderIntent& o, uint64_t t) noexcept {
         const uint64_t age = t > o.header.ts_ns ? t - o.header.ts_ns : 0;
@@ -2709,6 +2773,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
     auto start_recon = [&](const protocol::ControlCommand& c, bool own, uint64_t now) {
         recon.active = true;
         recon.own = own;
+        recon.session = session_no;
         recon.cmd = c;
         send_query(now);
     };
@@ -2827,6 +2892,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                     continue;
                 }
                 session_down_until = 0;
+                new_session();
                 check_venue = limits.on();
                 w.nc->session_down[v].store(0, std::memory_order_release);
                 w.slot->stat[sup::stat::kGwLogons].fetch_add(1, std::memory_order_relaxed);  // re-logon
@@ -2870,6 +2936,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                     vo.consume(frame->size);
                 }
                 rx->consume();
+                last_rx = now;
                 work = true;
                 continue;
             }
@@ -2888,18 +2955,43 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                 ad.on_bytes(p, len, now, on_exec);
                 vo.consume(len);  // OUCH: consume after processing, at-least-once, core de-duplicates
             }
+            last_rx = now;
             work = true;
         }
         if (rx && ready && !ad.logged_in()) {
             rx->callback().on_disconnect();
         }
         const bool active = ad.logged_in() && (!rx || rx->state() == exec::GatewayState::OPEN);
+        if (LLTS_UNLIKELY(active != up)) {
+            up = active;
+            if (up) {
+                relogin.up(now);
+                new_session();
+                check_venue = limits.on();
+                session.since_ns.store(now, std::memory_order_relaxed);
+                session.down_reason.store(0, std::memory_order_release);
+            } else {
+                // Counted first: when core sees the session up again it also sees that it must reconcile it.
+                w.nc->session_drops[v].fetch_add(1, std::memory_order_acq_rel);
+                relogin.lost(now);
+                set_down(ad.down_reason(), now);
+            }
+        }
         w.nc->session_active[v].store(active ? 1U : 0U, std::memory_order_release);
         if (rx && rx->state() != exec::GatewayState::OPEN) {
             if (rx->drained()) {
                 break;  // supervisor fences ex, restarts the session and reconciles
             }
             continue;
+        }
+        if (LLTS_UNLIKELY(!active)) {
+            const exec::SessionDown why = ad.down_reason();
+            if (why != exec::SessionDown::NONE) {
+                session.down_reason.store(static_cast<uint32_t>(why), std::memory_order_relaxed);
+            }
+            if (exec::may_relogin(why) && relogin.due(now)) {
+                log_on(now);
+            }
         }
         if (active && !ready) {
             ready = true;
@@ -3028,12 +3120,14 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                 w.nc->s1_lat[v][win][3].store(hh.percentile(99.9), std::memory_order_relaxed);
             }
             w.nc->gw_view_erased[v].store(view_erased, std::memory_order_relaxed);
+            session.last_rx_ns.store(last_rx, std::memory_order_relaxed);
             alloc_guard.publish(w);
             next_pub = now + 10'000'000;
         }
         w.idle(work);
     }
     alloc_guard.disarm(w);
+    session.last_rx_ns.store(last_rx, std::memory_order_relaxed);
     if (rx) {
         rx->close();
         receiver_stop.store(true, std::memory_order_release);
@@ -3545,6 +3639,8 @@ std::string self_exe_path(const char* argv0) {
     return argv0;
 }
 
+constexpr const char* kSessionName[sup::kNumVenues] = {"OUCH", "FIX"};
+
 struct Supervisor {
     std::string exe;
     std::string run_dir;
@@ -3552,6 +3648,11 @@ struct Supervisor {
     bool spin{false};
     bool chaos{false};
     bool split_gateway_rx{false};
+    struct SessionLog {
+        bool down{false};
+        uint64_t since_ns{0};
+        uint64_t next_ns{0};
+    } session_log[sup::kNumVenues];
     uint64_t duration_ms{0};
     uint64_t md_rate{0};
     uint64_t quote_interval_us{0};
@@ -3703,6 +3804,34 @@ struct Supervisor {
         } else if (backlog_seen && n == 0) {
             log("cancels waiting for the message limit: none left");
             backlog_seen = false;
+        }
+    }
+
+    // Which order session is down, why, and that it came back.
+    void watch_sessions() {
+        const uint64_t now = xproc_now_ns();
+        for (unsigned v = 0; v < sup::kNumVenues && nc->stage.load() >= 3; ++v) {
+            const sup::GwSession& s = nc->gw_session[v];
+            SessionLog& l = session_log[v];
+            const uint32_t why = s.down_reason.load(std::memory_order_acquire);
+            if (why == 0 && l.down) {
+                l.down = false;
+                log("session %s up again after %.0f ms (%llu login attempts)", kSessionName[v],
+                    static_cast<double>(now - l.since_ns) / 1e6,
+                    static_cast<unsigned long long>(s.logons.load() - s.logons_at_loss.load()));
+            } else if (why != 0 && (!l.down || now >= l.next_ns)) {
+                log("session %s %sDOWN for %.1f s: %s (%llu login attempts)", kSessionName[v], l.down ? "still " : "",
+                    static_cast<double>(now - s.since_ns.load()) / 1e9,
+                    exec::session_down_text(static_cast<exec::SessionDown>(why)),
+                    static_cast<unsigned long long>(s.logons.load() - s.logons_at_loss.load()));
+                if (!l.down) {
+                    l.since_ns = s.since_ns.load();
+                    l.next_ns = now + 5'000'000'000ULL;
+                } else {
+                    l.next_ns = now + 30'000'000'000ULL;
+                }
+                l.down = true;
+            }
         }
     }
 
@@ -4101,6 +4230,7 @@ struct Supervisor {
         }
         watch_journal();
         watch_backlog();
+        watch_sessions();
         for (unsigned v = 0; v < sup::kNumVenues; ++v) {
             if (pending_gw_recon[v] && nc->session_active[v].load() != 0 && nc->core_reconciled.load() != 0) {
                 pending_gw_recon[v] = false;
@@ -4817,6 +4947,21 @@ int ctl_status(const NodeControl& nc) {
                     static_cast<unsigned long long>(nc.gw_cancels_waiting[1].load()),
                     static_cast<double>(sup::cancels_done_in_ns(nc, xproc_now_ns())) / 1e6,
                     static_cast<unsigned long long>(nc.gw_openings_waiting[0].load() + nc.gw_openings_waiting[1].load()));
+    }
+    const uint64_t now = xproc_now_ns();
+    const auto ago_s = [&](uint64_t t) { return t != 0 && now > t ? static_cast<double>(now - t) / 1e9 : 0.0; };
+    for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+        const sup::GwSession& s = nc.gw_session[v];
+        const auto why = static_cast<exec::SessionDown>(s.down_reason.load(std::memory_order_acquire));
+        std::printf("session %-4s %s for %.1f s  last message %.1f s ago  lost=%llu  ", kSessionName[v],
+                    why == exec::SessionDown::NONE ? "UP" : "DOWN", ago_s(s.since_ns.load()), ago_s(s.last_rx_ns.load()),
+                    static_cast<unsigned long long>(nc.session_drops[v].load()));
+        if (why != exec::SessionDown::NONE) {
+            std::printf("login attempts=%llu  reason: %s\n",
+                        static_cast<unsigned long long>(s.logons.load() - s.logons_at_loss.load()), exec::session_down_text(why));
+        } else {
+            std::printf("%s\n", s.unreconciled.load() != 0 ? "reconciling, new orders wait" : "ok");
+        }
     }
     for (std::size_t s = 0; s < sup::kNumSlots; ++s) {
         const ProcSlot& p = nc.procs[s];

@@ -364,7 +364,8 @@ inline constexpr uint64_t kGwMaxOrderAgeNs = 20'000'000ULL;
 [[nodiscard]] inline GwAdmit gw_admit_replace(GwOrderView& view, const protocol::OrderIntent& o, bool gate_open,
                                               bool fresh = true) noexcept {
     // An id is used once, so the successor is in the view only if this intent was sent before. The venue
-    // may have replaced the order: a refusal now would be taken for its answer.
+    // may have replaced the order: a refusal now would be taken for its answer. So this comes before every
+    // reason to refuse, `fresh` included (false until core has reconciled the restarted gateway's session).
     if (view.find(o.client_order_id) != nullptr) {
         return GwAdmit::HANDLED;
     }
@@ -486,6 +487,16 @@ void gw_apply_report(GwOrderView& view, const protocol::ExecutionReport& r, OnTe
 }
 
 inline constexpr uint64_t kNodeMagic = 0x4C4C54534E4F4445ULL;  // "LLTSNODE"
+
+// One order session as its ord-gw sees it, for `ctl <tag> status` and the supervisor's log.
+struct GwSession {
+    std::atomic<uint32_t> down_reason{0};   // exec::SessionDown, 0 while the session is up
+    std::atomic<uint32_t> unreconciled{0};  // 1: new orders are refused until core has reconciled this session
+    std::atomic<uint64_t> since_ns{0};      // up / down since
+    std::atomic<uint64_t> logons{0};        // logins sent since the node started
+    std::atomic<uint64_t> logons_at_loss{0};
+    std::atomic<uint64_t> last_rx_ns{0};    // last message from the venue
+};
 
 struct NodeControl {
     std::atomic<uint64_t> magic{0};
@@ -624,7 +635,12 @@ struct NodeControl {
     // than any book window; UINT32_MAX cancels them.
     std::atomic<uint32_t> fault_sim_far_levels{0};
     std::atomic<uint32_t> fault_session_drop_ms[kNumVenues]{};  // S04: ord-gw session down for N ms
-    std::atomic<uint64_t> session_drops[kNumVenues]{};          // ord-gw: drops taken
+    // The venue neither reads nor answers the order session of venue v for N ms (it stopped or hangs).
+    std::atomic<uint32_t> fault_sim_silent_ms[kNumVenues]{};
+    std::atomic<uint32_t> fault_sim_end_session[kNumVenues]{};  // the venue ends the session
+    std::atomic<uint64_t> venue_new_before_recon{0};            // exchange-sim, FIX: NEW / REPLACE between a
+                                                                // logon and the reconciliation (must stay 0)
+    std::atomic<uint64_t> session_drops[kNumVenues]{};          // ord-gw: sessions lost (drills included)
     std::atomic<uint32_t> session_down[kNumVenues]{};           // ord-gw: 1 while its session is down
     std::atomic<uint64_t> venue_cod_canceled[kNumVenues]{};     // exchange-sim: canceled on disconnect
     std::atomic<uint64_t> venue_lost_in_flight[kNumVenues]{};   // exchange-sim: messages lost on the dead link
@@ -725,6 +741,7 @@ struct NodeControl {
 
     // Session state that must survive an ord-gw restart
     exec::fix::FixSeqPersist fix_seq{};
+    GwSession gw_session[kNumVenues];
 
     // Supervisor event log counters
     std::atomic<uint64_t> crashes_handled{0};
