@@ -64,6 +64,84 @@ LLTS_TEST(ReorderedReplaceDoesNotResurrectQuote) {
     LLTS_EXPECT_EQ(pipe->host().live_orders(), 0U);
 }
 
+namespace {
+struct QuoteRecorder {
+    std::vector<int64_t> bids;
+    std::size_t refused{0};
+    void reset() noexcept {}
+    void on_book_update(const TopOfBook& tob, int64_t, uint64_t, DecisionBatch& out) noexcept {
+        bids.push_back(tob.bid_price);
+        if (bids.size() == 1) {
+            out.push({.action = QuoteActionKind::NEW_ORDER, .side = Side::BUY, .price_ticks = tob.bid_price, .qty = 1});
+        }
+    }
+    void on_exec_report(const OuchOutboundDecoded& d) noexcept { refused += d.type == OuchOutboundType::REJECTED; }
+    void on_order_submitted(Side, uint64_t, int64_t, uint32_t) noexcept {}
+};
+static_assert(StrategyConcept<QuoteRecorder>);
+}  // namespace
+
+// The single-process pipeline applies the feed itself and has no snapshot to repair its book from:
+// once an order did not fit, the strategy must not be shown (or trade on) a wrong best price.
+LLTS_TEST(PipelineDoesNotTradeOnABookThatMissesAnOrder) {
+    ExchangeSimulator ex(1);
+    std::vector<std::vector<uint8_t>> pkts;
+    ex.set_sinks([&](const uint8_t* d, std::size_t n) { pkts.emplace_back(d, d + n); },
+                 [](const uint8_t*, std::size_t) {});
+    uint64_t id = 0;
+    const auto bid = [&](int64_t px) {
+        ++id;
+        ex.submit_enter(OuchEnterOrder{id, Side::BUY, 5, 1, px, OuchTif::DAY, OuchOrderType::LIMIT, StpMode::NONE, 0,
+                                       ExchangeSimulator::kBackgroundFirmId, 9999},
+                        1'000 + id, false);
+    };
+    llts::common::SimulatedClock clock(1'000'000);
+    QuoteRecorder strat;
+    InMemoryWireTransport<1024> wire;
+    wire.reset();
+    using Pipe = TradingPipeline<llts::common::SimulatedClock, QuoteRecorder, InMemoryWireTransport<1024>>;
+    PipelineConfig pcfg{};
+    pcfg.risk.trading_armed = true;
+    pcfg.risk.max_long_pos = 100'000;
+    auto pipe = std::make_unique<Pipe>(clock, strat, wire, pcfg);
+    std::size_t next = 0;
+    const auto feed = [&] {
+        std::size_t sent = 0;
+        for (; next < pkts.size(); ++next) {
+            clock.advance_ns(1'000);
+            sent += pipe->on_md_datagram(pkts[next].data(), pkts[next].size());
+        }
+        return sent;
+    };
+    // 257 levels low, 256 far above: neither the window nor its overflow takes another high level
+    for (int64_t px = 10'000; px <= 10'256; ++px) {
+        bid(px);
+    }
+    for (int64_t px = 20'000; px <= 20'255; ++px) {
+        bid(px);
+    }
+    LLTS_EXPECT_EQ(feed(), 1U);
+    LLTS_REQUIRE(strat.bids.back() == 20'255);
+    const std::size_t calls = strat.bids.size();
+    bid(20'256);  // the new best bid
+    bid(20'257);
+    LLTS_EXPECT_EQ(feed(), 0U);
+    LLTS_EXPECT_EQ(strat.bids.size(), calls);
+    // decisions from elsewhere (timers, operator) do not open anything either; cancels pass
+    DecisionBatch nb{};
+    nb.push({.action = QuoteActionKind::NEW_ORDER, .side = Side::BUY, .price_ticks = 20'000, .qty = 1});
+    LLTS_EXPECT_EQ(pipe->submit_decisions(nb), 0U);
+    LLTS_EXPECT_EQ(strat.refused, 1U);
+    LLTS_EXPECT_EQ(pipe->cancel_all_open(), 1U);
+    LLTS_EXPECT_EQ(pipe->incomplete_book_packets(), 2ULL);
+    LLTS_EXPECT_EQ(pipe->incomplete_book_refusals(), 1ULL);
+    LLTS_EXPECT_EQ(pipe->book().orders_left_out(), 2ULL);
+    // a new session starts with a new book
+    pipe->reset(pcfg);
+    LLTS_EXPECT_FALSE(pipe->book().incomplete());
+    LLTS_EXPECT_EQ(pipe->incomplete_book_packets(), 0ULL);
+}
+
 LLTS_TEST(InMemoryClosedLoopZeroAllocHotPath) {
     llts::common::SimulatedClock clock(1'000'000);
     ExchangeSimulator exchange(1);
@@ -377,7 +455,11 @@ LLTS_TEST(TenMillionEventDeterministicReplayTenRuns) {
             // quote changes stay local (StrategyHost: THROTTLED, change in flight) until the
             // venue establishes which ids are live.
             LLTS_EXPECT_EQ(baseline_orders, 4ULL);
-            LLTS_EXPECT_EQ(pipe->host().stats().changes_throttled, 993'246ULL);
+            // The generated feed adds more orders than it removes: 10,863 packets in, the book's
+            // 65,536 orders are used up. The strategy is not asked about the incomplete book after that.
+            LLTS_EXPECT_EQ(pipe->host().stats().changes_throttled, 14'972ULL);
+            LLTS_EXPECT_TRUE(pipe->book().incomplete());
+            LLTS_EXPECT_EQ(pipe->incomplete_book_packets(), 489'137ULL);
             LLTS_EXPECT_EQ(pipe->oms().active_order_count(), 2ULL);
             // RSK-10 non-atomic replace reserve: old leaves 10 + new leaves 10 per side in flight
             LLTS_EXPECT_EQ(pipe->oms().pending_buy_qty(), 20LL);

@@ -147,7 +147,7 @@ supervisor 看到 `journal_recovery_ready` 後每 100 ms 最多請求一次 ARM�
 | 3 | 紀錄配置與版本 2 相同；撤單與改單交錯時的決策改變：改單被拒的 `STRATEGY_OUTPUT` 以 `exec_id` 帶後繼 ID，後繼 ID 被拒時改以原單回報，core 取消沒送成的改單時多一筆 `STRATEGY_OUTPUT`，替換 core 對帳後補送前任已決定的撤單，並由 `STRATEGY_OUTPUT` 得知前任在對帳時還原的改單 | 版本 2 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`，不會誤判成 `MISMATCH`。每次冷啟動都建立新 capture，升級不需轉檔 |
 | 4 | 紀錄配置與版本 3 相同；新單、改單因 core 的速率限制被拒時，`STRATEGY_OUTPUT` 的 `last_price_ticks` 帶可以重試的時間（之前為 0）；`UPDATE_PARAM` 新增目標 2（`--strategy-rate`，每個策略的訊息速率） | 版本 3 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION` |
 | 5 | 紀錄配置與版本 4 相同；改單的後繼單還沒收到 `REPLACED` 時，`DROP_COPY` 裡它的成交會直接套用（先完成改單，再記成交），之前留給閘道路徑 | 版本 4 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`。每次冷啟動都建立新 capture，升級不需轉檔 |
-| 6 | 撤單有自己的 ACK 計時：交易所一直沒有回應時，委託轉為 `UNKNOWN` 並觸發對帳，仍在場就再送一次撤單 | 版本 5 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`。每次冷啟動都建立新 capture，升級不需轉檔 |
+| 6 | 撤單有自己的 ACK 計時：交易所一直沒有回應時，委託轉為 `UNKNOWN` 並觸發對帳，仍在場就再送一次撤單；L3 委託簿放不下委託時，`md-gw` 改為標記行情失效並重新要快照，不再發布不完整的簿 | 版本 5 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`。每次冷啟動都建立新 capture，升級不需轉檔 |
 
 每次 supervisor 冷啟動（`boot_epoch` 遞增）建立一個**不可重用**的 capture 目錄：
 

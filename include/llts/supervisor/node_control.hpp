@@ -584,6 +584,9 @@ struct NodeControl {
     std::atomic<uint32_t> core_strategy_killed_mask{0};    // bit s: core strategy slot s killed
     std::atomic<uint32_t> fault_sim_reject_ms[kNumVenues]{};  // S05: venue rejects every NEW for N ms
     std::atomic<uint64_t> sim_rejects_injected[kNumVenues]{};
+    // Venue 0: enter N resting bids far below the market, each on a price of its own, spread wider
+    // than any book window; UINT32_MAX cancels them.
+    std::atomic<uint32_t> fault_sim_far_levels{0};
     std::atomic<uint32_t> fault_session_drop_ms[kNumVenues]{};  // S04: ord-gw session down for N ms
     std::atomic<uint64_t> session_drops[kNumVenues]{};          // ord-gw: drops taken
     std::atomic<uint32_t> session_down[kNumVenues]{};           // ord-gw: 1 while its session is down
@@ -717,6 +720,11 @@ struct NodeControl {
     std::atomic<uint64_t> md_snap_skipped_msgs{0};
     std::atomic<uint64_t> md_dup_msgs{0};
     std::atomic<uint64_t> md_stale_published{0};  // RSK-02: FLAG_STALE snapshots published by md-gw
+    // Orders the L3 book had no room for: orders left out, valid books that became incomplete by it,
+    // and recovery snapshots that did not fit either (the book stays stale and is asked for again).
+    std::atomic<uint64_t> md_orders_left_out{0};
+    std::atomic<uint64_t> md_incomplete_books{0};
+    std::atomic<uint64_t> md_snapshots_not_fitting{0};
     // md-gw open-loop latency: scheduled time (ITCH timestamp) -> applied to the book
     std::atomic<uint64_t> md_lat_count{0};
     std::atomic<uint64_t> md_lat_p50{0};

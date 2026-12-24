@@ -445,6 +445,7 @@ int run_exchange_sim(WorkerCtx& w) {
     uint64_t sim_msgs = 0, lost_both_msgs = 0, pipe_full = 0;
     bool foreign_entry = false;  // fault injection: an order entered outside every gateway session
     uint32_t foreign_seq = 0;
+    uint64_t far_levels = 0;
     v0->set_sinks(
         [&](const uint8_t* d, std::size_t n) {
             ++md_packets;
@@ -704,6 +705,27 @@ int run_exchange_sim(WorkerCtx& w) {
             pipe_write_blocking(vr[v], &h, sizeof(h), 3);
             work = true;
         }
+        // Fault injection: more price levels than a book holds outside its window (venue 0).
+        if (const uint32_t n = w.nc->fault_sim_far_levels.exchange(0); n != 0) {
+            constexpr uint64_t kFirstId = 0x7F00'0000'0000'0000ULL;
+            const bool enter = n != UINT32_MAX;
+            for (uint32_t i = 0; enter && i < n; ++i) {
+                exec::OuchEnterOrder e{};
+                e.client_order_id = kFirstId + far_levels++;
+                e.side = protocol::Side::BUY;
+                e.qty = 1;
+                e.price_ticks = 10'000 + 200 * static_cast<int64_t>(i);
+                e.instrument_id = sup::kInstrument;
+                e.order_type = exec::OuchOrderType::LIMIT;
+                e.tif = exec::OuchTif::DAY;
+                e.firm_id = sim::ExchangeSimulator::kBackgroundFirmId;
+                v0->submit_enter(e, now, false);
+            }
+            for (; !enter && far_levels != 0; --far_levels) {
+                v0->submit_cancel(exec::OuchCancelOrder{kFirstId + far_levels - 1, 0, sup::kInstrument}, now, false);
+            }
+            work = true;
+        }
         // Fault injection: resting client orders entered outside every gateway session (venue 0).
         // Far from the touch so they stay live; ids decode to strategy 0 with a foreign generation.
         if (const uint32_t n = w.nc->fault_sim_foreign_orders[0].exchange(0); n != 0) {
@@ -877,8 +899,11 @@ int run_md_gw(WorkerCtx& w) {
         // Polling with the earlier time would underflow the unsigned elapsed time.
         if (arb.gap_open()) input(Kind::MD_POLL, xproc_now_ns());
 
-        // Snapshot recovery (both lines missed the same range, or fresh start mid-stream).
-        if (gap.needs_snapshot() && (!snap_inflight || now - snap_req_ns > 200'000'000ULL)) {
+        // Snapshot recovery (both lines missed the same range, or fresh start mid-stream, or the book
+        // had no room for an order). In the last case the snapshot may not fit either: no faster than
+        // every 200 ms, each one is the venue's whole book.
+        if (gap.needs_snapshot() &&
+            ((!snap_inflight && !gap.book_incomplete()) || now - snap_req_ns > 200'000'000ULL)) {
             const uint8_t req = 1;
             if (snq.write(&req, 1, 0)) {
                 snap_inflight = true;
@@ -925,6 +950,9 @@ int run_md_gw(WorkerCtx& w) {
             w.nc->md_snap_skipped_msgs.store(st.snapshot_skipped_msgs, std::memory_order_relaxed);
             w.nc->md_dup_msgs.store(st.line[0].msgs_duplicate + st.line[1].msgs_duplicate, std::memory_order_relaxed);
             w.nc->md_stale_published.store(stale_published, std::memory_order_relaxed);
+            w.nc->md_orders_left_out.store(market->orders_left_out(), std::memory_order_relaxed);
+            w.nc->md_incomplete_books.store(gap.incomplete_books(), std::memory_order_relaxed);
+            w.nc->md_snapshots_not_fitting.store(gap.snapshots_not_fitting(), std::memory_order_relaxed);
             alloc_guard.publish(w);
             if ((++md_pub_ticks & 15U) == 0) {
                 w.nc->md_lat_count.store(md_lat->count(), std::memory_order_relaxed);
@@ -4040,6 +4068,10 @@ struct Supervisor {
             static_cast<unsigned long long>(md.stat[sup::stat::kMdGapsFilled].load()),
             static_cast<unsigned long long>(md.stat[sup::stat::kMdGapsDeclared].load()),
             static_cast<unsigned long long>(md.stat[sup::stat::kMdSnapshotsApplied].load()));
+        log("summary: md book: orders without room=%llu, books rebuilt for it=%llu, snapshots that did not fit=%llu",
+            static_cast<unsigned long long>(nc->md_orders_left_out.load()),
+            static_cast<unsigned long long>(nc->md_incomplete_books.load()),
+            static_cast<unsigned long long>(nc->md_snapshots_not_fitting.load()));
         log("summary: OUCH sent=%llu FIX sent=%llu | multi-process T2T (md-gw rx -> ord-gw tx) OUCH P50=%llu P99=%llu "
             "P99.9=%llu ns",
             static_cast<unsigned long long>(gw0.stat[sup::stat::kGwOrdersSent].load()),

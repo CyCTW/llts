@@ -68,6 +68,16 @@ sequenceDiagram
     Note over GW: "1. 清空舊委託簿並載入 Snapshot<br/>2. 丟棄緩衝中 seq <= 102 的增量<br/>3. 依序套用 seq = 103, 104...<br/>4. 驗證無缺口後切換至 BOOK_SYNCED"
 ```
 
+### 委託簿放不下時（不完整的簿）{#incomplete-book}
+
+`L3OrderBook` 的儲存空間固定：每側最多 256 個價位在 4,096 tick 價格視窗之外，總共 65,536 筆委託。放不下的委託不會進簿，之後的最佳價就可能是錯的，而且單靠增量行情無法補回。因此：
+
+- `add_order`（含改單與 `apply_delta`）放不下時，簿標為 `incomplete()`，直到 `clear()`；`orders_left_out()` 累計筆數。參數不合法或 ID 重複不算，簿仍然正確。
+- **`md-gw`**：`GapRecoveryManager` 把它當成缺口處理：立即離開 `BOOK_VALID`、不發布這個封包的結果，走同一條快照補包流程；期間發布 `FLAG_STALE`，core 不接受新單與改單，撤單照常。快照載入後仍放不下就維持 `STALE`，每 200 ms 再要一次快照（每份都是整本簿，不連續要求），等交易所的簿放得下時自動恢復。
+- 比已套用行情更舊的快照（在途太久的回應）一律拒收，避免把簿退回過去。
+- **單程序管線**（`TradingPipeline`）沒有快照來源：簿不完整後不再呼叫策略，新單與改單以 `RISK_LIMIT` 拒絕，撤單照常，直到 `reset()`。計數為 `incomplete_book_packets()` 與 `incomplete_book_refusals()`。
+- 計數：`NodeControl::md_orders_left_out`（放不下的委託）、`md_incomplete_books`（因此重建的次數）、`md_snapshots_not_fitting`（仍放不下的快照），節點結束時的 `summary: md book` 會印出。
+
 ::: warning 接合點錯誤 = 靜默錯簿（Silent Book Corruption）
 實務上最危險的 Bug 不是程式崩潰，而是「漏套用一筆刪除單」或「重覆套用一筆新增單」，導致本地委託簿出現永遠不會消失的「幽靈掛單（Phantom Liquidity）」。因此接合點演算法必須嚴格保證：**在開始接收 Snapshot 之前就必須先開啟 Incremental 緩衝，且 Snapshot 的 `as_of_seq` 必須落於緩衝區涵蓋範圍之內**，否則必須丟棄並重新發起補包。
 :::

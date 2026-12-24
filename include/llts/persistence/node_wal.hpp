@@ -44,7 +44,7 @@ using Ring = ipc::ShmSpscRing;
 //   v5: same record layouts; a DROP_COPY fill of a replace successor is applied before its REPLACED
 //       arrived (v4 left it to the gateway)
 //   v6: a cancel has its own ack clock, so a lost one times out (UNKNOWN, reconciliation) and is sent
-//       again
+//       again; md-gw does not publish a book that had no room for an order
 constexpr uint64_t kVersion = 6;
 
 // Back-pressure policy, as fractions of the ring's frame capacity.

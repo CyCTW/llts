@@ -812,6 +812,62 @@ int stop_and_replay(Node& n) {
 }
 }  // namespace
 
+// ---------------------------------------------------------------------------------------------
+// The venue has more far price levels than the L3 book can hold. md-gw used to leave the orders out
+// and go on publishing the book as valid. Now it is stale (no new orders) for as long as the venue's
+// book does not fit, and recovers by itself through the snapshot path afterwards.
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(NodeMdGwDoesNotPublishABookThatMissesOrders) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0xDU));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 50; }));
+    LLTS_EXPECT_EQ(n.nc->md_orders_left_out.load(), 0ULL);
+    n.nc->fault_sim_far_levels.store(400);
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->md_snapshots_not_fitting.load() >= 3; }));
+    LLTS_EXPECT_GT(n.nc->md_orders_left_out.load(), 0ULL);
+    // (md_incomplete_books is not checked: on a slow machine the orders can arrive while md-gw rebuilds
+    // the book after an ordinary gap, and then no valid book lost one. The unit tests count it.)
+    LLTS_EXPECT_EQ(n.nc->md_synced.load(), 0U);
+    // No order is accepted meanwhile. The core publishes its counters once per ms, a starved one later:
+    // first let it finish a loop that began after the book was stale. A core that hangs is replaced by
+    // the standby, which then publishes what the old one had not: look again in that case.
+    const auto core_beat = [&] { return n.nc->procs[n.nc->ha_primary_slot.load()].heartbeat_ns.load(); };
+    const auto accepted = [&] {
+        return n.nc->core_strategy_accepted[0].load() + n.nc->core_strategy_accepted[1].load();
+    };
+    bool looked = false;
+    for (int i = 0; i < 10 && !looked; ++i) {
+        const uint64_t takeovers = n.nc->ha_takeovers.load();
+        const uint64_t t = sup::xproc_now_ns() + 5'000'000;
+        LLTS_REQUIRE(wait_for(20'000, [&] { return core_beat() > t; }));
+        const uint64_t beat = core_beat();
+        LLTS_REQUIRE(wait_for(20'000, [&] { return core_beat() > beat; }));
+        const uint64_t before = accepted();
+        const uint64_t stale = n.nc->md_stale_published.load();
+        const uint64_t asked = n.nc->md_snapshots_not_fitting.load();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1'000));
+        const uint64_t after = accepted();
+        LLTS_EXPECT_GT(n.nc->md_stale_published.load(), stale);
+        LLTS_EXPECT_LE(n.nc->md_snapshots_not_fitting.load(), asked + 6);  // paced, not in a loop
+        if (n.nc->ha_takeovers.load() == takeovers) {
+            LLTS_EXPECT_EQ(after, before);
+            looked = true;
+        }
+    }
+    LLTS_EXPECT_TRUE(looked);
+
+    n.nc->fault_sim_far_levels.store(UINT32_MAX);
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->md_synced.load() != 0; }));
+    const uint64_t sent = n.sent();
+    LLTS_EXPECT_TRUE(wait_for(20'000, [&] { return n.sent() > sent + 10; }));
+    std::printf("  far levels: orders left out=%llu books=%llu snapshots not fitting=%llu stale published=%llu\n",
+                static_cast<unsigned long long>(n.nc->md_orders_left_out.load()),
+                static_cast<unsigned long long>(n.nc->md_incomplete_books.load()),
+                static_cast<unsigned long long>(n.nc->md_snapshots_not_fitting.load()),
+                static_cast<unsigned long long>(n.nc->md_stale_published.load()));
+    LLTS_EXPECT_EQ(stop_and_replay(n), 0);  // the capture holds the raw feed: replay leaves out the same orders
+}
+
 LLTS_TEST(NodeHotStandbyTakesOverWithANewFencingEpoch) {
     Node n;
     LLTS_REQUIRE(n.boot(0xEU, {"--snapshot-every", "2000"}));

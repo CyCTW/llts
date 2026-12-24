@@ -130,6 +130,9 @@ struct BookDepth {
 //   3. Contiguous Price Ladder + 2-level 64-bit Hierarchical Bitmap (4096 ticks = 64 x 64)
 //      for O(1) Best Bid / Best Ask in ~4 CPU instructions via std::countl_zero / std::countr_zero.
 //   4. Zero-allocation overflow price-level array + automatic re-anchoring when book drifts.
+//   5. All storage is bounded. An order that does not fit is left out, and from then on the book is
+//      incomplete(): its best price may be wrong. It stays so until clear(), because later
+//      executions and cancels of the missing order cannot be told from the feed alone.
 template <std::size_t MaxOrders = 65536,
           std::size_t HashCapacity = 131072,
           std::size_t LadderTicks = 4096,
@@ -189,6 +192,7 @@ public:
         total_volume_ = 0;
         total_orders_ = 0;
         reanchor_count_ = 0;
+        incomplete_ = false;
     }
 
     void set_anchor(int64_t center_price_ticks) noexcept {
@@ -298,7 +302,8 @@ public:
         return true;
     }
 
-    // Add a new L3 resting order (FIFO tail insertion at its price level).
+    // Add a new L3 resting order (FIFO tail insertion at its price level). false: invalid or known
+    // order (the book is unchanged and right), or no room for it (the book is now incomplete()).
     [[nodiscard]] bool add_order(uint64_t order_id, protocol::Side side,
                                  int64_t price_ticks, int64_t qty) noexcept {
         if (LLTS_UNLIKELY(order_id == 0 || price_ticks <= 0 || qty <= 0 ||
@@ -322,18 +327,18 @@ public:
             .side = side,
         });
         if (LLTS_UNLIKELY(h.is_null())) {
-            return false;
+            return does_not_fit();
         }
 
         if (LLTS_UNLIKELY(!insert_handle(order_id, h))) {
             (void)pool_.deallocate(h);
-            return false;
+            return does_not_fit();
         }
 
         if (LLTS_UNLIKELY(!attach_to_level(h, side, price_ticks, qty))) {
             erase_handle(order_id);
             (void)pool_.deallocate(h);
-            return false;
+            return does_not_fit();
         }
         ++total_orders_;
         return true;
@@ -693,6 +698,10 @@ public:
         return bid_overflow_count_ + ask_overflow_count_;
     }
     [[nodiscard]] uint64_t reanchor_count() const noexcept { return reanchor_count_; }
+    // An order has been left out since the last clear(): do not use the prices.
+    [[nodiscard]] bool incomplete() const noexcept { return incomplete_; }
+    // Orders left out over the lifetime of the object (clear() keeps the count).
+    [[nodiscard]] uint64_t orders_left_out() const noexcept { return orders_left_out_; }
 
 private:
     struct HashSlot {
@@ -959,6 +968,12 @@ private:
         --lv.order_count;
     }
 
+    [[nodiscard]] LLTS_COLD_NOINLINE bool does_not_fit() noexcept {
+        incomplete_ = true;
+        ++orders_left_out_;
+        return false;
+    }
+
     [[nodiscard]] bool attach_to_level(Handle h, protocol::Side side, int64_t price_ticks,
                                        int64_t qty) noexcept {
         OrderNode* node = pool_.get(h);
@@ -1103,6 +1118,8 @@ private:
     int64_t total_volume_{0};
     std::size_t total_orders_{0};
     uint64_t reanchor_count_{0};
+    uint64_t orders_left_out_{0};
+    bool incomplete_{false};
 };
 
 }  // namespace llts::md

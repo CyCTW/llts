@@ -132,6 +132,8 @@ public:
         return book.to_book5_snapshot(0, now, 0, protocol::FLAG_END_OF_PACKET | protocol::FLAG_STALE);
     }
 
+    [[nodiscard]] uint64_t orders_left_out() const noexcept { return book.orders_left_out(); }
+
     uint64_t generation_, published{0}, snapshots{0}, ignored{0};
     md::AbFeedArbiter<> arb;
     md::GapRecoveryManager<4096> gap;
