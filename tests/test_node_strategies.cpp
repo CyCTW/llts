@@ -493,8 +493,11 @@ void gateway_reads_an_intent_again(protocol::OrderAction action, unsigned venue,
     LLTS_REQUIRE(::mkdtemp(dir) != nullptr);
     sup::ShmNames names;
     names.set(static_cast<uint32_t>(::getpid()) ^ 0x5E0000U);
+    // On a busy sanitizer runner the default limits leave hardly any order to send. With this age limit the
+    // only reason to refuse what is read again is that the restarted session is not reconciled yet.
     std::vector<std::string> args{"supervisor", "--run-dir", dir, "--tag", names.tag, "--duration-ms", "60000",
-                                  "--strategy", "0=join_touch_mm"};
+                                  "--strategy", "0=join_touch_mm", "--strategy-leash-ms", "5000",
+                                  "--max-order-age-us", "2000000"};
     if (limited) {
         args.insert(args.end(), {"--venue-rate", "300"});
     }
