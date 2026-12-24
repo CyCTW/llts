@@ -749,6 +749,9 @@ public:
         for (uint16_t i = 0; i < kMembers; ++i) {
             (void)core_.eng.kill_strategy(sid(i), false, core_.dispatcher(sink));
         }
+        if constexpr (HostT::kQueue) {
+            host_->purge_queue(strategy::OrderCause::KILLED, clock_.now_ns());
+        }
         return mass_cancel ? cancel_all_open() : 0;
     }
 
@@ -762,7 +765,23 @@ public:
 
     // Global trading gate (control plane ARM / DISARM): a disarmed core refuses NEW / REPLACE
     // with TRADING_LOCKED; cancels still pass.
-    void set_trading_armed(bool armed) noexcept { core_.eng.set_trading_armed(armed); }
+    void set_trading_armed(bool armed) noexcept {
+        core_.eng.set_trading_armed(armed);
+        if constexpr (HostT::kQueue) {
+            if (!armed) {
+                host_->purge_queue(strategy::OrderCause::TRADING_LOCKED, clock_.now_ns());
+            }
+        }
+    }
+
+    // Time-driven work of the strategy stage (held-back actions, strategy/order_queue.hpp): the
+    // harness calls on_wakeup() at next_wakeup_ns(). UINT64_MAX = nothing, always so for strategies
+    // without a queue. Returns frames sent.
+    [[nodiscard]] uint64_t next_wakeup_ns() const noexcept { return host_->next_wakeup_ns(); }
+    std::size_t on_wakeup() noexcept {
+        now_ = clock_.now_ns();
+        return pump();
+    }
 
     // Live update of the pre-trade limits (RCU hot-reload) without clearing orders or positions.
     // An active kill flag is kept until clear_kill_switch().
@@ -1112,7 +1131,7 @@ private:
                 work = true;
                 host_->on_report(r, intents_);
             }
-            if (!work) {
+            if (!work && host_->poll(now_, intents_) == 0) {  // channels empty: what may go now?
                 break;
             }
         }

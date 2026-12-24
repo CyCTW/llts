@@ -38,6 +38,15 @@
 
 namespace llts::sup {
 
+// What makes the actions a host holds back obsolete (strategy/order_queue.hpp). The counters only
+// grow, so a stop and a restart between two loops are noticed too.
+struct TradingEra {
+    uint64_t arms{0};
+    uint64_t core_epoch{0};
+    uint64_t session_drops{0};  // venue sessions lost, gateway crashes included
+    uint32_t killed_mask{0};  // bit = core strategy id
+};
+
 struct StrategyProcessIo {
     ipc::ShmSpmcRing* market{nullptr};   // md-gw -> every strategy (MarketBook5Snapshot)
     ipc::ShmSpscRing* intents{nullptr};  // this strategy -> core (OrderIntent), producer bound
@@ -51,6 +60,7 @@ struct StrategyProcessIo {
     bool (*may_trade)(void* node){nullptr};          // exit gate open (ARMED) && !quiesce
     int64_t (*core_position)(void* node, uint8_t sid){nullptr};  // the core's ledger for one strategy id
     exec::OrderIdGenerator (*ids_for)(void* node, uint8_t sid){nullptr};  // group member id spaces
+    TradingEra (*era)(void* node){nullptr};                      // only read for strategies with a queue
     void (*idle)(void* node, bool did_work){nullptr};
     void (*stat)(void* node, std::size_t idx, uint64_t v){nullptr};
     // Optional hot-path allocation guard hooks (ARC-04): armed once the node is ARMED, counts
@@ -94,6 +104,11 @@ int run_host_loop(StrategyProcessIo& io, HostT& host, Inherit&& inherit, Strateg
     bool ready = false, was_trading = false;
     uint32_t ready_snaps = 0;
     uint64_t next_pub = 0, next_timer = 0;
+    [[maybe_unused]] TradingEra era{};
+    [[maybe_unused]] bool stale_feed = false;
+    if constexpr (HostT::kQueue) {
+        era = io.era != nullptr ? io.era(io.node) : TradingEra{};
+    }
     while (!io.stop(io.node)) {
         if (io.loop_begin != nullptr) {
             io.loop_begin(io.node);
@@ -107,6 +122,23 @@ int run_host_loop(StrategyProcessIo& io, HostT& host, Inherit&& inherit, Strateg
             inherit();  // restart: inherit the core's ledger
         }
         was_trading = trading;
+        if constexpr (HostT::kQueue) {
+            // Before anything else: what waited under the old conditions must not go out under the new.
+            const TradingEra e = io.era != nullptr ? io.era(io.node) : TradingEra{};
+            if (e.core_epoch != era.core_epoch) {
+                host.on_core_changed(now);
+            }
+            if (e.session_drops != era.session_drops) {
+                host.purge_queue(strategy::OrderCause::SESSION_DROPPED, now);
+            }
+            if (!trading || e.arms != era.arms) {
+                host.purge_queue(strategy::OrderCause::TRADING_LOCKED, now);
+            }
+            if (e.killed_mask != 0) {
+                host.purge_if_killed(e.killed_mask, now);
+            }
+            era = e;
+        }
         protocol::ExecutionReport r{};
         while (io.fills->try_pop(r)) {
             host.on_report(r, sink);
@@ -122,6 +154,7 @@ int run_host_loop(StrategyProcessIo& io, HostT& host, Inherit&& inherit, Strateg
                 work = true;
                 ++ready_snaps;
                 const bool stale = (snap.header.flags & protocol::FLAG_STALE) != 0;
+                stale_feed = stale;
                 if (trading && !stale) {
                     (void)host.on_snapshot(snap, sink);
                 } else {
@@ -141,6 +174,11 @@ int run_host_loop(StrategyProcessIo& io, HostT& host, Inherit&& inherit, Strateg
         if (trading && host.has_book() && now >= next_timer) {
             next_timer = now + io.host.timer_interval_ns;
             work = host.on_timer(now, sink) > 0 || work;  // 0 for strategies without HasTimerHook
+        }
+        if constexpr (HostT::kQueue) {
+            // Last, so the strategy has seen everything new. Do not sleep past the next release.
+            work = host.poll(now, sink, stale_feed) > 0 || work;
+            work = work || host.next_wakeup_ns() <= now + 50'000;
         }
         if (now >= next_pub) {
             const auto st = host.stats();
