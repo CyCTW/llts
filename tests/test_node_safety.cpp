@@ -81,6 +81,11 @@ struct Node {
     std::string run_dir;
     std::string tag_hex;
 
+    // Under a sanitizer on a slow runner most orders are older than the default order-age limit when
+    // ord-gw reads them (CI: 365 of 418 refused), and scenarios that wait for orders on the wire
+    // starve. Only the tests of the limit itself run with the default.
+    bool default_order_age{false};
+
     bool boot(unsigned family, const std::vector<std::string>& extra = {}) {
         const unsigned tag = (family << 20U) | (static_cast<unsigned>(::getpid()) & 0xFFFFFU);
         char hex[16];
@@ -89,7 +94,10 @@ struct Node {
         run_dir = std::string("/tmp/llts-safety-") + tag_hex;
         (void)std::system(("rm -rf " + run_dir).c_str());
         std::vector<std::string> args{"supervisor", "--tag", tag_hex, "--run-dir", run_dir};
-        args.insert(args.end(), extra.begin(), extra.end());
+        if (!default_order_age) {
+            args.insert(args.end(), {"--max-order-age-us", "1000000"});
+        }
+        args.insert(args.end(), extra.begin(), extra.end());  // the last value of an option wins
         sup = test::spawn_exe(LLTS_NODE_PATH, args);
         if (sup <= 0) {
             return false;
@@ -981,7 +989,9 @@ LLTS_TEST(NodeOrdersLeftInTheRingOverADisconnectAreNotSent) {
     constexpr int kAttempts = 20;
     {
         Node n;
+        n.default_order_age = true;
         LLTS_REQUIRE(n.boot(0xEU));
+        LLTS_EXPECT_EQ(n.nc->gw_max_order_age_ns, sup::kGwMaxOrderAgeNs);
         uint64_t refused = 0;
         for (int i = 0; i < kAttempts && refused == 0; ++i) {
             const AgeAfterDrop a = age_after_disconnect(n, kDownMs);
