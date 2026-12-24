@@ -464,6 +464,10 @@ void gw_apply_report(GwOrderView& view, const protocol::ExecutionReport& r, OnTe
             e->status = static_cast<uint8_t>(protocol::OrderStatus::CANCELED);
             break;
         case protocol::ExecType::REJECTED:
+            if (r.reject_reason == static_cast<uint8_t>(protocol::RejectReason::DUPLICATE_ORDER) &&
+                e->status != static_cast<uint8_t>(protocol::OrderStatus::PENDING_REPLACE)) {
+                break;  // a second NEW was refused, not the order that already has the id (see TradingCore::report)
+            }
             e->leaves = 0;
             e->status = static_cast<uint8_t>(protocol::OrderStatus::REJECTED);
             break;
@@ -806,6 +810,9 @@ struct NodeControl {
     // gateway session sent (orders outside the view, e.g. left by another session).
     std::atomic<uint32_t> fault_gw_unsent_news[kNumVenues]{};
     std::atomic<uint32_t> fault_sim_foreign_orders[kNumVenues]{};
+    std::atomic<uint32_t> fault_gw_lost_replaced[kNumVenues]{};  // ord-gw loses the next N REPLACED reports
+    std::atomic<uint32_t> fault_gw_lost_cancels[kNumVenues]{};   // the next N cancels never reach the wire
+    std::atomic<uint32_t> fault_sim_mute_queries_ms[kNumVenues]{};  // no answer to open-order queries for N ms
 
     ProcSlot procs[kMaxProcs]{};
     GwOrderView gw_orders[kNumVenues];

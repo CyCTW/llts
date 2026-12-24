@@ -314,7 +314,7 @@ inline ReplayReport replay_capture(const std::string& dir) {
                 ok = decode(p, n, in);
                 if (ok) {
                     d->intent(in, r.ts, sink);
-                    ++rep.intents;
+                    rep.intents += in.ring != core::kClockRing ? 1U : 0U;
                 }
                 break;
             case Kind::ORDER_EXEC_APPLIED:

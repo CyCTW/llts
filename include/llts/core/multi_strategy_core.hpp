@@ -826,20 +826,28 @@ public:
         uint32_t venues = 0;
         for (std::size_t i = 0; i < MaxOrders; ++i) {
             CoreOrder& o = orders_[i];
-            if (o.state == CoreOrderState::PENDING_CANCEL && cancel_ns_[i] != 0 && o.venue < held_since.size() &&
-                cancel_ns_[i] >= held_since[o.venue]) {
+            if (cancel_held(i, held_since)) {
                 o.sent_ns = std::max(o.sent_ns, now_ns);
                 continue;
             }
-            if ((o.state == CoreOrderState::PENDING_NEW || o.state == CoreOrderState::PENDING_CANCEL ||
-                 o.state == CoreOrderState::PENDING_REPLACE) &&
-                o.sent_ns != 0 &&
-                now_ns > o.sent_ns && now_ns - o.sent_ns > timeout_ns && to_unknown(o)) {
+            if (ack_overdue(o, now_ns, timeout_ns) && to_unknown(o)) {
                 o.cancel_owed |= o.prev_state == CoreOrderState::PENDING_CANCEL;
                 venues |= 1U << (o.venue & 31U);
             }
         }
         return venues;
+    }
+    // Whether mark_ack_timeouts() has something to do: an answer is overdue, or the clock of a cancel
+    // the gateway still holds has to move on. That is done well before the timeout, because the cancel
+    // may be sent just after, and its answer then gets what is left of it.
+    [[nodiscard]] bool ack_scan_due(uint64_t now_ns, uint64_t timeout_ns,
+                                    const std::array<uint64_t, 2>& held_since) const noexcept {
+        for (std::size_t i = 0; live_orders_ != 0 && i < MaxOrders; ++i) {
+            if (ack_overdue(orders_[i], now_ns, cancel_held(i, held_since) ? timeout_ns / 4 : timeout_ns)) {
+                return true;
+            }
+        }
+        return false;
     }
     // A cancel just sent is held to a message limit: decided at `decided_ns`, it can go at `due_ns`.
     void cancel_delayed(uint64_t clord, uint64_t decided_ns, uint64_t due_ns) noexcept {
@@ -1325,6 +1333,16 @@ private:
         return false;
     }
 
+    [[nodiscard]] bool cancel_held(std::size_t i, const std::array<uint64_t, 2>& held_since) const noexcept {
+        const CoreOrder& o = orders_[i];
+        return o.state == CoreOrderState::PENDING_CANCEL && cancel_ns_[i] != 0 && o.venue < held_since.size() &&
+               cancel_ns_[i] >= held_since[o.venue];
+    }
+    [[nodiscard]] static bool ack_overdue(const CoreOrder& o, uint64_t now_ns, uint64_t timeout_ns) noexcept {
+        return (o.state == CoreOrderState::PENDING_NEW || o.state == CoreOrderState::PENDING_CANCEL ||
+                o.state == CoreOrderState::PENDING_REPLACE) &&
+               o.sent_ns != 0 && now_ns > o.sent_ns && now_ns - o.sent_ns > timeout_ns;
+    }
     // A replace is in flight: the cancel goes to whichever order survives it.
     template <typename Emit>
     void defer_cancel(CoreOrder& o, Emit& emit) noexcept {

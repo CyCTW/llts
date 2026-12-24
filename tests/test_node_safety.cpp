@@ -31,6 +31,7 @@
 #include <string>
 #include <thread>
 
+#include "llts/core/trading_core.hpp"
 #include "llts/ipc/shm_region.hpp"
 #include "llts/ipc/shm_ring.hpp"
 #include "llts/supervisor/arm_authority.hpp"
@@ -375,6 +376,11 @@ LLTS_TEST(NodeOobKillIsStickyAndCoreCannotOverrideIt) {
     LLTS_REQUIRE(n.boot(0x6U));
     LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 50; }));
 
+    // A gateway stamps the transitions of its gate. On a loaded host one of them can be so late that it
+    // has not looked since the ARM: it would see no transition at all.
+    LLTS_REQUIRE(wait_for(20'000, [&] {
+        return n.nc->gate_arm_seen_ns[0].load() != 0 && n.nc->gate_arm_seen_ns[1].load() != 0;
+    }));
     const uint64_t t0 = sup::xproc_now_ns();
     n.nc->oob_kill.store(1);
     LLTS_REQUIRE(wait_for(5'000, [&] {
@@ -795,6 +801,31 @@ LLTS_TEST(NodeThreeWayReconciliationUsesVenueOpenOrders) {
     LLTS_EXPECT_EQ(n.stop(), 0);
 }
 
+// An order that times out while a reconciliation of its venue is still running is not part of that one
+// (it was sent behind the request): it gets the next one.
+LLTS_TEST(NodeReconcilesOrdersThatTimeOutDuringAReconciliation) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0x8U, {"--max-order-age-us", "0"}));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 50; }));
+    const uint64_t queries = n.nc->gw_recon_queries[0].load();
+    // The venue does not answer the open-order query for longer than the ack timeout (5 s). Orders sent
+    // meanwhile wait behind the request in the ring. The first of them never reaches the venue, nor do
+    // the cancels, whose refusal would settle it.
+    n.nc->fault_sim_mute_queries_ms[0].store(7'000);
+    n.nc->session_drops[0].fetch_add(1);  // core reconciles venue 0
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->gw_recon_queries[0].load() > queries; }));
+    n.nc->fault_gw_unsent_news[0].store(1);
+    n.nc->fault_gw_lost_cancels[0].store(UINT32_MAX);
+    LLTS_REQUIRE(wait_for(30'000, [&] { return n.nc->core_unknown_orders.load() > 0; }));
+    LLTS_REQUIRE(wait_for(30'000, [&] { return n.nc->fault_gw_unsent_news[0].load() == 0; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));  // the rest of the ring
+    n.nc->fault_gw_lost_cancels[0].store(0);
+    LLTS_EXPECT_TRUE(wait_for(15'000, [&] { return n.nc->core_unknown_orders.load() == 0; }));
+    const uint64_t sent = n.sent();
+    LLTS_EXPECT_TRUE(wait_for(20'000, [&] { return n.sent() > sent + 10; }));
+    LLTS_EXPECT_EQ(n.stop(), 0);
+}
+
 // ---------------------------------------------------------------------------------------------
 // SUP-04 (Group C decision 5): hot-standby core with fencing epochs, journald replication and
 // snapshots.
@@ -803,15 +834,59 @@ namespace {
 std::size_t primary_slot(const NodeControl* nc) { return nc->ha_primary_slot.load(); }
 // Shut down, replay the capture, clean up. Returns the replay exit code.
 int stop_and_replay(Node& n) {
-    n.nc->shutdown.store(1);
-    LLTS_EXPECT_EQ(test::wait_exit(n.sup), 0);
-    n.sup = -1;
+    if (n.sup > 0) {
+        n.nc->shutdown.store(1);
+        LLTS_EXPECT_EQ(test::wait_exit(n.sup), 0);
+        n.sup = -1;
+    }
     const pid_t rp = test::spawn_exe(LLTS_NODE_PATH, {"replay", n.run_dir + "/capture-1"});
     const int rc = rp > 0 ? test::wait_exit(rp) : -1;
     (void)std::system(("rm -rf " + n.run_dir).c_str());
     return rc;
 }
 }  // namespace
+
+// After an emergency stop no strategy sends anything (the exit gate is closed), and that is when the
+// cancels matter. Here an order never reached the venue and its cancel is lost as well: nobody will ever
+// answer, so the core has to notice by itself.
+LLTS_TEST(NodeLostCancelsAreNoticedAfterAnEmergencyStop) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0x6U));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 50; }));
+    auto& core_live = n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreLiveOrders];
+    n.nc->fault_gw_lost_cancels[0].store(UINT32_MAX);
+    n.nc->fault_gw_unsent_news[0].store(1);
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->fault_gw_unsent_news[0].load() == 0; }));
+    const pid_t cli = test::spawn_exe(LLTS_NODE_PATH, {"ctl", n.tag_hex, "estop", "--timeout-ms", "15000"});
+    LLTS_EXPECT_EQ(cli > 0 ? test::wait_exit(cli) : -1, 0);
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    n.nc->fault_gw_lost_cancels[0].store(0);
+    LLTS_EXPECT_GT(core_live.load(), 0U);
+    LLTS_EXPECT_TRUE(wait_for(15'000, [&] { return core_live.load() == 0; }));
+    LLTS_EXPECT_EQ(n.nc->core_unknown_orders.load(), 0ULL);
+    std::this_thread::sleep_for(std::chrono::seconds(1));  // nothing is open any more
+
+    n.nc->shutdown.store(1);
+    LLTS_EXPECT_EQ(test::wait_exit(n.sup), 0);
+    n.sup = -1;
+    // One input per moment at which something was overdue, none while nothing is.
+    std::size_t clocks = 0;
+    (void)persistence::MmapSegmentedJournal::scan_directory(
+        n.run_dir + "/capture-1/journal",
+        [&](uint64_t, uint64_t, persistence::SegmentedRecordKind kind, const uint8_t* p, uint16_t len) {
+            core::CoreInput in{};
+            if (kind == persistence::SegmentedRecordKind::STRATEGY_INPUT && len == sizeof(in)) {
+                std::memcpy(&in, p, len);
+                clocks += in.ring == core::kClockRing ? 1U : 0U;
+            }
+        });
+    std::printf("  %zu clock inputs\n", clocks);
+    if (n.nc->crashes_handled.load() == 0) {  // a process restarted by the watchdog brings a reconciliation too
+        LLTS_EXPECT_GE(clocks, 1U);
+    }
+    LLTS_EXPECT_LE(clocks, 10U);
+    LLTS_EXPECT_EQ(stop_and_replay(n), 0);
+}
 
 // ---------------------------------------------------------------------------------------------
 // The venue has more far price levels than the L3 book can hold. md-gw used to leave the orders out

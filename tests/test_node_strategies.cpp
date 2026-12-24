@@ -482,6 +482,74 @@ LLTS_TEST(node_runs_registry_strategies_end_to_end) {
     std::filesystem::remove_all(dir);
 }
 
+// ord-gw loses REPLACED reports: the originals time out and the venue only lists their successors.
+LLTS_TEST(node_keeps_the_successor_of_a_replace_whose_report_was_lost) {
+    char dir[] = "/tmp/llts-node-strat-XXXXXX";
+    LLTS_REQUIRE(::mkdtemp(dir) != nullptr);
+    sup::ShmNames names;
+    names.set(static_cast<uint32_t>(::getpid()) ^ 0x5D0000U);
+    const pid_t pid =
+        test::spawn_exe(LLTS_NODE_PATH, {"supervisor", "--run-dir", dir, "--tag", names.tag, "--duration-ms", "60000",
+                                         "--strategy", "0=join_touch_mm"});
+    LLTS_REQUIRE(pid > 0);
+    using namespace std::chrono_literals;
+    auto wait_until = [](auto pred) {
+        const auto deadline = std::chrono::steady_clock::now() + 45s;
+        while (!pred()) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                return false;
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+        return true;
+    };
+    char name[32];
+    names.make(name, sizeof(name), sup::kShmControl);
+    ipc::ShmRegion ctl;
+    const bool attached = wait_until([&] {
+        if (!ctl.valid() && !ctl.attach(name, sizeof(sup::NodeControl), false)) {
+            return false;
+        }
+        return reinterpret_cast<sup::NodeControl*>(ctl.header())->magic.load() == sup::kNodeMagic;
+    });
+    LLTS_EXPECT_TRUE(attached);
+    if (attached) {
+        auto* nc = reinterpret_cast<sup::NodeControl*>(ctl.header());
+        // Armed first: a gateway that is still booting has no replace to lose.
+        LLTS_EXPECT_TRUE(wait_until([&] { return nc->core_strategy_accepted[0].load() >= 50; }));
+        const auto ghosts = [&] { return nc->procs[sup::kSlotCore].stat[sup::stat::kCoreReconGhosts].load(); };
+        const auto orphans = [&] { return nc->procs[sup::kSlotCore].stat[sup::stat::kCoreReconOrphans].load(); };
+        const uint64_t ghosts0 = ghosts(), orphans0 = orphans();
+        const uint32_t runs0 = static_cast<uint32_t>(nc->core_recon_runs.load());
+        nc->fault_gw_lost_replaced[0].store(4);
+        nc->fault_gw_lost_replaced[1].store(4);
+        // A successor that trades first completes its replace without the report. The others time out
+        // (5 s) and are reconciled.
+        LLTS_EXPECT_TRUE(wait_until([&] {
+            return nc->core_recon_runs.load() > runs0 && nc->core_unknown_orders.load() == 0 &&
+                   nc->fault_gw_lost_replaced[0].load() + nc->fault_gw_lost_replaced[1].load() == 0;
+        }));
+        const uint64_t more = nc->core_strategy_accepted[0].load() + 50;
+        LLTS_EXPECT_TRUE(wait_until([&] { return nc->core_strategy_accepted[0].load() >= more; }));
+        LLTS_EXPECT_EQ(ghosts(), ghosts0);  // the originals were replaced, not lost
+        LLTS_EXPECT_EQ(orphans(), orphans0);
+        nc->trading_state.store(static_cast<uint32_t>(sup::TradingState::LOCKED));
+        nc->quiesce.store(1);
+        LLTS_EXPECT_TRUE(wait_until([&] {
+            return nc->procs[sup::kSlotCore].stat[sup::stat::kCoreLiveOrders].load() == 0 &&
+                   nc->venue_live_client_orders[0].load() == 0 && nc->venue_live_client_orders[1].load() == 0 &&
+                   nc->core_position.load() == nc->venue_net_fill[0].load() + nc->venue_net_fill[1].load();
+        }));
+        LLTS_EXPECT_EQ(nc->venue_duplicate_orders[0].load() + nc->venue_duplicate_orders[1].load(), 0U);
+        nc->shutdown.store(1);
+    }
+    LLTS_EXPECT_EQ(test::wait_exit(pid), 0);
+    const pid_t rp = test::spawn_exe(LLTS_NODE_PATH, {"replay", std::string(dir) + "/capture-1"});
+    LLTS_REQUIRE(rp > 0);
+    LLTS_EXPECT_EQ(test::wait_exit(rp), 0);
+    std::filesystem::remove_all(dir);
+}
+
 // Group C (RSK-08): a StrategyGroup in one strategy process. Both members trade as separate core
 // strategy ids (process 0 -> ids 0 and 2), reports come back on the one fill ring, the node
 // flattens on quiesce and the capture replays.

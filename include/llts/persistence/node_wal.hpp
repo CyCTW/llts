@@ -50,7 +50,10 @@ using Ring = ipc::ShmSpscRing;
 //   v7: same record layouts; UPDATE_PARAM targets 4 and 5 (account and connection message limits) and
 //       param0 of target 2 (one strategy's rate); a CANCEL with flag 0x0100 recalls a held replace;
 //       STRATEGY_INPUT health bits 18-31, how long cancels have been waiting in the gateways
-constexpr uint64_t kVersion = 7;
+//   v8: same record layouts; a STRATEGY_INPUT with ring 0xFFFF carries the time only (ack timeouts
+//       while the strategies are silent); reconciliation hands a replace whose REPLACED was lost to
+//       its successor; DUPLICATE_ORDER no longer closes the order that has the id
+constexpr uint64_t kVersion = 8;
 
 // Back-pressure policy, as fractions of the ring's frame capacity.
 constexpr uint64_t kAlertNum = 1, kAlertDen = 2;      // >= 50 %: alert (counted, logged)
