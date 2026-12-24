@@ -583,6 +583,7 @@ int run_exchange_sim(WorkerCtx& w) {
     uint64_t max_lag = 0, late_steps = 0;
     uint64_t next_idle_hb = 0;
     uint64_t reject_until = 0, cod_seen = 0, lost_in_flight = 0;  // Group C decision 8 chaos faults
+    uint64_t queries_mute_until[sup::kNumVenues]{};
     std::size_t len = 0;
     uint32_t tag = 0;
     std::vector<uint8_t> snapbuf;
@@ -704,6 +705,12 @@ int run_exchange_sim(WorkerCtx& w) {
             VenueQueryWire req{};
             std::memcpy(&req, q, std::min(len, sizeof(req)));
             vq[v].consume(len);
+            if (const uint32_t ms = w.nc->fault_sim_mute_queries_ms[v].exchange(0); ms != 0) {
+                queries_mute_until[v] = now + ms * 1'000'000ULL;
+            }
+            if (now < queries_mute_until[v]) {
+                continue;  // fault injection; ord-gw asks again
+            }
             for (const uint8_t* p = vi[v].peek(len, tag); p != nullptr; p = vi[v].peek(len, tag)) {
                 arrived(v, p, len);
                 if (v == 0) {
@@ -1841,6 +1848,7 @@ int run_core(WorkerCtx& w) {
     }
     bool faulted_pending[sup::kNumStrategies]{};
     bool quiesced = false;
+    uint64_t next_clock_check = 0;
     // Back-pressure state machine (journal_cancel_only latched by Producer::check / faults):
     //   pressure      : CANCEL_ALL recorded + applied, market reads frozen, NEW rejected
     //   drained       : lag 0 -> fresh reconciliation with both venues
@@ -1859,6 +1867,29 @@ int run_core(WorkerCtx& w) {
     };
     auto sessions_up = [&] {
         return w.nc->session_active[0].load() != 0 && w.nc->session_active[1].load() != 0;
+    };
+    // GW-01: venue drop copy (exchange truth, independent of ord-gw). Recorded, then applied when the
+    // core can attribute the fill; duplicates of gateway fills drop out.
+    auto drain_drop_copy = [&](unsigned v, std::size_t limit, uint64_t now) {
+        bool any = false;
+        for (std::size_t k = 0; k < limit; ++k) {
+            const protocol::EventHeader* h = dc[v].peek();
+            if (h == nullptr) {
+                break;
+            }
+            any = true;
+            if (h->type == static_cast<uint16_t>(protocol::EventType::EXECUTION_REPORT)) {
+                protocol::ExecutionReport r{};
+                std::memcpy(&r, h, sizeof(r));
+                if (core::is_hw_clord(r.client_order_id) && eng->order(r.client_order_id) == nullptr) {
+                    hw_drain(now);
+                }
+                (void)wal.put(Kind::DROP_COPY, capture::OnVenue<protocol::ExecutionReport>{r, v, 0}, now);
+                (void)decisions->drop_copy(v, r, sink);
+            }
+            dc[v].consume(h->slot_count);
+        }
+        return any;
     };
     w.set_ready();
     uint64_t next_pub = 0;
@@ -2026,6 +2057,8 @@ int run_core(WorkerCtx& w) {
                 if (h->type == static_cast<uint16_t>(protocol::EventType::CONTROL_COMMAND)) {
                     protocol::ControlCommand end{};
                     std::memcpy(&end, h, sizeof(end));
+                    // Fills from before the snapshot are in the drop copy by now: they count first.
+                    (void)drain_drop_copy(v, kExecSlots, now);
                     (void)wal.put(Kind::RECON_END, capture::OnVenue<protocol::ControlCommand>{end, v, 0}, now);
                     if (decisions->recon_end(v, end, now, sink)) {
                         w.nc->core_recon_runs.fetch_add(1, std::memory_order_relaxed);
@@ -2047,31 +2080,14 @@ int run_core(WorkerCtx& w) {
                 ex[v].consume(h->slot_count);
             }
         }
-        // 2b. GW-01: venue drop copy (exchange truth, independent of ord-gw). Recorded, then
-        //     applied when the core can attribute the fill; duplicates of gateway fills drop out.
+        // 2b. GW-01: venue drop copy.
         for (unsigned v = 0; v < sup::kNumVenues; ++v) {
-            for (int k = 0; k < 64; ++k) {
-                const protocol::EventHeader* h = dc[v].peek();
-                if (h == nullptr) {
-                    break;
-                }
-                work = true;
-                if (h->type == static_cast<uint16_t>(protocol::EventType::EXECUTION_REPORT)) {
-                    protocol::ExecutionReport r{};
-                    std::memcpy(&r, h, sizeof(r));
-                    if (core::is_hw_clord(r.client_order_id) && eng->order(r.client_order_id) == nullptr) {
-                        hw_drain(now);
-                    }
-                    (void)wal.put(Kind::DROP_COPY, capture::OnVenue<protocol::ExecutionReport>{r, v, 0}, now);
-                    (void)decisions->drop_copy(v, r, sink);
-                }
-                dc[v].consume(h->slot_count);
-            }
+            work = drain_drop_copy(v, 64, now) || work;
         }
         // RSK-03: link-down and ack-timeout UNKNOWN transitions happen deterministically inside
         // Decisions::intent() from recorded STRATEGY_INPUT; trigger reconciliation if any timed out.
+        // While that is not possible (one is running, the session is down) the venue stays marked.
         if (const uint32_t timed_out = decisions->last_ack_timeout_venues; timed_out != 0) {
-            decisions->last_ack_timeout_venues = 0;
             for (unsigned v = 0; v < sup::kNumVenues; ++v) {
                 const bool up = w.nc->session_active[v].load(std::memory_order_acquire) != 0;
                 if ((timed_out & (1U << v)) != 0 && reconciled && !decisions->recon[v].active && up) {
@@ -2188,6 +2204,16 @@ int run_core(WorkerCtx& w) {
                     decisions->intent(input, now, sink);
                 });
             work = work || served > 0;
+            // RSK-03: with no intents to look at the clock (strategies silent, killed or gone), an overdue
+            // order gets an input of its own, whatever the trading state.
+            if (now >= next_clock_check) {
+                next_clock_check = now + core::kAckScanNs;
+                if (decisions->clock_due(health, now)) {
+                    const capture::Input input = core::clock_input(health, now);
+                    (void)wal.put(Kind::STRATEGY_INPUT, input, now);
+                    decisions->intent(input, now, sink);
+                }
+            }
         }
 
         // 5. faulted strategies: report when the mass cancel has fully completed
@@ -2325,6 +2351,11 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
         schedule_retire(clord, xproc_now_ns());
     };
     auto on_exec = [&](const protocol::ExecutionReport& r) noexcept {
+        if (r.exec_type == static_cast<uint8_t>(protocol::ExecType::REPLACED) &&
+            w.nc->fault_gw_lost_replaced[v].load(std::memory_order_relaxed) != 0) {
+            w.nc->fault_gw_lost_replaced[v].fetch_sub(1, std::memory_order_relaxed);  // fault injection
+            return;
+        }
         sup::gw_apply_report(view, r, on_terminal);
         if (limits.on() && r.exec_type == static_cast<uint8_t>(protocol::ExecType::CANCEL_REJECTED)) {
             if (sup::GwOrderEntry* e = view.find(r.client_order_id); e != nullptr && e->cancel == sup::GwCancel::SENT) {
@@ -2914,7 +2945,11 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                 } else {
                     const sup::GwOrderEntry* e = view.find(o.client_order_id);
                     if (e != nullptr && !is_terminal_status(e->status)) {
-                        (void)ad.send_cancel(o.client_order_id, o.instrument_id, now);
+                        if (w.nc->fault_gw_lost_cancels[v].load(std::memory_order_relaxed) != 0) {
+                            w.nc->fault_gw_lost_cancels[v].fetch_sub(1, std::memory_order_relaxed);  // fault injection
+                        } else {
+                            (void)ad.send_cancel(o.client_order_id, o.instrument_id, now);
+                        }
                         ++cancels;
                     } else {
                         unknown_cancel(o, now);

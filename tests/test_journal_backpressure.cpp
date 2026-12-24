@@ -3,14 +3,18 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "llts/persistence/node_replay.hpp"
@@ -353,7 +357,9 @@ struct NodeRun {
     int status{-1};
 };
 
-NodeRun run_node(const std::string& args) {
+// `done` (optional) is asked every 5 ms while the node runs; true ends the run, --duration-ms is the
+// longest it may take.
+NodeRun run_node(const std::string& args, const std::function<bool(sup::NodeControl&)>& done = {}) {
     static unsigned idx = 0;
     char tag[16];
     std::snprintf(tag, sizeof(tag), "%06x", (0x6U << 20U) | ((static_cast<unsigned>(::getpid()) & 0xFFFFU) << 4U) | (idx++ & 15U));
@@ -367,11 +373,33 @@ NodeRun run_node(const std::string& args) {
     if (p == nullptr) {
         return r;
     }
+    std::atomic<bool> over{false};
+    std::thread watcher;
+    if (done) {
+        watcher = std::thread([&] {
+            ipc::ShmRegion ctl;
+            const std::string name = std::string("/l") + tag + "_ctl";
+            for (; !over.load(); std::this_thread::sleep_for(std::chrono::milliseconds(5))) {
+                if (!ctl.valid() && !ctl.attach(name.c_str(), sizeof(sup::NodeControl), false)) {
+                    continue;
+                }
+                auto& nc = *reinterpret_cast<sup::NodeControl*>(ctl.header());
+                if (nc.magic.load() == sup::kNodeMagic && done(nc)) {
+                    nc.shutdown.store(1);
+                    return;
+                }
+            }
+        });
+    }
     char line[4096];
     while (std::fgets(line, sizeof(line), p) != nullptr) {
         r.out += line;
     }
     r.status = ::pclose(p);
+    over.store(true);
+    if (watcher.joinable()) {
+        watcher.join();
+    }
     r.capture = r.dir + "/capture-1";
     return r;
 }
@@ -617,9 +645,27 @@ LLTS_TEST(NodeSlowJournaldNeverLosesRecords) {
     // The load must hold on any runner. The burst after the lock (intents still queued, cancels,
     // reports) can take 200 records and more, so the 25 % reserve must be well above it: 4096 slots
     // (2048 frames, reserve 512); with 2048 slots a starved runner ran out of it. A slow runner must
-    // still pass 75 % and recover: at most 64 records per 5 ms, for 8 s.
-    const NodeRun r = run_node("--duration-ms 8000 --jtp-slots 4096 --journal-delay-us 5000 --replay");
-    const bool ok = r.status == 0 && jf(r, "gap_first") == 0 && r.out.find("replay: status=OK") != std::string::npos;
+    // still pass 75 % and recover: at most 64 records per 5 ms, for 8 s and until it has recovered
+    // once. If the host is so busy that the node makes less than that, journald gets slower still, until
+    // the lock.
+    uint64_t armed_ns = 0, slower_ns = 0;
+    const auto recovered = [&](sup::NodeControl& nc) {
+        const uint64_t now = sup::xproc_now_ns();
+        if (armed_ns == 0) {
+            armed_ns = slower_ns = nc.arm_count.load() != 0 ? now : 0;
+            return false;
+        }
+        if (nc.journal_lock_events.load() != 0) {
+            nc.journal_delay_us.store(5'000);
+        } else if (now - slower_ns > 4'000'000'000ULL) {
+            slower_ns = now;
+            nc.journal_delay_us.store(nc.journal_delay_us.load() * 2U);
+        }
+        return now - armed_ns > 8'000'000'000ULL && nc.journal_recoveries.load() != 0;
+    };
+    const NodeRun r = run_node("--duration-ms 120000 --jtp-slots 4096 --journal-delay-us 5000 --replay", recovered);
+    const bool ok = r.status == 0 && jf(r, "gap_first") == 0 && jf(r, "recoveries") >= 1 &&
+                    r.out.find("replay: status=OK") != std::string::npos;
     dump_on_failure(r, ok);
     LLTS_EXPECT_TRUE(ok);
     LLTS_EXPECT_GE(jf(r, "alerts"), 1LL);

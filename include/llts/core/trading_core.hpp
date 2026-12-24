@@ -64,9 +64,18 @@ inline constexpr uint64_t kHealthWaitUnitNs = 1ULL << 28U;
 struct CoreInput {
     protocol::OrderIntent order;
     uint32_t healthy;  // bit v = venue v session up; kHealthMdStale = md stale / unsynced
-    uint16_t ring;     // strategy ring the intent was taken from
+    uint16_t ring;     // strategy ring the intent was taken from; kClockRing = there is no intent
     uint16_t enabled;  // admission gate: ARMED && WAL headroom && !quiesce
 };
+inline constexpr uint64_t kAckScanNs = 100'000'000ULL;  // ack timeouts are looked for this often
+// An input that only carries the time and the venues' health, for when no strategy sends anything. It
+// moves the ack timeouts and nothing else: no intent, rate or market data accounting.
+inline constexpr uint16_t kClockRing = 0xFFFF;
+[[nodiscard]] inline CoreInput clock_input(uint32_t healthy, uint64_t now) noexcept {
+    CoreInput in{{}, healthy, kClockRing, 0};
+    in.order.header = protocol::make_header<protocol::OrderIntent>(0, now, 0);
+    return in;
+}
 // One report delivered to a strategy (WAL STRATEGY_OUTPUT payload).
 struct CoreOutput {
     protocol::ExecutionReport report;
@@ -216,7 +225,7 @@ public:
     // offline replay execute identical UNKNOWN transitions.
     uint32_t prev_venue_healthy{3U};
     uint64_t next_ack_scan_ns{0};
-    uint32_t last_ack_timeout_venues{0};
+    uint32_t last_ack_timeout_venues{0};  // venues with timed-out orders and no reconciliation since
     // HAL-01 (Group C decision 6): credit handed to the hardware fast path.
     HwCreditLedger hw{};
     // Message limits of the account and of each connection. Every message the core causes counts, its
@@ -461,6 +470,25 @@ public:
         }
     }
 
+    // Cancels decided at that time or later may still be held back by the gateway (message limits).
+    [[nodiscard]] static std::array<uint64_t, 2> held_since(uint32_t healthy, uint64_t now) noexcept {
+        std::array<uint64_t, 2> since{};
+        for (unsigned v = 0; v < 2; ++v) {
+            const uint32_t w = (healthy >> health_wait_shift(v)) & kHealthWaitMax;
+            const uint64_t age = w * kHealthWaitUnitNs;
+            since[v] = w == 0 ? risk::kRateNever : w == kHealthWaitMax || age >= now ? 0U : now - age;
+        }
+        return since;
+    }
+
+    // Ack timeouts are looked for whenever an intent arrives. True when none came for a while and that
+    // would change something: the caller then records and applies a clock_input(). Silent strategies
+    // without an overdue order (or a cancel held back by the gateway) cost nothing in the WAL.
+    [[nodiscard]] bool clock_due(uint32_t healthy, uint64_t now) const noexcept {
+        return cfg_.ack_timeout_ns != 0 && now >= next_ack_scan_ns + kAckScanNs &&
+               eng.ack_scan_due(now, cfg_.ack_timeout_ns, held_since(healthy, now));
+    }
+
     template <class Sink>
     void intent(const CoreInput& in, uint64_t now, Sink& s) {
         advance(now);
@@ -474,15 +502,11 @@ public:
         }
         prev_venue_healthy = in.healthy & 3U;
         if (cfg_.ack_timeout_ns != 0 && now >= next_ack_scan_ns) {
-            next_ack_scan_ns = now + 100'000'000ULL;
-            // Cancels decided since then may still be held back by the gateway (message limits).
-            std::array<uint64_t, 2> held_since{};
-            for (unsigned v = 0; v < 2; ++v) {
-                const uint32_t w = (in.healthy >> health_wait_shift(v)) & kHealthWaitMax;
-                const uint64_t age = w * kHealthWaitUnitNs;
-                held_since[v] = w == 0 ? risk::kRateNever : w == kHealthWaitMax || age >= now ? 0U : now - age;
-            }
-            last_ack_timeout_venues |= eng.mark_ack_timeouts(now, cfg_.ack_timeout_ns, held_since);
+            next_ack_scan_ns = now + kAckScanNs;
+            last_ack_timeout_venues |= eng.mark_ack_timeouts(now, cfg_.ack_timeout_ns, held_since(in.healthy, now));
+        }
+        if (LLTS_UNLIKELY(in.ring == kClockRing)) {
+            return;  // no strategy sent this
         }
         auto x = in.order;
         if (cfg_.rings != 0 && x.strategy_id % cfg_.rings != in.ring) {
@@ -584,8 +608,14 @@ public:
         // core also cancels on its own. So a refused replace leaves here naming its successor in
         // exec_id, like REPLACED does; a refused cancel keeps exec_id 0.
         const uint64_t refused = et0 == protocol::ExecType::CANCEL_REJECTED ? eng.pending_replacement(r.client_order_id) : 0;
-        const bool applied = eng.on_exec(r, dispatcher(s));
-        if (!dup_fill && (applied || !terminal)) {
+        // DUPLICATE_ORDER refuses a second NEW (e.g. one a restarted gateway read again), not the order
+        // that already has the id: that one goes on. Never answered itself -> its ack timeout reconciles it.
+        const bool unanswered = o != nullptr && o->state == CoreOrderState::PENDING_NEW;
+        const bool second = et0 == protocol::ExecType::REJECTED && o != nullptr && !terminal &&
+                            r.reject_reason == static_cast<uint8_t>(protocol::RejectReason::DUPLICATE_ORDER) &&
+                            (!unanswered || cfg_.ack_timeout_ns != 0);
+        const bool applied = !second && eng.on_exec(r, dispatcher(s));
+        if (!second && !dup_fill && (applied || !terminal)) {
             if (applied && refused != 0) {
                 auto named = r;
                 named.exec_id = refused;
@@ -604,7 +634,7 @@ public:
         if (applied && (et == protocol::ExecType::FILL || et == protocol::ExecType::PARTIAL_FILL)) {
             (void)eng.recheck_loss(dispatcher(s));  // loss limit at the last mark, after the fill
         }
-        if (applied && cfg_.max_consecutive_rejects != 0 && owner >= 0 &&
+        if ((applied || (second && unanswered)) && cfg_.max_consecutive_rejects != 0 && owner >= 0 &&
             static_cast<std::size_t>(owner) < Traits::kStrategies && venue < Traits::kVenues) {
             const auto sid = static_cast<uint16_t>(owner);
             auto& run = consec_rejects[static_cast<std::size_t>(sid) * Traits::kVenues + venue];
@@ -866,6 +896,7 @@ public:
         Recon& rc = recon[req.target_id];
         rc.active = true;
         rc.request = req.command_id;
+        last_ack_timeout_venues &= ~(1U << req.target_id);  // what timed out so far is part of this one
         rc.clear();
         eng.for_each_live([&](const CoreOrder& o) {
             if (o.venue == req.target_id && rc.candidate_count < kReconCandCap) {
@@ -900,7 +931,19 @@ public:
                 eng.revert_unsent_replace(clord, dispatcher(s))) {
                 replace_undone(clord, succ, kUndoneByRecon, now, s);
             }
-            if (const auto* row = rc.gw_report(clord); row != nullptr) {
+            const auto* row = rc.gw_report(clord);
+            // The venue holds the successor of a replace that was in flight then: its REPLACED is lost.
+            if (const uint64_t succ = eng.pending_replacement(clord); succ != 0 && succ == rc.candidate_successors[ci]) {
+                if (const auto* held = rc.gw_report(succ); held != nullptr && held->leaves_qty > 0) {
+                    if (row != nullptr) {
+                        ++recon_leaves_breaks;  // never both: nothing to conclude, both stay reserved
+                    } else {
+                        adopt_successor(*lo, *held, now, s);
+                    }
+                    continue;
+                }
+            }
+            if (row != nullptr) {
                 // As of the snapshot the core has applied every report the venue sent before it, so
                 // more leaves here than at the venue means a fill the core never saw. (Fewer is
                 // normal: the drop copy may already have delivered fills after the snapshot.)
@@ -957,6 +1000,27 @@ public:
         rc.active = false;
         rc.clear();
         return true;
+    }
+
+    // Reconciliation found the successor of `o` at the venue and `o` gone: complete the replace as its
+    // lost REPLACED would have, for the core and for the strategy. The leaves are the ledger's (new
+    // total less what traded), because fills the core has yet to see are still to be subtracted. They
+    // differ from the venue's if a fill never got here; the larger one is kept, so that the exposure
+    // is not understated and an order the venue holds is never taken for finished.
+    template <class Sink>
+    void adopt_successor(const CoreOrder& o, const protocol::ExecutionReport& held, uint64_t now, Sink& s) {
+        const int64_t ledger = o.repl_qty - o.cum;
+        if (ledger != held.leaves_qty) {
+            ++recon_leaves_breaks;
+        }
+        const auto owner = static_cast<int32_t>(o.strategy);
+        const auto r = exec::make_exec_report(
+            o.clord, o.repl_clord, protocol::ExecType::REPLACED, protocol::OrderStatus::WORKING,
+            held.last_price_ticks > 0 ? held.last_price_ticks : o.repl_price, static_cast<int32_t>(o.repl_qty),
+            static_cast<int32_t>(std::max<int64_t>(ledger, held.leaves_qty)), o.instrument, o.side, now, o.venue);
+        if (eng.on_exec(r, dispatcher(s))) {
+            notify(s, r, owner);
+        }
     }
 
     // ---- SUP-04 / Group C decision 5: snapshot of the whole decision state -------------------
@@ -1114,8 +1178,12 @@ public:
                     return false;
                 }
                 // The reconciliation itself is not applied again (its table is transient); the replace it
-                // undid is known from the answer the strategy got.
+                // undid or completed is known from the answer the strategy got.
                 const auto& x = out.report;
+                if (x.exec_type == static_cast<uint8_t>(protocol::ExecType::REPLACED) && x.exec_id != 0 &&
+                    eng.pending_replacement(x.client_order_id) == x.exec_id) {
+                    (void)eng.on_exec(x);
+                }
                 if (x.exec_type == static_cast<uint8_t>(protocol::ExecType::CANCEL_REJECTED) &&
                     x.reject_reason == static_cast<uint8_t>(kUndoneByRecon) && x.exec_id != 0 &&
                     eng.pending_replacement(x.client_order_id) == x.exec_id) {
