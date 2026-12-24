@@ -180,7 +180,7 @@ if (const OwnOrderView* o = orders_.first(Side::BUY, leg::kAll); o != nullptr &&
 | 10 | `THROTTLED` | 訊息頻率 |
 | 11 | `SELF_TRADE` | 自成交（只在 `self_trade_prevention` 開啟時檢查） |
 
-組 C 決議 1 之後管線內就是 core，帳本相同（`oms()` 回傳的 `PipelineLedger` 是 core 帳本的唯讀檢視）；STP 檢查整個帳戶（跨策略）的在場單，管線只有一個策略時等同本策略，並可用 `StpPolicy::CANCEL_RESTING` 改成「撤掉被穿的舊單、放行新單」。`InlinePreTradeRisk`（Tier 1 / 硬體鏡像）的護欄、名目、最壞部位與 STP 判斷也改用同一組 `risk::rules` 函式。`llts_node` 的 core 在上述 11 項通過後，另外執行 Tier 1 閘門（RSK-01/02：全域／帳戶／策略／商品多層 kill、漲跌停帶、行情過期、含 `hw_reserved` 的最壞曝險），這些是節點獨有、回測沒有對應的檢查。
+組 C 決議 1 之後管線內就是 core，帳本相同（`oms()` 回傳的 `PipelineLedger` 是 core 帳本的唯讀檢視）；STP 檢查整個帳戶（跨策略）的在場單，管線只有一個策略時等同本策略，並可用 `StpPolicy::CANCEL_RESTING` 改成「撤掉被穿的舊單、放行新單」。`InlinePreTradeRisk`（Tier 1 / 硬體鏡像）的護欄、名目、最壞部位與 STP 判斷也改用同一組 `risk::rules` 函式。`llts_node` 的 core 在上述 11 項通過後，另外執行 Tier 1 閘門（RSK-01/02：全域／帳戶／策略／商品多層 kill、漲跌停帶、行情過期、含 `hw_reserved` 的最壞曝險），這些是節點獨有、回測沒有對應的檢查。 節點上 core 放行之後，`ord-gw` 還會拒送決策超過 20 ms 的新單與改單（`RISK_LIMIT`，見[訂單年齡上限](/specs/core-modules#order-age)）。
 
 回測與節點要用同一份設定時，直接把同一個物件給兩邊：
 

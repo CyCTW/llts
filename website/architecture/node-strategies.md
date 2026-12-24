@@ -69,7 +69,7 @@ flowchart LR
 | 欄位 | 位移 | NEW | CANCEL | 說明 |
 | :--- | ---: | :--- | :--- | :--- |
 | `header.seq` | 0 | 觸發的行情發布序號 | 同左 | md-gw 的 fenced publication id；ord-gw 以此量測 T2T |
-| `header.ts_ns` | 8 | 觸發行情的 md-gw 時間 | 同左 | 計時器觸發時為計時器時間 |
+| `header.ts_ns` | 8 | 觸發行情的 md-gw 時間 | 同左 | 計時器觸發時為計時器時間；ord-gw 以此判斷[訂單年齡](/specs/core-modules#order-age)，沒填（0）的新單與改單不會送出 |
 | `header.type` / `schema_ver` / `slot_count` | 16 / 22 / 23 | `ORDER_INTENT` / 目前版本 / 1 | 同左 | core 會驗證 |
 | `header.src_id` | 20 | 0 | 0 | 策略不選 venue；core 的 SOR 決定後覆寫 |
 | `client_order_id` | 24 | 新 ClOrdID | 要撤的 ClOrdID | ID 由 `sup::strategy_order_ids()` 產生，編入 `boot_epoch`、程序世代與槽位（IPC-04，與示範策略相同） |
