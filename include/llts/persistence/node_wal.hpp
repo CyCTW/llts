@@ -43,7 +43,9 @@ using Ring = ipc::ShmSpscRing;
 //       (STRATEGY_OUTPUT last_price_ticks, 0 before); UPDATE_PARAM target 2, the strategies' rate
 //   v5: same record layouts; a DROP_COPY fill of a replace successor is applied before its REPLACED
 //       arrived (v4 left it to the gateway)
-constexpr uint64_t kVersion = 5;
+//   v6: a cancel has its own ack clock, so a lost one times out (UNKNOWN, reconciliation) and is sent
+//       again
+constexpr uint64_t kVersion = 6;
 
 // Back-pressure policy, as fractions of the ring's frame capacity.
 constexpr uint64_t kAlertNum = 1, kAlertDen = 2;      // >= 50 %: alert (counted, logged)

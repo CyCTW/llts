@@ -14,6 +14,7 @@
 //     answered to the strategy;
 //   * a watchdog / fault / kill cancel reaches an order with a replace in flight, also when the
 //     core is restarted (or a standby takes over) before the cancel went out;
+//   * a cancel that is lost times out, whatever the order was told before, and is sent again;
 //   * a reconciliation only undoes replaces that were in flight when it started;
 //   * a venue drop-copy fill of a successor whose REPLACED has not arrived (or never does) is
 //     applied, exactly once, also across a core restart or a standby takeover.
@@ -97,6 +98,17 @@ protocol::ExecutionReport venue(uint64_t clord, ExecType et, int64_t px = 0, int
     return exec::make_exec_report(clord, exec_id, et, protocol::OrderStatus::NONE, px, last, leaves, 1, 0, 2'000, 0);
 }
 
+protocol::OrderIntent cancel_of(uint64_t clord, uint8_t sid = 0) {
+    protocol::OrderIntent in{};
+    in.client_order_id = clord;
+    in.orig_client_order_id = clord;
+    in.instrument_id = 1;
+    in.side = static_cast<uint8_t>(Side::BUY);
+    in.action = static_cast<uint8_t>(OrderAction::CANCEL);
+    in.strategy_id = sid;
+    return in;
+}
+
 struct World {
     Recorder strat;
     IntentRing intents;
@@ -107,7 +119,31 @@ struct World {
     std::size_t core_at{0}, host_at{0};
     uint64_t t{10};
 
-    World() { core->eng.set_trading_armed(true); }
+    explicit World(uint64_t ack_timeout_ns = 0) {
+        if (ack_timeout_ns != 0) {
+            auto c = core_config();
+            c.ack_timeout_ns = ack_timeout_ns;
+            core = std::make_unique<Core>(c);
+        }
+        core->eng.set_trading_armed(true);
+    }
+    // Some unrelated intent reaches the core at `now` (that is when it looks at its clocks). Returns
+    // whether it found a venue that owes an answer, which llts_node reconciles.
+    bool clock(uint64_t now) {
+        core->last_ack_timeout_venues = 0;
+        core->intent(core::CoreInput{cancel_of(999'999), 1U, 0, 1U}, now, sink);
+        host_at = sink.up.size();
+        return core->last_ack_timeout_venues != 0;
+    }
+    void reconcile(uint64_t now, const std::vector<uint64_t>& live_at_venue, int32_t leaves = 10) {
+        protocol::ControlCommand c{};
+        c.command_id = now;
+        core->start_recon(c);
+        for (const uint64_t id : live_at_venue) {
+            core->recon_row(0, venue(id, ExecType::NONE, 100, 0, leaves));
+        }
+        LLTS_EXPECT_TRUE(core->recon_end(0, c, now, sink));
+    }
 
     // Strategy decision -> intent ring. Returns the id of the intent, 0 if the host refused it.
     uint64_t decide(Decide k, uint64_t orig, int64_t px = 0, uint32_t qty = 10) {
@@ -148,17 +184,6 @@ struct World {
         return o == nullptr ? CoreOrderState::EMPTY : o->state;
     }
 };
-
-protocol::OrderIntent cancel_of(uint64_t clord, uint8_t sid = 0) {
-    protocol::OrderIntent in{};
-    in.client_order_id = clord;
-    in.orig_client_order_id = clord;
-    in.instrument_id = 1;
-    in.side = static_cast<uint8_t>(Side::BUY);
-    in.action = static_cast<uint8_t>(OrderAction::CANCEL);
-    in.strategy_id = sid;
-    return in;
-}
 
 }  // namespace
 
@@ -473,6 +498,125 @@ LLTS_TEST(watchdog_cancel_reaches_an_order_being_replaced) {
         LLTS_EXPECT_EQ(w.core->eng.live_orders(), 0U);
         LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 0);
     }
+}
+
+// ---- answers that never come --------------------------------------------------------------------
+namespace {
+constexpr uint64_t kSec = 1'000'000'000ULL;
+constexpr uint64_t kTimeout = 5 * kSec;
+}  // namespace
+
+// A cancel of an acknowledged order is lost. The ACK had cleared the order's clock and the cancel
+// did not start it again: the order stayed PENDING_CANCEL for good, with every further change of it
+// refused. It has to time out, be reconciled, and be canceled again, as often as it takes.
+LLTS_TEST(lost_cancel_times_out_and_is_sent_again) {
+    enum class By { STRATEGY, MASS_CANCEL };
+    for (const By by : {By::STRATEGY, By::MASS_CANCEL}) {
+        World w(kTimeout);
+        const uint64_t a = w.live_order();
+        LLTS_EXPECT_FALSE(w.clock(60 * kSec));  // a resting order owes nothing
+        if (by == By::STRATEGY) {
+            w.core->intent(core::CoreInput{cancel_of(a), 1U, 0, 1U}, 60 * kSec, w.sink);
+        } else {
+            (void)w.core->eng.mass_cancel_all(w.core->dispatcher(w.sink));
+        }
+        LLTS_REQUIRE(w.cancels_on_wire(a) == 1U);
+        uint64_t now = 60 * kSec;
+        for (std::size_t sent = 2; sent <= 4; ++sent) {
+            LLTS_EXPECT_FALSE(w.clock(now += kSec / 2));
+            LLTS_EXPECT_FALSE(w.clock(now += kTimeout - kSec));  // not before the full timeout
+            LLTS_EXPECT_TRUE(w.clock(now += 2 * kSec));
+            LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::UNKNOWN);
+            w.reconcile(now, {a});  // the venue still has it
+            LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::PENDING_CANCEL);
+            LLTS_EXPECT_EQ(w.cancels_on_wire(a), sent);
+            LLTS_EXPECT_EQ(w.core->eng.unknown_orders(), 0U);
+        }
+        w.from_venue(venue(a, ExecType::CANCELED, 0, 10, 0));
+        LLTS_EXPECT_FALSE(w.clock(now + 60 * kSec));
+        LLTS_EXPECT_EQ(w.core->eng.live_orders(), 0U);
+        LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 0);
+    }
+}
+
+// Same loss, but the venue did cancel and only its answer is missing: closed, nothing sent again.
+LLTS_TEST(lost_cancel_answer_is_closed_by_reconciliation) {
+    World w(kTimeout);
+    const uint64_t a = w.live_order();
+    w.core->intent(core::CoreInput{cancel_of(a), 1U, 0, 1U}, 60 * kSec, w.sink);
+    LLTS_EXPECT_FALSE(w.clock(61 * kSec));
+    LLTS_EXPECT_TRUE(w.clock(67 * kSec));
+    w.reconcile(67 * kSec, {});
+    LLTS_EXPECT_EQ(w.cancels_on_wire(a), 1U);
+    LLTS_EXPECT_EQ(w.core->eng.live_orders(), 0U);
+    LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 0);
+}
+
+// An answered cancel leaves no clock behind, and a cancel never inherits the clock of an order the
+// venue answered with a fill instead of an ACK.
+LLTS_TEST(answered_changes_do_not_time_out) {
+    World w(kTimeout);
+    const uint64_t a = w.live_order();
+    w.core->intent(core::CoreInput{cancel_of(a), 1U, 0, 1U}, 60 * kSec, w.sink);
+    LLTS_EXPECT_FALSE(w.clock(61 * kSec));
+    w.from_venue(venue(a, ExecType::CANCEL_REJECTED));
+    LLTS_EXPECT_FALSE(w.clock(90 * kSec));
+    LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::LIVE);
+
+    World f(kTimeout);
+    const uint64_t b = f.decide(Decide::NEW_ORDER, 0, 100);
+    f.core_reads_intents();
+    f.from_venue(venue(b, ExecType::PARTIAL_FILL, 100, 4, 6, 700));
+    f.core->intent(core::CoreInput{cancel_of(b), 1U, 0, 1U}, 60 * kSec, f.sink);
+    LLTS_EXPECT_FALSE(f.clock(61 * kSec));
+    LLTS_EXPECT_TRUE(f.state(b) == CoreOrderState::PENDING_CANCEL);
+}
+
+// The clock of a cancel starts when the core sends it: not when it was asked for while a replace was
+// in flight, not when the order was sent, and a late ACK of the order does not stop it.
+LLTS_TEST(cancel_clock_starts_when_the_cancel_is_sent) {
+    for (const bool refused : {false, true}) {
+        World w(kTimeout);
+        const uint64_t a = w.live_order();
+        w.t = 57 * kSec;
+        const uint64_t b = w.decide(Decide::REPLACE_ORDER, a, 101);
+        w.core_reads_intents();
+        w.core->intent(core::CoreInput{cancel_of(a), 1U, 0, 1U}, 58 * kSec, w.sink);  // waits for the replace
+        auto answer = refused ? venue(a, ExecType::CANCEL_REJECTED) : venue(a, ExecType::REPLACED, 101, 10, 10, b);
+        answer.header.ts_ns = 60 * kSec;
+        w.from_venue(answer);
+        const uint64_t survivor = refused ? a : b;
+        LLTS_REQUIRE(w.cancels_on_wire(survivor) == 1U);
+        LLTS_EXPECT_FALSE(w.clock(65 * kSec - 1));
+        LLTS_EXPECT_TRUE(w.clock(65 * kSec + kSec / 2));
+        LLTS_EXPECT_TRUE(w.state(survivor) == CoreOrderState::UNKNOWN);
+    }
+    World w(kTimeout);
+    w.t = 57 * kSec;
+    const uint64_t a = w.decide(Decide::NEW_ORDER, 0, 100);
+    w.core_reads_intents();
+    w.core->intent(core::CoreInput{cancel_of(a), 1U, 0, 1U}, 60 * kSec, w.sink);
+    auto ack = venue(a, ExecType::NEW_ACK, 100, 0, 10);
+    ack.header.ts_ns = 61 * kSec;
+    w.from_venue(ack);
+    LLTS_EXPECT_FALSE(w.clock(65 * kSec - 1));
+    LLTS_EXPECT_TRUE(w.clock(65 * kSec + kSec / 2));
+}
+
+// A reconciliation that finds a replace still open at the gateway restores it as pending, without a
+// clock: an answer lost after that was never missed.
+LLTS_TEST(replace_restored_by_reconciliation_can_time_out_again) {
+    World w(kTimeout);
+    const uint64_t a = w.live_order();
+    const uint64_t b = w.decide(Decide::REPLACE_ORDER, a, 101);
+    w.core_reads_intents();
+    LLTS_REQUIRE(w.state(a) == CoreOrderState::PENDING_REPLACE);
+    LLTS_EXPECT_TRUE(w.clock(60 * kSec));
+    w.reconcile(60 * kSec, {a, b});
+    LLTS_REQUIRE(w.state(a) == CoreOrderState::PENDING_REPLACE);
+    LLTS_EXPECT_FALSE(w.clock(61 * kSec));
+    LLTS_EXPECT_TRUE(w.clock(67 * kSec));
+    LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::UNKNOWN);
 }
 
 // ---- core restart / HA takeover ----------------------------------------------------------------

@@ -322,6 +322,7 @@ public:
     void quote(const protocol::MarketBook5Snapshot& ms, uint64_t now, Sink& s) {
         const bool stale = (ms.header.flags & protocol::FLAG_STALE) != 0;
         const uint32_t inst = cfg_.instrument_id;
+        eng.set_now(now);
         if (ms.bid_levels && ms.ask_levels) {
             const int64_t mid = (ms.bids[0].price_ticks + ms.asks[0].price_ticks) / 2;
             if (!stale) {
@@ -394,6 +395,7 @@ public:
 
     template <class Sink>
     void intent(const CoreInput& in, uint64_t now, Sink& s) {
+        eng.set_now(now);
         for (unsigned v = 0; v < kVenues && v < 2; ++v) {
             const bool up = (in.healthy & (1U << v)) != 0;
             sor.venue(v).healthy = up;
@@ -482,6 +484,7 @@ public:
 
     template <class Sink>
     void report(const protocol::ExecutionReport& raw, Sink& s) {
+        eng.set_now(raw.header.ts_ns);
         const protocol::ExecutionReport r = canonical_report(raw);
         const auto* o = eng.order(r.client_order_id);
         const auto owner = eng.owner_of(r.client_order_id);
@@ -669,6 +672,7 @@ public:
     // (e.g. ARM after back-pressure) depends on live supervisor state; that decision is data.
     template <class Sink>
     void control(const protocol::ControlCommand& c, Sink& s) {
+        eng.set_now(c.header.ts_ns);
         const auto t = static_cast<protocol::ControlCmdType>(c.cmd_type);
         const bool strategy = c.scope == static_cast<uint8_t>(protocol::ControlScope::STRATEGY);
         switch (t) {
@@ -764,6 +768,7 @@ public:
         if (v >= kVenues || !recon[v].active || recon[v].request != end.command_id) {
             return false;
         }
+        eng.set_now(now);
         Recon& rc = recon[v];
         for (std::size_t ci = 0; ci < rc.candidate_count; ++ci) {
             const uint64_t clord = rc.candidates[ci];
@@ -968,6 +973,7 @@ public:
                     return false;
                 }
                 const auto& x = in.order;
+                eng.set_now(x.header.ts_ns);
                 if (x.action == static_cast<uint8_t>(protocol::OrderAction::CANCEL) &&
                     x.strategy_id < Traits::kStrategies &&
                     (cfg_.rings == 0 || x.strategy_id % cfg_.rings == in.ring)) {
