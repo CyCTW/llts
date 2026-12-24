@@ -451,6 +451,7 @@ LLTS_TEST(ord_gw_admits_replace_into_the_order_view) {
     // read again after a crash: it was sent, so it is neither sent nor refused, whatever came of it
     LLTS_EXPECT_TRUE(sup::gw_admit_replace(*view, r, true) == sup::GwAdmit::HANDLED);
     LLTS_EXPECT_TRUE(sup::gw_admit_replace(*view, r, false) == sup::GwAdmit::HANDLED);
+    LLTS_EXPECT_TRUE(sup::gw_admit_replace(*view, r, true, false) == sup::GwAdmit::HANDLED);  // not reconciled yet
     LLTS_EXPECT_EQ(view->find(1)->repl, 2ULL);
     // one change at a time; the successor id cannot be reused; unknown originals are refused
     LLTS_EXPECT_TRUE(sup::gw_admit_replace(*view, intent(protocol::OrderAction::REPLACE, 3, 1, Side::NONE, 101, 12),

@@ -1532,6 +1532,41 @@ LLTS_TEST(closed_order_the_venue_still_has_is_taken_back_and_canceled) {
     LLTS_EXPECT_EQ(w.core->taken_back + w.core->late_fills + w.core->taken_back_unseen, 0U);
 }
 
+// The session is lost before the cancel of such an order is answered. The reconciliation after the login
+// neither takes it back again nor frees its exposure while the venue has it; the cancel is repeated once
+// it is overdue.
+LLTS_TEST(order_taken_back_and_then_a_lost_session) {
+    for (const bool gone : {false, true}) {
+        World w(kTimeout);
+        const uint64_t a = w.live_order();
+        w.reconcile(20 * kSec, {});
+        LLTS_REQUIRE(w.state(a) == CoreOrderState::REJECTED);
+        w.reconcile(30 * kSec, {a});
+        LLTS_REQUIRE(w.state(a) == CoreOrderState::PENDING_CANCEL);
+        w.core->intent(core::clock_input(0U, 31 * kSec), 31 * kSec, w.sink);  // the session is lost
+        LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::UNKNOWN);
+        LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 10);
+        w.core->intent(core::clock_input(1U, 32 * kSec), 32 * kSec, w.sink);
+        LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 10);
+        if (gone) {
+            w.reconcile(33 * kSec, {});
+        } else {
+            w.reconcile(33 * kSec, {a});
+            LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::PENDING_CANCEL);
+            LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 10);
+            LLTS_EXPECT_EQ(w.core->last_ack_timeout_venues, 0U);
+            w.core->intent(core::clock_input(1U, 39 * kSec), 39 * kSec, w.sink);  // no answer: it was lost
+            w.reconcile(40 * kSec, {a});
+            LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 10);
+            LLTS_EXPECT_EQ(w.cancels_on_wire(a), 2U);
+            w.from_venue(venue(a, ExecType::CANCELED));
+        }
+        LLTS_EXPECT_EQ(w.core->taken_back, 1U);
+        LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 0);
+        LLTS_EXPECT_EQ(w.core->eng.live_orders(), 0U);
+    }
+}
+
 // Whatever state the order was closed in. Fills it had before it was closed are not counted again; what
 // the venue traded and the core never saw shows as a difference, and still counts if it arrives later.
 LLTS_TEST(order_taken_back_keeps_its_fills_and_shows_what_is_missing) {

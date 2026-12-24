@@ -1271,17 +1271,18 @@ LLTS_TEST(NodeOrdersLeftInTheRingOverADisconnectAreNotSent) {
         LLTS_EXPECT_TRUE(refused > 0);
         LLTS_EXPECT_EQ(n.stop(), 0);
     }
-    // the limit is a setting; without it the scenario above does send them
+    // Without the age limit they are refused all the same: they come before the reconciliation of the new
+    // session, and until then it carries no new orders.
     Node n;
     LLTS_REQUIRE(n.boot(0xEU, {"--max-order-age-us", "0"}));
-    uint64_t oldest = 0;
-    for (int i = 0; i < kAttempts && oldest < kDownMs * 900'000ULL; ++i) {
+    uint64_t refused = 0;
+    for (int i = 0; i < kAttempts && refused == 0; ++i) {
         const AgeAfterDrop a = age_after_disconnect(n, kDownMs);
         LLTS_REQUIRE(a.ok);
-        LLTS_EXPECT_EQ(a.refused, 0U);
-        oldest = a.oldest_ns;
+        LLTS_EXPECT_TRUE(a.oldest_ns < kDownMs * 900'000ULL);
+        refused = a.refused;
     }
-    LLTS_EXPECT_TRUE(oldest >= kDownMs * 900'000ULL);  // the outage, less the loop pass it began in
+    LLTS_EXPECT_TRUE(refused > 0);
     LLTS_EXPECT_EQ(n.stop(), 0);
 }
 
