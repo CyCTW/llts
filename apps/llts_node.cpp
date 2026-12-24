@@ -576,6 +576,7 @@ int run_exchange_sim(WorkerCtx& w) {
     uint64_t max_lag = 0, late_steps = 0;
     uint64_t next_idle_hb = 0;
     uint64_t reject_until = 0, cod_seen = 0, lost_in_flight = 0;  // Group C decision 8 chaos faults
+    uint64_t queries_mute_until[sup::kNumVenues]{};
     std::size_t len = 0;
     uint32_t tag = 0;
     std::vector<uint8_t> snapbuf;
@@ -682,6 +683,12 @@ int run_exchange_sim(WorkerCtx& w) {
             VenueQueryWire req{};
             std::memcpy(&req, q, std::min(len, sizeof(req)));
             vq[v].consume(len);
+            if (const uint32_t ms = w.nc->fault_sim_mute_queries_ms[v].exchange(0); ms != 0) {
+                queries_mute_until[v] = now + ms * 1'000'000ULL;
+            }
+            if (now < queries_mute_until[v]) {
+                continue;  // fault injection; ord-gw asks again
+            }
             for (const uint8_t* p = vi[v].peek(len, tag); p != nullptr; p = vi[v].peek(len, tag)) {
                 if (v == 0) {
                     (void)v0->on_client_wire_bytes(p, len, now);
@@ -1982,8 +1989,8 @@ int run_core(WorkerCtx& w) {
         }
         // RSK-03: link-down and ack-timeout UNKNOWN transitions happen deterministically inside
         // Decisions::intent() from recorded STRATEGY_INPUT; trigger reconciliation if any timed out.
+        // While that is not possible (one is running, the session is down) the venue stays marked.
         if (const uint32_t timed_out = decisions->last_ack_timeout_venues; timed_out != 0) {
-            decisions->last_ack_timeout_venues = 0;
             for (unsigned v = 0; v < sup::kNumVenues; ++v) {
                 const bool up = w.nc->session_active[v].load(std::memory_order_acquire) != 0;
                 if ((timed_out & (1U << v)) != 0 && reconciled && !decisions->recon[v].active && up) {
@@ -2664,7 +2671,11 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                 } else {
                     sup::GwOrderEntry* e = view.find(o.client_order_id);
                     if (e != nullptr && !is_terminal_status(e->status)) {
-                        (void)ad.send_cancel(o.client_order_id, o.instrument_id, now);
+                        if (w.nc->fault_gw_lost_cancels[v].load(std::memory_order_relaxed) != 0) {
+                            w.nc->fault_gw_lost_cancels[v].fetch_sub(1, std::memory_order_relaxed);  // fault injection
+                        } else {
+                            (void)ad.send_cancel(o.client_order_id, o.instrument_id, now);
+                        }
                         ++cancels;
                     } else {
                         push_exec(exec::make_exec_report(o.client_order_id, 0, protocol::ExecType::CANCEL_REJECTED,

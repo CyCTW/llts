@@ -606,6 +606,28 @@ LLTS_TEST(cancel_clock_starts_when_the_cancel_is_sent) {
     LLTS_EXPECT_TRUE(w.clock(65 * kSec + kSec / 2));
 }
 
+// Orders that time out while a reconciliation runs were sent after its request: the venue stays marked
+// until the next one starts.
+LLTS_TEST(timeout_during_a_reconciliation_waits_for_the_next_one) {
+    World w(kTimeout);
+    LLTS_REQUIRE(w.decide(Decide::NEW_ORDER, 0, 100) != 0);
+    w.core_reads_intents();
+    LLTS_EXPECT_TRUE(w.clock(60 * kSec));
+    protocol::ControlCommand c{};
+    c.command_id = 77;
+    w.core->start_recon(c);
+    LLTS_EXPECT_EQ(w.core->last_ack_timeout_venues, 0U);  // this one covers it
+    const uint64_t late = w.decide(Decide::NEW_ORDER, 0, 99);
+    w.core_reads_intents();
+    LLTS_EXPECT_TRUE(w.clock(68 * kSec));
+    LLTS_EXPECT_TRUE(w.core->recon_end(0, c, 69 * kSec, w.sink));
+    LLTS_EXPECT_TRUE(w.state(late) == CoreOrderState::UNKNOWN);
+    LLTS_EXPECT_EQ(w.core->last_ack_timeout_venues, 1U);
+    w.reconcile(70 * kSec, {});
+    LLTS_EXPECT_EQ(w.core->last_ack_timeout_venues, 0U);
+    LLTS_EXPECT_EQ(w.core->eng.unknown_orders(), 0U);
+}
+
 // A reconciliation that finds a replace still open at the gateway restores it as pending, without a
 // clock: an answer lost after that was never missed.
 LLTS_TEST(replace_restored_by_reconciliation_can_time_out_again) {

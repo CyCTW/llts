@@ -768,6 +768,8 @@ struct NodeControl {
     std::atomic<uint32_t> fault_gw_unsent_news[kNumVenues]{};
     std::atomic<uint32_t> fault_sim_foreign_orders[kNumVenues]{};
     std::atomic<uint32_t> fault_gw_lost_replaced[kNumVenues]{};  // ord-gw loses the next N REPLACED reports
+    std::atomic<uint32_t> fault_gw_lost_cancels[kNumVenues]{};   // the next N cancels never reach the wire
+    std::atomic<uint32_t> fault_sim_mute_queries_ms[kNumVenues]{};  // no answer to open-order queries for N ms
 
     ProcSlot procs[kMaxProcs]{};
     GwOrderView gw_orders[kNumVenues];

@@ -795,6 +795,31 @@ LLTS_TEST(NodeThreeWayReconciliationUsesVenueOpenOrders) {
     LLTS_EXPECT_EQ(n.stop(), 0);
 }
 
+// An order that times out while a reconciliation of its venue is still running is not part of that one
+// (it was sent behind the request): it gets the next one.
+LLTS_TEST(NodeReconcilesOrdersThatTimeOutDuringAReconciliation) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0x8U, {"--max-order-age-us", "0"}));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 50; }));
+    const uint64_t queries = n.nc->gw_recon_queries[0].load();
+    // The venue does not answer the open-order query for longer than the ack timeout (5 s). Orders sent
+    // meanwhile wait behind the request in the ring. The first of them never reaches the venue, nor do
+    // the cancels, whose refusal would settle it.
+    n.nc->fault_sim_mute_queries_ms[0].store(7'000);
+    n.nc->session_drops[0].fetch_add(1);  // core reconciles venue 0
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->gw_recon_queries[0].load() > queries; }));
+    n.nc->fault_gw_unsent_news[0].store(1);
+    n.nc->fault_gw_lost_cancels[0].store(UINT32_MAX);
+    LLTS_REQUIRE(wait_for(30'000, [&] { return n.nc->core_unknown_orders.load() > 0; }));
+    LLTS_REQUIRE(wait_for(30'000, [&] { return n.nc->fault_gw_unsent_news[0].load() == 0; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));  // the rest of the ring
+    n.nc->fault_gw_lost_cancels[0].store(0);
+    LLTS_EXPECT_TRUE(wait_for(15'000, [&] { return n.nc->core_unknown_orders.load() == 0; }));
+    const uint64_t sent = n.sent();
+    LLTS_EXPECT_TRUE(wait_for(20'000, [&] { return n.sent() > sent + 10; }));
+    LLTS_EXPECT_EQ(n.stop(), 0);
+}
+
 // ---------------------------------------------------------------------------------------------
 // SUP-04 (Group C decision 5): hot-standby core with fencing epochs, journald replication and
 // snapshots.

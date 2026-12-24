@@ -198,7 +198,7 @@ public:
     // offline replay execute identical UNKNOWN transitions.
     uint32_t prev_venue_healthy{3U};
     uint64_t next_ack_scan_ns{0};
-    uint32_t last_ack_timeout_venues{0};
+    uint32_t last_ack_timeout_venues{0};  // venues with timed-out orders and no reconciliation since
     // HAL-01 (Group C decision 6): credit handed to the hardware fast path.
     HwCreditLedger hw{};
 
@@ -791,6 +791,7 @@ public:
         Recon& rc = recon[req.target_id];
         rc.active = true;
         rc.request = req.command_id;
+        last_ack_timeout_venues &= ~(1U << req.target_id);  // what timed out so far is part of this one
         rc.clear();
         eng.for_each_live([&](const CoreOrder& o) {
             if (o.venue == req.target_id && rc.candidate_count < kReconCandCap) {
