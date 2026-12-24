@@ -39,7 +39,8 @@ struct SnapshotHeader {
 };
 static_assert(sizeof(SnapshotHeader) == 64);
 inline constexpr char kSnapshotMagic[8] = {'L', 'L', 'T', 'S', 'C', 'S', 'N', '1'};
-inline constexpr uint64_t kSnapshotVersion = 1;
+// v2: CoreOrder::cancel_owed. A snapshot of another version is skipped (full WAL instead).
+inline constexpr uint64_t kSnapshotVersion = 2;
 inline constexpr std::size_t kSnapshotKeep = 2;
 
 inline uint64_t fnv1a(const uint8_t* p, std::size_t n) noexcept {

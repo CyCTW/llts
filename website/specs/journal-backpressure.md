@@ -3,7 +3,7 @@
 本章規定 `llts_node` 多程序節點的**持久化與重播契約**：core 的單一寫入者 WAL 如何在 journald 變慢、停止或被殺時維持「不丟失、不覆寫、可驗證」，行情如何由 md-gw 獨立記錄，以及離線重播到底驗證了什麼、沒驗證什麼。
 
 ::: info 適用範圍與版本
-本章描述的是**目前已實作**的行為（`include/llts/persistence/node_wal.hpp`、`node_market.hpp`、`node_decisions.hpp`、`node_replay.hpp`、`apps/llts_node.cpp`），capture 格式版本 `kVersion = 2`（組 C 決議 5：`CORE_START` 增加 fencing epoch；版本 1 的 capture 以 `VERSION` 拒絕重播）、分段格式 `kSegFormatVersion = 2`。標示「規劃」的段落尚未實作。
+本章描述的是**目前已實作**的行為（`include/llts/persistence/node_wal.hpp`、`node_market.hpp`、`node_decisions.hpp`、`node_replay.hpp`、`apps/llts_node.cpp`），capture 格式版本 `kVersion = 3`（較舊版本的 capture 以 `VERSION` 拒絕重播，見[版本與相容性](#capture-version)）、分段格式 `kSegFormatVersion = 2`。標示「規劃」的段落尚未實作。
 :::
 
 ---
@@ -127,17 +127,27 @@ supervisor 看到 `journal_recovery_ready` 後每 100 ms 最多請求一次 ARM�
 ### journald 複寫與 core 快照（SUP-04，組 C 決議 5）
 
 - **複寫**：每次 group commit 成功、公布 `journal_durable` 之後，journald 把剛持久化的 frame 推給每個**非主 core** slot 的複寫 ring（`rpl0` 給 slot 7、`rpl1` 給 slot 10），再釋放 `jtp` 槽位。複寫不阻塞：ring 滿時丟棄並計入 `ha_repl_dropped`。熱備發現序號跳號時，用 `apply_durable(dir, from, through)` 從磁碟補讀（最多每 20 ms 一次）。因為先公布持久化序號才推送，熱備收到的任何 frame 都已經在磁碟上。
-- **快照**：熱備每 `--snapshot-every N` 筆（預設 200,000）把整個 core 狀態（`MultiStrategyCore` 全部表、SOR、ghost/orphan、drop copy 計數、`local_seq`、epoch 等）寫成 `snapshot/core-<wal_seq>.snap`。寫入順序是暫存檔、`fsync`、`rename`、目錄 `fsync`，只保留 2 份。標頭帶 capture id、WAL 序號、payload FNV-1a 與 core 狀態 CRC；載入時任一項不符就改用前一份。對帳進行中的狀態不寫快照。
+- **快照**：熱備每 `--snapshot-every N` 筆（預設 200,000）把整個 core 狀態（`MultiStrategyCore` 全部表、SOR、ghost/orphan、drop copy 計數、`local_seq`、epoch 等）寫成 `snapshot/core-<wal_seq>.snap`。寫入順序是暫存檔、`fsync`、`rename`、目錄 `fsync`，只保留 2 份。標頭帶 capture id、WAL 序號、payload FNV-1a 與 core 狀態 CRC；載入時任一項不符就改用前一份。快照格式版本為 2（委託多一個 `cancel_owed` 旗標），其他版本的快照會被略過、改從完整 WAL 還原。對帳進行中的狀態不寫快照。
 - **等價性**：`core_snapshot_plus_suffix_equals_full_history` 驗證「載入快照 + 套用其後紀錄」與「從頭套用」得到逐位元組相同的狀態與相同的輸出。
 
 ---
 
-## 五、記錄內容（capture v2）
+## 五、記錄內容（capture v3）
+
+### 版本與相容性 {#capture-version}
+
+重播會重算每一筆輸出並與紀錄逐位元組比較，所以**決策改變也要換版本**，即使紀錄的欄位配置沒有變。
+
+| 版本 | 改變 | 相容性 |
+| :--- | :--- | :--- |
+| 1 | 初版 | — |
+| 2 | `CORE_START` 增加 fencing epoch（組 C 決議 5） | 不讀版本 1 |
+| 3 | 紀錄配置與版本 2 相同；撤單與改單交錯時的決策改變：改單被拒的 `STRATEGY_OUTPUT` 以 `exec_id` 帶後繼 ID，後繼 ID 被拒時改以原單回報，core 取消沒送成的改單時多一筆 `STRATEGY_OUTPUT`，替換 core 對帳後補送前任已決定的撤單，並由 `STRATEGY_OUTPUT` 得知前任在對帳時還原的改單 | 版本 2 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`，不會誤判成 `MISMATCH`。每次冷啟動都建立新 capture，升級不需轉檔 |
 
 每次 supervisor 冷啟動（`boot_epoch` 遞增）建立一個**不可重用**的 capture 目錄：
 
 ```text
-<run-dir>/capture-<boot_epoch>/manifest   llts-capture version=1 capture_id=… boot_epoch=… ring_frames=…
+<run-dir>/capture-<boot_epoch>/manifest   llts-capture version=3 capture_id=… boot_epoch=… ring_frames=…
 <run-dir>/capture-<boot_epoch>/journal/   core WAL（journald 寫）
 <run-dir>/capture-<boot_epoch>/market/    md-gw 原始輸入（md-gw 自己寫）
 <run-dir>/journal、<run-dir>/market        相容用 symlink，指向目前的 capture

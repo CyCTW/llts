@@ -21,7 +21,8 @@
 // Sink concept:
 //   bool order(const protocol::OrderIntent&, bool opening)  -> routed. `opening` = NEW or
 //                         REPLACE; an opening action that could not be recorded is never routed
-//                         (the core then undoes it: ghost NEW closed, unsent REPLACE reverted).
+//                         (the core then undoes it - ghost NEW closed, unsent REPLACE reverted -
+//                         and answers the strategy with a refusal, TRADING_LOCKED).
 //   void notify(const protocol::ExecutionReport&, int32_t owner)
 //   template <class T> void record(Kind, const T&)           (RECONCILE_CORRECTION, ADOPT_ORDER)
 
@@ -190,6 +191,9 @@ public:
         // Orders live at the moment RECONCILE_REQUEST was queued. Only these can be ghosts:
         // anything dispatched later sits behind the request in the order ring.
         std::array<uint64_t, kReconCandCap> candidates{};
+        // The successor each candidate was being replaced by at that moment (0 = none). A replace
+        // decided later is behind the request too: its absence from the snapshot means nothing.
+        std::array<uint64_t, kReconCandCap> candidate_successors{};
         std::size_t candidate_count{0};
 
         [[nodiscard]] static std::size_t hash_key(uint64_t k) noexcept {
@@ -331,8 +335,8 @@ public:
     }
 
     template <class Sink>
-    auto dispatcher(Sink& s) {
-        return [this, &s](const CoreAction& a) {
+    auto dispatcher(Sink& s, uint64_t now = 0) {
+        return [this, &s, now](const CoreAction& a) {
             if (restoring_) {
                 return;  // journal restore: the WAL records that follow carry these actions
             }
@@ -346,11 +350,36 @@ public:
             if (!s.order(o, opening)) {
                 if (is_new) {
                     (void)close_ghost(o.client_order_id);
+                    auto r = exec::make_exec_report(o.client_order_id, 0, protocol::ExecType::REJECTED,
+                                                    protocol::OrderStatus::REJECTED, 0, 0, 0, o.instrument_id, o.side,
+                                                    now, o.header.src_id);
+                    r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::TRADING_LOCKED);
+                    notify(s, r, o.strategy_id);
                 } else if (opening) {
                     (void)eng.revert_unsent_replace(o.orig_client_order_id, [](const CoreAction&) {});
+                    replace_undone(o.orig_client_order_id, o.client_order_id, protocol::RejectReason::TRADING_LOCKED,
+                                   now, s);
                 }
             }
         };
+    }
+
+    // Reason of a replace undone by reconciliation. restore() recognises the undo by it, together
+    // with a successor that is still in flight there: a replace the gateway refused for the same
+    // reason (view full) was already closed by the recorded report.
+    static constexpr protocol::RejectReason kUndoneByRecon = protocol::RejectReason::NO_ROUTE;
+
+    // The core undid a replace the venue never got. The strategy still waits for an answer.
+    template <class Sink>
+    void replace_undone(uint64_t orig, uint64_t successor, protocol::RejectReason why, uint64_t now, Sink& s) {
+        const CoreOrder* o = eng.order(orig);
+        if (o == nullptr) {
+            return;
+        }
+        auto r = exec::make_exec_report(orig, successor, protocol::ExecType::CANCEL_REJECTED,
+                                        protocol::OrderStatus::NONE, 0, 0, 0, o->instrument, o->side, now, o->venue);
+        r.reject_reason = static_cast<uint8_t>(why);
+        notify(s, r, o->strategy);
     }
 
     template <class Sink>
@@ -381,8 +410,10 @@ public:
         }
         auto reject = [&](protocol::RejectReason why) {
             const bool change = x.action == static_cast<uint8_t>(protocol::OrderAction::REPLACE);
-            // A refused REPLACE leaves the original untouched: report it like a refused cancel.
-            auto r = exec::make_exec_report(change ? x.orig_client_order_id : x.client_order_id, 0,
+            // A refused REPLACE leaves the original untouched: report it like a refused cancel, with
+            // the successor id in exec_id (see report()).
+            auto r = exec::make_exec_report(change ? x.orig_client_order_id : x.client_order_id,
+                                            change ? x.client_order_id : 0,
                                             change ? protocol::ExecType::CANCEL_REJECTED : protocol::ExecType::REJECTED,
                                             change ? protocol::OrderStatus::NONE : protocol::OrderStatus::REJECTED, 0,
                                             0, 0, x.instrument_id, x.side, now, x.header.src_id);
@@ -417,14 +448,34 @@ public:
         } else if (last_quote_ns != 0) {
             eng.on_market_data(cfg_.instrument_id, last_quote_mid, last_quote_ns, false);
         }
-        const auto rej = eng.on_intent(x, now, dispatcher(s));
+        const auto rej = eng.on_intent(x, now, dispatcher(s, now));
         if (rej != protocol::RejectReason::NONE) {
             reject(rej);
         }
     }
 
+    // A venue may refuse a replace by refusing the replacement id (REJECTED on the successor, which
+    // never became an order). That is a refused replace of the original; everything below, and the
+    // strategy, sees it in the one canonical form.
+    [[nodiscard]] protocol::ExecutionReport canonical_report(const protocol::ExecutionReport& r) const noexcept {
+        const auto et = static_cast<protocol::ExecType>(r.exec_type);
+        if (LLTS_LIKELY(et != protocol::ExecType::REJECTED && et != protocol::ExecType::CANCEL_REJECTED)) {
+            return r;
+        }
+        const CoreOrder* o = eng.order(r.client_order_id);
+        if (o == nullptr || o->state != CoreOrderState::PENDING_SUCCESSOR) {
+            return r;
+        }
+        auto c = r;
+        c.client_order_id = o->pred_clord;
+        c.exec_type = static_cast<uint8_t>(protocol::ExecType::CANCEL_REJECTED);
+        c.order_status = static_cast<uint8_t>(protocol::OrderStatus::NONE);
+        return c;
+    }
+
     template <class Sink>
-    void report(const protocol::ExecutionReport& r, Sink& s) {
+    void report(const protocol::ExecutionReport& raw, Sink& s) {
+        const protocol::ExecutionReport r = canonical_report(raw);
         const auto* o = eng.order(r.client_order_id);
         const auto owner = eng.owner_of(r.client_order_id);
         const bool terminal = o && is_terminal(o->state);
@@ -434,9 +485,20 @@ public:
         // passed to the strategy a second time.
         const bool dup_fill = (et0 == protocol::ExecType::FILL || et0 == protocol::ExecType::PARTIAL_FILL) &&
                               eng.seen_exec(r.exec_id);
+        // CANCEL_REJECTED answers a cancel or a replace; the wire often does not say which. Only the
+        // core knows (one change per order in flight), and the strategy side cannot guess: the
+        // core also cancels on its own. So a refused replace leaves here naming its successor in
+        // exec_id, like REPLACED does; a refused cancel keeps exec_id 0.
+        const uint64_t refused = et0 == protocol::ExecType::CANCEL_REJECTED ? eng.pending_replacement(r.client_order_id) : 0;
         const bool applied = eng.on_exec(r, dispatcher(s));
         if (!dup_fill && (applied || !terminal)) {
-            notify(s, r, owner);
+            if (applied && refused != 0) {
+                auto named = r;
+                named.exec_id = refused;
+                notify(s, named, owner);
+            } else {
+                notify(s, r, owner);
+            }
         }
         if (applied && o && !terminal && is_terminal(o->state) && o->state != CoreOrderState::REPLACED) {
             auto& count = sor.venue(venue).outstanding;
@@ -444,7 +506,7 @@ public:
                 --count;
             }
         }
-        const auto et = static_cast<protocol::ExecType>(r.exec_type);
+        const auto et = static_cast<protocol::ExecType>(raw.exec_type);  // the breaker counts what the venue sent
         if (applied && (et == protocol::ExecType::FILL || et == protocol::ExecType::PARTIAL_FILL)) {
             (void)eng.recheck_loss(dispatcher(s));  // loss limit at the last mark, after the fill
         }
@@ -665,7 +727,8 @@ public:
         rc.clear();
         eng.for_each_live([&](const CoreOrder& o) {
             if (o.venue == req.target_id && rc.candidate_count < kReconCandCap) {
-                rc.candidates[rc.candidate_count++] = o.clord;
+                rc.candidates[rc.candidate_count] = o.clord;
+                rc.candidate_successors[rc.candidate_count++] = eng.pending_replacement(o.clord);
             }
         });
     }
@@ -689,8 +752,10 @@ public:
                 continue;  // resolved by a report that preceded the snapshot
             }
             // RSK-10: a replace the gateway never saw (successor absent from its view) is undone.
-            if (const uint64_t succ = eng.pending_replacement(clord); succ != 0 && !rc.has_gw(succ)) {
-                (void)eng.revert_unsent_replace(clord, dispatcher(s));
+            if (const uint64_t succ = eng.pending_replacement(clord);
+                succ != 0 && succ == rc.candidate_successors[ci] && !rc.has_gw(succ) &&
+                eng.revert_unsent_replace(clord, dispatcher(s))) {
+                replace_undone(clord, succ, kUndoneByRecon, now, s);
             }
             if (const auto* row = rc.gw_report(clord); row != nullptr) {
                 // As of the snapshot the core has applied every report the venue sent before it, so
@@ -723,6 +788,7 @@ public:
             const protocol::ExecutionReport& r = slot.report;
             if (eng.order(clord) != nullptr) {
                 (void)eng.resolve_unknown_live(clord);  // the gateway holds it live: no longer UNKNOWN
+                (void)eng.send_owed_cancel(clord, dispatcher(s));  // decided before a core restart
                 continue;
             }
             if (r.leaves_qty <= 0) {
@@ -788,8 +854,12 @@ public:
         return false;
     }
 
-    // Hot restart restores committed actions only. Never re-send an intent observed just
+    // Hot restart restores committed actions only. Never re-send a NEW / REPLACE observed just
     // before a crash. Live orders are reconciled with the gateways afterwards.
+    // Cancels are different: one that was decided must happen, and sending it twice is harmless.
+    // Every input that decides cancels (a strategy's CANCEL, a fault, CANCEL_ALL, a rejection that
+    // trips the breaker) is therefore applied again, without sending anything; mark_all_unknown()
+    // and the reconciliation then send what is still owed.
     bool restore(Kind k, const uint8_t* p, uint16_t n, uint64_t id, uint64_t version) {
         struct Start {
             uint64_t version, capture_id, generation, epoch;
@@ -864,26 +934,44 @@ public:
                 if (!decode_record(p, n, c)) {
                     return false;
                 }
-                {
-                    const auto t = static_cast<protocol::ControlCmdType>(c.cmd_type);
-                    if (c.scope == static_cast<uint8_t>(protocol::ControlScope::STRATEGY) &&
-                        c.target_id < Traits::kStrategies) {
-                        if (t == protocol::ControlCmdType::STRATEGY_FAULTED) {
-                            eng.set_strategy_state(static_cast<uint16_t>(c.target_id), StrategyState::FAULTED);
-                        } else if (t == protocol::ControlCmdType::ARM_TRADING) {
-                            eng.set_strategy_state(static_cast<uint16_t>(c.target_id), StrategyState::ACTIVE);
-                            eng.clear_strategy_kill(static_cast<uint16_t>(c.target_id));
-                        }
-                    }
-                    if (t == protocol::ControlCmdType::KILL_SWITCH) {
-                        apply_kill_gate(c);
-                    }
+                // A replacement core starts DISARMED whatever the last global ARM / DISARM was.
+                if (c.cmd_type != static_cast<uint16_t>(protocol::ControlCmdType::ARM_TRADING) ||
+                    c.scope == static_cast<uint8_t>(protocol::ControlScope::STRATEGY)) {
+                    restoring_ = true;
+                    control(c, null);
+                    restoring_ = false;
                 }
                 return true;
-            case Kind::STRATEGY_INPUT:
-                return n == sizeof(CoreInput);
-            case Kind::STRATEGY_OUTPUT:
-                return n == sizeof(CoreOutput);
+            case Kind::STRATEGY_INPUT: {
+                CoreInput in{};
+                if (!decode_record(p, n, in)) {
+                    return false;
+                }
+                const auto& x = in.order;
+                if (x.action == static_cast<uint8_t>(protocol::OrderAction::CANCEL) &&
+                    x.strategy_id < Traits::kStrategies &&
+                    (cfg_.rings == 0 || x.strategy_id % cfg_.rings == in.ring)) {
+                    (void)eng.request_cancel(
+                        x.orig_client_order_id != 0 ? x.orig_client_order_id : x.client_order_id, x.strategy_id,
+                        [](const CoreAction&) {});
+                }
+                return true;
+            }
+            case Kind::STRATEGY_OUTPUT: {
+                CoreOutput out{};
+                if (!decode_record(p, n, out)) {
+                    return false;
+                }
+                // The reconciliation itself is not applied again (its table is transient); the replace it
+                // undid is known from the answer the strategy got.
+                const auto& x = out.report;
+                if (x.exec_type == static_cast<uint8_t>(protocol::ExecType::CANCEL_REJECTED) &&
+                    x.reject_reason == static_cast<uint8_t>(kUndoneByRecon) && x.exec_id != 0 &&
+                    eng.pending_replacement(x.client_order_id) == x.exec_id) {
+                    (void)eng.revert_unsent_replace(x.client_order_id, [](const CoreAction&) {});
+                }
+                return true;
+            }
             case Kind::MARKET_READ:
                 return n == 32;
             case Kind::RECON_REQUEST:

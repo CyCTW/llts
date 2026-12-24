@@ -99,6 +99,9 @@ struct CoreOrder {
     int64_t repl_extra{0};  // additional exposure reserved while the replace is pending
     uint64_t pred_clord{0}; // PENDING_SUCCESSOR / successor: the order it replaces
     bool cancel_after_change{false};  // cancel requested while a replace was in flight
+    // Core restart: a cancel was decided before the restart, but nobody knows whether it reached the
+    // venue. Sent (again) once reconciliation finds the order live there.
+    bool cancel_owed{false};
     uint8_t tif{0};
     // intrusive per-(instrument, side) list of the account's resting orders (for STP)
     int32_t prev{-1};
@@ -486,18 +489,24 @@ public:
             c, risk::Exposure{sp.pos, sp.pending_buy, sp.pending_sell}, now_ns, crosses);
     }
 
+    // The requester may still know the order by an id the venue has already replaced (its CANCEL
+    // crossed the REPLACED) or by a successor id the venue has not confirmed yet: the cancel
+    // always goes to the order that carries on, never nowhere.
     template <typename Emit>
     protocol::RejectReason request_cancel(uint64_t clord, uint16_t requester, Emit&& emit) noexcept {
-        const int32_t idx = find(clord);
+        int32_t idx = find(clord);
         if (idx < 0) {
             return protocol::RejectReason::UNKNOWN_ORDER;
         }
-        CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
-        if (requester < MaxStrategies && o.strategy != requester) {
+        if (requester < MaxStrategies && orders_[static_cast<std::size_t>(idx)].strategy != requester) {
             return protocol::RejectReason::UNKNOWN_ORDER;  // isolation: cannot cancel others' orders
         }
-        if (is_terminal(o.state) || o.state == CoreOrderState::PENDING_CANCEL ||
-            o.state == CoreOrderState::PENDING_SUCCESSOR ||
+        idx = surviving(idx);
+        if (idx < 0) {
+            return protocol::RejectReason::NONE;  // finished
+        }
+        CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
+        if (o.state == CoreOrderState::PENDING_CANCEL ||
             (o.state == CoreOrderState::UNKNOWN && o.prev_state == CoreOrderState::PENDING_CANCEL)) {
             return protocol::RejectReason::NONE;
         }
@@ -511,6 +520,7 @@ public:
         } else {
             o.state = CoreOrderState::PENDING_CANCEL;
         }
+        o.cancel_owed = false;
         emit(make_cancel_action(o));
         return protocol::RejectReason::NONE;
     }
@@ -744,13 +754,34 @@ public:
         return n;
     }
     // Every non-terminal order (core restarted from its journal: nothing is known until the
-    // gateways' views have been reconciled).
+    // gateways' views have been reconciled). A cancel the dead core had decided on is owed: it may
+    // have died before sending it, and the gateways refuse whatever it left in the order rings.
     uint32_t mark_all_unknown() noexcept {
         uint32_t n = 0;
         for (std::size_t i = 0; i < MaxOrders; ++i) {
-            n += to_unknown(orders_[i]) ? 1U : 0U;
+            CoreOrder& o = orders_[i];
+            n += to_unknown(o) ? 1U : 0U;
+            if (o.state == CoreOrderState::UNKNOWN && o.prev_state == CoreOrderState::PENDING_CANCEL) {
+                o.cancel_owed = true;  // (a replace in flight carries cancel_after_change instead)
+            }
         }
         return n;
+    }
+    // Reconciliation found the order live at the venue: send the cancel it is owed, if any.
+    template <typename Emit>
+    bool send_owed_cancel(uint64_t clord, Emit&& emit) noexcept {
+        const int32_t idx = find(clord);
+        if (idx < 0) {
+            return false;
+        }
+        CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
+        if (!o.cancel_owed || is_terminal(o.state) || o.state == CoreOrderState::PENDING_SUCCESSOR) {
+            return false;
+        }
+        o.cancel_owed = false;
+        o.state = CoreOrderState::PENDING_CANCEL;
+        emit(make_cancel_action(o));
+        return true;
     }
     // PENDING_NEW / PENDING_CANCEL older than `timeout_ns` without any venue answer. Returns a
     // bit set of the venues that got new UNKNOWN orders (bit v = venue v), so the caller can
@@ -1213,6 +1244,7 @@ private:
     bool mark_cancel_sent(CoreOrder& o) noexcept {
         if (o.state == CoreOrderState::PENDING_NEW || o.state == CoreOrderState::LIVE) {
             o.state = CoreOrderState::PENDING_CANCEL;
+            o.cancel_owed = false;
             return true;
         }
         if (o.state == CoreOrderState::PENDING_REPLACE ||
@@ -1254,6 +1286,23 @@ private:
             return o.prev_state;
         }
         return CoreOrderState::LIVE;
+    }
+
+    // The live order that `idx` turned into: itself, the end of its chain of confirmed replaces,
+    // or - for a successor id still waiting for REPLACED - the original that carries the pending
+    // replace. -1 if nothing of it is left alive.
+    [[nodiscard]] int32_t surviving(int32_t idx) const noexcept {
+        for (std::size_t n = 0; idx >= 0 && n < MaxOrders; ++n) {
+            const CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
+            if (o.state == CoreOrderState::REPLACED) {
+                idx = find(o.repl_clord);  // recycled slot: the successor finished long ago
+            } else if (o.state == CoreOrderState::PENDING_SUCCESSOR) {
+                idx = find(o.pred_clord);
+            } else {
+                return is_terminal(o.state) ? -1 : idx;
+            }
+        }
+        return -1;
     }
 
     // Extra exposure a pending replace needs on top of the original's leaves.

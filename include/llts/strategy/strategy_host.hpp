@@ -23,8 +23,8 @@
 // Translations (the same in the node and in TradingPipeline / backtests, which run this host):
 //   * REPLACE_ORDER is a native replace (Group C, RSK-10): OrderIntent{REPLACE, orig -> new id,
 //     price, qty = new TOTAL quantity}. The core answers REPLACED (forwarded as
-//     OuchReplaced{orig -> new}) or CANCEL_REJECTED (forwarded as OuchRejected{orig, reason,
-//     orig type 'U'}). If orig fills completely first, the strategy gets the fill and then
+//     OuchReplaced{orig -> new}) or CANCEL_REJECTED with exec_id = new id (forwarded as
+//     OuchRejected{orig, reason, orig type 'U'}; exec_id 0 is a refused cancel). If orig fills completely first, the strategy gets the fill and then
 //     OuchRejected{orig, 'U'} - what a refused native replace looks like.
 //   * OuchOrderType::MARKET becomes a marketable limit with protection: IOC (or FOK) at the
 //     worst visible opposite level of the last snapshot +/- market_protection_ticks. With no
@@ -185,7 +185,12 @@ public:
         ++stats_.reports;
         const auto et = static_cast<protocol::ExecType>(r.exec_type);
         Slot* o = find(r.client_order_id);
-        if (o == nullptr && et != protocol::ExecType::REPLACED) {
+        if (o == nullptr && (et == protocol::ExecType::REJECTED || et == protocol::ExecType::CANCEL_REJECTED)) {
+            if (Slot* orig = replacing(r.client_order_id); orig != nullptr) {
+                refuse_replace(*orig, r);  // the replacement id was refused: the original keeps working
+                return;
+            }
+        } else if (o == nullptr && et != protocol::ExecType::REPLACED) {
             o = adopt_successor(r);  // a successor's report that overtook the REPLACED
         }
         if (o == nullptr) {
@@ -308,15 +313,21 @@ public:
                 return;
             }
             case protocol::ExecType::CANCEL_REJECTED: {
-                const bool was_replace = o->replace_pending;
-                o->cancel_pending = false;
-                o->replace_pending = false;
-                if (was_replace) {
-                    ++stats_.replaces_refused;
+                if (r.exec_id != 0) {  // a refused replace names its successor
+                    if (!o->replace_pending || r.exec_id != o->repl_clord) {
+                        ++stats_.untracked_reports;
+                        return;
+                    }
+                    refuse_replace(*o, r);
+                    return;
                 }
-                deliver_rejected(o->clord, reason_of(r),
-                                 was_replace ? exec::OuchInboundType::REPLACE_ORDER : exec::OuchInboundType::CANCEL_ORDER,
-                                 r);
+                // A refused cancel - ours, or one the core sent on its own while our replace was on
+                // its way: that replace is still in flight and there is nothing to tell.
+                const bool asked = o->cancel_pending;
+                o->cancel_pending = false;
+                if (asked || !o->replace_pending) {
+                    deliver_rejected(o->clord, reason_of(r), exec::OuchInboundType::CANCEL_ORDER, r);
+                }
                 return;
             }
             case protocol::ExecType::NONE:
@@ -332,15 +343,16 @@ public:
     void set_muted(bool m) noexcept { muted_ = m; }
     [[nodiscard]] bool muted() const noexcept { return muted_; }
 
-    // Cancel every live order without asking the strategy (watchdog isolation). Orders with a
-    // change in flight are skipped: the core defers / resolves those. Returns intents pushed.
+    // Cancel every live order without asking the strategy (watchdog isolation). An order being
+    // replaced is canceled too, by the id we know: the core sends the cancel to whichever order
+    // the replace leaves alive. Returns intents pushed.
     template <IntentSink Sink>
     std::size_t cancel_all(uint64_t now_ns, Sink& sink) noexcept {
         protocol::EventHeader trig = trigger_;
         trig.ts_ns = now_ns;
         std::size_t n = 0;
         for (auto& o : slots_) {
-            if (!o.used || o.cancel_pending || o.replace_pending) {
+            if (!o.used || o.cancel_pending) {
                 continue;
             }
             if (push(sink, make_intent(trig, protocol::OrderAction::CANCEL, o.clord, o.clord, o.side, o.price, 0, o.tif))) {
@@ -403,43 +415,57 @@ private:
         return nullptr;
     }
 
+    // The order whose replace in flight has `successor` as its new id.
+    Slot* replacing(uint64_t successor) noexcept {
+        if (successor == 0) {
+            return nullptr;
+        }
+        for (auto& s : slots_) {
+            if (s.used && s.replace_pending && s.repl_clord == successor) {
+                return &s;
+            }
+        }
+        return nullptr;
+    }
+
+    void refuse_replace(Slot& o, const protocol::ExecutionReport& r) noexcept {
+        o.replace_pending = false;
+        ++stats_.replaces_refused;
+        deliver_rejected(o.clord, reason_of(r), exec::OuchInboundType::REPLACE_ORDER, r);
+    }
+
     // The venue reported on the successor of an in-flight replace before (or instead of) the
     // REPLACED: the replace evidently happened. Switch the slot to the successor and tell the
     // strategy OuchReplaced first, so it sees the same sequence as in order; the late REPLACED
     // is then ignored. Leaves before this report: leaves + last for a fill, leaves otherwise.
     Slot* adopt_successor(const protocol::ExecutionReport& r) noexcept {
-        if (r.client_order_id == 0) {
+        Slot* const o = replacing(r.client_order_id);
+        if (o == nullptr) {
             return nullptr;
         }
-        for (auto& s : slots_) {
-            if (!s.used || !s.replace_pending || s.repl_clord != r.client_order_id) {
-                continue;
-            }
-            const auto et = static_cast<protocol::ExecType>(r.exec_type);
-            const bool fill = et == protocol::ExecType::FILL || et == protocol::ExecType::PARTIAL_FILL;
-            const int64_t leaves = fill ? int64_t{r.leaves_qty} + r.last_qty : int64_t{r.leaves_qty};
-            const uint64_t orig = s.clord;
-            ++stats_.replaces_done;
-            ++stats_.out_of_order;
-            s.clord = s.repl_clord;
-            s.price = s.repl_price;
-            s.leaves = leaves;
-            s.tif = s.repl_tif;
-            s.replace_pending = false;
-            s.acked = true;
-            exec::OuchOutboundDecoded d{};
-            d.type = exec::OuchOutboundType::REPLACED;
-            d.replaced = exec::OuchReplaced{.timestamp_ns = r.header.ts_ns,
-                                            .orig_client_order_id = orig,
-                                            .new_client_order_id = s.clord,
-                                            .exchange_order_ref = 0,
-                                            .qty = s.repl_qty,
-                                            .price_ticks = s.price,
-                                            .leaves_qty = static_cast<uint32_t>(leaves < 0 ? 0 : leaves)};
-            deliver(d);
-            return &s;
-        }
-        return nullptr;
+        const auto et = static_cast<protocol::ExecType>(r.exec_type);
+        const bool fill = et == protocol::ExecType::FILL || et == protocol::ExecType::PARTIAL_FILL;
+        const int64_t leaves = fill ? int64_t{r.leaves_qty} + r.last_qty : int64_t{r.leaves_qty};
+        const uint64_t orig = o->clord;
+        ++stats_.replaces_done;
+        ++stats_.out_of_order;
+        o->clord = o->repl_clord;
+        o->price = o->repl_price;
+        o->leaves = leaves;
+        o->tif = o->repl_tif;
+        o->replace_pending = false;
+        o->acked = true;
+        exec::OuchOutboundDecoded d{};
+        d.type = exec::OuchOutboundType::REPLACED;
+        d.replaced = exec::OuchReplaced{.timestamp_ns = r.header.ts_ns,
+                                        .orig_client_order_id = orig,
+                                        .new_client_order_id = o->clord,
+                                        .exchange_order_ref = 0,
+                                        .qty = o->repl_qty,
+                                        .price_ticks = o->price,
+                                        .leaves_qty = static_cast<uint32_t>(leaves < 0 ? 0 : leaves)};
+        deliver(d);
+        return o;
     }
 
     void release(Slot& s) noexcept {

@@ -266,7 +266,7 @@ LLTS 採用 **Magic Ring Buffer（Virtual Memory Mirrored Ring）**：將同一�
 ### `BookView` 與策略介面（IPC-07，組 C 決議 1 已統一）
 
 - 策略只需實作一個 `StrategyConcept`（接收 `md::TopOfBook`、OUCH 解碼回報），由 `StrategyHost` / `GroupHost` 轉接：單程序管線餵入精確 L3 深度（`on_book(depth, …)`），多程序節點餵入 256B `MarketBook5Snapshot`（`on_snapshot`），回報則由 canonical `ExecutionReport` 轉為策略看得懂的事件。**同一份策略程式碼在兩種拓撲完全相同**，`node_vs_backtest` 驗證逐位元一致。
-- 原生 REPLACE 的 canonical 語意：`ExecType::REPLACED` 以原始 `clord` 為鍵、`exec_id` 為後繼 `clord`、`qty` 為新總量；改單被拒以原始單的 `CANCEL_REJECTED` 回報；後繼單在 `REPLACED` 之前到達的回報由宿主先補成 `OuchReplaced`（`adopt_successor`）。
+- 原生 REPLACE 的 canonical 語意：`ExecType::REPLACED` 以原始 `clord` 為鍵、`exec_id` 為後繼 `clord`、`qty` 為新總量；改單被拒以原始單的 `CANCEL_REJECTED` 回報，core 送給策略時以 `exec_id` 帶後繼 `clord`（`exec_id = 0` 是撤單被拒；交易所與閘道的回報分不出兩者，由 core 依在途的異動補上）；交易所直接拒絕後繼 `clord` 時，core 也轉成這一種回報；後繼單在 `REPLACED` 之前到達的回報由宿主先補成 `OuchReplaced`（`adopt_successor`）。
 - `include/llts/core/book_view.hpp` 仍為 Phase 0 `DeterministicRuntime` 使用的具體類別；未另外定義 `BookViewConcept`，因為宿主轉接已讓策略介面一致。
 
 ---

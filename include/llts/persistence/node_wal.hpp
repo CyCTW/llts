@@ -32,7 +32,14 @@ namespace llts::capture {
 using Kind = persistence::SegmentedRecordKind;
 using Journal = persistence::MmapSegmentedJournal;
 using Ring = ipc::ShmSpscRing;
-constexpr uint64_t kVersion = 2;  // v2: CORE_START carries the HA fencing epoch (Group C decision 5)
+// Capture version. A capture is only replayed / restored by the version that wrote it: replay
+// compares every recorded output with a regenerated one, so changed decisions need a new version
+// even when no record layout changes.
+//   v2: CORE_START carries the HA fencing epoch (Group C decision 5)
+//   v3: same record layouts; order change races decided differently (a refused replace names its
+//       successor in STRATEGY_OUTPUT exec_id; a replacement core re-derives the cancels its
+//       predecessor had decided and sends them after reconciliation)
+constexpr uint64_t kVersion = 3;
 
 // Back-pressure policy, as fractions of the ring's frame capacity.
 constexpr uint64_t kAlertNum = 1, kAlertDen = 2;      // >= 50 %: alert (counted, logged)

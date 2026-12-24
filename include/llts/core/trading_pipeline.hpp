@@ -1037,15 +1037,11 @@ private:
     // venue may have the order; e.g. a callback SDK posted its ACK first), so the reservation
     // stays until reports or reconciliation resolve it, as before Group C. Only a NEW / REPLACE
     // that could not be attempted (transport sealed) returns false: the core closes the unsent
-    // NEW / reverts the unsent REPLACE and the strategy gets TRADING_LOCKED.
+    // NEW / reverts the unsent REPLACE and answers the strategy with TRADING_LOCKED.
     bool egress(const protocol::OrderIntent& o) noexcept {
         const auto action = static_cast<protocol::OrderAction>(o.action);
-        const bool opening = action == protocol::OrderAction::NEW || action == protocol::OrderAction::REPLACE;
         if (!can_send()) {
             ++send_failures_;
-            if (opening) {
-                refuse_to_host(o, protocol::RejectReason::TRADING_LOCKED);
-            }
             return false;
         }
         tx_ok_ = false;
@@ -1068,11 +1064,14 @@ private:
         return true;
     }
 
-    // A refusal the strategy stage receives like a core refusal (REJECTED for a NEW,
-    // CANCEL_REJECTED on the original for a CANCEL / REPLACE).
+    // An intent refused before the core sees it. The strategy stage receives it like a core
+    // refusal (REJECTED for a NEW, CANCEL_REJECTED on the original for a CANCEL / REPLACE, the
+    // latter naming the successor).
     void refuse_to_host(const protocol::OrderIntent& x, protocol::RejectReason why) noexcept {
         const bool change = x.action != static_cast<uint8_t>(protocol::OrderAction::NEW);
-        auto r = exec::make_exec_report(change ? x.orig_client_order_id : x.client_order_id, 0,
+        const bool replace = x.action == static_cast<uint8_t>(protocol::OrderAction::REPLACE);
+        auto r = exec::make_exec_report(change ? x.orig_client_order_id : x.client_order_id,
+                                        replace ? x.client_order_id : 0,
                                         change ? protocol::ExecType::CANCEL_REJECTED : protocol::ExecType::REJECTED,
                                         change ? protocol::OrderStatus::NONE : protocol::OrderStatus::REJECTED, 0, 0, 0,
                                         x.instrument_id, x.side, now_, 0);
