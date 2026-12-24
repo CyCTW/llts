@@ -2208,7 +2208,7 @@ int run_core(WorkerCtx& w) {
             // order gets an input of its own, whatever the trading state.
             if (now >= next_clock_check) {
                 next_clock_check = now + core::kAckScanNs;
-                if (decisions->clock_due(now)) {
+                if (decisions->clock_due(health, now)) {
                     const capture::Input input = core::clock_input(health, now);
                     (void)wal.put(Kind::STRATEGY_INPUT, input, now);
                     decisions->intent(input, now, sink);

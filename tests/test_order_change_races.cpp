@@ -614,7 +614,7 @@ LLTS_TEST(silent_strategies_do_not_stop_the_ack_timeouts) {
          {Quiet::SILENT, Quiet::STRATEGY_KILLED, Quiet::STRATEGY_FAULTED, Quiet::EMERGENCY_STOP}) {
         World w(kTimeout);
         const uint64_t a = w.live_order();
-        LLTS_EXPECT_FALSE(w.core->clock_due(3'600 * kSec));  // a resting order owes nothing
+        LLTS_EXPECT_FALSE(w.core->clock_due(1U, 3'600 * kSec));  // a resting order owes nothing
         protocol::ControlCommand c{};
         c.header = protocol::make_header<protocol::ControlCommand>(1, 50 * kSec, 0);
         c.scope = static_cast<uint8_t>(q == Quiet::EMERGENCY_STOP ? protocol::ControlScope::GLOBAL
@@ -634,12 +634,12 @@ LLTS_TEST(silent_strategies_do_not_stop_the_ack_timeouts) {
 
         const auto before = w.core->eng.stats(0);
         const std::size_t told = w.sink.up.size();
-        LLTS_EXPECT_FALSE(w.core->clock_due(54 * kSec));
-        LLTS_EXPECT_TRUE(w.core->clock_due(56 * kSec));
+        LLTS_EXPECT_FALSE(w.core->clock_due(1U, 54 * kSec));
+        LLTS_EXPECT_TRUE(w.core->clock_due(1U, 56 * kSec));
         w.core->intent(core::clock_input(1U | core::kHealthMdStale, 56 * kSec), 56 * kSec, w.sink);
         LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::UNKNOWN);
         LLTS_EXPECT_EQ(w.core->last_ack_timeout_venues, 1U);
-        LLTS_EXPECT_FALSE(w.core->clock_due(3'600 * kSec));  // once per overdue order, not for ever
+        LLTS_EXPECT_FALSE(w.core->clock_due(1U, 3'600 * kSec));  // once per overdue order, not for ever
         const auto after = w.core->eng.stats(0);
         LLTS_EXPECT_EQ(std::memcmp(&before, &after, sizeof(before)), 0);
         LLTS_EXPECT_EQ(w.core->foreign_intents, 0U);
@@ -647,7 +647,33 @@ LLTS_TEST(silent_strategies_do_not_stop_the_ack_timeouts) {
 
         w.reconcile(57 * kSec, {a});  // the venue still has it: the lost cancel goes out again
         LLTS_EXPECT_EQ(w.cancels_on_wire(a), 2U);
-        LLTS_EXPECT_TRUE(w.core->clock_due(63 * kSec));  // and has a clock of its own
+        LLTS_EXPECT_TRUE(w.core->clock_due(1U, 63 * kSec));  // and has a clock of its own
+    }
+}
+
+// The gateway holds the cancel back for a message limit, as long as it has to, and the strategies are
+// silent: the answer is late only when it is missing for the timeout after the cancel was really sent,
+// at whatever moment that was.
+LLTS_TEST(silent_strategies_and_a_held_back_cancel) {
+    constexpr uint64_t kStep = kSec / 10;
+    for (uint64_t sent = 60 * kSec; sent < 67 * kSec; sent += kStep) {
+        World w(kTimeout);
+        const uint64_t a = w.live_order();
+        w.core->intent(core::CoreInput{cancel_of(a), 1U, 0, 1U}, 50 * kSec, w.sink);
+        w.core->eng.cancel_delayed(a, 50 * kSec, 51 * kSec);
+        uint64_t unknown_at = 0;
+        std::size_t clocks = 0;
+        for (uint64_t now = 50 * kSec; now < 80 * kSec && unknown_at == 0; now += kStep) {  // llts_node's loop
+            const uint32_t health = 1U | core::health_wait(0, now < sent ? 50 * kSec : 0, now);
+            if (w.core->clock_due(health, now)) {
+                ++clocks;
+                w.core->intent(core::clock_input(health, now), now, w.sink);
+            }
+            unknown_at = w.state(a) == CoreOrderState::UNKNOWN ? now : 0;
+        }
+        LLTS_EXPECT_GE(unknown_at, sent + kTimeout / 2);
+        LLTS_EXPECT_LE(unknown_at, sent + kTimeout + kSec / 2);
+        LLTS_EXPECT_LE(clocks, 20U);
     }
 }
 
@@ -657,12 +683,12 @@ LLTS_TEST(silent_strategies_and_a_dead_session_do_not_lose_the_cancel) {
     World w(kTimeout);
     const uint64_t a = w.live_order();
     w.core->intent(core::CoreInput{cancel_of(a), 1U, 0, 1U}, 50 * kSec, w.sink);
-    LLTS_REQUIRE(w.core->clock_due(56 * kSec));
+    LLTS_REQUIRE(w.core->clock_due(1U, 56 * kSec));
     w.core->intent(core::clock_input(0U, 56 * kSec), 56 * kSec, w.sink);
     LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::UNKNOWN);
-    LLTS_EXPECT_FALSE(w.core->clock_due(60 * kSec));
+    LLTS_EXPECT_FALSE(w.core->clock_due(1U, 60 * kSec));
     w.reconcile(70 * kSec, {a});
-    LLTS_REQUIRE(w.core->clock_due(76 * kSec));
+    LLTS_REQUIRE(w.core->clock_due(1U, 76 * kSec));
     w.core->intent(core::clock_input(1U, 76 * kSec), 76 * kSec, w.sink);
     LLTS_EXPECT_EQ(w.core->last_ack_timeout_venues, 1U);
     w.reconcile(77 * kSec, {a});

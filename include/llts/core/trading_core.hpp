@@ -470,12 +470,23 @@ public:
         }
     }
 
-    // Ack timeouts are looked for whenever an intent arrives. True when none came for a while and an
-    // order is overdue: the caller then records and applies a clock_input(). Without an overdue order
-    // it stays false, so silent strategies cost nothing in the WAL.
-    [[nodiscard]] bool clock_due(uint64_t now) const noexcept {
+    // Cancels decided at that time or later may still be held back by the gateway (message limits).
+    [[nodiscard]] static std::array<uint64_t, 2> held_since(uint32_t healthy, uint64_t now) noexcept {
+        std::array<uint64_t, 2> since{};
+        for (unsigned v = 0; v < 2; ++v) {
+            const uint32_t w = (healthy >> health_wait_shift(v)) & kHealthWaitMax;
+            const uint64_t age = w * kHealthWaitUnitNs;
+            since[v] = w == 0 ? risk::kRateNever : w == kHealthWaitMax || age >= now ? 0U : now - age;
+        }
+        return since;
+    }
+
+    // Ack timeouts are looked for whenever an intent arrives. True when none came for a while and that
+    // would change something: the caller then records and applies a clock_input(). Silent strategies
+    // without an overdue order (or a cancel held back by the gateway) cost nothing in the WAL.
+    [[nodiscard]] bool clock_due(uint32_t healthy, uint64_t now) const noexcept {
         return cfg_.ack_timeout_ns != 0 && now >= next_ack_scan_ns + kAckScanNs &&
-               eng.any_ack_overdue(now, cfg_.ack_timeout_ns);
+               eng.ack_scan_due(now, cfg_.ack_timeout_ns, held_since(healthy, now));
     }
 
     template <class Sink>
@@ -492,14 +503,7 @@ public:
         prev_venue_healthy = in.healthy & 3U;
         if (cfg_.ack_timeout_ns != 0 && now >= next_ack_scan_ns) {
             next_ack_scan_ns = now + kAckScanNs;
-            // Cancels decided since then may still be held back by the gateway (message limits).
-            std::array<uint64_t, 2> held_since{};
-            for (unsigned v = 0; v < 2; ++v) {
-                const uint32_t w = (in.healthy >> health_wait_shift(v)) & kHealthWaitMax;
-                const uint64_t age = w * kHealthWaitUnitNs;
-                held_since[v] = w == 0 ? risk::kRateNever : w == kHealthWaitMax || age >= now ? 0U : now - age;
-            }
-            last_ack_timeout_venues |= eng.mark_ack_timeouts(now, cfg_.ack_timeout_ns, held_since);
+            last_ack_timeout_venues |= eng.mark_ack_timeouts(now, cfg_.ack_timeout_ns, held_since(in.healthy, now));
         }
         if (LLTS_UNLIKELY(in.ring == kClockRing)) {
             return;  // no strategy sent this
