@@ -41,7 +41,7 @@ struct FixLink {
     uint64_t now{kSec};
     uint64_t stalled_until{0};
     bool connected{false}, gw_up{false};
-    uint64_t logons{0}, losses{0};
+    uint64_t logons{0}, ups{0}, losses{0};
     SessionDown why{SessionDown::NONE};
     std::vector<uint64_t> venue_orders;  // ClOrdIDs, in order of arrival
     std::vector<uint64_t> reports;
@@ -112,6 +112,7 @@ struct FixLink {
         if (gw->logged_in() != gw_up) {
             gw_up = gw->logged_in();
             if (gw_up) {
+                ++ups;
                 timer.up(now);
             } else {
                 ++losses;
@@ -263,6 +264,7 @@ LLTS_TEST(fix_sequence_too_low_stops_with_the_reason_and_is_not_retried) {
     const uint64_t venue_seq = l.venue->next_out_seq();
     l.run(60 * kSec);
     LLTS_EXPECT_EQ(l.logons, logons);
+    LLTS_EXPECT_EQ(l.ups, 1ULL);  // not even for a moment
     LLTS_EXPECT_FALSE(l.gw->logged_in());
     LLTS_EXPECT_TRUE(l.gw->down_reason() == SessionDown::SEQ_TOO_LOW);
     LLTS_EXPECT_EQ(l.venue->next_out_seq(), venue_seq);  // no endless exchange of Logouts
