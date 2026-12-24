@@ -200,6 +200,7 @@ stateDiagram-v2
   - 撤單一律送給「還活著的那張單」：以已被 `REPLACED` 的舊 ID 撤單，core 沿改單鏈轉送給最後的後繼單；以尚未確認的後繼 ID 撤單，記在原單上，等改單有結果再送。只有整條鏈都已終結時才不送。
   - `CANCEL_REJECTED` 可能回答撤單，也可能回答改單。core 送給策略時，改單被拒一律以 `exec_id` 帶後繼 ID，撤單被拒則為 0；宿主只在後繼 ID 相符時才清掉改單在途標記，因此 core 自己發的撤單（批撤、急停、STP）被拒不會被誤認成改單失敗。
   - 交易所以後繼 ID 回 `REJECTED`（或 `CANCEL_REJECTED`）等於拒絕這次改單：core 先轉成「原單的改單被拒」再記帳與通知策略，原單在 core 與宿主兩邊都保持在場。連續拒單熔斷仍依交易所原始回報計數。交易所先確認後繼 ID（`NEW_ACK`）不算改單完成，因為之後仍可能拒絕：core 與宿主都繼續等 `REPLACED`，或能證明改單已完成的回報（後繼單的成交、撤單）。ord-gw 的訂單檢視同樣處理：被拒的後繼單離場，原單可以再改單。
+  - ord-gw 送出訊息後、從 ring 移除前崩潰，重啟後會重讀同一筆意圖。重讀到自己已送出的 `REPLACE`（後繼單編號已在檢視內）時，不再送出，也不回報拒絕：交易所可能已經改單，結果由交易所回報或重啟後的對帳決定，計入 `gw_reread_replaces[v]`。重讀的 `NEW` 依下一項處理；重讀的 `CANCEL` 會再送一次，沒有害處。
   - 交易所或 ord-gw 以 `DUPLICATE_ORDER` 拒絕一筆 `NEW`，拒絕的是重複送出的第二筆（例如 ord-gw 重啟後重讀），不是已經持有該 ID 的原單：core 與 ord-gw 的檢視都不結案、不釋放曝險，也不通知策略。原單本身從未得到回答時同樣不猜測，等 ack 逾時後以對帳決定；仍計入連續拒單熔斷。沒有啟用 ack 逾時的單程序管線無法對帳，照舊結案。
   - core 自己取消沒送成的改單時，一定回覆策略一筆改單被拒：WAL 沒有空間而不送出（`TRADING_LOCKED`），或對帳發現閘道從未收到（`NO_ROUTE`）。策略因此可以再次異動原單。WAL 沒有空間而不送出的新單同樣回覆 `REJECTED`（`TRADING_LOCKED`）。
   - 對帳只還原「對帳請求送出時就已在途」的改單。對帳期間送出的改單排在請求後面，快照裡沒有後繼單是正常的，仍視為在途。
@@ -326,10 +327,19 @@ limits: account=100/s connection=100/s  cancels unsent=422 (OUCH=422 FIX=0) all_
        - 比對前先套用 drop copy ring 中已到的成交，快照之後才到的成交會再從剩餘量扣除，不會扣兩次。
        - 原單與後繼單**同時**在快照中是不應發生的狀況：兩張都不關閉，兩邊的曝險都保留，計入 `core_recon_leaves_breaks`；改單仍算在途，再次逾時就重新對帳。
        - 重啟與熱備從 WAL 中交給策略的 `REPLACED` 得到同樣的結果。
+     - **core 已結案、交易所仍在場**：代表 core 結案有誤。比照 orphan，重新納管並立即撤單（寫入 `ADOPT_ORDER`，重播、重啟與熱備結果相同）。
+       - 只採用回覆本次請求的快照列：每一列帶有請求編號，較早請求遲到的列一律略過。
+       - 對帳開始後才因成交或撤單結案的單，是快照較舊造成的正常時間差，不處理。
+       - 對帳期間才收到的成交，先從交易所的剩餘量扣除再比較；扣完為 0 就不再納管。
+       - 剩餘量同樣取帳本與交易所較大的一個。帳本較多的部分，是交易所已成交而 core 還沒看到的數量，計入 `core_recon_unseen_qty`，並在 core 的 stderr 印出單號與兩邊的剩餘量。
+       - 有在途改單的單不算已結案，只適用上面的後繼單規則，兩條規則不會同時處理同一張單。
   4. 查詢 1 秒未回應就重送（fail closed：core 維持對帳中，不會上膛）。
-- **Drop Copy 進 core**：exchange-sim 把每筆客戶成交以 canonical `ExecutionReport` 寫入每個 venue 一條的 `dc<v>` ring（與閘道回報同一個 venue 命名空間的 `exec_id`）。core 寫入 WAL（`DROP_COPY`），再依同一套規則套用：訂單是該 venue 的活單、且 `exec_id` 尚未出現過時，直接套用並通知策略；之後閘道送來同一筆時以 `exec_id` 去重，**不會第二次通知策略**。改單的後繼單還沒收到 `REPLACED` 時也會套用：後繼單有成交就證明改單已完成，所以先完成改單再記成交，晚到的 `REPLACED` 會被忽略；即使 `REPLACED` 與成交回報都隨連線遺失，對帳後的部位仍然正確。只有成交能這樣證明改單，後繼單被拒時原單維持有效。未知 / 已終結 / 其他 venue 的單則交給閘道路徑與對帳處理。重播（`llts_node replay`）與 core 崩潰恢復都會重新套用 `DROP_COPY` 紀錄。
-- **觀測**：`gw_recon_queries / venue_rows / view_only / venue_only[v]`、`core_dropcopy_applied / seen / deferred`、`core_recon_leaves_breaks`、`sim_dropcopy_published / overflow[v]`。
+- **Drop Copy 進 core**：exchange-sim 把每筆客戶成交以 canonical `ExecutionReport` 寫入每個 venue 一條的 `dc<v>` ring（與閘道回報同一個 venue 命名空間的 `exec_id`）。core 寫入 WAL（`DROP_COPY`），再依同一套規則套用：訂單是該 venue 的活單、且 `exec_id` 尚未出現過時，直接套用並通知策略；之後閘道送來同一筆時以 `exec_id` 去重，**不會第二次通知策略**。改單的後繼單還沒收到 `REPLACED` 時也會套用：後繼單有成交就證明改單已完成，所以先完成改單再記成交，晚到的 `REPLACED` 會被忽略；即使 `REPLACED` 與成交回報都隨連線遺失，對帳後的部位仍然正確。只有成交能這樣證明改單，後繼單被拒時原單維持有效。未知 / 其他 venue 的單則交給閘道路徑與對帳處理。
+- **已結案的單後來才成交**：不論 core 以什麼方式結案（ghost、撤單、改單被拒的後繼單），閘道或 drop copy 送來的成交都計入帳戶與策略部位，以 `exec_id` 去重，且不超過該單未成交的數量；單子本身維持結案。計入 `core_late_fills`。
+- 重播（`llts_node replay`）與 core 崩潰恢復都會重新套用 `DROP_COPY` 紀錄。
+- **觀測**：`gw_recon_queries / venue_rows / view_only / venue_only[v]`、`core_dropcopy_applied / seen / deferred`、`core_recon_leaves_breaks`、`core_recon_taken_back`、`core_recon_unseen_qty`、`core_late_fills`、`gw_reread_replaces[v]`、`sim_dropcopy_published / overflow[v]`。
 - **限制**：
+  - 重新納管時已漏計的成交，只有在 drop copy 或閘道之後送來該筆成交（`exec_id` 不為 0）、且 core 還保有該單紀錄時才會補回。drop copy ring 已滿而丟棄，或紀錄已被回收（單子結案後，空位用完時從最舊的開始回收）就補不回來，要靠 `core_recon_unseen_qty` 與日誌人工核對。
   - Open Orders 查詢是 exchange-sim 的帶外查詢 API（SHM 管道），不是 FIX `OrderMassStatusRequest (35=AF)` 或 OUCH 的會話內訊息。
   - Drop copy 是 SHM ring，不是獨立的 FIX drop-copy session；ring 滿時丟棄該筆並計數，閘道路徑與對帳仍會帶到該成交。
   - FIX venue 的視圖外殘單撤單依賴 FIX adapter 能否以未知 `ClOrdID` 送出撤單。

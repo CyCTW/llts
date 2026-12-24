@@ -18,6 +18,8 @@
 //   * a reconciliation only undoes replaces that were in flight when it started;
 //   * a venue drop-copy fill of a successor whose REPLACED has not arrived (or never does) is
 //     applied, exactly once, also across a core restart or a standby takeover;
+//   * an order the core closed but the venue still has is taken back and canceled; a fill of a closed
+//     order counts, once;
 //   * a loss-limit kill, decided by a market mark, outlives the core that decided it: only the
 //     operator lifts it.
 
@@ -143,7 +145,7 @@ struct World {
         c.command_id = now;
         core->start_recon(c);
         for (const uint64_t id : live_at_venue) {
-            core->recon_row(0, venue(id, ExecType::NONE, 100, 0, leaves));
+            core->recon_row(0, venue(id, ExecType::NONE, 100, 0, leaves, c.command_id));
         }
         LLTS_EXPECT_TRUE(core->recon_end(0, c, now, sink));
     }
@@ -454,7 +456,7 @@ LLTS_TEST(replace_undone_by_reconciliation_is_answered_to_the_strategy) {
     c.target_id = 0;
     const std::size_t told = w.sink.up.size();
     w.core->start_recon(c);
-    w.core->recon_row(0, venue(a, ExecType::NONE, 100, 0, 10));
+    w.core->recon_row(0, venue(a, ExecType::NONE, 100, 0, 10, c.command_id));
     LLTS_REQUIRE(w.core->recon_end(0, c, 500, w.sink));
     LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::LIVE);
     LLTS_REQUIRE(w.sink.up.size() == told + 1U);
@@ -835,12 +837,12 @@ struct Journaled {
         put(CoreKind::CONTROL_APPLIED, c);
         core->control(c, *this);
     }
-    void reconcile(const std::vector<uint64_t>& live_at_venue) {
+    void reconcile(const std::vector<uint64_t>& live_at_venue, int32_t leaves = 10) {
         protocol::ControlCommand c{};
         c.command_id = ++t;
         core->start_recon(c);
         for (const uint64_t id : live_at_venue) {
-            core->recon_row(0, venue(id, ExecType::NONE, 100, 0, 10));
+            core->recon_row(0, venue(id, ExecType::NONE, 100, 0, leaves, c.command_id));
         }
         LLTS_EXPECT_TRUE(core->recon_end(0, c, ++t, *this));
     }
@@ -977,7 +979,7 @@ LLTS_TEST(replace_sent_during_reconciliation_is_not_undone) {
     const uint64_t b = w.decide(Decide::REPLACE_ORDER, a, 101);
     w.core_reads_intents();
     LLTS_REQUIRE(w.sink.wire.back().action == static_cast<uint8_t>(OrderAction::REPLACE));
-    w.core->recon_row(0, venue(a, ExecType::NONE, 100, 0, 10));
+    w.core->recon_row(0, venue(a, ExecType::NONE, 100, 0, 10, c.command_id));
     LLTS_REQUIRE(w.core->recon_end(0, c, 500, w.sink));
     LLTS_EXPECT_EQ(w.core->eng.pending_replacement(a), b);
     w.host_reads_reports();
@@ -1204,9 +1206,9 @@ LLTS_TEST(drop_copy_fill_survives_the_loss_of_the_gateway_reports) {
         protocol::ControlCommand c{};
         c.command_id = ++n->t;
         n->core->start_recon(c);
-        n->core->recon_row(0, venue(kOther, ExecType::NONE, 99, 0, 10));
+        n->core->recon_row(0, venue(kOther, ExecType::NONE, 99, 0, 10, c.command_id));
         if (!full) {
-            n->core->recon_row(0, venue(kB, ExecType::NONE, 101, 0, 6));
+            n->core->recon_row(0, venue(kB, ExecType::NONE, 101, 0, 6, c.command_id));
         }
         LLTS_REQUIRE(n->core->recon_end(0, c, ++n->t, *n));
         LLTS_EXPECT_EQ(n->core->eng.account_position(1), full ? 10 : 4);
@@ -1489,6 +1491,246 @@ LLTS_TEST(reconciled_successor_is_the_same_after_a_restart_and_on_the_standby) {
             LLTS_EXPECT_EQ(next->cancels(kB), canceled ? 1U : 0U);
             LLTS_EXPECT_EQ(next->cancels(kA), 0U);
         }
+    }
+}
+
+// ---- the venue still has an order the core closed ---------------------------------------------------
+
+// A replace was refused by mistake (e.g. by a gateway that read it twice), yet the venue did it: A is
+// gone, B works there and the core has it as refused. It used to be skipped without a word.
+LLTS_TEST(closed_order_the_venue_still_has_is_taken_back_and_canceled) {
+    World w;
+    const uint64_t a = w.live_order();
+    const uint64_t b = w.decide(Decide::REPLACE_ORDER, a, 101);
+    w.core_reads_intents();
+    w.from_venue(venue(a, ExecType::CANCEL_REJECTED));
+    w.host_reads_reports();
+    LLTS_REQUIRE(w.state(b) == CoreOrderState::REJECTED);
+    w.from_venue(venue(a, ExecType::REPLACED, 101, 10, 10, b));  // too late: ignored
+    w.reconcile(5'000, {b});
+    LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::REJECTED);
+    LLTS_EXPECT_TRUE(w.state(b) == CoreOrderState::PENDING_CANCEL);
+    LLTS_EXPECT_EQ(w.cancels_on_wire(b), 1U);
+    LLTS_EXPECT_EQ(w.core->eng.live_orders(), 1U);
+    LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 10);
+    LLTS_EXPECT_EQ(w.core->orphans, 1U);
+    LLTS_EXPECT_EQ(w.core->taken_back, 1U);
+    LLTS_EXPECT_EQ(w.core->taken_back_unseen, 0U);
+    // what it trades before the cancel arrives counts, once, for the core and for the strategy
+    w.from_venue(fill_of(b, 4, 6, 0x701));
+    w.from_venue(fill_of(b, 4, 6, 0x701));
+    w.from_venue(venue(b, ExecType::CANCELED, 0, 6, 0));
+    w.host_reads_reports();
+    LLTS_EXPECT_EQ(w.core->eng.account_position(1), 4);
+    LLTS_EXPECT_EQ(w.host.net_position(), 4);
+    LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 0);
+    LLTS_EXPECT_EQ(w.core->eng.live_orders(), 0U);
+    w.from_venue(fill_of(b, 1, 0, 0x702));
+    LLTS_EXPECT_EQ(w.core->late_fills, 1U);
+    w.core->reset(core_config());
+    LLTS_EXPECT_EQ(w.core->taken_back + w.core->late_fills + w.core->taken_back_unseen, 0U);
+}
+
+// Whatever state the order was closed in. Fills it had before it was closed are not counted again; what
+// the venue traded and the core never saw shows as a difference, and still counts if it arrives later.
+LLTS_TEST(order_taken_back_keeps_its_fills_and_shows_what_is_missing) {
+    for (const int32_t at_venue : {6, 3, 8}) {
+        World w;
+        const uint64_t a = w.live_order();
+        w.from_venue(fill_of(a, 4, 6, 0x711));
+        w.reconcile(5'000, {});  // a wrong answer: closed as never sent
+        LLTS_REQUIRE(w.state(a) == CoreOrderState::REJECTED);
+        w.reconcile(6'000, {a}, at_venue);
+        LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::PENDING_CANCEL);
+        const auto* o = w.core->eng.order(a);
+        LLTS_EXPECT_EQ(o->cum, 4);
+        LLTS_EXPECT_EQ(o->leaves, at_venue == 8 ? 8 : 6);  // the larger one: exposure is never understated
+        LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), o->leaves);
+        LLTS_EXPECT_EQ(w.core->taken_back, 1U);
+        LLTS_EXPECT_EQ(w.core->taken_back_unseen, at_venue == 3 ? 3U : 0U);
+        LLTS_EXPECT_EQ(w.core->last_taken_back[0].clord, a);
+        LLTS_EXPECT_EQ(w.core->last_taken_back[0].ledger, 6);
+        LLTS_EXPECT_EQ(w.core->last_taken_back[0].at_venue, at_venue);
+        w.from_venue(fill_of(a, 4, 6, 0x711));  // again
+        LLTS_EXPECT_EQ(w.core->eng.account_position(1), 4);
+        if (at_venue == 3) {
+            LLTS_EXPECT_TRUE(w.core->drop_copy(0, fill_of(a, 3, 3, 0x712), w.sink));  // the missing one
+            w.from_venue(fill_of(a, 3, 3, 0x712));
+            LLTS_EXPECT_EQ(w.core->eng.account_position(1), 7);
+            LLTS_EXPECT_EQ(w.core->eng.order(a)->leaves, 3);
+        }
+        w.from_venue(venue(a, ExecType::CANCELED));
+        LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 0);
+        LLTS_EXPECT_EQ(w.core->eng.live_orders(), 0U);
+    }
+}
+
+// An order that ended while the reconciliation ran may well be in the list: that is no contradiction.
+// This includes the successor of a replace that was in flight at the start.
+LLTS_TEST(order_that_ends_during_the_reconciliation_stays_closed) {
+    for (const ExecType end : {ExecType::CANCELED, ExecType::FILL}) {
+        for (const bool replaced : {false, true}) {
+            World w;
+            const uint64_t a = w.live_order();
+            const uint64_t b = replaced ? w.decide(Decide::REPLACE_ORDER, a, 101) : a;
+            w.core_reads_intents();
+            protocol::ControlCommand c{};
+            c.command_id = 80;
+            w.core->start_recon(c);
+            if (replaced) {
+                w.from_venue(venue(a, ExecType::REPLACED, 101, 10, 10, b));
+            }
+            w.from_venue(end == ExecType::FILL ? fill_of(b, 10, 0, 0x721) : venue(b, end));
+            const std::size_t wire = w.sink.wire.size();
+            w.core->recon_row(0, venue(b, ExecType::NONE, 100, 0, 10, c.command_id));
+            LLTS_EXPECT_TRUE(w.core->recon_end(0, c, 500, w.sink));
+            LLTS_EXPECT_TRUE(w.state(b) == (end == ExecType::FILL ? CoreOrderState::FILLED : CoreOrderState::CANCELED));
+            LLTS_EXPECT_EQ(w.sink.wire.size(), wire);
+            LLTS_EXPECT_EQ(w.core->orphans, 0U);
+            LLTS_EXPECT_EQ(w.core->taken_back, 0U);
+            LLTS_EXPECT_EQ(w.core->eng.live_orders(), 0U);
+            // still there when the next one starts: now it is one
+            w.reconcile(6'000, {b});
+            LLTS_EXPECT_EQ(w.core->taken_back, 1U);
+        }
+    }
+}
+
+// The closed order trades while the reconciliation runs. The list may be older than those fills or not.
+LLTS_TEST(fills_during_the_reconciliation_are_not_open_any_more) {
+    struct Case {
+        int32_t traded, at_venue;
+        int64_t leaves;  // 0: finished, not taken back
+        uint64_t unseen;
+    };
+    for (const Case& c : {Case{10, 10, 0, 0},   // all of it after the snapshot
+                          Case{4, 10, 6, 0}, Case{4, 6, 6, 0},  // after it, before it
+                          Case{4, 3, 6, 3},     // and 3 more nobody told the core about
+                          Case{0, 10, 10, 0}}) {
+        World w;
+        const uint64_t a = w.live_order();
+        w.reconcile(5'000, {});
+        protocol::ControlCommand r{};
+        r.command_id = 81;
+        w.core->start_recon(r);
+        w.core->recon_row(0, venue(a, ExecType::NONE, 100, 0, c.at_venue, r.command_id));
+        if (c.traded != 0) {
+            LLTS_EXPECT_TRUE(w.core->drop_copy(0, fill_of(a, c.traded, 10 - c.traded, 0x741), w.sink));
+        }
+        LLTS_EXPECT_TRUE(w.core->recon_end(0, r, 500, w.sink));
+        LLTS_EXPECT_EQ(w.core->eng.live_orders(), c.leaves != 0 ? 1U : 0U);
+        LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), c.leaves);
+        LLTS_EXPECT_EQ(w.core->eng.account_position(1), c.traded);
+        LLTS_EXPECT_EQ(w.core->taken_back, c.leaves != 0 ? 1U : 0U);
+        LLTS_EXPECT_EQ(w.core->taken_back_unseen, c.unseen);
+        LLTS_EXPECT_EQ(w.cancels_on_wire(a), c.leaves != 0 ? 1U : 0U);
+    }
+}
+
+// Rows and end marker of an earlier request arrive after a new one started. They describe the past.
+LLTS_TEST(answer_to_an_earlier_reconciliation_is_not_used) {
+    World w;
+    const uint64_t a = w.live_order();
+    const uint64_t b = w.live_order(99);
+    protocol::ControlCommand first{}, second{};
+    first.command_id = 90;
+    second.command_id = 91;
+    w.core->start_recon(first);
+    w.from_venue(venue(a, ExecType::CANCELED));
+    w.core->start_recon(second);
+    w.core->recon_row(0, venue(a, ExecType::NONE, 100, 0, 10, first.command_id));
+    w.core->recon_row(0, venue(b, ExecType::NONE, 99, 0, 10, first.command_id));
+    LLTS_EXPECT_FALSE(w.core->recon_end(0, first, 500, w.sink));
+    LLTS_EXPECT_TRUE(w.core->recon_end(0, second, 501, w.sink));  // the venue has neither
+    LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::CANCELED);
+    LLTS_EXPECT_TRUE(w.state(b) == CoreOrderState::REJECTED);
+    LLTS_EXPECT_EQ(w.core->taken_back, 0U);
+    LLTS_EXPECT_EQ(w.core->ghosts, 1U);
+}
+
+// A fill of an order the core has closed is real. By either path, once, for every way it was closed.
+LLTS_TEST(late_fill_of_a_closed_order_counts_once) {
+    enum class Closed { GHOST, CANCELED, REFUSED_SUCCESSOR };
+    for (const Closed how : {Closed::GHOST, Closed::CANCELED, Closed::REFUSED_SUCCESSOR}) {
+        for (const bool drop_copy_first : {true, false}) {
+            World w;
+            uint64_t id = w.live_order();
+            if (how == Closed::GHOST) {
+                w.reconcile(5'000, {});
+            } else if (how == Closed::CANCELED) {
+                w.from_venue(venue(id, ExecType::CANCELED));
+            } else {
+                const uint64_t a = id;
+                id = w.decide(Decide::REPLACE_ORDER, a, 101);
+                w.core_reads_intents();
+                w.from_venue(venue(a, ExecType::CANCEL_REJECTED));
+            }
+            w.host_reads_reports();
+            const int64_t reserved = w.core->eng.account_pending_buy(1);
+            const auto f = fill_of(id, 4, 6, 0x731);
+            if (drop_copy_first) {
+                LLTS_EXPECT_TRUE(w.core->drop_copy(0, f, w.sink));
+                w.from_venue(f);
+            } else {
+                w.from_venue(f);
+                LLTS_EXPECT_FALSE(w.core->drop_copy(0, f, w.sink));
+            }
+            w.host_reads_reports();
+            LLTS_EXPECT_EQ(w.core->eng.account_position(1), 4);
+            LLTS_EXPECT_EQ(w.core->eng.strategy_position(0, 1), 4);
+            LLTS_EXPECT_EQ(w.host.net_position(), 4);
+            LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), reserved);
+            LLTS_EXPECT_EQ(w.core->late_fills, 1U);
+            w.from_venue(fill_of(id, 9, 0, 0x732));  // never more than the order had left
+            LLTS_EXPECT_EQ(w.core->eng.account_position(1), 10);
+            w.from_venue(fill_of(id, 1, 0, 0x733));
+            LLTS_EXPECT_EQ(w.core->eng.account_position(1), 10);
+        }
+    }
+}
+
+// Kill -9 at every WAL position from the wrong refusal to the end of B, and a standby that follows.
+LLTS_TEST(order_taken_back_is_the_same_after_a_restart_and_on_the_standby) {
+    auto live = replacing_node();
+    live->report(venue(kA, ExecType::CANCEL_REJECTED));
+    const std::size_t before = live->wal.size();
+    drop_copy(*live, fill_of(kB, 2, 8, kFill1));
+    live->reconcile({kB, kOther}, 8);
+    LLTS_REQUIRE(live->core->taken_back == 1U);
+    LLTS_EXPECT_EQ(live->core->eng.account_pending_buy(1), 8 + 10);
+    drop_copy(*live, fill_of(kB, 3, 5, kFill2));
+    LLTS_EXPECT_EQ(live->core->eng.account_position(1), 5);
+
+    Journaled standby;
+    for (const auto& rec : live->wal) {
+        LLTS_EXPECT_TRUE(standby.core->restore(rec.kind, rec.data.data(), static_cast<uint16_t>(rec.data.size()), 0, 0));
+    }
+    for (const uint64_t id : {kA, kB, kOther}) {
+        const auto *x = live->core->eng.order(id), *y = standby.core->eng.order(id);
+        LLTS_REQUIRE(x != nullptr && y != nullptr);
+        LLTS_EXPECT_TRUE(x->state == y->state);
+        LLTS_EXPECT_EQ(x->leaves, y->leaves);
+        LLTS_EXPECT_EQ(x->cum, y->cum);
+    }
+    LLTS_EXPECT_EQ(standby.core->eng.account_position(1), 5);
+    LLTS_EXPECT_EQ(standby.core->eng.account_pending_buy(1), live->core->eng.account_pending_buy(1));
+    LLTS_EXPECT_EQ(standby.core->eng.live_orders(), live->core->eng.live_orders());
+    LLTS_EXPECT_EQ(standby.core->taken_back, 1U);
+    LLTS_EXPECT_EQ(standby.core->orphans, 1U);
+
+    for (std::size_t cut = before; cut <= live->wal.size(); ++cut) {
+        auto next = live->replacement(cut);
+        drop_copy(*next, fill_of(kB, 2, 8, kFill1));
+        drop_copy(*next, fill_of(kB, 3, 5, kFill2));
+        next->reconcile({kB, kOther}, 5);
+        LLTS_EXPECT_EQ(next->core->eng.account_position(1), 5);
+        LLTS_EXPECT_TRUE(next->core->eng.order(kB)->state == CoreOrderState::PENDING_CANCEL);
+        LLTS_EXPECT_EQ(next->core->eng.order(kB)->leaves, 5);
+        LLTS_EXPECT_EQ(next->cancels(kB), 1U);  // the one that may be lost with the dead core
+        LLTS_EXPECT_EQ(next->core->eng.unknown_orders(), 0U);
+        LLTS_EXPECT_EQ(next->core->taken_back, 1U);
+        next->report(venue(kB, ExecType::CANCELED));
+        LLTS_EXPECT_EQ(next->core->eng.live_orders(), 1U);  // 21
     }
 }
 

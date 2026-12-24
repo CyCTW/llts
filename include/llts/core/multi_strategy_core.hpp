@@ -916,7 +916,7 @@ public:
         }
         CoreOrder& o = *op;
         if (is_terminal(o.state)) {
-            return false;
+            return late_fill(o, r);
         }
         StrategySlot& s = strat_[o.strategy];
         PosState& sp = s.pos[o.instrument];
@@ -997,6 +997,57 @@ public:
                 return false;
         }
         return false;
+    }
+
+    // What a closed order may still have traded. 0: nothing, or not closed.
+    [[nodiscard]] int64_t closed_leaves(uint64_t clord) const noexcept {
+        const int32_t idx = find(clord);
+        if (idx < 0 || !is_terminal(orders_[static_cast<std::size_t>(idx)].state)) {
+            return 0;
+        }
+        const CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
+        return o.qty - traded(o);
+    }
+    // Orders are closed in a sequence: has `clord` been closed since closed_count() was `since`?
+    [[nodiscard]] uint64_t closed_count() const noexcept { return retired_head_; }
+    [[nodiscard]] bool closed_since(uint64_t clord, uint64_t since) const noexcept {
+        const int32_t idx = find(clord);
+        for (uint64_t n = since > retired_tail_ ? since : retired_tail_; idx >= 0 && n < retired_head_; ++n) {
+            if (retired_[n & (MaxOrders - 1U)] == idx) {
+                return true;
+            }
+        }
+        return false;
+    }
+    // Reconciliation: the venue has an order the core closed. It works again, with the larger of what the
+    // ledger and the venue say is open: fills the core has yet to see are still to be subtracted.
+    bool take_back(uint64_t clord, int64_t at_venue) noexcept {
+        const int32_t idx = find(clord);
+        if (idx < 0 || !is_terminal(orders_[static_cast<std::size_t>(idx)].state) || at_venue <= 0) {
+            return false;
+        }
+        for (uint64_t n = retired_tail_; n < retired_head_; ++n) {
+            if (retired_[n & (MaxOrders - 1U)] == idx) {  // no longer a slot to recycle
+                retired_[n & (MaxOrders - 1U)] = retired_[retired_tail_ & (MaxOrders - 1U)];
+                ++retired_tail_;
+                break;
+            }
+        }
+        CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
+        o.cum = traded(o);
+        o.leaves = o.qty - o.cum > at_venue ? o.qty - o.cum : at_venue;
+        o.state = CoreOrderState::LIVE;
+        o.prev_state = CoreOrderState::EMPTY;
+        o.sent_ns = 0;
+        o.repl_clord = 0;
+        o.cancel_after_change = false;
+        o.cancel_owed = false;
+        StrategySlot& s = strat_[o.strategy];
+        reserve(s.pos[o.instrument], acct_[o.instrument], o.side == static_cast<uint8_t>(protocol::Side::BUY), o.leaves);
+        ++s.open_orders;
+        ++live_orders_;
+        book_link(idx);
+        return true;
     }
 
     // Successor id of a pending replace of `clord` (0 = none).
@@ -1282,6 +1333,34 @@ private:
         return rate_ready_ns_ > own ? rate_ready_ns_ : own;
     }
 
+    // Traded so far, for a closed order. A successor inherits what its predecessor traded once the replace
+    // completes; one that was refused never did.
+    [[nodiscard]] int64_t traded(const CoreOrder& o) const noexcept {
+        const int32_t p = o.pred_clord != 0 ? find(o.pred_clord) : -1;
+        const int64_t before = p < 0 ? 0 : orders_[static_cast<std::size_t>(p)].cum;
+        return before > o.cum ? before : o.cum;
+    }
+    // A fill of an order that is closed here (a ghost, a refused successor, canceled). The venue did
+    // trade, so the position moves; nothing was reserved for it any more.
+    LLTS_COLD_NOINLINE bool late_fill(CoreOrder& o, const protocol::ExecutionReport& r) noexcept {
+        const auto et = static_cast<protocol::ExecType>(r.exec_type);
+        if ((et != protocol::ExecType::FILL && et != protocol::ExecType::PARTIAL_FILL) || r.exec_id == 0) {
+            return false;
+        }
+        o.cum = traded(o);
+        const int64_t q = r.last_qty < o.qty - o.cum ? r.last_qty : o.qty - o.cum;
+        if (q <= 0) {
+            return false;
+        }
+        o.cum += q;
+        const int64_t signed_q = o.side == static_cast<uint8_t>(protocol::Side::BUY) ? q : -q;
+        StrategySlot& s = strat_[o.strategy];
+        s.pos[o.instrument].pos += signed_q;
+        s.pos[o.instrument].cash -= (r.last_price_ticks > 0 ? r.last_price_ticks : o.price) * signed_q;
+        acct_[o.instrument].pos += signed_q;
+        ++s.stats.fills;
+        return true;
+    }
     void release(CoreOrder& o, PosState& sp, PosState& ap, bool buy) noexcept {
         if (buy) {
             sp.pending_buy -= o.leaves;
