@@ -3,7 +3,7 @@
 本章規定 `llts_node` 多程序節點的**持久化與重播契約**：core 的單一寫入者 WAL 如何在 journald 變慢、停止或被殺時維持「不丟失、不覆寫、可驗證」，行情如何由 md-gw 獨立記錄，以及離線重播到底驗證了什麼、沒驗證什麼。
 
 ::: info 適用範圍與版本
-本章描述的是**目前已實作**的行為（`include/llts/persistence/node_wal.hpp`、`node_market.hpp`、`node_decisions.hpp`、`node_replay.hpp`、`apps/llts_node.cpp`），capture 格式版本 `kVersion = 6`（較舊版本的 capture 以 `VERSION` 拒絕重播，見[版本與相容性](#capture-version)）、分段格式 `kSegFormatVersion = 2`。標示「規劃」的段落尚未實作。
+本章描述的是**目前已實作**的行為（`include/llts/persistence/node_wal.hpp`、`node_market.hpp`、`node_decisions.hpp`、`node_replay.hpp`、`apps/llts_node.cpp`），capture 格式版本 `kVersion = 7`（較舊版本的 capture 以 `VERSION` 拒絕重播，見[版本與相容性](#capture-version)）、分段格式 `kSegFormatVersion = 2`。標示「規劃」的段落尚未實作。
 :::
 
 ---
@@ -148,6 +148,7 @@ supervisor 看到 `journal_recovery_ready` 後每 100 ms 最多請求一次 ARM�
 | 4 | 紀錄配置與版本 3 相同；新單、改單因 core 的速率限制被拒時，`STRATEGY_OUTPUT` 的 `last_price_ticks` 帶可以重試的時間（之前為 0）；`UPDATE_PARAM` 新增目標 2（`--strategy-rate`，每個策略的訊息速率） | 版本 3 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION` |
 | 5 | 紀錄配置與版本 4 相同；改單的後繼單還沒收到 `REPLACED` 時，`DROP_COPY` 裡它的成交會直接套用（先完成改單，再記成交），之前留給閘道路徑 | 版本 4 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`。每次冷啟動都建立新 capture，升級不需轉檔 |
 | 6 | 撤單有自己的 ACK 計時：交易所一直沒有回應時，委託轉為 `UNKNOWN` 並觸發對帳，仍在場就再送一次撤單；L3 委託簿放不下委託時，`md-gw` 改為標記行情失效並重新要快照，不再發布不完整的簿；`MARKET_READ` 由 32 B 增為 40 B，多了計價用的中價，虧損上限的急停因此能在重啟後還原；supervisor 自動送的策略 ARM 不再解除急停；`UPDATE_PARAM` 新增目標 3（`--max-loss-ticks`） | 版本 5 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`。每次冷啟動都建立新 capture，升級不需轉檔 |
+| 7 | 紀錄配置與版本 6 相同；`STRATEGY_INPUT` 的來源 ring 為 `0xFFFF` 時只帶時間與 venue 健康，沒有意圖（策略沉默時推進 ack 逾時）；改單的 `REPLACED` 遺失而交易所只剩後繼單時，對帳由後繼單接手並補一筆 `REPLACED` 的 `STRATEGY_OUTPUT`；`DUPLICATE_ORDER` 不再關閉持有該 ID 的原單 | 版本 6 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`。每次冷啟動都建立新 capture，升級不需轉檔 |
 
 每次 supervisor 冷啟動（`boot_epoch` 遞增）建立一個**不可重用**的 capture 目錄：
 
@@ -162,7 +163,7 @@ supervisor 看到 `journal_recovery_ready` 後每 100 ms 最多請求一次 ARM�
 | :--- | :--- | :--- | :--- |
 | `CORE_START` | core | 版本、capture id、generation、fencing epoch | 標記一次 core 啟動；replay 在此重建替換 core 的狀態，並套回該實例的 epoch（委託 `header.seq` 的高位） |
 | `MARKET_READ` | core | 發布 id（含 md generation）、exchange seq、接收時間、整個 256 B 快照的 CRC、本批消費筆數、計價用的中價 `mark`（版本 6 起，共 40 B） | 每輪迴圈只套用最新一筆雙邊報價（SOR 報價是覆寫語意，且同一批之間不處理任何意圖，因此等價） |
-| `STRATEGY_INPUT` | core | 原始意圖 + 來源 ring + 本輪 venue 健康 + 准入閘門結果 | 策略不確定性、跨 ring 順序、健康與 ARMED 狀態都變成資料 |
+| `STRATEGY_INPUT` | core | 原始意圖 + 來源 ring + 本輪 venue 健康 + 准入閘門結果；ring = `0xFFFF`（版本 7 起）表示沒有意圖，只有時間與健康 | 策略不確定性、跨 ring 順序、健康與 ARMED 狀態都變成資料 |
 | `ORDER_EXEC_APPLIED` | core | 交易所回報 | 回報定序以 core 消費順序為準 |
 | `CONTROL_APPLIED` / `CONTROL_IGNORED` | core | 控制指令（含來源 0=supervisor 1=ctrl 2=core 內部） | 是否套用取決於即時狀態，因此把「決定」記下來 |
 | `RECON_REQUEST` / `RECON_ROW` / `RECON_END` | core | 對帳請求、ord-gw 轉送的交易所 Open Orders 列（含 venue；三方比對後）、結束標記 | 幽靈單 / 孤兒單判定可重播 |

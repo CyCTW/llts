@@ -1753,6 +1753,7 @@ int run_core(WorkerCtx& w) {
     }
     bool faulted_pending[sup::kNumStrategies]{};
     bool quiesced = false;
+    uint64_t next_clock_check = 0;
     // Back-pressure state machine (journal_cancel_only latched by Producer::check / faults):
     //   pressure      : CANCEL_ALL recorded + applied, market reads frozen, NEW rejected
     //   drained       : lag 0 -> fresh reconciliation with both venues
@@ -2105,6 +2106,16 @@ int run_core(WorkerCtx& w) {
                     decisions->intent(input, now, sink);
                 });
             work = work || served > 0;
+            // RSK-03: with no intents to look at the clock (strategies silent, killed or gone), an overdue
+            // order gets an input of its own, whatever the trading state.
+            if (now >= next_clock_check) {
+                next_clock_check = now + core::kAckScanNs;
+                if (decisions->clock_due(now)) {
+                    const capture::Input input = core::clock_input(health, now);
+                    (void)wal.put(Kind::STRATEGY_INPUT, input, now);
+                    decisions->intent(input, now, sink);
+                }
+            }
         }
 
         // 5. faulted strategies: report when the mass cancel has fully completed

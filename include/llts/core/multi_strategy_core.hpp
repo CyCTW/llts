@@ -802,15 +802,21 @@ public:
         uint32_t venues = 0;
         for (std::size_t i = 0; i < MaxOrders; ++i) {
             CoreOrder& o = orders_[i];
-            if ((o.state == CoreOrderState::PENDING_NEW || o.state == CoreOrderState::PENDING_CANCEL ||
-                 o.state == CoreOrderState::PENDING_REPLACE) &&
-                o.sent_ns != 0 &&
-                now_ns > o.sent_ns && now_ns - o.sent_ns > timeout_ns && to_unknown(o)) {
+            if (ack_overdue(o, now_ns, timeout_ns) && to_unknown(o)) {
                 o.cancel_owed |= o.prev_state == CoreOrderState::PENDING_CANCEL;
                 venues |= 1U << (o.venue & 31U);
             }
         }
         return venues;
+    }
+    // Whether mark_ack_timeouts() would find anything.
+    [[nodiscard]] bool any_ack_overdue(uint64_t now_ns, uint64_t timeout_ns) const noexcept {
+        for (std::size_t i = 0; live_orders_ != 0 && i < MaxOrders; ++i) {
+            if (ack_overdue(orders_[i], now_ns, timeout_ns)) {
+                return true;
+            }
+        }
+        return false;
     }
     // Reconciliation found the order in the gateway's live view: it exists, restore the state it
     // had before it became UNKNOWN. Returns true if it was UNKNOWN.
@@ -1281,6 +1287,11 @@ private:
         return false;
     }
 
+    [[nodiscard]] static bool ack_overdue(const CoreOrder& o, uint64_t now_ns, uint64_t timeout_ns) noexcept {
+        return (o.state == CoreOrderState::PENDING_NEW || o.state == CoreOrderState::PENDING_CANCEL ||
+                o.state == CoreOrderState::PENDING_REPLACE) &&
+               o.sent_ns != 0 && now_ns > o.sent_ns && now_ns - o.sent_ns > timeout_ns;
+    }
     bool to_unknown(CoreOrder& o) noexcept {
         if (o.state != CoreOrderState::PENDING_NEW && o.state != CoreOrderState::LIVE &&
             o.state != CoreOrderState::PENDING_CANCEL && o.state != CoreOrderState::PENDING_REPLACE) {

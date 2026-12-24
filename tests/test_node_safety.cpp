@@ -31,6 +31,7 @@
 #include <string>
 #include <thread>
 
+#include "llts/core/trading_core.hpp"
 #include "llts/ipc/shm_region.hpp"
 #include "llts/ipc/shm_ring.hpp"
 #include "llts/supervisor/arm_authority.hpp"
@@ -828,15 +829,63 @@ namespace {
 std::size_t primary_slot(const NodeControl* nc) { return nc->ha_primary_slot.load(); }
 // Shut down, replay the capture, clean up. Returns the replay exit code.
 int stop_and_replay(Node& n) {
-    n.nc->shutdown.store(1);
-    LLTS_EXPECT_EQ(test::wait_exit(n.sup), 0);
-    n.sup = -1;
+    if (n.sup > 0) {
+        n.nc->shutdown.store(1);
+        LLTS_EXPECT_EQ(test::wait_exit(n.sup), 0);
+        n.sup = -1;
+    }
     const pid_t rp = test::spawn_exe(LLTS_NODE_PATH, {"replay", n.run_dir + "/capture-1"});
     const int rc = rp > 0 ? test::wait_exit(rp) : -1;
     (void)std::system(("rm -rf " + n.run_dir).c_str());
     return rc;
 }
 }  // namespace
+
+// After an emergency stop no strategy sends anything (the exit gate is closed), and that is when the
+// cancels matter. Here an order never reached the venue and its cancel is lost as well: nobody will ever
+// answer, so the core has to notice by itself.
+LLTS_TEST(NodeLostCancelsAreNoticedAfterAnEmergencyStop) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0x6U));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 50; }));
+    auto& core_live = n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreLiveOrders];
+    const auto intents = [&] {
+        return n.nc->procs[sup::kSlotStrategy0].stat[sup::stat::kStratIntents].load() +
+               n.nc->procs[sup::kSlotStrategy0 + 1].stat[sup::stat::kStratIntents].load();
+    };
+    n.nc->fault_gw_lost_cancels[0].store(UINT32_MAX);
+    n.nc->fault_gw_unsent_news[0].store(1);
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->fault_gw_unsent_news[0].load() == 0; }));
+    const pid_t cli = test::spawn_exe(LLTS_NODE_PATH, {"ctl", n.tag_hex, "estop", "--timeout-ms", "15000"});
+    LLTS_EXPECT_EQ(cli > 0 ? test::wait_exit(cli) : -1, 0);
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    n.nc->fault_gw_lost_cancels[0].store(0);
+    LLTS_EXPECT_GT(core_live.load(), 0U);
+    const uint64_t silent = intents();
+    LLTS_EXPECT_TRUE(wait_for(15'000, [&] { return core_live.load() == 0; }));
+    LLTS_EXPECT_EQ(intents(), silent);
+    LLTS_EXPECT_EQ(n.nc->core_unknown_orders.load(), 0ULL);
+    std::this_thread::sleep_for(std::chrono::seconds(1));  // nothing is open any more
+
+    n.nc->shutdown.store(1);
+    LLTS_EXPECT_EQ(test::wait_exit(n.sup), 0);
+    n.sup = -1;
+    // One input per moment at which something was overdue, none while nothing is.
+    std::size_t clocks = 0;
+    (void)persistence::MmapSegmentedJournal::scan_directory(
+        n.run_dir + "/capture-1/journal",
+        [&](uint64_t, uint64_t, persistence::SegmentedRecordKind kind, const uint8_t* p, uint16_t len) {
+            core::CoreInput in{};
+            if (kind == persistence::SegmentedRecordKind::STRATEGY_INPUT && len == sizeof(in)) {
+                std::memcpy(&in, p, len);
+                clocks += in.ring == core::kClockRing ? 1U : 0U;
+            }
+        });
+    std::printf("  %zu clock inputs\n", clocks);
+    LLTS_EXPECT_GE(clocks, 1U);
+    LLTS_EXPECT_LE(clocks, 10U);
+    LLTS_EXPECT_EQ(stop_and_replay(n), 0);
+}
 
 // ---------------------------------------------------------------------------------------------
 // The venue has more far price levels than the L3 book can hold. md-gw used to leave the orders out

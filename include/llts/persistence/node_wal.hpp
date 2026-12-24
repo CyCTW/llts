@@ -47,7 +47,10 @@ using Ring = ipc::ShmSpscRing;
 //       again; md-gw does not publish a book that had no room for an order; MARKET_READ holds the price
 //       positions were marked at (40 bytes, was 32), so that a loss-limit kill is restored; an ARM of
 //       a strategy by the supervisor no longer lifts its kill; UPDATE_PARAM target 3, the loss limit
-constexpr uint64_t kVersion = 6;
+//   v7: same record layouts; a STRATEGY_INPUT with ring 0xFFFF carries the time only (ack timeouts
+//       while the strategies are silent); reconciliation hands a replace whose REPLACED was lost to
+//       its successor; DUPLICATE_ORDER no longer closes the order that has the id
+constexpr uint64_t kVersion = 7;
 
 // Back-pressure policy, as fractions of the ring's frame capacity.
 constexpr uint64_t kAlertNum = 1, kAlertDen = 2;      // >= 50 %: alert (counted, logged)

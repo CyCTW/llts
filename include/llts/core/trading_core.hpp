@@ -50,9 +50,18 @@ inline constexpr uint32_t kHealthMdStale = 1U << 16;
 struct CoreInput {
     protocol::OrderIntent order;
     uint32_t healthy;  // bit v = venue v session up; kHealthMdStale = md stale / unsynced
-    uint16_t ring;     // strategy ring the intent was taken from
+    uint16_t ring;     // strategy ring the intent was taken from; kClockRing = there is no intent
     uint16_t enabled;  // admission gate: ARMED && WAL headroom && !quiesce
 };
+inline constexpr uint64_t kAckScanNs = 100'000'000ULL;  // ack timeouts are looked for this often
+// An input that only carries the time and the venues' health, for when no strategy sends anything. It
+// moves the ack timeouts and nothing else: no intent, rate or market data accounting.
+inline constexpr uint16_t kClockRing = 0xFFFF;
+[[nodiscard]] inline CoreInput clock_input(uint32_t healthy, uint64_t now) noexcept {
+    CoreInput in{{}, healthy, kClockRing, 0};
+    in.order.header = protocol::make_header<protocol::OrderIntent>(0, now, 0);
+    return in;
+}
 // One report delivered to a strategy (WAL STRATEGY_OUTPUT payload).
 struct CoreOutput {
     protocol::ExecutionReport report;
@@ -419,6 +428,14 @@ public:
         }
     }
 
+    // Ack timeouts are looked for whenever an intent arrives. True when none came for a while and an
+    // order is overdue: the caller then records and applies a clock_input(). Without an overdue order
+    // it stays false, so silent strategies cost nothing in the WAL.
+    [[nodiscard]] bool clock_due(uint64_t now) const noexcept {
+        return cfg_.ack_timeout_ns != 0 && now >= next_ack_scan_ns + kAckScanNs &&
+               eng.any_ack_overdue(now, cfg_.ack_timeout_ns);
+    }
+
     template <class Sink>
     void intent(const CoreInput& in, uint64_t now, Sink& s) {
         eng.set_now(now);
@@ -431,8 +448,11 @@ public:
         }
         prev_venue_healthy = in.healthy & 3U;
         if (cfg_.ack_timeout_ns != 0 && now >= next_ack_scan_ns) {
-            next_ack_scan_ns = now + 100'000'000ULL;
+            next_ack_scan_ns = now + kAckScanNs;
             last_ack_timeout_venues |= eng.mark_ack_timeouts(now, cfg_.ack_timeout_ns);
+        }
+        if (LLTS_UNLIKELY(in.ring == kClockRing)) {
+            return;  // no strategy sent this
         }
         auto x = in.order;
         if (cfg_.rings != 0 && x.strategy_id % cfg_.rings != in.ring) {

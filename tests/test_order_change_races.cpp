@@ -606,6 +606,97 @@ LLTS_TEST(cancel_clock_starts_when_the_cancel_is_sent) {
     LLTS_EXPECT_TRUE(w.clock(65 * kSec + kSec / 2));
 }
 
+// No strategy says anything any more: an overdue order still gets the core an input with the time. That
+// input moves the ack timeouts and nothing else.
+LLTS_TEST(silent_strategies_do_not_stop_the_ack_timeouts) {
+    enum class Quiet { SILENT, STRATEGY_KILLED, STRATEGY_FAULTED, EMERGENCY_STOP };
+    for (const Quiet q :
+         {Quiet::SILENT, Quiet::STRATEGY_KILLED, Quiet::STRATEGY_FAULTED, Quiet::EMERGENCY_STOP}) {
+        World w(kTimeout);
+        const uint64_t a = w.live_order();
+        LLTS_EXPECT_FALSE(w.core->clock_due(3'600 * kSec));  // a resting order owes nothing
+        protocol::ControlCommand c{};
+        c.header = protocol::make_header<protocol::ControlCommand>(1, 50 * kSec, 0);
+        c.scope = static_cast<uint8_t>(q == Quiet::EMERGENCY_STOP ? protocol::ControlScope::GLOBAL
+                                                                  : protocol::ControlScope::STRATEGY);
+        if (q == Quiet::SILENT) {
+            w.core->intent(core::CoreInput{cancel_of(a), 1U, 0, 1U}, 50 * kSec, w.sink);
+        } else if (q == Quiet::STRATEGY_KILLED) {  // loss limit, reject breaker
+            w.core->eng.set_now(50 * kSec);
+            LLTS_EXPECT_EQ(w.core->eng.kill_strategy(0, true, w.core->dispatcher(w.sink)), 1U);
+        } else {
+            c.cmd_type = static_cast<uint16_t>(q == Quiet::STRATEGY_FAULTED ? protocol::ControlCmdType::STRATEGY_FAULTED
+                                                                            : protocol::ControlCmdType::CANCEL_ALL);
+            w.core->control(c, w.sink);
+        }
+        LLTS_REQUIRE(w.state(a) == CoreOrderState::PENDING_CANCEL);
+        LLTS_EXPECT_EQ(w.cancels_on_wire(a), 1U);
+
+        const auto before = w.core->eng.stats(0);
+        const std::size_t told = w.sink.up.size();
+        LLTS_EXPECT_FALSE(w.core->clock_due(54 * kSec));
+        LLTS_EXPECT_TRUE(w.core->clock_due(56 * kSec));
+        w.core->intent(core::clock_input(1U | core::kHealthMdStale, 56 * kSec), 56 * kSec, w.sink);
+        LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::UNKNOWN);
+        LLTS_EXPECT_EQ(w.core->last_ack_timeout_venues, 1U);
+        LLTS_EXPECT_FALSE(w.core->clock_due(3'600 * kSec));  // once per overdue order, not for ever
+        const auto after = w.core->eng.stats(0);
+        LLTS_EXPECT_EQ(std::memcmp(&before, &after, sizeof(before)), 0);
+        LLTS_EXPECT_EQ(w.core->foreign_intents, 0U);
+        LLTS_EXPECT_EQ(w.sink.up.size(), told);
+
+        w.reconcile(57 * kSec, {a});  // the venue still has it: the lost cancel goes out again
+        LLTS_EXPECT_EQ(w.cancels_on_wire(a), 2U);
+        LLTS_EXPECT_TRUE(w.core->clock_due(63 * kSec));  // and has a clock of its own
+    }
+}
+
+// The session went down with the cancel on its way. The order is UNKNOWN by then, and the reconciliation
+// after the re-logon gives the cancel a new clock.
+LLTS_TEST(silent_strategies_and_a_dead_session_do_not_lose_the_cancel) {
+    World w(kTimeout);
+    const uint64_t a = w.live_order();
+    w.core->intent(core::CoreInput{cancel_of(a), 1U, 0, 1U}, 50 * kSec, w.sink);
+    LLTS_REQUIRE(w.core->clock_due(56 * kSec));
+    w.core->intent(core::clock_input(0U, 56 * kSec), 56 * kSec, w.sink);
+    LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::UNKNOWN);
+    LLTS_EXPECT_FALSE(w.core->clock_due(60 * kSec));
+    w.reconcile(70 * kSec, {a});
+    LLTS_REQUIRE(w.core->clock_due(76 * kSec));
+    w.core->intent(core::clock_input(1U, 76 * kSec), 76 * kSec, w.sink);
+    LLTS_EXPECT_EQ(w.core->last_ack_timeout_venues, 1U);
+    w.reconcile(77 * kSec, {a});
+    LLTS_EXPECT_EQ(w.cancels_on_wire(a), 2U);
+}
+
+// The strategy's message budget is spent by its intents only, and the last market data keeps its time.
+LLTS_TEST(clock_inputs_spend_no_rate_and_keep_the_market_time) {
+    World w(kTimeout);
+    protocol::ControlCommand c{};
+    c.cmd_type = static_cast<uint16_t>(protocol::ControlCmdType::UPDATE_PARAM);
+    c.target_id = core::kParamStrategyRate;
+    c.value_ticks = 1;
+    c.param1 = 1;  // one message, then one per second
+    w.core->control(c, w.sink);
+    const auto new_at = [&](uint64_t id, uint64_t now) {
+        auto o = cancel_of(id);
+        o.action = static_cast<uint8_t>(OrderAction::NEW);
+        o.orig_client_order_id = 0;
+        o.price_ticks = 100;
+        o.qty = 1;
+        w.core->intent(core::CoreInput{o, 1U, 0, 1U}, now, w.sink);
+        return w.core->eng.order(id) != nullptr;
+    };
+    LLTS_EXPECT_TRUE(new_at(0xC01, 10 * kSec));
+    const uint64_t quote_ns = w.core->last_quote_ns;
+    for (uint64_t i = 0; i < 50; ++i) {
+        w.core->intent(core::clock_input(1U | core::kHealthMdStale, 11 * kSec + i), 11 * kSec + i, w.sink);
+    }
+    LLTS_EXPECT_EQ(w.core->last_quote_ns, quote_ns);
+    LLTS_EXPECT_TRUE(new_at(0xC02, 11 * kSec + 100));
+    LLTS_EXPECT_FALSE(new_at(0xC03, 11 * kSec + 101));
+}
+
 // Orders that time out while a reconciliation runs were sent after its request: the venue stays marked
 // until the next one starts.
 LLTS_TEST(timeout_during_a_reconciliation_waits_for_the_next_one) {
@@ -1512,6 +1603,18 @@ LLTS_TEST(refused_duplicate_is_ignored_after_a_restart_too) {
     next->reconcile({kA, kOther});
     LLTS_EXPECT_TRUE(live->core->eng.order(kOther)->state == CoreOrderState::LIVE);
     LLTS_EXPECT_TRUE(next->core->eng.order(kOther)->state == CoreOrderState::LIVE);
+}
+
+LLTS_TEST(clock_inputs_change_nothing_in_a_restart) {
+    auto live = replacing_node();
+    const auto in = core::clock_input(3U, ++live->t);
+    live->put(CoreKind::STRATEGY_INPUT, in);
+    live->core->intent(in, live->t, *live);
+    LLTS_EXPECT_EQ(live->core->foreign_intents, 0U);
+    auto next = live->replacement(live->wal.size());
+    next->reconcile({kA, kOther});
+    LLTS_EXPECT_EQ(next->core->eng.live_orders(), 2U);
+    LLTS_EXPECT_EQ(next->cancels(kA) + next->cancels(kOther), 0U);
 }
 
 // ---- loss-limit kill ------------------------------------------------------------------------------
