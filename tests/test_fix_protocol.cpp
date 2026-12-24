@@ -523,4 +523,169 @@ LLTS_TEST(fix_venue_equivalent_to_ouch_venue) {
     LLTS_EXPECT_GT(fix_ex->replaces_received(), 100ULL);
 }
 
+namespace {
+// A refusal as a FIX 4.4 venue sends it: 35=8 with OrdRejReason (103) or 35=9 with CxlRejReason (102).
+// `code` empty: the tag is missing.
+protocol::ExecutionReport refusal(bool of_change, const std::string& code) {
+    FixWriter w;
+    w.begin(of_change ? msg_type::OrderCancelReject : msg_type::ExecutionReport, "VENUE", "LLTS", 2, 1);
+    w.add_u64(of_change ? tag::OrigClOrdID : tag::ClOrdID, 7);
+    if (!of_change) {
+        w.add_char(tag::ExecType, '8');
+        w.add_u64(tag::Symbol, 1);
+        w.add_u64(tag::LeavesQty, 0);
+    }
+    if (!code.empty()) {
+        w.add_str(of_change ? 102U : 103U, code);
+    }
+    const std::string m(w.finish());
+    FixMessageView v{};
+    std::size_t used = 0;
+    protocol::ExecutionReport r{};
+    LLTS_EXPECT_TRUE(FixCodec::parse(m.data(), m.size(), v, used) == FixParseStatus::OK);
+    LLTS_EXPECT_TRUE(exec::FixVenueAdapter(1).translate(v, 1, r));
+    LLTS_EXPECT_EQ(r.client_order_id, 7ULL);
+    LLTS_EXPECT_EQ(r.exec_type, static_cast<uint8_t>(of_change ? protocol::ExecType::CANCEL_REJECTED
+                                                               : protocol::ExecType::REJECTED));
+    return r;
+}
+protocol::RejectReason reason_of(const protocol::ExecutionReport& r) {
+    return static_cast<protocol::RejectReason>(r.reject_reason);
+}
+}  // namespace
+
+// The numbers of FIX are not the numbers of RejectReason: 6 is a duplicate order there and
+// TRADING_LOCKED here, which makes the strategy host drop its queue. 7 refuses this order (it was also
+// phoned in); DUPLICATE_ORDER here says that another one goes on.
+LLTS_TEST(fix_reject_codes_have_their_own_meaning) {
+    using R = protocol::RejectReason;
+    const auto order = [](int code) {
+        return code == 3 ? R::RISK_LIMIT : code == 5 ? R::UNKNOWN_ORDER : code == 6 ? R::DUPLICATE_ORDER
+               : code == 13 ? R::INVALID_QTY : R::NO_ROUTE;
+    };
+    const auto change = [](int code) {
+        return code == 0 || code == 1 ? R::UNKNOWN_ORDER : code == 6 ? R::DUPLICATE_ORDER : R::NO_ROUTE;
+    };
+    for (int code = -1; code <= 300; ++code) {
+        LLTS_EXPECT_TRUE(reason_of(refusal(false, std::to_string(code))) == order(code));
+        LLTS_EXPECT_TRUE(reason_of(refusal(true, std::to_string(code))) == change(code));
+    }
+    // missing, not a number, does not fit
+    for (const char* code : {"", "x", "6x", "99999999999999999999999", "4294967302"}) {
+        LLTS_EXPECT_TRUE(reason_of(refusal(false, code)) == R::NO_ROUTE);
+        LLTS_EXPECT_TRUE(reason_of(refusal(true, code)) == R::NO_ROUTE);
+    }
+}
+
+// OUCH carries one byte of RejectReason. A venue cannot say what only this system decides, and an
+// unknown value means no more than "refused".
+LLTS_TEST(ouch_reject_codes_only_say_what_a_venue_can_know) {
+    using R = protocol::RejectReason;
+    const exec::OuchVenueAdapter ad(0);
+    for (unsigned code = 0; code < 256; ++code) {
+        for (const auto what : {exec::OuchInboundType::ENTER_ORDER, exec::OuchInboundType::REPLACE_ORDER}) {
+            exec::OuchOutboundDecoded d{};
+            d.type = exec::OuchOutboundType::REJECTED;
+            d.rejected.client_order_id = 7;
+            d.rejected.reason = static_cast<R>(code);
+            d.rejected.orig_msg_type = static_cast<uint8_t>(what);
+            protocol::ExecutionReport r{};
+            LLTS_REQUIRE(ad.translate(d, 1, r));
+            const auto in = static_cast<R>(code);
+            const bool venue = in == R::RISK_LIMIT || in == R::INVALID_PRICE || in == R::INVALID_QTY ||
+                               in == R::UNKNOWN_ORDER || in == R::DUPLICATE_ORDER || in == R::SELF_TRADE ||
+                               in == R::THROTTLED;
+            LLTS_EXPECT_TRUE(reason_of(r) == (venue ? in : R::NO_ROUTE));
+        }
+    }
+}
+
+// The simulated FIX venue speaks the standard too, in both messages.
+LLTS_TEST(fix_venue_sends_standard_reject_codes) {
+    auto venue = std::make_unique<sim::FixVenueSimulator>(1);
+    Wire up, down;
+    exec::FixVenueAdapter ad(1);
+    venue->set_transport(&down, &Wire::send);
+    ad.set_transport(&up, &Wire::send);
+    std::vector<protocol::ExecutionReport> got;
+    std::string wire;
+    const auto pump = [&] {
+        wire.clear();
+        got.clear();
+        while (!up.q.empty() || !down.q.empty()) {
+            auto& q = up.q.empty() ? down.q : up.q;
+            const bool to_venue = &q == &up.q;
+            const std::string m = std::move(q.front());
+            q.pop_front();
+            const auto* p = reinterpret_cast<const uint8_t*>(m.data());
+            if (to_venue) {
+                venue->on_client_bytes(p, m.size(), 5);
+            } else {
+                wire += m;
+                ad.on_bytes(p, m.size(), 5, [&](const protocol::ExecutionReport& r) { got.push_back(r); });
+            }
+        }
+    };
+    const auto says = [&](const char* field) { return wire.find(std::string("\x01") + field + "\x01") != std::string::npos; };
+    ad.logon(1);
+    pump();
+    LLTS_REQUIRE(ad.logged_in());
+    protocol::OrderIntent in{};
+    in.client_order_id = 1;
+    in.side = static_cast<uint8_t>(protocol::Side::BUY);
+    in.price_ticks = 100'000;
+    in.qty = 10;
+    in.instrument_id = 1;
+    (void)ad.send_new(in, 5);
+    pump();
+    LLTS_REQUIRE(got.size() == 1U && got[0].exec_type == static_cast<uint8_t>(protocol::ExecType::NEW_ACK));
+
+    (void)ad.send_new(in, 5);  // the same id again
+    pump();
+    LLTS_REQUIRE(got.size() == 1U);
+    LLTS_EXPECT_TRUE(says("103=6"));
+    LLTS_EXPECT_TRUE(reason_of(got[0]) == protocol::RejectReason::DUPLICATE_ORDER);
+
+    in.client_order_id = 2;
+    in.price_ticks = 0;  // refused for its price: there is no code for that
+    (void)ad.send_new(in, 5);
+    pump();
+    LLTS_REQUIRE(got.size() == 1U);
+    LLTS_EXPECT_TRUE(says("103=99"));
+    LLTS_EXPECT_TRUE(reason_of(got[0]) == protocol::RejectReason::NO_ROUTE);
+
+    (void)ad.send_cancel(99, 1, 5);  // never sent
+    pump();
+    LLTS_REQUIRE(got.size() == 1U);
+    LLTS_EXPECT_TRUE(says("35=9") && says("102=1") && says("434=1"));
+    LLTS_EXPECT_TRUE(reason_of(got[0]) == protocol::RejectReason::UNKNOWN_ORDER);
+
+    in.orig_client_order_id = 99;
+    in.client_order_id = 3;
+    in.price_ticks = 100'000;
+    (void)ad.send_replace(in, 5);
+    pump();
+    LLTS_REQUIRE(got.size() == 1U);
+    LLTS_EXPECT_TRUE(says("35=9") && says("102=1") && says("434=2"));
+    LLTS_EXPECT_TRUE(reason_of(got[0]) == protocol::RejectReason::UNKNOWN_ORDER);
+
+    in.orig_client_order_id = 1;
+    in.client_order_id = 4;
+    in.price_ticks = 0;
+    (void)ad.send_replace(in, 5);
+    pump();
+    LLTS_REQUIRE(got.size() == 1U);
+    LLTS_EXPECT_TRUE(says("35=9") && says("102=99"));
+    LLTS_EXPECT_TRUE(reason_of(got[0]) == protocol::RejectReason::NO_ROUTE);
+
+    in.client_order_id = 1;  // an id in use
+    in.price_ticks = 100'000;
+    (void)ad.send_replace(in, 5);
+    pump();
+    LLTS_REQUIRE(got.size() == 1U);
+    LLTS_EXPECT_TRUE(says("35=9") && says("102=6"));
+    LLTS_EXPECT_TRUE(reason_of(got[0]) == protocol::RejectReason::DUPLICATE_ORDER);
+    LLTS_EXPECT_EQ(ad.decode_errors(), 0ULL);
+}
+
 LLTS_TEST_MAIN()

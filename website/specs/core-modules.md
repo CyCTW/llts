@@ -344,6 +344,22 @@ limits: account=100/s connection=100/s  cancels unsent=422 (OUCH=422 FIX=0) all_
   - Drop copy 是 SHM ring，不是獨立的 FIX drop-copy session；ring 滿時丟棄該筆並計數，閘道路徑與對帳仍會帶到該成交。
   - FIX venue 的視圖外殘單撤單依賴 FIX adapter 能否以未知 `ClOrdID` 送出撤單。
 
+### 交易所拒絕代碼對照 {#reject-codes}
+
+交易所的拒絕代碼和內部的 `RejectReason` 是兩套編號，由 `venue_adapters.hpp` 的對照表轉換。`KILL_SWITCH`、`TRADING_LOCKED`、`STRATEGY_FAULTED`、`FENCED` 等只有本系統會產生，core 與策略宿主會據此動作（例如清空排隊的委託），所以不接受交易所送來這些值。
+
+| 內部原因 | FIX `OrdRejReason` (103) | FIX `CxlRejReason` (102) | OUCH |
+| :--- | :--- | :--- | :--- |
+| `RISK_LIMIT` | 3 | — | 同名代碼 |
+| `UNKNOWN_ORDER` | 5 | 0（太晚）、1（沒有這張單） | 同名代碼 |
+| `DUPLICATE_ORDER` | 6 | 6 | 同名代碼 |
+| `INVALID_QTY` | 13 | — | 同名代碼 |
+| `INVALID_PRICE`、`SELF_TRADE`、`THROTTLED` | — | — | 同名代碼 |
+| `NO_ROUTE`（被拒，原因不明） | 其他值、未知值、欄位缺漏或格式錯誤 | 同左 | 其他值 |
+
+- `OrdRejReason = 7`（與口頭委託重複）拒絕的是這張單本身，所以是 `NO_ROUTE`，不是 `DUPLICATE_ORDER`；後者代表另一張同編號的單仍然有效。
+- 模擬的 FIX 交易所依同一張表送出標準代碼；沒有對應代碼的原因（例如價格不合）送 99。
+
 ### Hot Standby HA 與 Fencing（SUP-04，組 C 決議 5）
 節點內建一台熱備 core（slot 10，`kSlotCoreStandby`），與主 core 共用同一個 `NodeControl::ha`（`ha::HaControlBlock`）。
 
