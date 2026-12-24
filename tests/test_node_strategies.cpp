@@ -582,7 +582,8 @@ LLTS_TEST(node_keeps_the_successor_of_a_replace_whose_report_was_lost) {
     names.set(static_cast<uint32_t>(::getpid()) ^ 0x5D0000U);
     const pid_t pid =
         test::spawn_exe(LLTS_NODE_PATH, {"supervisor", "--run-dir", dir, "--tag", names.tag, "--duration-ms", "60000",
-                                         "--strategy", "0=join_touch_mm"});
+                                         "--strategy", "0=join_touch_mm", "--strategy-leash-ms", "5000",
+                                         "--max-order-age-us", "2000000"});  // (as above: a busy sanitizer runner)
     LLTS_REQUIRE(pid > 0);
     using namespace std::chrono_literals;
     auto wait_until = [](auto pred) {
@@ -616,11 +617,24 @@ LLTS_TEST(node_keeps_the_successor_of_a_replace_whose_report_was_lost) {
         nc->fault_gw_lost_replaced[0].store(4);
         nc->fault_gw_lost_replaced[1].store(4);
         // A successor that trades first completes its replace without the report. The others time out
-        // (5 s) and are reconciled.
+        // (5 s) and are reconciled: reports are lost until that has happened. Not all of them need to be
+        // used up, a strategy at its position limit may have orders at one venue only.
         LLTS_EXPECT_TRUE(wait_until([&] {
-            return nc->core_recon_runs.load() > runs0 && nc->core_unknown_orders.load() == 0 &&
-                   nc->fault_gw_lost_replaced[0].load() + nc->fault_gw_lost_replaced[1].load() == 0;
+            if (nc->core_recon_runs.load() > runs0) {
+                return nc->core_unknown_orders.load() == 0;
+            }
+            for (auto& left : nc->fault_gw_lost_replaced) {
+                if (left.load() == 0) {
+                    left.store(4);
+                }
+            }
+            return false;
         }));
+        std::printf("  reconciliations %llu, unknown %llu, reports still to lose %u and %u, live %llu\n",
+                    static_cast<unsigned long long>(nc->core_recon_runs.load() - runs0),
+                    static_cast<unsigned long long>(nc->core_unknown_orders.load()), nc->fault_gw_lost_replaced[0].load(),
+                    nc->fault_gw_lost_replaced[1].load(),
+                    static_cast<unsigned long long>(nc->procs[sup::kSlotCore].stat[sup::stat::kCoreLiveOrders].load()));
         const uint64_t more = nc->core_strategy_accepted[0].load() + 50;
         LLTS_EXPECT_TRUE(wait_until([&] { return nc->core_strategy_accepted[0].load() >= more; }));
         LLTS_EXPECT_EQ(ghosts(), ghosts0);  // the originals were replaced, not lost
