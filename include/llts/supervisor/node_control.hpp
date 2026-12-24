@@ -175,6 +175,11 @@ inline constexpr std::size_t kStratIntents = 0;
 inline constexpr std::size_t kStratSnapshots = 1;
 inline constexpr std::size_t kStratReports = 2;
 inline constexpr std::size_t kStratLive = 3;
+// only strategies whose host holds actions back (strategy/order_queue.hpp)
+inline constexpr std::size_t kStratQueued = 4;    // had to wait
+inline constexpr std::size_t kStratReleased = 5;  // sent after waiting
+inline constexpr std::size_t kStratPurged = 6;    // dropped: trading stopped, the core changed, a session dropped
+inline constexpr std::size_t kStratBounced = 7;   // came back from the core, over its rate limit
 // exchange-sim
 inline constexpr std::size_t kSimMdPackets = 0;
 inline constexpr std::size_t kSimDropA = 1;

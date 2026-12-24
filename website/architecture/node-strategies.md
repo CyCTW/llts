@@ -127,6 +127,10 @@ flowchart LR
 
 `tests/test_node_strategies.cpp` 另外驗證轉譯契約（原生改單、市價保護、ring 滿、各種拒絕）與真實多程序節點：兩個槽位分別跑 `join_touch_mm` 與 `depth_imbalance`，經 core 風控、跨策略 STP、SOR 與兩個 venue 成交後靜止，`core_position` 等於兩個 venue 的淨成交，且 `llts_node replay` 對該次 capture 判定 `OK`。
 
+`tests/test_queued_strategy.cpp` 在真實多程序節點上以 `--strategy-rate 300:4` 跑兩個 `queued_touch_mm`，讓佇列隨時有動作在等，再依序殺掉主 core、讓交易所斷線、殺掉 gateway、殺掉策略程序。每次都確認等待中的動作已清空、恢復後繼續交易；最後核對沒有鎖定前決定的委託在解鎖後送出、沒有重複委託、部位與交易所一致，而且 capture 重播判定 OK。
+
+開啟[宿主排隊](/guide/strategy-dev#order-queue)的策略會多發布四個計數（`ProcSlot::stat[4..7]`）：進入等待、等待後送出、因異常清空、被 core 退回。
+
 ## 六、加入自己的策略
 
 1. 先在回測驗證（[策略開發者指南](/guide/strategy-dev)）。

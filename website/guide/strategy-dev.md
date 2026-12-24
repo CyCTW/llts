@@ -6,6 +6,7 @@
 | 需求 | 範例 | 重點 |
 | :--- | :--- | :--- |
 | 被動做市 | `examples/strategies/join_touch_mm.hpp` | 雙邊 POST_ONLY 報價、庫存傾斜與硬上限、頻繁改單 |
+| 被動做市，報價可排隊 | `examples/strategies/queued_touch_mm.hpp` | 開啟[宿主排隊](#order-queue)：前一筆改單還在途或速率用完時，新報價先等，只送最新的一筆；價差過窄時立刻撤單 |
 | 趨勢／動量 | `examples/strategies/ema_momentum_taker.hpp` | IOC 進場、DAY 被動停利、IOC 停損，混用 TIF |
 | 風控觸發 | `examples/strategies/risk_guarded.hpp` | 回撤急停 + 全撤、部位上限、本地自成交防範 |
 | 配對交易 | `examples/strategies/pairs_spread.hpp` | 兩個商品、價差均值回歸、跨腿對沖 |
@@ -167,7 +168,7 @@ void on_order_state(const llts::strategy::OrderStateEvent& e) noexcept { orders_
 
 **風控在送出時才做**，等待中的動作不預扣曝險，所以策略計算部位上限時要把等待中的量算進去（`leg::kAll`，而不是 `kMayTrade`）。
 
-**等待中的動作可能被放棄。** 策略會收到 `DROPPED` 與原因：等太久（`EXPIRED`）、價格偏離（`PRICE_DRIFT`）、委託已結束（`ORDER_DONE`）、交易停止（`TRADING_LOCKED`、`KILLED`）、交易所斷線（`SESSION_DROPPED`）、core 重啟或接手（`CORE_CHANGED`）。
+**等待中的動作可能被放棄。** 策略會收到 `DROPPED` 與原因：等太久（`EXPIRED`）、價格偏離（`PRICE_DRIFT`）、委託已結束（`ORDER_DONE`）、交易停止（`TRADING_LOCKED`、`KILLED`）、交易所斷線或 gateway 崩潰（`SESSION_DROPPED`）、core 重啟或接手（`CORE_CHANGED`）。
 
 - 新單被放棄時，另外收到 `REJECTED 'O'`，這張單就此結束。
 - 改單被放棄時，另外收到 `REJECTED 'U'`，原單照舊。例外：前一筆改單還在途時只有 `DROPPED`，因為回報只帶原單 ID，會和前一筆的結果混淆。
@@ -176,6 +177,23 @@ void on_order_state(const llts::strategy::OrderStateEvent& e) noexcept { orders_
 單筆決策可以用 `StrategyDecision::queue` 覆寫：`NEVER` 一律不等，`ALLOW` 允許等待。預設（`STRATEGY_DEFAULT`）依設定，但 IOC、FOK 與市價單不等。等待的市價單在送出時才依當時的行情計算保護價。
 
 `OwnOrderBook` 已支援這些狀態：開啟排隊後，用 `o->target_price()` 判斷報價是否已經朝目標前進，只有 `o->cancel_requested()` 時才不能再改。反應沒有延遲時（零延遲回測），策略會看到自己的報價立刻改變最佳價，因此仍需要最短重報間隔，否則會不停追自己的單。
+
+**完整範例：`examples/strategies/queued_touch_mm.hpp`。** 每邊一張報價，一直朝最新的最佳價移動。和不排隊的寫法相比，只有四處不同：
+
+1. 定義 `queue_config()` 開啟排隊，並實作 `on_order_state()`。
+2. 用 `target_price()` 判斷報價要去哪裡，而不是看有沒有變更在途。
+3. 不必自己重試。被放棄的動作（`DROPPED`）也不用處理，下一次行情更新會依當時的市場重新決定。
+4. 改單沿用原本的總量，因此全部成交也不會超過庫存上限。
+
+同一個策略開啟與關閉排隊的回測比較（`QueueVenue`、80,000 步合成行情，`tests/test_queued_strategy.cpp` 會印出）：
+
+| 速率上限 | 延遲 | 排隊：送給 core／被拒 | 不排隊：送給 core／被拒 | 成交筆數（排隊／不排隊） |
+| :--- | :--- | :--- | :--- | :--- |
+| 無 | 實測分布 | 8,635 / 942 | 8,109 / 2,021 | 3,797 / 3,699 |
+| 每秒 5,000 筆 | 10 µs | 7,125 / 130 | 15,709 / 8,569 | 3,784 / 3,775 |
+| 每秒 5,000 筆 | 實測分布 | 7,120 / 939 | 13,578 / 8,093 | 3,455 / 3,422 |
+
+有速率上限時，排隊讓送出的訊息少了約一半，成交筆數略多。這是合成行情的結果，只說明機制，不代表實盤獲利。實測延遲下，排隊時剩下的拒絕約八成是改單送到時原單已經成交（`UNKNOWN_ORDER`），其餘是 `POST_ONLY` 會穿價；沒有動作因為等太久而被放棄。
 
 ## 三、每筆委託的 TIF、OrderType 與交易所語意
 
