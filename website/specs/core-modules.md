@@ -237,7 +237,7 @@ session 斷線、對帳中或 ord-gw 重啟時沒有人讀訂單環，環裡的�
      - **只在交易所、不在視圖**的單（例如其他 session 留下的殘單）：加入視圖，讓 core 的撤單可以送出。
      - core 活單的剩餘量若**多於**交易所，代表漏收成交，計入 `core_recon_leaves_breaks`。
   4. 查詢 1 秒未回應就重送（fail closed：core 維持對帳中，不會上膛）。
-- **Drop Copy 進 core**：exchange-sim 把每筆客戶成交以 canonical `ExecutionReport` 寫入每個 venue 一條的 `dc<v>` ring（與閘道回報同一個 venue 命名空間的 `exec_id`）。core 寫入 WAL（`DROP_COPY`），再依同一套規則套用：訂單是該 venue 的活單、且 `exec_id` 尚未出現過時，直接套用並通知策略；之後閘道送來同一筆時以 `exec_id` 去重，**不會第二次通知策略**。未知 / 已終結 / 尚未確認的改單後繼單 / 其他 venue 的單則交給閘道路徑與對帳處理。重播（`llts_node replay`）與 core 崩潰恢復都會重新套用 `DROP_COPY` 紀錄。
+- **Drop Copy 進 core**：exchange-sim 把每筆客戶成交以 canonical `ExecutionReport` 寫入每個 venue 一條的 `dc<v>` ring（與閘道回報同一個 venue 命名空間的 `exec_id`）。core 寫入 WAL（`DROP_COPY`），再依同一套規則套用：訂單是該 venue 的活單、且 `exec_id` 尚未出現過時，直接套用並通知策略；之後閘道送來同一筆時以 `exec_id` 去重，**不會第二次通知策略**。改單的後繼單還沒收到 `REPLACED` 時也會套用：後繼單有成交就證明改單已完成，所以先完成改單再記成交，晚到的 `REPLACED` 會被忽略；即使 `REPLACED` 與成交回報都隨連線遺失，對帳後的部位仍然正確。只有成交能這樣證明改單，後繼單被拒時原單維持有效。未知 / 已終結 / 其他 venue 的單則交給閘道路徑與對帳處理。重播（`llts_node replay`）與 core 崩潰恢復都會重新套用 `DROP_COPY` 紀錄。
 - **觀測**：`gw_recon_queries / venue_rows / view_only / venue_only[v]`、`core_dropcopy_applied / seen / deferred`、`core_recon_leaves_breaks`、`sim_dropcopy_published / overflow[v]`。
 - **限制**：
   - Open Orders 查詢是 exchange-sim 的帶外查詢 API（SHM 管道），不是 FIX `OrderMassStatusRequest (35=AF)` 或 OUCH 的會話內訊息。

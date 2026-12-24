@@ -13,7 +13,9 @@
 //     answered to the strategy;
 //   * a watchdog / fault / kill cancel reaches an order with a replace in flight, also when the
 //     core is restarted (or a standby takes over) before the cancel went out;
-//   * a reconciliation only undoes replaces that were in flight when it started.
+//   * a reconciliation only undoes replaces that were in flight when it started;
+//   * a venue drop-copy fill of a successor whose REPLACED has not arrived (or never does) is
+//     applied, exactly once, also across a core restart or a standby takeover.
 
 #include "tests/test_framework.hpp"
 
@@ -684,6 +686,259 @@ LLTS_TEST(replace_undone_but_not_recorded_is_undone_again_after_a_restart) {
     next->reconcile({kA, kOther});
     LLTS_EXPECT_EQ(next->core->eng.pending_replacement(kA), 0U);
     LLTS_EXPECT_EQ(next->core->eng.account_pending_buy(1), 20);
+}
+
+// ---- drop copy fill of a successor the gateway has not confirmed yet ---------------------------
+namespace {
+
+constexpr uint64_t kFill1 = 0x501, kFill2 = 0x502;
+
+protocol::ExecutionReport fill_of(uint64_t clord, int32_t last, int32_t leaves, uint64_t exec_id) {
+    return venue(clord, leaves == 0 ? ExecType::FILL : ExecType::PARTIAL_FILL, 101, last, leaves, exec_id);
+}
+
+std::size_t seen(const Recorder& s, exec::OuchOutboundType what) {
+    std::size_t n = 0;
+    for (const auto& d : s.seen) {
+        n += d.type == what;
+    }
+    return n;
+}
+
+void drop_copy(Journaled& n, const protocol::ExecutionReport& r) {
+    n.put(CoreKind::DROP_COPY, core::CoreOnVenue<protocol::ExecutionReport>{r, 0, 0});
+    (void)n.core->drop_copy(0, r, n);
+}
+
+}  // namespace
+
+// The drop copy is faster than the gateway: the fill of B is applied when it arrives. The gateway's
+// REPLACED and its copy of the fill change nothing, on either side.
+LLTS_TEST(drop_copy_fill_of_an_unconfirmed_successor_counts_once) {
+    World w;
+    const uint64_t a = w.live_order();
+    const uint64_t b = w.decide(Decide::REPLACE_ORDER, a, 101);
+    w.core_reads_intents();
+    LLTS_EXPECT_TRUE(w.core->drop_copy(0, fill_of(b, 10, 0, kFill1), w.sink));
+    w.host_reads_reports();
+    LLTS_EXPECT_EQ(w.core->eng.account_position(1), 10);
+    LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 0);
+    LLTS_EXPECT_EQ(w.core->eng.live_orders(), 0U);
+    LLTS_EXPECT_EQ(w.host.live_orders(), 0U);
+    // the strategy sees the same sequence as without the overtaking
+    LLTS_REQUIRE(w.strat.seen.size() >= 2U);
+    LLTS_EXPECT_TRUE(w.strat.seen[w.strat.seen.size() - 2U].type == exec::OuchOutboundType::REPLACED);
+    LLTS_EXPECT_TRUE(w.strat.seen.back().type == exec::OuchOutboundType::EXECUTED);
+
+    const std::size_t told = w.strat.seen.size();
+    w.from_venue(venue(a, ExecType::REPLACED, 101, 10, 10, b));
+    w.from_venue(fill_of(b, 10, 0, kFill1));
+    w.host_reads_reports();
+    LLTS_EXPECT_EQ(w.core->eng.account_position(1), 10);
+    LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 0);
+    LLTS_EXPECT_EQ(w.core->eng.live_orders(), 0U);
+    LLTS_EXPECT_EQ(w.strat.seen.size(), told);
+    LLTS_EXPECT_EQ(seen(w.strat, exec::OuchOutboundType::EXECUTED), 1U);
+    LLTS_EXPECT_EQ(w.host.stats().replaces_done, 1U);
+}
+
+// The same with a partial fill: B stays open with the right leaves and can be canceled.
+LLTS_TEST(drop_copy_partial_fill_of_an_unconfirmed_successor_keeps_it_open) {
+    World w;
+    const uint64_t a = w.live_order();
+    const uint64_t b = w.decide(Decide::REPLACE_ORDER, a, 101);
+    w.core_reads_intents();
+    LLTS_EXPECT_TRUE(w.core->drop_copy(0, fill_of(b, 4, 6, kFill1), w.sink));
+    w.from_venue(venue(a, ExecType::REPLACED, 101, 10, 10, b));
+    w.from_venue(fill_of(b, 4, 6, kFill1));
+    w.host_reads_reports();
+    LLTS_EXPECT_EQ(w.core->eng.account_position(1), 4);
+    LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 6);
+    LLTS_EXPECT_TRUE(w.state(b) == CoreOrderState::LIVE);
+    LLTS_EXPECT_EQ(seen(w.strat, exec::OuchOutboundType::REPLACED), 1U);
+    LLTS_EXPECT_EQ(seen(w.strat, exec::OuchOutboundType::EXECUTED), 1U);
+    LLTS_EXPECT_EQ(w.decide(Decide::CANCEL_ORDER, b), b);
+    w.core_reads_intents();
+    LLTS_EXPECT_EQ(w.cancels_on_wire(b), 1U);
+    w.from_venue(venue(b, ExecType::CANCELED, 0, 6, 0));
+    w.host_reads_reports();
+    LLTS_EXPECT_EQ(w.core->eng.account_position(1), 4);
+    LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 0);
+    LLTS_EXPECT_EQ(w.host.live_orders(), 0U);
+}
+
+// Another venue's drop copy cannot fill it.
+LLTS_TEST(drop_copy_of_another_venue_does_not_touch_the_successor) {
+    World w;
+    const uint64_t a = w.live_order();
+    const uint64_t b = w.decide(Decide::REPLACE_ORDER, a, 101);
+    w.core_reads_intents();
+    LLTS_EXPECT_FALSE(w.core->drop_copy(1, fill_of(b, 10, 0, kFill1), w.sink));
+    LLTS_EXPECT_EQ(w.core->dropcopy_deferred, 1U);
+    LLTS_EXPECT_EQ(w.core->eng.account_position(1), 0);
+    LLTS_EXPECT_EQ(w.core->eng.pending_replacement(a), b);
+}
+
+// Only a fill proves the replace. Whatever else the drop copy says about B - above all that the venue
+// refused it - leaves the replace open and A working; the gateway's answer then decides.
+LLTS_TEST(drop_copy_without_a_fill_does_not_complete_a_replace) {
+    for (const ExecType et : {ExecType::REJECTED, ExecType::CANCEL_REJECTED, ExecType::CANCELED, ExecType::EXPIRED,
+                              ExecType::NEW_ACK, ExecType::REPLACED, ExecType::NONE, ExecType::FILL}) {
+        for (const bool refused : {true, false}) {
+            World w;
+            const uint64_t a = w.live_order();
+            const uint64_t b = w.decide(Decide::REPLACE_ORDER, a, 101);
+            w.core_reads_intents();
+            const std::size_t told = w.sink.up.size();
+            // (a FILL of quantity 0 fills nothing and proves nothing)
+            LLTS_EXPECT_FALSE(w.core->drop_copy(0, venue(b, et, 101, 0, 0, kFill1), w.sink));
+            LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::PENDING_REPLACE);
+            LLTS_EXPECT_TRUE(w.state(b) == CoreOrderState::PENDING_SUCCESSOR);
+            LLTS_EXPECT_EQ(w.core->eng.pending_replacement(a), b);
+            LLTS_EXPECT_EQ(w.sink.up.size(), told);
+            LLTS_EXPECT_EQ(w.core->dropcopy_applied, 0U);
+            if (refused) {
+                w.from_venue(venue(b, ExecType::REJECTED));
+            } else {
+                w.from_venue(venue(a, ExecType::REPLACED, 101, 10, 10, b));
+            }
+            w.host_reads_reports();
+            const uint64_t survivor = refused ? a : b;
+            LLTS_EXPECT_TRUE(w.state(survivor) == CoreOrderState::LIVE);
+            LLTS_EXPECT_EQ(w.core->eng.live_orders(), 1U);
+            LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 10);
+            LLTS_EXPECT_EQ(w.host.stats().replaces_refused, refused ? 1U : 0U);
+            LLTS_EXPECT_EQ(w.host.stats().replaces_done, refused ? 0U : 1U);
+            // the survivor still takes its fill from the drop copy
+            LLTS_EXPECT_TRUE(w.core->drop_copy(0, fill_of(survivor, 10, 0, kFill2), w.sink));
+            LLTS_EXPECT_EQ(w.core->eng.account_position(1), 10);
+        }
+    }
+}
+
+// B is filled in part and then canceled at the venue: the fill completes the replace, the cancel
+// reaches the core through the gateway or through reconciliation.
+LLTS_TEST(drop_copy_partial_fill_then_cancel_of_an_unconfirmed_successor) {
+    for (const bool gateway : {true, false}) {
+        auto n = replacing_node();
+        drop_copy(*n, fill_of(kB, 4, 6, kFill1));
+        drop_copy(*n, venue(kB, ExecType::CANCELED, 0, 0, 0));  // not a fill: ignored
+        LLTS_EXPECT_EQ(n->core->eng.live_orders(), 2U);
+        if (gateway) {
+            n->report(venue(kA, ExecType::REPLACED, 101, 10, 10, kB));
+            n->report(fill_of(kB, 4, 6, kFill1));
+            n->report(venue(kB, ExecType::CANCELED, 0, 6, 0));
+        } else {
+            n->reconcile({kOther});
+        }
+        LLTS_EXPECT_EQ(n->core->eng.account_position(1), 4);
+        LLTS_EXPECT_EQ(n->core->eng.account_pending_buy(1), 10);  // the other order
+        LLTS_EXPECT_EQ(n->core->eng.live_orders(), 1U);
+        LLTS_EXPECT_EQ(n->core->ghosts, gateway ? 0U : 1U);
+    }
+}
+
+// The session died with REPLACED and the fills in it. The venue has no (or a smaller) open order;
+// reconciliation closed A as never sent and the position missed the fill for good.
+LLTS_TEST(drop_copy_fill_survives_the_loss_of_the_gateway_reports) {
+    for (const bool full : {true, false}) {
+        auto n = replacing_node();
+        drop_copy(*n, fill_of(kB, 4, 6, kFill1));
+        if (full) {
+            drop_copy(*n, fill_of(kB, 6, 0, kFill2));
+        }
+        protocol::ControlCommand c{};
+        c.command_id = ++n->t;
+        n->core->start_recon(c);
+        n->core->recon_row(0, venue(kOther, ExecType::NONE, 99, 0, 10));
+        if (!full) {
+            n->core->recon_row(0, venue(kB, ExecType::NONE, 101, 0, 6));
+        }
+        LLTS_REQUIRE(n->core->recon_end(0, c, ++n->t, *n));
+        LLTS_EXPECT_EQ(n->core->eng.account_position(1), full ? 10 : 4);
+        LLTS_EXPECT_EQ(n->core->eng.account_pending_buy(1), full ? 10 : 16);  // 21 holds 10
+        LLTS_EXPECT_EQ(n->core->eng.live_orders(), full ? 1U : 2U);
+        LLTS_EXPECT_EQ(n->core->ghosts, 0U);
+        LLTS_EXPECT_EQ(n->core->recon_leaves_breaks, 0U);
+    }
+}
+
+// Kill -9 at every WAL position around the two fills. The replacement first re-applies the record,
+// then reads what its predecessor had not consumed; the record it died on is delivered again. The
+// gateway's copies arrive late or never: the position is the venue's either way.
+LLTS_TEST(drop_copy_fill_of_a_successor_is_the_same_after_a_core_restart) {
+    auto live = replacing_node();
+    const std::size_t before = live->wal.size();
+    const auto f1 = fill_of(kB, 4, 6, kFill1), f2 = fill_of(kB, 6, 0, kFill2);
+    drop_copy(*live, f1);
+    drop_copy(*live, f2);
+    LLTS_EXPECT_EQ(live->core->eng.account_position(1), 10);
+    LLTS_EXPECT_EQ(live->core->eng.strategy_position(0, 1), 10);
+    for (std::size_t cut = before; cut <= live->wal.size(); ++cut) {
+        for (const bool gateway_late : {true, false}) {
+            auto next = live->replacement(cut);
+            drop_copy(*next, f1);
+            drop_copy(*next, f2);
+            if (gateway_late) {
+                next->report(venue(kA, ExecType::REPLACED, 101, 10, 10, kB));
+                next->report(f1);
+                next->report(f2);
+            }
+            next->reconcile({kOther});
+            LLTS_EXPECT_EQ(next->core->eng.account_position(1), 10);
+            LLTS_EXPECT_EQ(next->core->eng.strategy_position(0, 1), 10);
+            LLTS_EXPECT_EQ(next->core->eng.account_pending_buy(1), 10);
+            LLTS_EXPECT_EQ(next->core->eng.live_orders(), 1U);
+            LLTS_EXPECT_EQ(next->core->eng.unknown_orders(), 0U);
+            LLTS_EXPECT_EQ(next->core->ghosts, 0U);
+        }
+    }
+}
+
+// A standby applies the records as they are written: after each one it is in the primary's state.
+LLTS_TEST(drop_copy_fill_of_a_successor_is_the_same_on_the_standby) {
+    auto live = replacing_node();
+    auto standby = std::make_unique<Journaled>();
+    std::size_t applied = 0;
+    const auto follow = [&] {
+        for (; applied < live->wal.size(); ++applied) {
+            const auto& rec = live->wal[applied];
+            LLTS_EXPECT_TRUE(
+                standby->core->restore(rec.kind, rec.data.data(), static_cast<uint16_t>(rec.data.size()), 0, 0));
+        }
+        const auto& p = live->core->eng;
+        const auto& q = standby->core->eng;
+        LLTS_EXPECT_EQ(q.account_position(1), p.account_position(1));
+        LLTS_EXPECT_EQ(q.strategy_position(0, 1), p.strategy_position(0, 1));
+        LLTS_EXPECT_EQ(q.account_pending_buy(1), p.account_pending_buy(1));
+        LLTS_EXPECT_EQ(q.live_orders(), p.live_orders());
+        LLTS_EXPECT_EQ(q.duplicate_execs(), p.duplicate_execs());
+        LLTS_EXPECT_EQ(standby->core->dropcopy_applied, live->core->dropcopy_applied);
+        LLTS_EXPECT_EQ(standby->core->dropcopy_seen, live->core->dropcopy_seen);
+        LLTS_EXPECT_EQ(standby->core->dropcopy_deferred, live->core->dropcopy_deferred);
+        for (const uint64_t id : {kA, kB, kOther}) {
+            const auto *x = p.order(id), *y = q.order(id);
+            LLTS_REQUIRE((x == nullptr) == (y == nullptr));
+            if (x != nullptr) {
+                LLTS_EXPECT_TRUE(x->state == y->state);
+                LLTS_EXPECT_EQ(x->leaves, y->leaves);
+                LLTS_EXPECT_EQ(x->cum, y->cum);
+            }
+        }
+    };
+    follow();
+    drop_copy(*live, fill_of(kB, 4, 6, kFill1));
+    follow();
+    LLTS_EXPECT_EQ(standby->core->eng.account_position(1), 4);
+    live->report(venue(kA, ExecType::REPLACED, 101, 10, 10, kB));
+    follow();
+    live->report(fill_of(kB, 4, 6, kFill1));
+    follow();
+    LLTS_EXPECT_EQ(standby->core->eng.account_position(1), 4);
+    drop_copy(*live, fill_of(kB, 6, 0, kFill2));
+    follow();
+    LLTS_EXPECT_EQ(standby->core->eng.account_position(1), 10);
+    LLTS_EXPECT_EQ(standby->core->eng.live_orders(), 1U);
 }
 
 LLTS_TEST_MAIN()

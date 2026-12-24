@@ -163,7 +163,7 @@ public:
     std::array<uint32_t, Traits::kStrategies * Traits::kVenues> consec_rejects{};
     uint64_t reject_breaker_trips{0};
     uint64_t dropcopy_seen{0};      // fill already applied through the gateway
-    uint64_t dropcopy_deferred{0};  // order unknown / terminal / successor / other venue: gateway decides
+    uint64_t dropcopy_deferred{0};  // order unknown / terminal / other venue: gateway decides
     uint64_t recon_leaves_breaks{0};  // live in both, but leaves differ (counted; the venue's fills settle it)
     uint64_t foreign_intents{0};
     int64_t last_quote_mid{0};
@@ -540,9 +540,12 @@ public:
 
     // GW-01: one fill from venue v's drop copy (exchange truth, independent of the gateway). It is
     // applied exactly like a gateway report when the order is a live order of that venue and the
-    // fill id is new; the gateway's copy then de-duplicates. Anything the core cannot attribute
-    // safely (unknown / terminal order, a replace successor not yet confirmed, another venue) is
-    // left to the gateway path and to reconciliation.
+    // fill id is new; the gateway's copy then de-duplicates. That includes a replace successor
+    // whose REPLACED has not arrived: a fill of it proves the replace, so on_exec() completes the
+    // replace first. REPLACED may never arrive (the session died), and reconciliation, which finds
+    // neither order open, would then close the original without the fill. Only a fill gets here;
+    // a refused successor never completes anything. Anything the core cannot attribute safely
+    // (unknown / terminal order, another venue) is left to the gateway path and to reconciliation.
     template <class Sink>
     bool drop_copy(unsigned v, const protocol::ExecutionReport& r, Sink& s) {
         const auto et = static_cast<protocol::ExecType>(r.exec_type);
@@ -554,7 +557,8 @@ public:
             return false;
         }
         const CoreOrder* o = eng.order(r.client_order_id);
-        if (o == nullptr || is_terminal(o->state) || o->state == CoreOrderState::PENDING_SUCCESSOR || o->venue != v) {
+        const bool unproven = o != nullptr && o->state == CoreOrderState::PENDING_SUCCESSOR && r.last_qty <= 0;
+        if (o == nullptr || is_terminal(o->state) || unproven || o->venue != v) {
             ++dropcopy_deferred;
             return false;
         }
