@@ -10,6 +10,7 @@
 //   DecisionBatch       ──► OrderIntent (intent ring, format: website architecture/intent-ring)
 //   ExecutionReport     ──► OuchOutboundDecoded ──► on_exec_report
 //   local refusals      ──► on_decision_rejected (optional hook, same reasons as the pipeline)
+//   intents sent        ──► on_order_state (optional hook, order_state.hpp)
 //
 // What the strategy sees is the same contract as in TradingPipeline:
 //   * net_pos = signed sum of this strategy's fills (the pipeline passes oms().net_position());
@@ -24,8 +25,9 @@
 //   * REPLACE_ORDER is a native replace (Group C, RSK-10): OrderIntent{REPLACE, orig -> new id,
 //     price, qty = new TOTAL quantity}. The core answers REPLACED (forwarded as
 //     OuchReplaced{orig -> new}) or CANCEL_REJECTED with exec_id = new id (forwarded as
-//     OuchRejected{orig, reason, orig type 'U'}; exec_id 0 is a refused cancel). If orig fills completely first, the strategy gets the fill and then
-//     OuchRejected{orig, 'U'} - what a refused native replace looks like.
+//     OuchRejected{orig, reason, orig type 'U'}; exec_id 0 is a refused cancel). If orig fills
+//     completely first, the strategy gets the fill and then OuchRejected{orig, 'U'} - what a
+//     refused native replace looks like.
 //   * OuchOrderType::MARKET becomes a marketable limit with protection: IOC (or FOK) at the
 //     worst visible opposite level of the last snapshot +/- market_protection_ticks. With no
 //     opposite level it is refused locally with INVALID_PRICE.
@@ -42,6 +44,7 @@
 #include "llts/md/l3_order_book.hpp"
 #include "llts/protocol/canonical_events.hpp"
 #include "llts/strategy/market_maker_mvp.hpp"
+#include "llts/strategy/order_state.hpp"
 
 namespace llts::strategy {
 
@@ -355,8 +358,10 @@ public:
             if (!o.used || o.cancel_pending) {
                 continue;
             }
-            if (push(sink, make_intent(trig, protocol::OrderAction::CANCEL, o.clord, o.clord, o.side, o.price, 0, o.tif))) {
+            const auto in = make_intent(trig, protocol::OrderAction::CANCEL, o.clord, o.clord, o.side, o.price, 0, o.tif);
+            if (push(sink, in)) {
                 o.cancel_pending = true;
+                sent(in);
                 ++n;
             }
         }
@@ -501,6 +506,31 @@ private:
         }
     }
 
+    // Tell a HasOrderStateHook strategy that `in` is on its way to the core.
+    void sent(const protocol::OrderIntent& in) noexcept {
+        if constexpr (HasOrderStateHook<S>) {
+            if (muted_) {
+                return;
+            }
+            const auto action = static_cast<protocol::OrderAction>(in.action);
+            const bool cancel = action == protocol::OrderAction::CANCEL;
+            const bool replace = action == protocol::OrderAction::REPLACE;
+            strat_.on_order_state(OrderStateEvent{
+                .ts_ns = in.header.ts_ns,
+                .clord_id = replace ? in.orig_client_order_id : in.client_order_id,
+                .op_clord_id = cancel ? 0 : in.client_order_id,
+                .price_ticks = cancel ? 0 : in.price_ticks,
+                .total_qty = cancel ? 0 : in.qty,
+                .action = action,
+                .phase = OrderPhase::SENT,
+                .side = static_cast<protocol::Side>(in.side),
+                .tif = static_cast<exec::OuchTif>(in.tif),
+            });
+        } else {
+            (void)in;
+        }
+    }
+
     void deliver(const exec::OuchOutboundDecoded& d) noexcept {
         if (!muted_) {
             strat_.on_exec_report(d);
@@ -578,7 +608,8 @@ private:
             refuse(d, protocol::RejectReason::RISK_LIMIT);
             return 0;
         }
-        if (!push(sink, make_intent(trig, protocol::OrderAction::NEW, id, 0, d.side, px, d.qty, tif))) {
+        const auto in = make_intent(trig, protocol::OrderAction::NEW, id, 0, d.side, px, d.qty, tif);
+        if (!push(sink, in)) {
             release(*s);
             refuse(d, protocol::RejectReason::THROTTLED);
             return 0;
@@ -589,6 +620,7 @@ private:
         s->side = d.side;
         s->tif = tif;
         strat_.on_order_submitted(d.side, id, eval_px, d.qty);
+        sent(in);
         return 1;
     }
 
@@ -613,12 +645,14 @@ private:
         if (o == nullptr) {
             return 0;
         }
-        if (!push(sink, make_intent(trig, protocol::OrderAction::CANCEL, o->clord, o->clord, o->side, o->price, 0,
-                                    o->tif))) {
+        const auto in =
+            make_intent(trig, protocol::OrderAction::CANCEL, o->clord, o->clord, o->side, o->price, 0, o->tif);
+        if (!push(sink, in)) {
             refuse(d, protocol::RejectReason::THROTTLED);
             return 0;
         }
         o->cancel_pending = true;
+        sent(in);
         return 1;
     }
 
@@ -634,8 +668,9 @@ private:
             return 0;
         }
         const exec::OuchTif tif = resolve_tif(d.tif);
-        if (!push(sink, make_intent(trig, protocol::OrderAction::REPLACE, new_id, o->clord, o->side, d.price_ticks,
-                                    d.qty, tif))) {
+        const auto in =
+            make_intent(trig, protocol::OrderAction::REPLACE, new_id, o->clord, o->side, d.price_ticks, d.qty, tif);
+        if (!push(sink, in)) {
             refuse(d, protocol::RejectReason::THROTTLED);
             return 0;
         }
@@ -645,6 +680,7 @@ private:
         o->repl_price = d.price_ticks;
         o->repl_qty = d.qty;
         o->repl_tif = tif;
+        sent(in);
         return 1;
     }
 

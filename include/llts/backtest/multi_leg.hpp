@@ -36,6 +36,7 @@
 #include "llts/backtest/backtester.hpp"
 #include "llts/backtest/exchange_venue.hpp"
 #include "llts/backtest/queue_venue.hpp"
+#include "llts/strategy/order_state.hpp"
 
 namespace llts::backtest {
 
@@ -81,6 +82,15 @@ concept HasLegDepthHook = requires(Coordinator& c,
     { c.on_leg_depth(leg, depth, net_pos, now_ns, out, router) } noexcept -> std::same_as<void>;
 };
 
+// Optional: what the leg's host did with each action (strategy/order_state.hpp). A Coordinator
+// that defines
+//     void on_leg_order_state(std::size_t leg, const strategy::OrderStateEvent& e) noexcept;
+// gets the on_order_state events of every leg.
+template <typename Coordinator>
+concept HasLegOrderStateHook = requires(Coordinator& c, std::size_t leg, const strategy::OrderStateEvent& e) {
+    { c.on_leg_order_state(leg, e) } noexcept -> std::same_as<void>;
+};
+
 // Per-leg StrategyConcept adapter: forwards every callback to the coordinator with the leg index.
 template <typename Coordinator>
 class LegStrategy {
@@ -108,6 +118,11 @@ public:
     void on_decision_rejected(const strategy::StrategyDecision& d, protocol::RejectReason why) noexcept {
         coord_->on_leg_rejected(leg_, d, why);
     }
+    void on_order_state(const strategy::OrderStateEvent& e) noexcept
+        requires HasLegOrderStateHook<Coordinator>
+    {
+        coord_->on_leg_order_state(leg_, e);
+    }
 
 private:
     Coordinator* coord_{nullptr};
@@ -134,6 +149,11 @@ public:
         if constexpr (strategy::HasDecisionRejectHook<S>) {
             s_.on_decision_rejected(d, why);
         }
+    }
+    void on_leg_order_state(std::size_t, const strategy::OrderStateEvent& e) noexcept
+        requires strategy::HasOrderStateHook<S>
+    {
+        s_.on_order_state(e);
     }
     [[nodiscard]] const S& strategy() const noexcept { return s_; }
 
