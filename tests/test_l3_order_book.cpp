@@ -95,6 +95,135 @@ LLTS_TEST(L3OrderBookOperationsNonBookTradeAndReanchor) {
     }
 }
 
+// Moving the price window relocates every level: into the new window or into the overflow array
+// (MaxOverflowLevels per side). When they did not all fit, the rest was dropped: the orders stayed
+// in the book, their price level did not, and the best price was wrong.
+LLTS_TEST(L3ReanchorKeepsEveryLevelOfTheMovingSide) {
+    auto l3 = std::make_unique<L3OrderBook<>>();
+    l3->clear(1, 1);
+    uint64_t id = 0;
+    for (int64_t px = 10'000; px <= 10'256; ++px) {  // 257 levels: one more than the overflow holds
+        LLTS_REQUIRE(l3->add_order(++id, Side::BUY, px, 1));
+    }
+    for (int64_t px = 20'000; px <= 20'128; ++px) {  // the 129th triggers the automatic re-anchor
+        LLTS_REQUIRE(l3->add_order(++id, Side::BUY, px, 1));
+        LLTS_EXPECT_EQ(l3->best_bid().price_ticks, px);
+    }
+    for (uint64_t o = 258; o <= id; ++o) {
+        LLTS_REQUIRE(l3->execute_order(o, 1));
+    }
+    LLTS_EXPECT_EQ(l3->order_count(), 257U);
+    // walk down through every remaining level
+    for (int64_t px = 10'256; px >= 10'000; --px) {
+        LLTS_REQUIRE(l3->best_bid().price_ticks == px);
+        LLTS_REQUIRE(l3->delete_order(static_cast<uint64_t>(px - 10'000 + 1)));
+    }
+    LLTS_EXPECT_EQ(l3->order_count(), 0U);
+    LLTS_EXPECT_EQ(l3->best_bid().qty, 0);
+}
+
+// The window is shared: a move wanted by one side must not lose levels of the other one.
+LLTS_TEST(L3ReanchorKeepsEveryLevelOfTheOtherSide) {
+    auto l3 = std::make_unique<L3OrderBook<>>();
+    l3->clear(1, 1);
+    uint64_t id = 0;
+    for (int64_t px = 10'000; px < 10'300; ++px) {
+        LLTS_REQUIRE(l3->add_order(++id, Side::SELL, px, 1));
+    }
+    for (int64_t px = 2'000; px < 2'129; ++px) {
+        LLTS_REQUIRE(l3->add_order(++id, Side::BUY, px, 1));
+    }
+    LLTS_EXPECT_EQ(l3->best_bid().price_ticks, 2'128);
+    for (int64_t px = 10'000; px < 10'300; ++px) {
+        LLTS_REQUIRE(l3->best_ask().price_ticks == px);
+        LLTS_REQUIRE(l3->delete_order(static_cast<uint64_t>(px - 10'000 + 1)));
+    }
+    LLTS_EXPECT_EQ(l3->best_ask().qty, 0);
+    LLTS_EXPECT_EQ(l3->order_count(), 129U);
+}
+
+// Random books with large jumps and a tiny overflow, checked against std::map after every event.
+// An order the book reports as not added (overflow full) is not in the reference either.
+LLTS_TEST(L3ReanchorDifferentialWithLargeJumps) {
+    constexpr uint64_t kEvents = 300'000;
+    for (const int64_t tick : {int64_t{1}, int64_t{5}}) {
+        auto l3 = std::make_unique<L3OrderBook<4096, 8192, 4096, 16>>();
+        auto ref = std::make_unique<ReferenceOrderBook>();
+        l3->clear(1, tick);
+        ref->clear(1);
+        llts::sim::FastPrng rng(0x0B00'0006ULL + static_cast<uint64_t>(tick));
+        std::vector<uint64_t> live;
+        live.reserve(4096);
+        uint64_t next = 1, refused = 0;
+        int64_t mid = 40'000;
+        for (uint64_t i = 0; i < kEvents; ++i) {
+            if ((i % 400U) == 0) {  // jump by up to +/- 1.5 windows
+                mid = 40'000 + (static_cast<int64_t>(rng.uniform(12'001)) - 6'000);
+                mid -= mid % tick;
+            }
+            const uint64_t roll = rng.uniform(100);
+            if (live.size() < 20 || (roll < 50 && live.size() < 120)) {
+                const Side side = rng.uniform(2) == 0 ? Side::BUY : Side::SELL;
+                const int64_t off = static_cast<int64_t>(rng.uniform(60)) * tick;
+                const int64_t px = side == Side::BUY ? mid - off : mid + off + tick;
+                const int64_t qty = 1 + static_cast<int64_t>(rng.uniform(50));
+                const uint64_t oid = next++;
+                bool added = false;
+                {
+                    llts::memory::ScopedNoAlloc no_alloc(true);
+                    added = l3->add_order(oid, side, px, qty);
+                    LLTS_REQUIRE(no_alloc.allocs_since_enter() == 0ULL);
+                }
+                if (added) {
+                    LLTS_REQUIRE(ref->add_order(oid, side, px, qty));
+                    live.push_back(oid);
+                } else {
+                    ++refused;
+                }
+            } else {
+                const auto at = static_cast<std::size_t>(rng.uniform(live.size()));
+                LLTS_REQUIRE(l3->delete_order(live[at]));
+                LLTS_REQUIRE(ref->delete_order(live[at]));
+                live[at] = live.back();
+                live.pop_back();
+            }
+            if (l3->top5_hash() != ref->top5_hash()) {
+                std::fprintf(stderr, "  tick %lld event %llu: bid %lld (reference %lld), ask %lld (reference %lld)\n",
+                             static_cast<long long>(tick), static_cast<unsigned long long>(i),
+                             static_cast<long long>(l3->best_bid().price_ticks),
+                             static_cast<long long>(ref->best_bid().price_ticks),
+                             static_cast<long long>(l3->best_ask().price_ticks),
+                             static_cast<long long>(ref->best_ask().price_ticks));
+                LLTS_REQUIRE(false);
+            }
+        }
+        LLTS_EXPECT_GT(l3->reanchor_count(), 0ULL);
+        std::printf("  [Diff] tick %lld: %llu events, %llu re-anchors, %llu adds refused (overflow full)\n",
+                    static_cast<long long>(tick), static_cast<unsigned long long>(kEvents),
+                    static_cast<unsigned long long>(l3->reanchor_count()), static_cast<unsigned long long>(refused));
+    }
+}
+
+// A window that cannot take every level is refused and leaves the book untouched.
+LLTS_TEST(L3ReanchorThatDoesNotFitIsRefused) {
+    auto l3 = std::make_unique<L3OrderBook<>>();
+    l3->clear(1, 1);
+    for (uint64_t i = 1; i <= 257; ++i) {
+        LLTS_REQUIRE(l3->add_order(i, Side::BUY, 10'000 + static_cast<int64_t>(i), 1));
+    }
+    const int64_t anchor = l3->anchor_price();
+    const uint64_t hash = l3->top5_hash();
+    l3->reanchor(50'000);
+    LLTS_EXPECT_EQ(l3->anchor_price(), anchor);
+    LLTS_EXPECT_EQ(l3->reanchor_count(), 0ULL);
+    LLTS_EXPECT_EQ(l3->top5_hash(), hash);
+    LLTS_REQUIRE(l3->delete_order(1));  // 256 levels fit into the overflow
+    l3->reanchor(50'000);
+    LLTS_EXPECT_EQ(l3->reanchor_count(), 1ULL);
+    LLTS_EXPECT_EQ(l3->overflow_level_count(), 256U);
+    LLTS_EXPECT_EQ(l3->best_bid().price_ticks, 10'257);
+}
+
 LLTS_TEST(TenMillionEventDifferentialVsReferenceOrderBook) {
     // 10,000,000 realistic L3 market events (adds, crossing sweeps, partial/full executes,
     // replaces, reduces, deletes, non-book trades, side-emptying, price drift).
