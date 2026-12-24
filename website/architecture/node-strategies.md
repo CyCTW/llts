@@ -33,6 +33,7 @@ inline constexpr std::array kNodeStrategies{
 - `sup::hosted<S, Make>()` 在編譯期實例化 `run_hosted_strategy<S>()`，註冊表只存名稱與函式指標。策略本身在自己的迴圈內被內聯，熱路徑上沒有虛擬呼叫，和 `TradingPipeline` 內一樣。
 - 未指定的槽位跑 `demo`，也就是原本的示範策略，**程式碼與行為完全不變**；既有節點測試、混沌套件與黃金 hash 都不受影響。
 - 槽位名稱由 supervisor 在 Stage 0 寫進 `NodeControl::strategy_name`（策略程序唯讀）。名稱不在註冊表內時 supervisor 直接以結束碼 1 拒絕啟動。
+- `--strategy-rate N[:BURST]` 限制每個策略每秒最多 N 筆新單與改單，各策略分開計算；撤單不計入，預設 0（不限）。設定以 `UPDATE_PARAM` 寫入 WAL，重播、快照與熱備接管用的是同一個值。沒有開啟[宿主排隊](/guide/strategy-dev#order-queue)的策略，超過時收到 `THROTTLED`；開啟的則等到有額度再送。
 - 不想改本 repo 的註冊表時，可用 `cmake -DLLTS_NODE_STRATEGIES_HEADER=/abs/path/my_registry.hpp` 換成自己的註冊表標頭（同樣定義 `llts::node_registry::kNodeStrategies`）。
 
 **為什麼不用 runtime `dlopen`**：`StrategyConcept` 是樣板 concept，策略要被內聯進迴圈才有意義；`dlopen` 需要穩定的 C ABI 與虛擬介面，會把每個回呼變成間接呼叫，也要處理符號版本、載入失敗與熱替換時的狀態遷移。策略程序本來就能被單獨重啟（supervisor 會批撤該策略殘單再重拉），重新編譯 `llts_node` 換策略的成本很低。因此選擇編譯期註冊表，不實作 `dlopen`。
@@ -62,6 +63,13 @@ flowchart LR
 
 策略程序迴圈（`run_hosted_strategy`）每一圈：先排空 fill ring（決策前一定已看到所有已送達的回報），再依發布順序處理每一筆新行情（**不合併**，與回測每個封包呼叫一次相同），最後是選用的計時器。行情帶 `FLAG_STALE`、出口閘門未開（`sup::exit_gate_open()`，即未 `ARMED`）或節點 quiesce 時只更新本地簿，不呼叫策略。讀到 20 筆行情後回報 READY（與示範策略相同）。節點 `ARMED` 後，迴圈與示範策略一樣在熱路徑 `AllocationGuard` 下執行，策略在熱路徑配置記憶體會讓程序中止（`hot_allocs` 必須為 0）。
 
+策略開啟[宿主排隊](../guide/strategy-dev.md#order-queue)時，迴圈多兩個步驟（其他策略不編譯這段程式）：
+
+- **每圈開頭**先看條件有沒有改變（`io.era`）。未 `ARMED`、重新 `ARMED`、交易所連線中斷、此策略被 core 停止時，清空等待中的新單與改單；等待中的撤單保留。core 重啟或 HA 接手時，另外對所有還沒收到回應的動作補送撤單：舊 core 可能讀走了意圖卻沒寫進 WAL，新 core 不認得的單會回拒絕，策略端才能釋放。
+- **每圈最後**才放行等待中的動作，讓策略先看到所有新回報與新行情。行情帶 `FLAG_STALE` 時只放行撤單。每圈最多 8 個。
+
+佇列只存在策略程序內，不寫入 WAL、capture 或共享記憶體；策略程序重啟時，等待中的動作就消失，core 從未見過它們。
+
 ## 三、意圖環（intent ring）格式 {#intent-ring}
 
 每個策略槽位一條 SPSC ring（`/l<tag>_in<sid>`，4,096 個 64B slot），策略程序是唯一 producer、core 是唯一 consumer。每個 slot 是一筆 `protocol::OrderIntent`（`schema/canonical_events.yaml`，`SCHEMA_HASH` 未變）：
@@ -69,7 +77,7 @@ flowchart LR
 | 欄位 | 位移 | NEW | CANCEL | 說明 |
 | :--- | ---: | :--- | :--- | :--- |
 | `header.seq` | 0 | 觸發的行情發布序號 | 同左 | md-gw 的 fenced publication id；ord-gw 以此量測 T2T |
-| `header.ts_ns` | 8 | 觸發行情的 md-gw 時間 | 同左 | 計時器觸發時為計時器時間 |
+| `header.ts_ns` | 8 | 觸發行情的 md-gw 時間 | 同左 | 計時器觸發時為計時器時間；ord-gw 以此判斷[訂單年齡](/specs/core-modules#order-age)，沒填（0）的新單與改單不會送出 |
 | `header.type` / `schema_ver` / `slot_count` | 16 / 22 / 23 | `ORDER_INTENT` / 目前版本 / 1 | 同左 | core 會驗證 |
 | `header.src_id` | 20 | 0 | 0 | 策略不選 venue；core 的 SOR 決定後覆寫 |
 | `client_order_id` | 24 | 新 ClOrdID | 要撤的 ClOrdID | ID 由 `sup::strategy_order_ids()` 產生，編入 `boot_epoch`、程序世代與槽位（IPC-04，與示範策略相同） |
@@ -88,7 +96,7 @@ flowchart LR
 - **崩潰**：策略程序崩潰時 supervisor 通知 core 批撤該槽位的委託，並遞增 ring 的 `producer_epoch`；寫到一半的 slot 不會被讀到。重啟後的策略程序從空的委託表開始，第一次進入可交易狀態且沒有在場單時，以 core 發布的 `core_strategy_position[sid]` 作為起始 `net_pos`。
 - **core 端處理**：`FairIntentScheduler` 以 deficit round robin 輪流讀各槽位（每輪每槽最多 4 筆），每筆連同來源 ring、venue 健康與准入決策一起寫入 WAL（`STRATEGY_INPUT`），可被 `llts_node replay` 重算。
 
-**fill ring**（`/l<tag>_fl<sid>`，8,192 slot，core → 策略）每個 slot 是一筆 `protocol::ExecutionReport`，只含該槽位擁有的委託。`exec_type` 對應：`NEW_ACK` → `ACCEPTED`；`PARTIAL_FILL` / `FILL` → `EXECUTED`（方向由 `StrategyHost` 的委託表補上，規範化回報不帶方向）；`CANCELED` / `EXPIRED` → `CANCELED`；`REJECTED` → `REJECTED 'O'`（`reject_reason` 為 0 代表 SOR 找不到可用 venue，轉成 `NO_ROUTE`）；`CANCEL_REJECTED` → `REJECTED 'X'`；`exec_id` 不為 0 時是改單被拒（`exec_id` = 後繼 ID）→ `REJECTED 'U'`。core 自己發的撤單被拒時若策略的改單正在途中，宿主不轉送，改單仍算在途；`REPLACED`（以原單為鍵、`exec_id` 為新 ID）→ `REPLACED{orig → 新 ID}`；新 ID 的回報若比 `REPLACED` 先到，宿主會先補一筆 `REPLACED`。
+**fill ring**（`/l<tag>_fl<sid>`，8,192 slot，core → 策略）每個 slot 是一筆 `protocol::ExecutionReport`，只含該槽位擁有的委託。`exec_type` 對應：`NEW_ACK` → `ACCEPTED`；`PARTIAL_FILL` / `FILL` → `EXECUTED`（方向由 `StrategyHost` 的委託表補上，規範化回報不帶方向）；`CANCELED` / `EXPIRED` → `CANCELED`；`REJECTED` → `REJECTED 'O'`（`reject_reason` 為 0 代表 SOR 找不到可用 venue，轉成 `NO_ROUTE`）；新單、改單因 core 的速率限制被拒（`THROTTLED`）時，`last_price_ticks` 帶可以重試的時間（ns），[宿主排隊](/guide/strategy-dev#order-queue)據此重送，其他拒絕一律為 0；`CANCEL_REJECTED` → `REJECTED 'X'`；`exec_id` 不為 0 時是改單被拒（`exec_id` = 後繼 ID）→ `REJECTED 'U'`。core 自己發的撤單被拒時若策略的改單正在途中，宿主不轉送，改單仍算在途；`REPLACED`（以原單為鍵、`exec_id` 為新 ID）→ `REPLACED{orig → 新 ID}`；新 ID 的回報若比 `REPLACED` 先到，宿主會先補一筆 `REPLACED`。
 
 ## 四、回測與節點的差異
 
@@ -118,6 +126,10 @@ flowchart LR
 | `JoinTouchMarketMaker`（2,607 次原生 REPLACE） | 3,635 / −10 | 3,635 / −10 | 逐筆相同（組 C 決議 2 前以先撤後下模擬為 3,619 / −18） |
 
 `tests/test_node_strategies.cpp` 另外驗證轉譯契約（原生改單、市價保護、ring 滿、各種拒絕）與真實多程序節點：兩個槽位分別跑 `join_touch_mm` 與 `depth_imbalance`，經 core 風控、跨策略 STP、SOR 與兩個 venue 成交後靜止，`core_position` 等於兩個 venue 的淨成交，且 `llts_node replay` 對該次 capture 判定 `OK`。
+
+`tests/test_queued_strategy.cpp` 在真實多程序節點上以 `--strategy-rate 300:4` 跑兩個 `queued_touch_mm`，讓佇列隨時有動作在等，再依序殺掉主 core、讓交易所斷線、殺掉 gateway、殺掉策略程序。每次都確認等待中的動作已清空、恢復後繼續交易；最後核對沒有鎖定前決定的委託在解鎖後送出、沒有重複委託、部位與交易所一致，而且 capture 重播判定 OK。
+
+開啟[宿主排隊](/guide/strategy-dev#order-queue)的策略會多發布四個計數（`ProcSlot::stat[4..7]`）：進入等待、等待後送出、因異常清空、被 core 退回。
 
 ## 六、加入自己的策略
 

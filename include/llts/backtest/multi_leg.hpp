@@ -36,6 +36,7 @@
 #include "llts/backtest/backtester.hpp"
 #include "llts/backtest/exchange_venue.hpp"
 #include "llts/backtest/queue_venue.hpp"
+#include "llts/strategy/order_queue.hpp"
 #include "llts/strategy/order_state.hpp"
 
 namespace llts::backtest {
@@ -91,6 +92,14 @@ concept HasLegOrderStateHook = requires(Coordinator& c, std::size_t leg, const s
     { c.on_leg_order_state(leg, e) } noexcept -> std::same_as<void>;
 };
 
+// Optional: let the hosts of the legs hold actions back (strategy/order_queue.hpp). Needs
+// on_leg_order_state.
+//     strategy::QueueConfig leg_queue_config(std::size_t leg) const noexcept;
+template <typename Coordinator>
+concept HasLegQueueConfig = requires(const Coordinator& c, std::size_t leg) {
+    { c.leg_queue_config(leg) } noexcept -> std::same_as<strategy::QueueConfig>;
+};
+
 // Per-leg StrategyConcept adapter: forwards every callback to the coordinator with the leg index.
 template <typename Coordinator>
 class LegStrategy {
@@ -123,6 +132,11 @@ public:
     {
         coord_->on_leg_order_state(leg_, e);
     }
+    [[nodiscard]] strategy::QueueConfig queue_config() const noexcept
+        requires HasLegQueueConfig<Coordinator>
+    {
+        return coord_->leg_queue_config(leg_);
+    }
 
 private:
     Coordinator* coord_{nullptr};
@@ -154,6 +168,11 @@ public:
         requires strategy::HasOrderStateHook<S>
     {
         s_.on_order_state(e);
+    }
+    [[nodiscard]] strategy::QueueConfig leg_queue_config(std::size_t) const noexcept
+        requires strategy::HasQueueConfig<S>
+    {
+        return s_.queue_config();
     }
     [[nodiscard]] const S& strategy() const noexcept { return s_; }
 
@@ -227,6 +246,8 @@ public:
             uint64_t best_s_seq = kInf;
             std::size_t leg_s = 0;
             bool s_is_exec = false;
+            uint64_t best_w = kInf;  // held-back actions of a leg's host: after everything else
+            std::size_t leg_w = 0;
             for (std::size_t i = 0; i < N; ++i) {
                 Leg& L = *legs_[i];
                 const uint64_t t_mkt = L.venue->has_market_event() ? L.venue->next_market_ts() : kInf;
@@ -251,11 +272,15 @@ public:
                 };
                 consider(L.md_q, false);
                 consider(L.exec_q, true);
+                if (const uint64_t t = wakeup_at(*L.pipe, clock_); t < best_w) {
+                    best_w = t;
+                    leg_w = i;
+                }
             }
-            if (best_v == kInf && best_s == kInf) {
+            if (best_v == kInf && best_s == kInf && best_w == kInf) {
                 return false;
             }
-            const uint64_t t_now = std::min(best_v, best_s);
+            const uint64_t t_now = std::min({best_v, best_s, best_w});
             if (t_now > ts_ns) {
                 if (ts_ns > clock_.now_ns()) {
                     clock_.set_ns(ts_ns);
@@ -264,7 +289,9 @@ public:
             }
             guard_zeno(t_now);
             clock_.set_ns(t_now);
-            if (best_v <= best_s) {
+            if (best_w < std::min(best_v, best_s)) {
+                (void)legs_[leg_w]->pipe->on_wakeup();
+            } else if (best_v <= best_s) {
                 Leg& L = *legs_[leg_v];
                 if (v_is_mkt) {
                     ++L.stats.market_events;

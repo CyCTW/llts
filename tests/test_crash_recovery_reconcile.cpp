@@ -155,6 +155,50 @@ LLTS_TEST(CrashRecovery_Day1GoldenCancelRace_And_ThreeWayReconcile) {
     cleanup_dir(dir);
 }
 
+// The venue refused a replace, then the client restarted: the original is still working there, so the
+// reconciliation must keep it open with its exposure (the drop copy once called it REJECTED).
+LLTS_TEST(CrashRecovery_RefusedReplaceKeepsTheOriginalOpen) {
+    const std::string dir = make_temp_dir("refused_replace");
+    ExchangeSimulator ex(1);
+    ex.set_record_drop_copy(true);
+    ex.submit_enter(exec::OuchEnterOrder{90001, Side::SELL, 5, 1, 10'005, exec::OuchTif::DAY,
+                                         exec::OuchOrderType::LIMIT, exec::StpMode::NONE, 0,
+                                         ExchangeSimulator::kBackgroundFirmId, 9999},
+                    1000ULL, false);
+    MmapSegmentedJournal journal;
+    LLTS_REQUIRE(journal.open({dir, 65536, DurabilityMode::AsyncMmap, false}, 1, 1000ULL));
+    const uint64_t clord = 1001;
+    WalOrderIntentRecord intent{
+        .client_order_id = clord,
+        .price_ticks = 10'000,
+        .qty = 10,
+        .instrument_id = 1,
+        .side = static_cast<uint8_t>(Side::BUY),
+        .action = static_cast<uint8_t>(OrderAction::NEW),
+    };
+    (void)journal.append_pod(2000ULL, SegmentedRecordKind::ORDER_INTENT_WAL, intent);
+    ex.submit_enter(exec::OuchEnterOrder{clord, Side::BUY, 10, 1, 10'000, exec::OuchTif::DAY,
+                                         exec::OuchOrderType::LIMIT, exec::StpMode::NONE, 1, 1, 1},
+                    2000ULL, true);
+    ex.submit_replace(exec::OuchReplaceOrder{clord, 1002, 10, 10'005, exec::OuchTif::POST_ONLY, 1}, 3000ULL, true);
+    LLTS_REQUIRE(ex.query_open_orders().orders.size() == 1U);
+    journal.simulate_abrupt_drop();
+
+    auto risk = std::make_unique<InlinePreTradeRisk<>>();
+    auto ks = std::make_unique<MultiLayerKillSwitch<>>(0x5EED'0004'2026ULL);
+    ReconcilableOmsLedger ledger;
+    const auto rep = ThreeWayReconciler::warm_restart_and_reconcile(
+        dir + "/snap.lltssnp", dir, 1, ex.query_open_orders(), ex.drop_copy_log(), ledger, *risk, *ks);
+    LLTS_EXPECT_EQ(rep.drop_copy_terminals_applied, 0U);
+    const auto* o = ledger.find_order(clord);
+    LLTS_REQUIRE(o != nullptr);
+    LLTS_EXPECT_FALSE(o->is_terminal());
+    LLTS_EXPECT_EQ(rep.final_pending_buy, 10LL);
+    LLTS_EXPECT_EQ(rep.final_net_position, 0LL);
+    LLTS_EXPECT_EQ(rep.remaining_unknown_orders, 0U);
+    cleanup_dir(dir);
+}
+
 LLTS_TEST(CrashRecovery_1000BrutalKill9Injections_ZeroDuplicateOrders_ZeroPosOrExposureError) {
     const std::string base_dir = make_temp_dir("1000_crashes");
 

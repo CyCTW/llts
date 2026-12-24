@@ -136,6 +136,9 @@ struct TradingCoreConfig {
 
 // UPDATE_PARAM targets understood by TradingCore::control (value in value_ticks).
 inline constexpr uint32_t kParamRejectBreaker = 1;  // TradingCoreConfig::max_consecutive_rejects
+// Message rate of every strategy, each its own bucket: value_ticks = RiskLimits::max_msgs_per_sec,
+// param1 = burst
+inline constexpr uint32_t kParamStrategyRate = 2;
 
 template <typename Traits>
 class TradingCore {
@@ -408,7 +411,7 @@ public:
             ++foreign_intents;  // a process may only trade its own strategy ids
             return;
         }
-        auto reject = [&](protocol::RejectReason why) {
+        auto reject = [&](protocol::RejectReason why, uint64_t retry_ns = 0) {
             const bool change = x.action == static_cast<uint8_t>(protocol::OrderAction::REPLACE);
             // A refused REPLACE leaves the original untouched: report it like a refused cancel, with
             // the successor id in exec_id (see report()).
@@ -418,6 +421,10 @@ public:
                                             change ? protocol::OrderStatus::NONE : protocol::OrderStatus::REJECTED, 0,
                                             0, 0, x.instrument_id, x.side, now, x.header.src_id);
             r.reject_reason = static_cast<uint8_t>(why);
+            // Over the core's own rate limit: when to try again, in the price field, which is 0 in
+            // every other rejection. The id was not used, so the same intent may be sent again. A
+            // venue's THROTTLED carries 0: that id is spent.
+            r.last_price_ticks = static_cast<int64_t>(retry_ns);
             notify(s, r, x.strategy_id);
         };
         const bool opening = x.action == static_cast<uint8_t>(protocol::OrderAction::NEW) ||
@@ -450,7 +457,7 @@ public:
         }
         const auto rej = eng.on_intent(x, now, dispatcher(s, now));
         if (rej != protocol::RejectReason::NONE) {
-            reject(rej);
+            reject(rej, opening && rej == protocol::RejectReason::THROTTLED ? eng.throttled_until_ns() : 0);
         }
     }
 
@@ -514,7 +521,9 @@ public:
             static_cast<std::size_t>(owner) < Traits::kStrategies && venue < Traits::kVenues) {
             const auto sid = static_cast<uint16_t>(owner);
             auto& run = consec_rejects[static_cast<std::size_t>(sid) * Traits::kVenues + venue];
-            if (et == protocol::ExecType::REJECTED) {
+            if ((r.header.flags & protocol::FLAG_STALE) != 0) {
+                // ord-gw refused it as too old: it never reached the venue, which rejected nothing
+            } else if (et == protocol::ExecType::REJECTED) {
                 if (++run >= cfg_.max_consecutive_rejects) {
                     run = 0;
                     if (!eng.strategy_killed(sid)) {
@@ -693,6 +702,13 @@ public:
                 // Recorded parameters (replay and snapshots see the same value as the live core).
                 if (c.target_id == kParamRejectBreaker && c.value_ticks >= 0) {
                     cfg_.max_consecutive_rejects = static_cast<uint32_t>(c.value_ticks);
+                } else if (c.target_id == kParamStrategyRate && c.value_ticks >= 0) {
+                    for (uint16_t sid = 0; sid < cfg_.strategy_slots && sid < Traits::kStrategies; ++sid) {
+                        risk::RiskLimits l = eng.strategy_limits(sid);
+                        l.max_msgs_per_sec = static_cast<uint64_t>(c.value_ticks);
+                        l.burst = c.param1;
+                        eng.update_strategy_limits(sid, l);
+                    }
                 }
                 break;
             default:

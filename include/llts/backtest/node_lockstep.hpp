@@ -25,11 +25,13 @@
 //
 // Setup / test code: allocates (std::deque / std::vector).
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -53,6 +55,9 @@ struct NodeLockstepConfig {
     // PipelineConfig{}.risk; the live node's own default is capture::Decisions::kStrategyLimits.
     risk::RiskLimits budget{};
     risk::AccountLimits account{.max_long_pos = 1'000'000, .max_short_pos = 1'000'000};
+    // False: the strategy process counts no messages itself and learns the core's rate limit only
+    // from refusals (a host that queues waits as long as the core tells it to).
+    bool host_knows_rate{true};
 };
 
 template <typename StrategyT>
@@ -141,6 +146,10 @@ template <typename StrategyT>
     hcfg.strategy_id = cfg.strategy_slot;
     hcfg.default_tif = cfg.default_tif;
     hcfg.market_protection_ticks = cfg.market_protection_ticks;
+    if (cfg.host_knows_rate) {
+        hcfg.max_msgs_per_sec = cfg.budget.max_msgs_per_sec;
+        hcfg.burst = cfg.budget.burst;
+    }
     auto host = std::make_unique<strategy::StrategyHost<StrategyT>>(strat, hcfg, cfg.ids);
 
     // The rings, as queues.
@@ -158,7 +167,7 @@ template <typename StrategyT>
     decisions->control(arm, core_sink);
 
     auto pump = [&] {
-        while (!intent_ring.empty() || !fill_ring.empty()) {
+        while (!intent_ring.empty() || !fill_ring.empty() || host->poll(now, intent_sink) != 0) {
             while (!intent_ring.empty()) {
                 const protocol::OrderIntent in = intent_ring.front();
                 intent_ring.pop_front();
@@ -173,9 +182,26 @@ template <typename StrategyT>
         }
     };
 
+    auto send_out = [&] {
+        for (auto& o : outbox) {
+            tap.begin_client_op(o.data(), o.size());
+            (void)ex.on_client_wire_bytes(o.data(), o.size(), now);
+            tap.end_client_op();
+        }
+        outbox.clear();
+    };
     std::size_t i = 0;
-    while (i < rec.tape.size()) {
-        now = rec.tape[i].ts_ns;
+    for (;;) {
+        const uint64_t next_ts = i < rec.tape.size() ? rec.tape[i].ts_ns : std::numeric_limits<uint64_t>::max();
+        const uint64_t wake = std::max(now, host->next_wakeup_ns());  // held-back actions
+        now = std::min(next_ts, wake);
+        if (now == std::numeric_limits<uint64_t>::max()) {
+            break;
+        }
+        if (wake < next_ts) {
+            pump();
+            send_out();
+        }
         while (i < rec.tape.size() && rec.tape[i].ts_ns == now) {
             apply_flow_op(ex, rec.tape[i], rec.instrument_id);
             ++i;
@@ -202,12 +228,7 @@ template <typename StrategyT>
                                     });
             }
             pump();
-            for (auto& o : outbox) {
-                tap.begin_client_op(o.data(), o.size());
-                (void)ex.on_client_wire_bytes(o.data(), o.size(), now);
-                tap.end_client_op();
-            }
-            outbox.clear();
+            send_out();
         }
     }
     const auto& book = host->book();

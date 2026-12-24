@@ -24,11 +24,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <thread>
 
 #include "llts/ipc/shm_region.hpp"
+#include "llts/ipc/shm_ring.hpp"
 #include "llts/supervisor/arm_authority.hpp"
 #include "llts/supervisor/node_control.hpp"
 #include "tests/proc_util.hpp"
@@ -77,21 +80,38 @@ struct Node {
     ipc::ShmRegion ctl;
     NodeControl* nc{nullptr};
     std::string run_dir;
+    std::string tag_hex;
+
+    // Under a sanitizer on a slow runner most orders are older than the default order-age limit when
+    // ord-gw reads them (CI: 365 of 418 refused), and scenarios that wait for orders on the wire
+    // starve. Only the tests of the limit itself run with the default.
+    bool default_order_age{false};
+    std::string log_path{};  // set before boot(): the node's output goes to this file, printed by stop()
 
     bool boot(unsigned family, const std::vector<std::string>& extra = {}) {
         const unsigned tag = (family << 20U) | (static_cast<unsigned>(::getpid()) & 0xFFFFFU);
-        char tag_hex[16];
-        std::snprintf(tag_hex, sizeof(tag_hex), "%06x", tag);
+        char hex[16];
+        std::snprintf(hex, sizeof(hex), "%06x", tag);
+        tag_hex = hex;
         run_dir = std::string("/tmp/llts-safety-") + tag_hex;
         (void)std::system(("rm -rf " + run_dir).c_str());
         std::vector<std::string> args{"supervisor", "--tag", tag_hex, "--run-dir", run_dir};
-        args.insert(args.end(), extra.begin(), extra.end());
-        sup = test::spawn_exe(LLTS_NODE_PATH, args);
+        if (!default_order_age) {
+            args.insert(args.end(), {"--max-order-age-us", "1000000"});
+        }
+        args.insert(args.end(), extra.begin(), extra.end());  // the last value of an option wins
+        if (log_path.empty()) {
+            sup = test::spawn_exe(LLTS_NODE_PATH, args);
+        } else {
+            // `exec` keeps the pid: the shell only redirects the output.
+            args.insert(args.begin(), {"-c", "exec \"$0\" \"$@\" > " + log_path + " 2>&1", LLTS_NODE_PATH});
+            sup = test::spawn_exe("/bin/sh", args);
+        }
         if (sup <= 0) {
             return false;
         }
         char ctl_name[32];
-        std::snprintf(ctl_name, sizeof(ctl_name), "/l%s_ctl", tag_hex);
+        std::snprintf(ctl_name, sizeof(ctl_name), "/l%s_ctl", hex);
         if (!wait_for(30'000, [&] {
                 if (!ctl.valid() && !ctl.attach(ctl_name, sizeof(NodeControl), false)) {
                     return false;
@@ -118,6 +138,10 @@ struct Node {
         }
         const int rc = sup > 0 ? test::wait_exit(sup) : -1;
         sup = -1;
+        if (!log_path.empty()) {
+            std::fflush(stdout);
+            (void)std::system(("cat " + log_path).c_str());
+        }
         (void)std::system(("rm -rf " + run_dir).c_str());
         return rc;
     }
@@ -529,6 +553,7 @@ LLTS_TEST(GwViewFullRejectsInsteadOfSendingUntracked) {
 // ---------------------------------------------------------------------------------------------
 LLTS_TEST(NodeHotRolesZeroAllocAfterArm) {
     Node n;
+    n.log_path = "/tmp/llts-safety-alloc-" + std::to_string(::getpid()) + ".log";
     LLTS_REQUIRE(n.boot(0xBU));
     // Wait until every hot role has armed its AllocationGuard and processed some live flow.
     const std::size_t hot_slots[] = {sup::kSlotMdGw, sup::kSlotOrdGw0, sup::kSlotOrdGw1,
@@ -562,22 +587,46 @@ LLTS_TEST(NodeHotRolesZeroAllocAfterArm) {
                n.nc->md_snapshots.load(std::memory_order_relaxed) > snaps_before &&
                n.nc->procs[sup::kSlotMdGw].alloc_guard_armed.load(std::memory_order_acquire) != 0;
     }));
-    // Give all roles a brief moment of live traffic after recovery, then verify zero allocs.
+    // Live traffic after recovery with the guard armed in every hot role, then verify zero allocs.
+    // On a starved sanitizer runner the watchdog may restart a strategy and the hot standby may
+    // fence and replace the core meanwhile: a restarted role arms its guard again shortly after it
+    // is back, and the core to check is the current primary (a warm standby does not arm one).
     const uint64_t acc_after = n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreAccepted].load();
-    LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreAccepted].load() >= acc_after + 10; }));
-
+    const auto current = [&](std::size_t s) -> const sup::ProcSlot& {
+        return n.nc->procs[s == sup::kSlotCore ? n.nc->ha_primary_slot.load(std::memory_order_acquire) : s];
+    };
+    LLTS_EXPECT_TRUE(wait_for(20'000, [&] {
+        for (std::size_t s : hot_slots) {
+            if (current(s).alloc_guard_armed.load(std::memory_order_acquire) != 1U) {
+                return false;
+            }
+        }
+        return n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreAccepted].load() >= acc_after + 10;
+    }));
     for (std::size_t s : hot_slots) {
-        LLTS_EXPECT_EQ(n.nc->procs[s].alloc_guard_armed.load(std::memory_order_acquire), 1U);
-        LLTS_EXPECT_EQ(n.nc->procs[s].hot_allocs.load(std::memory_order_relaxed), 0ULL);
+        LLTS_EXPECT_EQ(current(s).hot_allocs.load(std::memory_order_relaxed), 0ULL);
     }
-    // Only the 2 injected SIGKILL crashes (ord-gw0 + md-gw) plus any watchdog hang-kill (a loaded
-    // sanitizer runner can starve a strategy past its leash; each such SIGKILL is also reaped as a
-    // crash); no SIGABRT from AllocationGuard.
+    // Only the 2 injected crashes (ord-gw0 + md-gw), plus one per watchdog hang-kill and one per
+    // core fenced by the standby.
     LLTS_EXPECT_TRUE(wait_for(5'000, [&] {
         return n.nc->crashes_handled.load(std::memory_order_relaxed) ==
-               2ULL + n.nc->hangs_detected.load(std::memory_order_relaxed);
+               2ULL + n.nc->hangs_detected.load(std::memory_order_relaxed) +
+                   n.nc->ha_takeovers.load(std::memory_order_relaxed);
     }));
     LLTS_EXPECT_EQ(n.stop(), 0);
+    // All of them are SIGKILLs. AllocationGuard aborts (SIGABRT), and an aborted core is replaced
+    // by the standby too, so the counters alone would not tell the two apart.
+    std::ifstream log(n.log_path);
+    int crashes = 0, by_sigkill = 0;
+    for (std::string line; std::getline(log, line);) {
+        if (line.find("CRASH ") != std::string::npos) {
+            ++crashes;
+            by_sigkill += line.find(", signal 9)") != std::string::npos ? 1 : 0;
+        }
+    }
+    LLTS_EXPECT_GE(crashes, 2);
+    LLTS_EXPECT_EQ(by_sigkill, crashes);
+    (void)std::remove(n.log_path.c_str());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -852,6 +901,169 @@ LLTS_TEST(NodeStandbyFencesAndKillsAStalledPrimary) {
                 static_cast<unsigned long long>(n.nc->gw_stale_epoch_rejects[0].load() +
                                                 n.nc->gw_stale_epoch_rejects[1].load()));
     LLTS_EXPECT_EQ(stop_and_replay(n), 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Order age: orders left in the order ring while the venue session was down are too old to send
+// once it is back: their price was decided before the disconnect.
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(GwRefusesOrdersThatAreTooOld) {
+    constexpr uint64_t kMax = sup::kGwMaxOrderAgeNs;
+    LLTS_EXPECT_TRUE(sup::gw_fresh(1'000, 1'000 + kMax, kMax));
+    LLTS_EXPECT_FALSE(sup::gw_fresh(1'000, 1'001 + kMax, kMax));
+    LLTS_EXPECT_TRUE(sup::gw_fresh(2'000, 1'000, kMax));     // decided after the clock was read
+    LLTS_EXPECT_FALSE(sup::gw_fresh(0, 10 * kMax, kMax));    // no timestamp: cannot be shown fresh
+    LLTS_EXPECT_TRUE(sup::gw_fresh(0, 10 * kMax, 0));        // check off
+
+    auto view = std::make_unique<sup::GwOrderView>();
+    protocol::OrderIntent o{};
+    o.client_order_id = 1;
+    o.price_ticks = 100;
+    o.qty = 2;
+    o.side = static_cast<uint8_t>(protocol::Side::BUY);
+    o.action = static_cast<uint8_t>(protocol::OrderAction::NEW);
+    LLTS_REQUIRE(sup::gw_admit_new(*view, o, true, true) == sup::GwAdmit::SEND);
+    // a duplicate of a live order is a duplicate, however old it is
+    LLTS_EXPECT_TRUE(sup::gw_admit_new(*view, o, true, false) == sup::GwAdmit::REJECT_DUPLICATE);
+    o.client_order_id = 2;
+    LLTS_EXPECT_TRUE(sup::gw_admit_new(*view, o, true, false) == sup::GwAdmit::REJECT_TOO_OLD);
+    LLTS_REQUIRE(view->find(2) != nullptr);
+    LLTS_EXPECT_EQ(view->find(2)->status, static_cast<uint8_t>(protocol::OrderStatus::REJECTED));
+    // a refused replace leaves the original alone, so that it can be changed again
+    o.action = static_cast<uint8_t>(protocol::OrderAction::REPLACE);
+    o.client_order_id = 3;
+    o.orig_client_order_id = 1;
+    LLTS_EXPECT_TRUE(sup::gw_admit_replace(*view, o, true, false) == sup::GwAdmit::REJECT_TOO_OLD);
+    LLTS_EXPECT_TRUE(view->find(3) == nullptr);
+    LLTS_EXPECT_EQ(view->find(1)->repl, 0ULL);
+    LLTS_EXPECT_TRUE(sup::gw_admit_replace(*view, o, true, true) == sup::GwAdmit::SEND);
+}
+
+namespace {
+// Age of the oldest NEW / REPLACE venue 0 was sent after a disconnect that caught orders on their
+// way, and how many were refused as too old.
+struct AgeAfterDrop {
+    bool ok{false};
+    uint64_t oldest_ns{0};
+    uint64_t refused{0};
+};
+// NEW / REPLACE orders waiting in an order ring, not counting the first message: a consumer that
+// was stopped may have handled that one already. Read-only.
+std::size_t orders_waiting(ipc::ShmSpscRing& ring) {
+    const auto* c = ring.control();
+    const uint64_t end = c->write_idx.load(std::memory_order_acquire);
+    std::size_t n = 0;
+    bool first = true;
+    for (uint64_t r = c->read_idx.load(std::memory_order_acquire); r < end;) {
+        protocol::OrderIntent o{};
+        std::memcpy(&o, ring.data() + (r & (ring.slot_capacity() - 1U)) * 64U, sizeof(o));
+        if (o.header.slot_count == 0) {
+            break;
+        }
+        n += !first && o.header.type == static_cast<uint16_t>(protocol::EventType::ORDER_INTENT) &&
+                     o.action != static_cast<uint8_t>(protocol::OrderAction::CANCEL)
+                 ? 1U
+                 : 0U;
+        first = false;
+        r += o.header.slot_count;
+    }
+    return n;
+}
+AgeAfterDrop age_after_disconnect(Node& n, uint32_t down_ms) {
+    AgeAfterDrop out{};
+    NodeControl& nc = *n.nc;
+    ipc::ShmSpscRing ring;
+    char name[48]{};
+    sup::ShmNames sn{};
+    std::snprintf(sn.tag, sizeof(sn.tag), "%s", n.tag_hex.c_str());
+    sn.make_idx(name, sizeof(name), sup::kShmOrder, 0);
+    if (ring.attach(name) != ipc::AttachStatus::OK) {
+        return out;
+    }
+    auto& sent = nc.procs[sup::kSlotOrdGw0].stat[sup::stat::kGwOrdersSent];
+    auto& cancels = nc.procs[sup::kSlotOrdGw0].stat[sup::stat::kGwCancelsSent];
+    const pid_t gw = nc.procs[sup::kSlotOrdGw0].pid.load();
+    if (gw <= 0 || !wait_for(30'000, [&] { return sent.load() > 50; })) {
+        return out;
+    }
+    // The gateway is held for a moment, so that core still routes to it, and sees the disconnect
+    // before it reads the ring again.
+    const uint64_t drops0 = nc.session_drops[0].load();
+    const uint64_t refused0 = nc.gw_too_old_rejects[0].load();
+    bool queued = false;
+    for (int attempt = 0; attempt < 20 && !queued; ++attempt) {
+        if (::kill(gw, SIGSTOP) != 0) {
+            return out;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));  // it has stopped
+        queued = wait_for(50, [&] { return orders_waiting(ring) > 0; });
+        if (!queued) {
+            (void)::kill(gw, SIGCONT);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+    nc.gw_sent_age_max_ns[0].store(0);
+    nc.fault_session_drop_ms[0].store(down_ms);
+    (void)::kill(gw, SIGCONT);
+    const bool back = wait_for(10'000, [&] { return nc.session_drops[0].load() > drops0; }) &&
+                      wait_for(30'000, [&] { return nc.session_down[0].load() == 0 && nc.session_active[0].load() != 0; });
+    const uint64_t sent0 = sent.load();
+    const uint64_t cancels0 = cancels.load();
+    const bool goes_on = wait_for(30'000, [&] { return sent.load() > sent0 + 20 && cancels.load() > cancels0; });
+    out.ok = queued && back && goes_on;
+    out.oldest_ns = nc.gw_sent_age_max_ns[0].load();
+    out.refused = nc.gw_too_old_rejects[0].load() - refused0;
+    std::printf("[order age] after a %u ms disconnect: oldest order sent %.3f ms, %llu refused as too old\n", down_ms,
+                static_cast<double>(out.oldest_ns) / 1e6, static_cast<unsigned long long>(out.refused));
+    return out;
+}
+}  // namespace
+
+LLTS_TEST(NodeOrdersLeftInTheRingOverADisconnectAreNotSent) {
+    // A gateway held in the middle of a batch finishes the batch before it sees the disconnect;
+    // nothing is left in the ring then, so the drop is repeated until it caught an order.
+    constexpr uint32_t kDownMs = 400;
+    constexpr int kAttempts = 20;
+    {
+        Node n;
+        n.default_order_age = true;
+        LLTS_REQUIRE(n.boot(0xEU));
+        LLTS_EXPECT_EQ(n.nc->gw_max_order_age_ns, sup::kGwMaxOrderAgeNs);
+        uint64_t refused = 0;
+        for (int i = 0; i < kAttempts && refused == 0; ++i) {
+            const AgeAfterDrop a = age_after_disconnect(n, kDownMs);
+            LLTS_REQUIRE(a.ok);
+            LLTS_EXPECT_TRUE(a.oldest_ns <= sup::kGwMaxOrderAgeNs);
+            refused = a.refused;
+        }
+        LLTS_EXPECT_TRUE(refused > 0);
+        LLTS_EXPECT_EQ(n.stop(), 0);
+    }
+    // the limit is a setting; without it the scenario above does send them
+    Node n;
+    LLTS_REQUIRE(n.boot(0xEU, {"--max-order-age-us", "0"}));
+    uint64_t oldest = 0;
+    for (int i = 0; i < kAttempts && oldest < kDownMs * 900'000ULL; ++i) {
+        const AgeAfterDrop a = age_after_disconnect(n, kDownMs);
+        LLTS_REQUIRE(a.ok);
+        LLTS_EXPECT_EQ(a.refused, 0U);
+        oldest = a.oldest_ns;
+    }
+    LLTS_EXPECT_TRUE(oldest >= kDownMs * 900'000ULL);  // the outage, less the loop pass it began in
+    LLTS_EXPECT_EQ(n.stop(), 0);
+}
+
+// With a limit nothing can meet every order is refused as too old: the strategies keep running, the
+// consecutive-reject breaker (venue rejects) is not involved.
+LLTS_TEST(NodeOrdersRefusedAsTooOldDoNotTripTheRejectBreaker) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0xEU, {"--max-order-age-us", "1", "--reject-breaker", "5"}));
+    LLTS_EXPECT_TRUE(wait_for(20'000, [&] {
+        return n.nc->gw_too_old_rejects[0].load() > 100 && n.nc->gw_too_old_rejects[1].load() > 100;
+    }));
+    LLTS_EXPECT_EQ(n.nc->core_reject_breaker_trips.load(), 0U);
+    LLTS_EXPECT_EQ(n.nc->core_strategy_killed_mask.load(), 0U);
+    LLTS_EXPECT_EQ(n.stop(), 0);
 }
 
 LLTS_TEST_MAIN()

@@ -22,6 +22,14 @@ enum class QuoteActionKind : uint8_t {
 // Sentinel for StrategyDecision::tif: use PipelineConfig::default_tif.
 inline constexpr exec::OuchTif kDefaultTif = static_cast<exec::OuchTif>(0xFF);
 
+// May this decision wait in the host when it cannot be sent now? Only for strategies with a
+// queue_config() (strategy/order_queue.hpp); the others are always refused, as with NEVER.
+enum class QueuePolicy : uint8_t {
+    STRATEGY_DEFAULT = 0,  // QueueConfig::enabled; IOC, FOK and MARKET never wait
+    NEVER = 1,
+    ALLOW = 2,  // IOC, FOK and MARKET too (MARKET gets its protection price when it is sent)
+};
+
 struct StrategyDecision {
     QuoteActionKind action{QuoteActionKind::NONE};
     protocol::Side side{protocol::Side::NONE};
@@ -34,7 +42,9 @@ struct StrategyDecision {
     // Per-order order type for NEW_ORDER (LIMIT or MARKET; ignored for CANCEL / REPLACE).
     // Default LIMIT keeps all existing strategies and golden hashes unchanged.
     exec::OuchOrderType order_type{exec::OuchOrderType::LIMIT};
+    QueuePolicy queue{QueuePolicy::STRATEGY_DEFAULT};
 };
+static_assert(sizeof(StrategyDecision) == 32);
 
 // Fixed-capacity batch of at most 2 decisions per book tick (1 bid + 1 ask), zero allocation.
 struct DecisionBatch {

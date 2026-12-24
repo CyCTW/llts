@@ -93,6 +93,14 @@ struct IntegerTokenBucket {
         return available_ns(now_ns) >= cost_ns;
     }
 
+    // Earliest time can_consume() holds; 0 when a token is there already (or without a limit).
+    [[nodiscard]] uint64_t next_available_ns() const noexcept {
+        if (max_msgs_per_sec == 0 || !initialized || tokens_ns >= cost_ns) {
+            return 0;
+        }
+        return last_ts_ns + (cost_ns - tokens_ns);
+    }
+
     LLTS_FORCE_INLINE void consume(uint64_t now_ns) noexcept {
         if (max_msgs_per_sec == 0) {
             return;

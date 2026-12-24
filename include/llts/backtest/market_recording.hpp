@@ -14,12 +14,14 @@
 // Recording, file I/O and the closed-loop reference allocate (std::vector / std::deque); they are
 // setup / reference code, never on a measured path.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -427,6 +429,14 @@ private:
     std::unordered_map<uint64_t, protocol::Side> side_;
 };
 
+// Virtual time of the pipeline's next time-driven work (held-back actions, order_queue.hpp), never in
+// the past. UINT64_MAX = none. At equal times every other event comes first, as in the node's loop.
+template <typename Pipe>
+[[nodiscard]] uint64_t wakeup_at(const Pipe& pipe, const common::SimulatedClock& clock) noexcept {
+    const uint64_t t = pipe.next_wakeup_ns();
+    return t < clock.now_ns() ? clock.now_ns() : t;
+}
+
 // -----------------------------------------------------------------------------------------------
 // Phase 1 closed-loop reference: the SAME exogenous tape drives a real ExchangeSimulator with our
 // pipeline attached at zero latency. Every MD datagram and exec frame enters one FIFO in emission
@@ -473,10 +483,27 @@ template <typename StrategyT>
         &outbox);
     auto pipe = std::make_unique<BtPipeline<StrategyT>>(clock, strat, transport, pcfg);
 
+    auto send_out = [&] {
+        for (auto& o : outbox) {
+            tap.begin_client_op(o.data(), o.size());
+            (void)ex.on_client_wire_bytes(o.data(), o.size(), now);
+            tap.end_client_op();
+        }
+        outbox.clear();
+    };
     std::size_t i = 0;
-    while (i < rec.tape.size()) {
-        now = rec.tape[i].ts_ns;
+    for (;;) {
+        const uint64_t next_ts = i < rec.tape.size() ? rec.tape[i].ts_ns : std::numeric_limits<uint64_t>::max();
+        const uint64_t wake = wakeup_at(*pipe, clock);
+        now = std::min(next_ts, wake);
+        if (now == std::numeric_limits<uint64_t>::max()) {
+            break;
+        }
         clock.set_ns(now);
+        if (wake < next_ts) {
+            (void)pipe->on_wakeup();
+            send_out();
+        }
         while (i < rec.tape.size() && rec.tape[i].ts_ns == now) {
             apply_flow_op(ex, rec.tape[i], rec.instrument_id);
             ++i;
@@ -497,12 +524,7 @@ template <typename StrategyT>
                 ++res.md_datagrams;
                 (void)pipe->on_md_datagram(m.bytes.data(), m.bytes.size());
             }
-            for (auto& o : outbox) {
-                tap.begin_client_op(o.data(), o.size());
-                (void)ex.on_client_wire_bytes(o.data(), o.size(), now);
-                tap.end_client_op();
-            }
-            outbox.clear();
+            send_out();
         }
     }
     const auto tob = pipe->book().top_of_book();

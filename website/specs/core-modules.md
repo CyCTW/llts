@@ -35,7 +35,7 @@ inline uint64_t ticks_to_ns(uint64_t now_ticks, const ClockCalib& c) noexcept {
 ### 無鎖環形佇列（SPSC / SPMC Sequenced Ring）
 - **128-byte Cache Line 對齊**：`write_idx` 與 `read_idx` 皆以 `alignas(128)` 隔離（同時滿足 x86 64B 與 Apple Silicon 128B 避免 False Sharing）。
 - **影子索引快取（Cached Peer Index）**：生產者本地保留 `cached_read_idx`，僅在本地快取顯示佇列滿時才執行一次 `read_idx.load(std::memory_order_acquire)`，大幅降低 MESI/MOESI 快取行跨核彈跳（Ping-Pong）。
-- **ARM64 弱記憶體序嚴格驗證**：所有跨核同步皆精準配對 `memory_order_release`（提交）與 `memory_order_acquire`（讀取），杜絕依賴 x86 TSO 隱含順序的隱性競態，並在 CI 中以 Apple Silicon + ThreadSanitizer 連續壓力驗證。
+- **ARM64 弱記憶體序嚴格驗證**：所有跨核同步皆精準配對 `memory_order_release`（提交）與 `memory_order_acquire`（讀取），杜絕依賴 x86 TSO 隱含順序的隱性競態，並在合併前的本機完整回歸中以 Apple Silicon + ThreadSanitizer 連續壓力驗證。
 - **SPMC 慢消費者保護**：行情廣播採 SPMC 序列 Ring，各策略維護各自 `read_idx`；快路徑生產者**絕不等待慢消費者**，若某策略落後超過 Ring 深度則於消費端偵測序列覆寫（Overrun）並主動觸發該策略之 `FLAG_STALE` 重建。
 
 ### `SlabObjectPool`（零配置侵入式物件池 + Generation Handle）
@@ -215,6 +215,16 @@ stateDiagram-v2
 
 - **預分配 `mmap` 滾動分段（預設模式）**：順序寫入分段檔，提供 `kill -9` 安全（資料已進入 OS page cache）；機器瞬間斷電可能遺失尚未 `msync` 之尾端，開機以對帳補齊。背景 `msync` flusher 類別已實作於 `MmapSegmentedJournal`（於 Phase 2 測試驗證）。
 - **嚴格 WAL 模式（`StrictWal`，對照實驗模式）**：強制每筆 `OrderIntent` 完成 `fdatasync` 才放行送單——**此模式本質上會對快路徑產生磁碟反壓（刻意作為對照實驗以量化持久化與尾延遲取捨）**，僅用於 Phase 2 基準與 `ChaosNode`（S10），不作為多程序節點熱路徑預設。
+
+### 訂單年齡上限（ord-gw）{#order-age}
+session 斷線、對帳中或 ord-gw 重啟時沒有人讀訂單環，環裡的訂單會留到恢復之後；它們的價格屬於已經過去的行情。因此 ord-gw 送出 `NEW` 與 `REPLACE` 前檢查 `now − header.ts_ns`（觸發決策的行情或計時器時間）：
+
+- 超過上限就不送。`NEW` 回 `REJECTED`，`REPLACE` 回原單的 `CANCEL_REJECTED`，原因都是 `RISK_LIMIT`（與 core 的行情過期檢查相同）；原單維持在場，策略依最新行情重新決定。
+- `CANCEL` 不受限，永遠送出。
+- 沒有時間戳（`ts_ns = 0`）視為過期。
+- 上限由 `llts_node supervisor --max-order-age-us N` 設定，0 為關閉。預設 **20,000 µs（20 ms）**：比最短的斷線演練（30 ms）短，斷線前留下的訂單一定過期；又高於正常交易的訂單年齡。實測 8 核 Mac、關閉上限跑 12 秒：預設模式約 57,000 筆最大 0.9 ms；`--spin`（忙等程序多於核心）約 60,000 筆最大 20.4 ms，也就是只有極端排程延遲才會拒單，而那時的價格也確實過時了。機器很忙時可調高。
+- 計數：`NodeControl::gw_too_old_rejects`（拒送筆數）與 `gw_sent_age_max_ns`（實際送出的最大年齡），節點結束時的 `summary: order age` 會印出。
+- 這些拒單的回報帶 `FLAG_STALE`：訂單沒有到過交易所，因此不計入 `--reject-breaker` 的連續拒單，也不會讓計數歸零。
 
 ### 三方對帳：core 帳本 × ord-gw 視圖 × 交易所 Open Orders + Drop Copy（GW-01，組 C 決議 3）
 - **Phase 2 單程序 / `ThreeWayReconciler`**：已完整實作並以 1,000 次 `kill -9` 驗證 **Local vs Venue Open Orders vs Drop Copy** 三方對帳（Missing Fill 補帳、Orphan 撤單、Ghost 結案）。

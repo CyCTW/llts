@@ -42,7 +42,10 @@ jobs:
         working-directory: website
         run: npm run docs:build
 
+  # Manual only (Actions -> CI -> Run workflow): the hosted macOS runners are too scarce to gate every
+  # push and PR. The gate before a merge is a full local scripts/regression.sh on the PR's head commit.
   macos-ctest:
+    if: github.event_name == 'workflow_dispatch'
     name: macOS (${{ matrix.build_type }})
     runs-on: macos-15
     timeout-minutes: 75  # > slowest per-test TIMEOUT, so a hang is reported by ctest instead of cancelling the job (no logs)

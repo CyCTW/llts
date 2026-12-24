@@ -1333,8 +1333,10 @@ private:
     void emit_ouch_rejected(uint64_t ts_ns, uint64_t clord_id, protocol::RejectReason reason,
                             uint8_t orig_type) {
         const auto meta = lookup_client_meta(clord_id);
+        // A refused cancel or replace leaves the order `clord_id` working: never a terminal record.
         const auto etype =
-            (orig_type == static_cast<uint8_t>(exec::OuchInboundType::CANCEL_ORDER))
+            (orig_type == static_cast<uint8_t>(exec::OuchInboundType::CANCEL_ORDER) ||
+             orig_type == static_cast<uint8_t>(exec::OuchInboundType::REPLACE_ORDER))
                 ? protocol::ExecType::CANCEL_REJECTED
                 : protocol::ExecType::REJECTED;
         record_drop_copy(ts_ns, clord_id, 0, meta.exchange_order_ref, 0, meta.side, etype,

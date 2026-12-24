@@ -175,6 +175,11 @@ inline constexpr std::size_t kStratIntents = 0;
 inline constexpr std::size_t kStratSnapshots = 1;
 inline constexpr std::size_t kStratReports = 2;
 inline constexpr std::size_t kStratLive = 3;
+// only strategies whose host holds actions back (strategy/order_queue.hpp)
+inline constexpr std::size_t kStratQueued = 4;    // had to wait
+inline constexpr std::size_t kStratReleased = 5;  // sent after waiting
+inline constexpr std::size_t kStratPurged = 6;    // dropped: trading stopped, the core changed, a session dropped
+inline constexpr std::size_t kStratBounced = 7;   // came back from the core, over its rate limit
 // exchange-sim
 inline constexpr std::size_t kSimMdPackets = 0;
 inline constexpr std::size_t kSimDropA = 1;
@@ -306,19 +311,34 @@ enum class GwAdmit : uint8_t {
     REJECT_LOCKED = 2,     // exit gate closed (cancel-only)
     REJECT_CAPACITY = 3,   // view full: cannot be tracked -> not sent
     REJECT_UNKNOWN = 4,    // REPLACE of an order the view does not hold live (or already changing)
+    REJECT_TOO_OLD = 5,    // decided too long ago (left in the ring over a disconnect)
 };
 
-[[nodiscard]] inline GwAdmit gw_admit_new(GwOrderView& view, const protocol::OrderIntent& o, bool gate_open) noexcept {
+// header.ts_ns is the event the strategy decided on (md-gw receive time, or the timer).
+// A NEW / REPLACE older than `max_age_ns` is not sent: the ring is not read while the session is
+// down or reconciling, or while no ord-gw runs, and the price belongs to a market that is gone.
+// No timestamp counts as too old. 0 = check off. Cancels are never subject to it.
+[[nodiscard]] constexpr bool gw_fresh(uint64_t ts_ns, uint64_t now_ns, uint64_t max_age_ns) noexcept {
+    return max_age_ns == 0 || now_ns <= ts_ns || now_ns - ts_ns <= max_age_ns;
+}
+
+// Default for the check above: shorter than the shortest disconnect drill (30 ms), so whatever a
+// drop left behind is refused, and above what trading normally shows (12 s on an 8-core Mac, no
+// limit: oldest of 57k orders 0.9 ms; with --spin, more busy processes than cores, 20.4 ms).
+inline constexpr uint64_t kGwMaxOrderAgeNs = 20'000'000ULL;
+
+[[nodiscard]] inline GwAdmit gw_admit_new(GwOrderView& view, const protocol::OrderIntent& o, bool gate_open,
+                                          bool fresh = true) noexcept {
     if (view.find(o.client_order_id) != nullptr) {
         return GwAdmit::REJECT_DUPLICATE;
     }
     GwOrderEntry* e = view.insert(o.client_order_id);
-    if (!gate_open) {
+    if (!gate_open || !fresh) {
         if (e != nullptr) {
             *e = GwOrderEntry{o.client_order_id, o.price_ticks, o.qty, 0, o.instrument_id, o.side,
                               static_cast<uint8_t>(protocol::OrderStatus::REJECTED), o.strategy_id, 1};
         }
-        return GwAdmit::REJECT_LOCKED;
+        return gate_open ? GwAdmit::REJECT_TOO_OLD : GwAdmit::REJECT_LOCKED;
     }
     if (e == nullptr) {
         return GwAdmit::REJECT_CAPACITY;
@@ -332,7 +352,8 @@ enum class GwAdmit : uint8_t {
 // (status PENDING_REPLACE, leaves 0) before anything is sent, so duplicate detection and
 // reconciliation see it; the original remembers it in `repl`. A refusal is answered with
 // CANCEL_REJECTED on the original (the canonical refused replace).
-[[nodiscard]] inline GwAdmit gw_admit_replace(GwOrderView& view, const protocol::OrderIntent& o, bool gate_open) noexcept {
+[[nodiscard]] inline GwAdmit gw_admit_replace(GwOrderView& view, const protocol::OrderIntent& o, bool gate_open,
+                                              bool fresh = true) noexcept {
     GwOrderEntry* orig = view.find(o.orig_client_order_id);
     if (orig != nullptr && orig->repl != 0) {
         // A venue may refuse a replace under the successor's id, which does not name the original:
@@ -351,6 +372,9 @@ enum class GwAdmit : uint8_t {
     }
     if (view.find(o.client_order_id) != nullptr) {
         return GwAdmit::REJECT_DUPLICATE;
+    }
+    if (!fresh) {
+        return GwAdmit::REJECT_TOO_OLD;
     }
     const GwOrderEntry base = *orig;  // insert may not move entries, but copy before writing
     GwOrderEntry* e = view.insert(o.client_order_id);
@@ -555,6 +579,8 @@ struct NodeControl {
     // ---- Group C decision 8: chaos scenarios S04 / S05 / S10 / S14 against the real node ----
     std::atomic<uint32_t> core_reject_breaker{0};          // --reject-breaker N (recorded UPDATE_PARAM)
     std::atomic<uint64_t> core_reject_breaker_trips{0};
+    uint64_t strategy_msgs_per_sec{0};  // --strategy-rate, set in Stage 0: the core's limit (recorded
+    uint64_t strategy_burst{0};         // UPDATE_PARAM); a strategy that queues counts it as well
     std::atomic<uint32_t> core_strategy_killed_mask{0};    // bit s: core strategy slot s killed
     std::atomic<uint32_t> fault_sim_reject_ms[kNumVenues]{};  // S05: venue rejects every NEW for N ms
     std::atomic<uint64_t> sim_rejects_injected[kNumVenues]{};
@@ -708,6 +734,9 @@ struct NodeControl {
     std::atomic<uint64_t> gw_view_erased[kNumVenues]{};
     std::atomic<uint64_t> gw_replaces_sent[kNumVenues]{};  // RSK-10 native REPLACE frames per venue
     std::atomic<uint64_t> gw_view_full_rejects[kNumVenues]{};  // GW-02: NEW refused, view full
+    uint64_t gw_max_order_age_ns{kGwMaxOrderAgeNs};            // --max-order-age-us, set in Stage 0
+    std::atomic<uint64_t> gw_too_old_rejects[kNumVenues]{};    // NEW / REPLACE refused, too old
+    std::atomic<uint64_t> gw_sent_age_max_ns[kNumVenues]{};    // oldest NEW / REPLACE put on the wire
     // GW-01 three-way reconciliation (Group C decision 3): core ledger <-> ord-gw view <-> venue.
     std::atomic<uint64_t> gw_recon_queries[kNumVenues]{};         // open-order queries sent to the venue
     std::atomic<uint64_t> gw_recon_venue_rows[kNumVenues]{};      // live orders the venue reported

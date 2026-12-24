@@ -183,7 +183,7 @@ cycle 422       rdy=1                op_ready：host MMIO / tick 可以進來
 - 一個封包最多下一單（slot 最小者勝出）。
 - cut-through 在觸發前**不檢查 FCS / CRC**，壞封包仍可能觸發（真實系統要靠後續撤單或 MAC 層丟棄）。
 - ShmDevice 的 MMIO 與 RX 走同一條 pipe，因此彼此序列化；且模擬模型的時間推進仍由 host 呼叫 `tick()` 驅動（實體板卡需接自由運行的板端時鐘分頻脈衝）。
-- GitHub Actions CI（`.github/workflows/ci.yml`）執行非 RTL 的全部 macOS Debug/TSan/Release CTest 與 schema `--check`，不跑 Verilator；本機有安裝 Verilator 時完整執行 RTL 目標。
+- GitHub Actions CI（`.github/workflows/ci.yml`）於每次 push / PR 執行 schema `--check` 與文件建置；非 RTL 的 macOS Debug/TSan/Release CTest 只在手動觸發時執行，不跑 Verilator。RTL 目標由合併前的本機完整回歸（`scripts/regression.sh`，需安裝 Verilator）執行。
 
 ---
 

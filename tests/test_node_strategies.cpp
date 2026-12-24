@@ -547,4 +547,65 @@ LLTS_TEST(node_runs_a_strategy_group_in_one_process) {
     std::filesystem::remove_all(dir);
 }
 
+// --strategy-rate on the real node: the core admits no more than that from each strategy, and the
+// capture, which holds the setting, replays.
+LLTS_TEST(node_limits_each_strategy_to_the_configured_rate) {
+    constexpr uint64_t kRate = 100;
+    constexpr uint64_t kBurst = 4;
+    char dir[] = "/tmp/llts-node-rate-XXXXXX";
+    LLTS_REQUIRE(::mkdtemp(dir) != nullptr);
+    sup::ShmNames names;
+    names.set(static_cast<uint32_t>(::getpid()) ^ 0x7D0000U);
+    const pid_t pid =
+        test::spawn_exe(LLTS_NODE_PATH, {"supervisor", "--run-dir", dir, "--tag", names.tag, "--duration-ms", "60000",
+                                         "--strategy-rate", "100:4", "--strategy", "0=join_touch_mm"});
+    LLTS_REQUIRE(pid > 0);
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    auto wait_until = [](auto pred) {
+        const auto deadline = Clock::now() + 45s;
+        while (!pred()) {
+            if (Clock::now() > deadline) {
+                return false;
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+        return true;
+    };
+    char name[32];
+    names.make(name, sizeof(name), sup::kShmControl);
+    ipc::ShmRegion ctl;
+    const bool attached = wait_until([&] {
+        if (!ctl.valid() && !ctl.attach(name, sizeof(sup::NodeControl), false)) {
+            return false;
+        }
+        return reinterpret_cast<sup::NodeControl*>(ctl.header())->magic.load() == sup::kNodeMagic;
+    });
+    LLTS_EXPECT_TRUE(attached);
+    if (attached) {
+        auto* nc = reinterpret_cast<sup::NodeControl*>(ctl.header());
+        LLTS_EXPECT_TRUE(wait_until([&] {
+            return nc->trading_state.load() == static_cast<uint32_t>(sup::TradingState::ARMED) &&
+                   nc->core_strategy_accepted[0].load() >= 10;
+        }));
+        const uint64_t accepted = nc->core_strategy_accepted[0].load();
+        const auto t0 = Clock::now();
+        std::this_thread::sleep_for(2s);
+        const uint64_t more = nc->core_strategy_accepted[0].load() - accepted;
+        const double secs = std::chrono::duration<double>(Clock::now() - t0).count();
+        std::printf("  %llu accepted in %.2f s at %llu per second\n", static_cast<unsigned long long>(more), secs,
+                    static_cast<unsigned long long>(kRate));
+        LLTS_EXPECT_TRUE(more > 0);
+        // the counter is published every few ms: some of it may be older than t0
+        LLTS_EXPECT_TRUE(static_cast<double>(more) <= secs * static_cast<double>(kRate) * 1.1 + static_cast<double>(kBurst));
+        LLTS_EXPECT_EQ(nc->crashes_handled.load(), 0U);
+        nc->shutdown.store(1);
+    }
+    LLTS_EXPECT_EQ(test::wait_exit(pid), 0);
+    const pid_t rp = test::spawn_exe(LLTS_NODE_PATH, {"replay", std::string(dir) + "/capture-1"});
+    LLTS_REQUIRE(rp > 0);
+    LLTS_EXPECT_EQ(test::wait_exit(rp), 0);
+    std::filesystem::remove_all(dir);
+}
+
 LLTS_TEST_MAIN()

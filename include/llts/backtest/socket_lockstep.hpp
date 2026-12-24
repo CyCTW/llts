@@ -13,10 +13,12 @@
 //
 // Setup / test code: allocates (std::deque / std::vector), spins on non-blocking sockets.
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -117,9 +119,18 @@ template <typename StrategyT>
 
     std::size_t i = 0;
     bool ok = true;
-    while (ok && i < rec.tape.size()) {
-        now = rec.tape[i].ts_ns;
+    while (ok) {
+        const uint64_t next_ts = i < rec.tape.size() ? rec.tape[i].ts_ns : std::numeric_limits<uint64_t>::max();
+        const uint64_t wake = wakeup_at(*pipe, clock);  // held-back actions
+        now = std::min(next_ts, wake);
+        if (now == std::numeric_limits<uint64_t>::max()) {
+            break;
+        }
         clock.set_ns(now);
+        if (wake < next_ts) {
+            (void)pipe->on_wakeup();
+            ok = forward_orders();
+        }
         while (i < rec.tape.size() && rec.tape[i].ts_ns == now) {
             apply_flow_op(ex, rec.tape[i], rec.instrument_id);
             ++i;

@@ -6,6 +6,7 @@
 | 需求 | 範例 | 重點 |
 | :--- | :--- | :--- |
 | 被動做市 | `examples/strategies/join_touch_mm.hpp` | 雙邊 POST_ONLY 報價、庫存傾斜與硬上限、頻繁改單 |
+| 被動做市，報價可排隊 | `examples/strategies/queued_touch_mm.hpp` | 開啟[宿主排隊](#order-queue)：前一筆改單還在途或速率用完時，新報價先等，只送最新的一筆；價差過窄時立刻撤單 |
 | 趨勢／動量 | `examples/strategies/ema_momentum_taker.hpp` | IOC 進場、DAY 被動停利、IOC 停損，混用 TIF |
 | 風控觸發 | `examples/strategies/risk_guarded.hpp` | 回撤急停 + 全撤、部位上限、本地自成交防範 |
 | 配對交易 | `examples/strategies/pairs_spread.hpp` | 兩個商品、價差均值回歸、跨腿對沖 |
@@ -74,8 +75,8 @@ static_assert(llts::strategy::HasOrderStateHook<MyStrategy>);  // 簽名寫錯�
 | `DecisionBatch` | 固定容量 2（`items[2]`），多推會被丟掉 | 一次最多兩個動作；需要更多動作時分多個 tick 或用 `submit_decisions` |
 | `NEW_ORDER` | 產生 ClOrdID → 送入 core → `on_order_submitted` | core 風控拒絕會以 `REJECTED 'O'` 回報**非同步**送回（與節點相同）；只有宿主本地拒絕才走 `on_decision_rejected` |
 | `REPLACE_ORDER` | 原生改單：產生新 ClOrdID，`qty` 為新總量；**不呼叫** `on_order_submitted` | 新 ID 只能從 `REPLACED` 回報得知（`OwnOrderBook` 會處理）；core 預設非原子預扣（最壞同時計入舊單與新單剩餘量，`PipelineConfig::atomic_replace = true` 改為只計差額） |
-| `on_order_state`（選用） | 策略實作 `on_order_state(const strategy::OrderStateEvent&)`（滿足 `HasOrderStateHook`，`strategy/order_state.hpp`）時，宿主每送出一個 `NEW`／`REPLACE`／`CANCEL` 就通知一次（`phase = SENT`），`NEW` 的通知緊接在 `on_order_submitted` 之後 | 改單的後繼 ID、目標價與目標總量、市價單轉換後的實際限價，只有這裡拿得到。被拒絕的決策，以及 core 自己發的撤單（批撤、急停）不會通知；`SENT` 只代表已交給 core，仍可能收到 `REJECTED`。轉發回呼的包裝策略要一併轉發，並以 `requires HasOrderStateHook<Inner>` 限制（包裝器自己不用這個回呼時），否則內層收不到或白付成本 |
-| 在途異動 | 每張單同時只允許一個 CANCEL 或 REPLACE 在途；第二個回傳 `THROTTLED`，不送封包 | 送之前先看 `OwnOrderView::changing()`；`OwnOrderBook` 由 `on_order_state` 與回報得知在途狀態，不必自己標記或清除 |
+| `on_order_state`（選用） | 策略實作 `on_order_state(const strategy::OrderStateEvent&)`（滿足 `HasOrderStateHook`，`strategy/order_state.hpp`）時，宿主每送出一個 `NEW`／`REPLACE`／`CANCEL` 就通知一次（`phase = SENT`），`NEW` 的通知緊接在 `on_order_submitted` 之後。[宿主排隊](#order-queue)時另有 `QUEUED`、`SUPERSEDED`、`DROPPED` | 改單的後繼 ID、目標價與目標總量、市價單轉換後的實際限價，只有這裡拿得到。被拒絕的決策，以及 core 自己發的撤單（批撤、急停）不會通知；`SENT` 只代表已交給 core，仍可能收到 `REJECTED`。轉發回呼的包裝策略要一併轉發，並以 `requires HasOrderStateHook<Inner>` 限制（包裝器自己不用這個回呼時），否則內層收不到或白付成本 |
+| 在途異動 | 每張單同時只允許一個 CANCEL 或 REPLACE 在途；第二個回傳 `THROTTLED`，不送封包。想改成先等待再送出，見[宿主排隊](#order-queue) | 送之前先看 `OwnOrderView::changing()`；`OwnOrderBook` 由 `on_order_state` 與回報得知在途狀態，不必自己標記或清除 |
 | `EXECUTED` 回報 | 只有 ClOrdID、量、價、剩餘量，**沒有買賣方向** | 方向要用自己的委託表查（`OwnOrderBook::on_exec_report` 回傳 `OwnFill.side`） |
 | `REJECTED` 回報 | `orig_msg_type` 是 `'O'`（新單）、`'X'`（撤單）、`'U'`（改單） | 新單被拒才代表委託結束；改撤單被拒時原委託仍在 |
 
@@ -91,7 +92,7 @@ static_assert(llts::strategy::HasOrderStateHook<MyStrategy>);  // 簽名寫錯�
 | `kWorking` | 掛在交易所，沒有變更在途 |
 | `kLeavingFlying` | 在目前的價位；撤單或改單已送出 |
 | `kArrivingFlying` | 已送出的改單的目標價 |
-| `kNewQueued`、`kLeavingQueued`、`kArrivingQueued`、`kTransitFlying` | 供宿主排隊功能使用。宿主目前一律立刻送出，所以不會出現 |
+| `kNewQueued`、`kLeavingQueued`、`kArrivingQueued`、`kTransitFlying` | 動作還在宿主等待（`kTransitFlying` 是在途改單的目標價，之後還有一筆改單在等）。只有開啟[宿主排隊](#order-queue)才會出現 |
 
 **每個查詢都必須寫明要算哪些狀態**，沒有預設值，少寫就不能編譯。常用的組合：
 
@@ -133,6 +134,67 @@ if (const OwnOrderView* o = orders_.first(Side::BUY, leg::kAll); o != nullptr &&
 
 較簡單的 `OwnOrderTracker` 仍然保留，適合只送 IOC、從不改單或撤單的策略（例如 `pairs_spread.hpp`）。
 
+### 宿主排隊：現在送不出去的動作先等著 {#order-queue}
+
+預設情況下，送不出去的決策會立刻以 `THROTTLED` 拒絕，由策略自己重試。開啟排隊後，宿主替策略保留最新的決策，等可以送的時候再送。**預設關閉**；沒有定義 `queue_config` 的策略，佇列不會編譯進宿主，行為與延遲都不變。
+
+```cpp
+[[nodiscard]] llts::strategy::QueueConfig queue_config() const noexcept {
+    return {.enabled = true, .ttl_ns = 10'000'000, .max_queued_new = 16, .max_drift_ticks = 0};
+}
+void on_order_state(const llts::strategy::OrderStateEvent& e) noexcept { orders_.on_order_state(e); }  // 必須有
+```
+
+| 設定 | 意思 | 預設 |
+| :--- | :--- | :--- |
+| `enabled` | 是否啟用 | `false` |
+| `ttl_ns` | 新單、改單從最後一次決策起最多等多久（1 ns 至 1 秒） | 10 ms |
+| `max_queued_new` | 最多幾張新單同時等待；超過的以 `THROTTLED` 拒絕 | 16 |
+| `max_drift_ticks` | 中價自決策後移動超過這個距離就放棄；0 = 不檢查 | 0 |
+
+**什麼時候會等：** 同一張單已有改單在途，又要再改（`CHANGE_IN_FLIGHT`）；新單、改單超過策略的訊息速率（`RATE_LIMIT`）；或意圖環已滿（`RING_FULL`）。
+
+**訊息速率**就是 core 的 `max_msgs_per_sec` 與 `burst`（見[風控設定](#四、風控設定)），宿主自己也計一份，額度用完就先等，等到下一個 token 的時間立刻送出，不必猜重試時機。撤單不受限。額度以 core 為準：兩邊算得不一樣時，core 會拒絕並附上可以重試的時間，宿主把動作放回原來的順位、沿用原來的 ID，時間到了再送；策略看到的是 `QUEUED`，原因 `CORE_THROTTLED`，不是拒絕。以下情況不放回，照一般拒絕處理：送出後已要求撤單、期間交易停止過、該決策指定 `NEVER`，或這張新單後面已經又送出改單。交易所回的 `THROTTLED` 沒有重試時間，一律當作拒絕。
+
+| 目前的情況 | 新決策 | 結果 |
+| :--- | :--- | :--- |
+| 改單在途 | 再改單 | 等待；已有等待中的改單就被取代，只留最新的一筆 |
+| 改單在途 | 撤單 | 立刻交給 core，由 core 在改單有結果後送出；等待中的改單作廢 |
+| 已要求撤單 | 改單 | 以 `THROTTLED` 拒絕，撤單不會收回 |
+| 新單還在等 | 改單 | 直接修改等待中的新單，不送封包；策略收到 `REPLACED`，順位不變 |
+| 新單還在等 | 撤單 | 直接移除，不送封包；策略收到 `CANCELED` |
+
+**送出順序：** 先撤單，再改單，最後新單；同類依先後順序。有速率限制時，新決策不會越過已在等待的動作：有改單在等，新單就跟著等。改單有結果後，等待中的改單會改以後繼 ID 為原單送出；如果委託已經在目標價量上，就省下這一筆（`DROPPED`，原因 `ALREADY_AT_TARGET`）。等待期間成交量已達到改單的新總量時，改送撤單。
+
+**風控在送出時才做**，等待中的動作不預扣曝險，所以策略計算部位上限時要把等待中的量算進去（`leg::kAll`，而不是 `kMayTrade`）。
+
+**等待中的動作可能被放棄。** 策略會收到 `DROPPED` 與原因：等太久（`EXPIRED`）、價格偏離（`PRICE_DRIFT`）、委託已結束（`ORDER_DONE`）、交易停止（`TRADING_LOCKED`、`KILLED`）、交易所斷線或 gateway 崩潰（`SESSION_DROPPED`）、core 重啟或接手（`CORE_CHANGED`）。
+
+- 新單被放棄時，另外收到 `REJECTED 'O'`，這張單就此結束。
+- 改單被放棄時，另外收到 `REJECTED 'U'`，原單照舊。例外：前一筆改單還在途時只有 `DROPPED`，因為回報只帶原單 ID，會和前一筆的結果混淆。
+- 撤單不會逾時，也不會被放棄。
+
+單筆決策可以用 `StrategyDecision::queue` 覆寫：`NEVER` 一律不等，`ALLOW` 允許等待。預設（`STRATEGY_DEFAULT`）依設定，但 IOC、FOK 與市價單不等。等待的市價單在送出時才依當時的行情計算保護價。
+
+`OwnOrderBook` 已支援這些狀態：開啟排隊後，用 `o->target_price()` 判斷報價是否已經朝目標前進，只有 `o->cancel_requested()` 時才不能再改。反應沒有延遲時（零延遲回測），策略會看到自己的報價立刻改變最佳價，因此仍需要最短重報間隔，否則會不停追自己的單。
+
+**完整範例：`examples/strategies/queued_touch_mm.hpp`。** 每邊一張報價，一直朝最新的最佳價移動。和不排隊的寫法相比，只有四處不同：
+
+1. 定義 `queue_config()` 開啟排隊，並實作 `on_order_state()`。
+2. 用 `target_price()` 判斷報價要去哪裡，而不是看有沒有變更在途。
+3. 不必自己重試。被放棄的動作（`DROPPED`）也不用處理，下一次行情更新會依當時的市場重新決定。
+4. 改單沿用原本的總量，因此全部成交也不會超過庫存上限。
+
+同一個策略開啟與關閉排隊的回測比較（`QueueVenue`、80,000 步合成行情，`tests/test_queued_strategy.cpp` 會印出）：
+
+| 速率上限 | 延遲 | 排隊：送給 core／被拒 | 不排隊：送給 core／被拒 | 成交筆數（排隊／不排隊） |
+| :--- | :--- | :--- | :--- | :--- |
+| 無 | 實測分布 | 8,635 / 942 | 8,109 / 2,021 | 3,797 / 3,699 |
+| 每秒 5,000 筆 | 10 µs | 7,125 / 130 | 15,709 / 8,569 | 3,784 / 3,775 |
+| 每秒 5,000 筆 | 實測分布 | 7,120 / 939 | 13,578 / 8,093 | 3,455 / 3,422 |
+
+有速率上限時，排隊讓送出的訊息少了約一半，成交筆數略多。這是合成行情的結果，只說明機制，不代表實盤獲利。實測延遲下，排隊時剩下的拒絕約八成是改單送到時原單已經成交（`UNKNOWN_ORDER`），其餘是 `POST_ONLY` 會穿價；沒有動作因為等太久而被放棄。
+
 ## 三、每筆委託的 TIF、OrderType 與交易所語意
 
 `PipelineConfig::default_tif` 是預設值；`StrategyDecision::tif` 可以逐筆覆寫（`strategy::kDefaultTif` 代表用預設值），新單與改單都適用。`StrategyDecision::order_type` 預設 `LIMIT`，也可指定 `exec::OuchOrderType::MARKET`（僅 `NEW_ORDER`）：送市價單時 `price_ticks` 可填 `0`；策略宿主會把它轉成**有保護的 IOC 限價單**（價格 = 對側最差可見檔位 ±`PipelineConfig::market_protection_ticks`），回測與節點相同；沒有對側檔位時本地拒絕（`INVALID_PRICE`）。下表的 `MARKET` 列描述的是交易所模擬器收到原生市價單時的行為。
@@ -157,7 +219,7 @@ if (const OwnOrderView* o = orders_.first(Side::BUY, leg::kAll); o != nullptr &&
 | `max_order_qty`、`max_notional_ticks` | 單筆數量與名目（`price * qty`）上限 | 500 / 1e11 |
 | `price_collar_bps` | 限價偏離參考價（BBO 中價）上限，0 = 關閉；尚無中價時略過 | 500 |
 | `max_open_orders` | 在場委託筆數上限（只檢查新單），0 = 不限 | 0 |
-| `max_msgs_per_sec`、`burst` | 新單、改單的整數 token bucket；超過回傳 `THROTTLED`，**撤單不受限**，0 = 關閉 | 0 |
+| `max_msgs_per_sec`、`burst` | 新單、改單的整數 token bucket；超過回傳 `THROTTLED`，**撤單不受限**，0 = 關閉。開啟[宿主排隊](#order-queue)時改為等到有額度再送 | 0 |
 | `max_loss_ticks` | 以 BBO 中價計算已實現 + 未實現損益，`<= -max_loss_ticks` 即急停並全撤，0 = 關閉 | 0 |
 | `self_trade_prevention` | 新單、市價單或改單會碰到自己反方向在場委託（含撤單在途者）時拒絕（`SELF_TRADE`），不送出 | `false` |
 | `trading_armed`、`kill_flag` | 未武裝或急停時拒絕新單與改單；撤單永遠放行 | `false`（RSK-07）/ `false` |
@@ -180,7 +242,7 @@ if (const OwnOrderView* o = orders_.first(Side::BUY, leg::kAll); o != nullptr &&
 | 10 | `THROTTLED` | 訊息頻率 |
 | 11 | `SELF_TRADE` | 自成交（只在 `self_trade_prevention` 開啟時檢查） |
 
-組 C 決議 1 之後管線內就是 core，帳本相同（`oms()` 回傳的 `PipelineLedger` 是 core 帳本的唯讀檢視）；STP 檢查整個帳戶（跨策略）的在場單，管線只有一個策略時等同本策略，並可用 `StpPolicy::CANCEL_RESTING` 改成「撤掉被穿的舊單、放行新單」。`InlinePreTradeRisk`（Tier 1 / 硬體鏡像）的護欄、名目、最壞部位與 STP 判斷也改用同一組 `risk::rules` 函式。`llts_node` 的 core 在上述 11 項通過後，另外執行 Tier 1 閘門（RSK-01/02：全域／帳戶／策略／商品多層 kill、漲跌停帶、行情過期、含 `hw_reserved` 的最壞曝險），這些是節點獨有、回測沒有對應的檢查。
+組 C 決議 1 之後管線內就是 core，帳本相同（`oms()` 回傳的 `PipelineLedger` 是 core 帳本的唯讀檢視）；STP 檢查整個帳戶（跨策略）的在場單，管線只有一個策略時等同本策略，並可用 `StpPolicy::CANCEL_RESTING` 改成「撤掉被穿的舊單、放行新單」。`InlinePreTradeRisk`（Tier 1 / 硬體鏡像）的護欄、名目、最壞部位與 STP 判斷也改用同一組 `risk::rules` 函式。`llts_node` 的 core 在上述 11 項通過後，另外執行 Tier 1 閘門（RSK-01/02：全域／帳戶／策略／商品多層 kill、漲跌停帶、行情過期、含 `hw_reserved` 的最壞曝險），這些是節點獨有、回測沒有對應的檢查。 節點上 core 放行之後，`ord-gw` 還會拒送決策超過 20 ms 的新單與改單（`RISK_LIMIT`，見[訂單年齡上限](/specs/core-modules#order-age)）。
 
 回測與節點要用同一份設定時，直接把同一個物件給兩邊：
 

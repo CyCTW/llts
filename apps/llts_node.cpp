@@ -31,9 +31,13 @@
 //   --journal-delay-us N   fault injection: journald sleeps N us after every batch (slow disk).
 //   --journal-stall-ms N   fault injection: SIGSTOP journald for N ms, --journal-stall-at-ms T after ARM.
 //   --journal-flood N      fault injection: N DISARM commands while journald is stopped (forces a GAP).
+//   --max-order-age-us N   ord-gw refuses a NEW / REPLACE decided more than N us ago (default 20000;
+//                          0 = off). Cancels are always sent.
 //   --snapshot-every N     hot-standby core writes a state snapshot every N WAL records (default 200000).
 //   --hw-rule SPEC         HAL-01: core arms one one-shot hardware rule SIDE:le|ge:TRIGGER:QUOTA:QTY[:OFFSET]
 //   --hw-wd-us N           HAL-01: hardware watchdog timeout in microseconds (default 5000).
+//   --strategy-rate N[:B]  the core admits at most N NEW / REPLACE per second from each strategy, B at
+//                          once (default 0 = no limit, B = 1). Cancels are not counted.
 //   --replay               replay this boot's capture offline after shutdown and print the verdict.
 //
 // The supervisor creates every SHM segment (Stage 0), starts the workers in Stage 1..5 order,
@@ -1157,6 +1161,8 @@ int run_hosted(WorkerCtx& w, unsigned sid, sup::StrategyMain main) {
     io.fills = &fills;
     io.host.instrument_id = sup::kInstrument;
     io.host.strategy_id = static_cast<uint8_t>(sid);
+    io.host.max_msgs_per_sec = w.nc->strategy_msgs_per_sec;
+    io.host.burst = w.nc->strategy_burst;
     // IPC-04: (boot_epoch, incarnation) are both encoded, see node_order_ids.hpp
     io.ids = sup::strategy_order_ids(w.nc->boot_epoch, w.slot->generation.load(), static_cast<uint8_t>(sid));
     io.node = &node;
@@ -1176,6 +1182,20 @@ int run_hosted(WorkerCtx& w, unsigned sid, sup::StrategyMain main) {
     io.ids_for = [](void* p, uint8_t member_sid) {
         const auto* n = static_cast<Node*>(p);
         return sup::strategy_order_ids(n->w->nc->boot_epoch, n->w->slot->generation.load(), member_sid);
+    };
+    io.era = [](void* p) {
+        const NodeControl& nc = *static_cast<Node*>(p)->w->nc;
+        sup::TradingEra e{};
+        e.arms = nc.arm_count.load(std::memory_order_relaxed);
+        e.core_epoch = nc.ha.fencing_epoch.load(std::memory_order_relaxed);
+        for (const auto& d : nc.session_drops) {
+            e.session_drops += d.load(std::memory_order_relaxed);
+        }
+        for (const std::size_t gw : {sup::kSlotOrdGw0, sup::kSlotOrdGw1}) {
+            e.session_drops += nc.procs[gw].restarts.load(std::memory_order_relaxed);  // the session died with it
+        }
+        e.killed_mask = nc.core_strategy_killed_mask.load(std::memory_order_relaxed);
+        return e;
     };
     io.idle = [](void* p, bool did_work) { static_cast<Node*>(p)->w->idle(did_work); };
     io.stat = [](void* p, std::size_t i, uint64_t v) { static_cast<Node*>(p)->w->stat(i, v); };
@@ -1633,6 +1653,17 @@ int run_core(WorkerCtx& w) {
                           static_cast<uint8_t>(protocol::ControlScope::GLOBAL), cmd_id++);
         c.header.src_id = 2;
         c.value_ticks = rb;
+        (void)wal.put(Kind::CONTROL_APPLIED, c, xproc_now_ns());
+        decisions->control(c, sink);
+    }
+    // The strategies' message rate: recorded in the same way.
+    if (const auto& l = decisions->eng.strategy_limits(0);
+        w.nc->strategy_msgs_per_sec != l.max_msgs_per_sec || w.nc->strategy_burst != l.burst) {
+        auto c = make_cmd(protocol::ControlCmdType::UPDATE_PARAM, core::kParamStrategyRate,
+                          static_cast<uint8_t>(protocol::ControlScope::GLOBAL), cmd_id++);
+        c.header.src_id = 2;
+        c.value_ticks = static_cast<int64_t>(w.nc->strategy_msgs_per_sec);
+        c.param1 = w.nc->strategy_burst;
         (void)wal.put(Kind::CONTROL_APPLIED, c, xproc_now_ns());
         decisions->control(c, sink);
     }
@@ -2335,6 +2366,19 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
     w.drain_done = [&] {
         return w.nc->core_done.load(std::memory_order_acquire) != 0 && orq.peek() == nullptr && !recon.active;
     };
+    // age of the decision behind a NEW / REPLACE. The clock is read per order: this loop may
+    // have been blocked since `now` was taken.
+    const uint64_t max_order_age_ns = w.nc->gw_max_order_age_ns;
+    uint64_t too_old = w.nc->gw_too_old_rejects[v].load(std::memory_order_relaxed);  // goes on after a restart
+    auto order_fresh = [&](const protocol::OrderIntent& o, uint64_t t) noexcept {
+        return sup::gw_fresh(o.header.ts_ns, t, max_order_age_ns);
+    };
+    auto note_age = [&](const protocol::OrderIntent& o, uint64_t t) noexcept {
+        const uint64_t age = t > o.header.ts_ns ? t - o.header.ts_ns : 0;
+        if (age > w.nc->gw_sent_age_max_ns[v].load(std::memory_order_relaxed)) {
+            w.nc->gw_sent_age_max_ns[v].store(age, std::memory_order_relaxed);
+        }
+    };
     HotAllocGuard alloc_guard;
     uint64_t session_down_until = 0;
     while (!w.stop()) {
@@ -2475,7 +2519,9 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                     w.nc->gw_stale_epoch_rejects[v].fetch_add(1, std::memory_order_relaxed);
                     push_exec(r);
                 } else if (o.action == static_cast<uint8_t>(protocol::OrderAction::NEW)) {
-                    const sup::GwAdmit adm = sup::gw_admit_new(view, o, sup::exit_gate_open(*w.nc));
+                    const uint64_t read_ns = xproc_now_ns();
+                    const sup::GwAdmit adm =
+                        sup::gw_admit_new(view, o, sup::exit_gate_open(*w.nc), order_fresh(o, read_ns));
                     bool skip_wire = false;
                     if (adm == sup::GwAdmit::SEND) {
                         // Fault injection: view written, process "dies" before the wire.
@@ -2489,6 +2535,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                     if (adm == sup::GwAdmit::SEND && skip_wire) {
                         ++sent;
                     } else if (adm == sup::GwAdmit::SEND) {
+                        note_age(o, read_ns);
                         (void)ad.send_new(o, now);
                         const uint64_t t = xproc_now_ns();
                         if (o.header.ts_ns != 0 && t > o.header.ts_ns) {
@@ -2513,6 +2560,15 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                                 schedule_retire(o.client_order_id, now);
                             }
                             r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::TRADING_LOCKED);
+                        } else if (adm == sup::GwAdmit::REJECT_TOO_OLD) {
+                            // Same reason as core's own stale-market check; FLAG_STALE tells it from
+                            // a venue reject (core's consecutive-reject breaker).
+                            r.header.flags |= protocol::FLAG_STALE;
+                            w.nc->gw_too_old_rejects[v].store(++too_old, std::memory_order_relaxed);
+                            if (view.find(o.client_order_id) != nullptr) {
+                                schedule_retire(o.client_order_id, now);
+                            }
+                            r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::RISK_LIMIT);
                         } else {
                             // GW-02: the view is full -> the order could not be tracked by duplicate
                             // detection / reconciliation / retirement: never send it.
@@ -2525,8 +2581,11 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                         push_exec(r);
                     }
                 } else if (o.action == static_cast<uint8_t>(protocol::OrderAction::REPLACE)) {
-                    const sup::GwAdmit adm = sup::gw_admit_replace(view, o, sup::exit_gate_open(*w.nc));
+                    const uint64_t read_ns = xproc_now_ns();
+                    const sup::GwAdmit adm =
+                        sup::gw_admit_replace(view, o, sup::exit_gate_open(*w.nc), order_fresh(o, read_ns));
                     if (adm == sup::GwAdmit::SEND) {
+                        note_age(o, read_ns);
                         (void)ad.send_replace(o, now);
                         ++replaces;
                     } else {
@@ -2537,8 +2596,13 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                             adm == sup::GwAdmit::REJECT_LOCKED      ? protocol::RejectReason::TRADING_LOCKED
                             : adm == sup::GwAdmit::REJECT_DUPLICATE ? protocol::RejectReason::DUPLICATE_ORDER
                             : adm == sup::GwAdmit::REJECT_UNKNOWN   ? protocol::RejectReason::UNKNOWN_ORDER
+                            : adm == sup::GwAdmit::REJECT_TOO_OLD   ? protocol::RejectReason::RISK_LIMIT
                                                                     : protocol::RejectReason::NO_ROUTE);
                         locked += adm == sup::GwAdmit::REJECT_LOCKED ? 1U : 0U;
+                        if (adm == sup::GwAdmit::REJECT_TOO_OLD) {
+                            r.header.flags |= protocol::FLAG_STALE;
+                            w.nc->gw_too_old_rejects[v].store(++too_old, std::memory_order_relaxed);
+                        }
                         push_exec(r);
                     }
                 } else {
@@ -3133,9 +3197,16 @@ struct Supervisor {
     sup::NodeControl::HwRuleConfig hw_rule{};
     uint32_t hw_wd_us{5'000};
     uint32_t reject_breaker{0};  // Group C decision 8: --reject-breaker N (0 = off)
+    uint64_t max_order_age_us{sup::kGwMaxOrderAgeNs / 1000U};  // --max-order-age-us N (0 = off)
+    uint64_t strategy_msgs_per_sec{capture::Decisions::kStrategyLimits.max_msgs_per_sec};  // --strategy-rate
+    uint64_t strategy_burst{capture::Decisions::kStrategyLimits.burst};
     uint64_t cmd_id{1};
     uint64_t t0{0};
     uint64_t arm_token{0};  // RSK-06: per-boot random token, handed to core + ctrl only
+    // SUP-03: set once the last step of the boot (stage 5) has armed trading. Until then only that
+    // step asks for a global ARM; it repeats the request until the core accepts it, so a core
+    // restart or journal back-pressure during the boot needs no ARM of its own.
+    bool boot_armed{false};
     bool pending_core_rearm{false};
     // Post-core-crash ARM is retried (fresh command id) until core accepts it, like Stage 5:
     // a single refusal (e.g. md_synced briefly 0 or WAL not yet admitting after replay) must
@@ -3194,6 +3265,9 @@ struct Supervisor {
         nc->hw_rule = hw_rule;
         nc->hw_wd_timeout_us = hw_wd_us;
         nc->core_reject_breaker = reject_breaker;
+        nc->gw_max_order_age_ns = max_order_age_us * 1000U;
+        nc->strategy_msgs_per_sec = strategy_msgs_per_sec;
+        nc->strategy_burst = strategy_burst;
         nc->strat_quote_interval_ns = quote_interval_us * 1'000ULL;
         for (unsigned s = 0; s < sup::kNumStrategies; ++s) {
             std::snprintf(nc->strategy_name[s], sizeof(nc->strategy_name[s]), "%s",
@@ -3481,11 +3555,15 @@ struct Supervisor {
                     send_core_cmd(protocol::ControlCmdType::ARM_TRADING, s, protocol::ControlScope::STRATEGY);
                 }
             }
-            nc->arm_request.store(1, std::memory_order_release);
-            log("core replayed + reconciled -> ARM_TRADING requested via ctrl");
-            core_rearm_next_ns = now + 200'000'000ULL;
-            core_rearm_deadline_ns = now + 60'000'000'000ULL;
-            core_rearm_rejects0 = nc->arm_rejects.load(std::memory_order_relaxed);
+            if (boot_armed) {
+                nc->arm_request.store(1, std::memory_order_release);
+                log("core replayed + reconciled -> ARM_TRADING requested via ctrl");
+                core_rearm_next_ns = now + 200'000'000ULL;
+                core_rearm_deadline_ns = now + 60'000'000'000ULL;
+                core_rearm_rejects0 = nc->arm_rejects.load(std::memory_order_relaxed);
+            } else {
+                log("core replayed + reconciled during the boot -> stage 5 will arm");
+            }
         }
         if (core_rearm_next_ns != 0) {
             if (nc->trading_state.load() == static_cast<uint32_t>(sup::TradingState::ARMED) || pending_core_rearm ||
@@ -3523,7 +3601,8 @@ struct Supervisor {
 
     // Journal back-pressure: surface alerts, and once the core reports a clean recovery
     // (lag drained, fresh reconciliation, flat) request a new ARM. The core only accepts an
-    // ARM issued after its recovery barrier; a latched journal fault never re-arms.
+    // ARM issued after its recovery barrier; a latched journal fault never re-arms. During the boot
+    // the ARM is left to stage 5.
     void watch_journal() {
         const uint64_t alerts = nc->journal_alerts.load(std::memory_order_relaxed);
         const uint64_t locks = nc->journal_lock_events.load(std::memory_order_relaxed);
@@ -3538,7 +3617,7 @@ struct Supervisor {
             seen_locks = locks;
         }
         const uint64_t now = xproc_now_ns();
-        if (nc->journal_recovery_ready.load(std::memory_order_acquire) != 0 && nc->journal_fault.load() == 0 &&
+        if (boot_armed && nc->journal_recovery_ready.load(std::memory_order_acquire) != 0 && nc->journal_fault.load() == 0 &&
             nc->shutdown.load() == 0 && !pending_core_rearm && now - last_recovery_arm_ns > 100'000'000ULL) {
             last_recovery_arm_ns = now;
             nc->arm_request.store(1, std::memory_order_release);
@@ -3623,6 +3702,7 @@ struct Supervisor {
             })) {
             return fail("Stage 5 ARM timeout");
         }
+        boot_armed = true;
         log("Stage 5: strategies warm, ARM_TRADING applied -> TRADING=ARMED (boot %.1f ms)",
             static_cast<double>(xproc_now_ns() - nc->stage_ts_ns[0].load()) / 1e6);
         if (journal_delay_us != 0) {
@@ -3967,6 +4047,13 @@ struct Supervisor {
             static_cast<unsigned long long>(gw0.stat[sup::stat::kGwT2tP50].load()),
             static_cast<unsigned long long>(gw0.stat[sup::stat::kGwT2tP99].load()),
             static_cast<unsigned long long>(gw0.stat[sup::stat::kGwT2tP999].load()));
+        log("summary: order age limit=%llu us | oldest NEW/REPLACE sent OUCH=%llu FIX=%llu ns | refused as too old "
+            "OUCH=%llu FIX=%llu",
+            static_cast<unsigned long long>(nc->gw_max_order_age_ns / 1000U),
+            static_cast<unsigned long long>(nc->gw_sent_age_max_ns[0].load()),
+            static_cast<unsigned long long>(nc->gw_sent_age_max_ns[1].load()),
+            static_cast<unsigned long long>(nc->gw_too_old_rejects[0].load()),
+            static_cast<unsigned long long>(nc->gw_too_old_rejects[1].load()));
         const uint64_t gen = nc->sim_msgs.load();
         const uint64_t fwd = nc->md_fwd_msgs.load();
         const uint64_t gap = nc->md_gap_msgs.load();
@@ -4064,6 +4151,17 @@ int supervisor_main(int argc, char** argv) {
             s.hw_wd_us = static_cast<uint32_t>(std::max<unsigned long long>(10, std::strtoull(argv[++i], nullptr, 10)));
         } else if (a == "--reject-breaker" && i + 1 < argc) {
             s.reject_breaker = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (a == "--max-order-age-us" && i + 1 < argc) {
+            s.max_order_age_us = std::strtoull(argv[++i], nullptr, 10);
+        } else if (a == "--strategy-rate" && i + 1 < argc) {
+            unsigned long long rate = 0, burst = 1;
+            const int n = std::sscanf(argv[++i], "%llu:%llu", &rate, &burst);
+            if (n < 1 || rate > 1'000'000'000ULL || burst == 0) {
+                std::fprintf(stderr, "bad --strategy-rate '%s' (N[:BURST])\n", argv[i]);
+                return 1;
+            }
+            s.strategy_msgs_per_sec = rate;
+            s.strategy_burst = rate != 0 ? burst : 0;
         } else if (a == "--replay") {
             s.replay_after = true;
         } else if (a == "--strategy" && i + 1 < argc) {
@@ -4399,7 +4497,7 @@ int main(int argc, char** argv) {
                  "              [--strategy-kill-drill K] [--strategy-leash-ms MS]\n"
                  "              [--jtp-slots N] [--journal-delay-us N] [--journal-stall-ms N]\n"
                  "              [--journal-stall-at-ms T] [--journal-flood N] [--snapshot-every N] [--hw-rule SPEC] [--hw-wd-us N]\n"
-                 "              [--reject-breaker N] [--replay]\n"
+                 "              [--reject-breaker N] [--max-order-age-us N] [--strategy-rate N[:BURST]] [--replay]\n"
                  "              [--strategy SID=NAME]...\n"
                  "  %s strategies\n"
                  "  %s replay <run-dir>/capture-<boot-epoch>\n"

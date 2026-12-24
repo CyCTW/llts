@@ -503,6 +503,50 @@ LLTS_TEST(trading_core_drop_copy_applies_each_fill_once) {
     LLTS_EXPECT_EQ(tc->eng.order(21)->leaves, 4);
 }
 
+// Over the core's rate limit: the refusal names the exact time of the next token, in the price field.
+// Every other refusal carries 0 there, THROTTLED for a change in flight included.
+LLTS_TEST(trading_core_says_when_to_retry_after_a_rate_limit) {
+    constexpr uint64_t kGap = 1'000'000;  // 1000 messages per second
+    core::TradingCoreConfig cfg{};
+    cfg.strategy_slots = 4;
+    cfg.rings = 2;
+    cfg.strategy_limits = loose_limits();
+    cfg.strategy_limits.max_msgs_per_sec = 1'000;
+    cfg.strategy_limits.burst = 2;
+    cfg.ack_timeout_ns = 0;
+    auto tc = std::make_unique<core::TradingCore<core::NodeCoreTraits>>(cfg);
+    tc->eng.set_trading_armed(true);
+    RecSink s;
+    auto send = [&](protocol::OrderAction a, uint64_t id, uint64_t orig, uint64_t now) {
+        const std::size_t orders = s.orders.size();
+        tc->intent(core::CoreInput{intent(a, id, orig, a == protocol::OrderAction::NEW ? Side::BUY : Side::NONE, 100, 10, 0),
+                                   1U, 0, 1U}, now, s);
+        return s.orders.size() == orders + 1;
+    };
+    constexpr uint64_t t0 = 5'000'000'000ULL;
+    LLTS_EXPECT_TRUE(send(protocol::OrderAction::NEW, 21, 0, t0));
+    LLTS_EXPECT_TRUE(send(protocol::OrderAction::NEW, 22, 0, t0 + 10));
+    tc->report(rep(21, ExecType::NEW_ACK, 100, 0, 10), s);
+
+    // both tokens gone; the next one is there kGap after the first was taken
+    LLTS_EXPECT_FALSE(send(protocol::OrderAction::NEW, 23, 0, t0 + 20));
+    LLTS_EXPECT_EQ(s.notes.back().first.reject_reason, static_cast<uint8_t>(RejectReason::THROTTLED));
+    LLTS_EXPECT_EQ(s.notes.back().first.last_price_ticks, static_cast<int64_t>(t0 + kGap));
+    LLTS_EXPECT_FALSE(send(protocol::OrderAction::REPLACE, 24, 21, t0 + 30));
+    LLTS_EXPECT_EQ(s.notes.back().first.exec_type, static_cast<uint8_t>(ExecType::CANCEL_REJECTED));
+    LLTS_EXPECT_EQ(s.notes.back().first.exec_id, 24U);
+    LLTS_EXPECT_EQ(s.notes.back().first.last_price_ticks, static_cast<int64_t>(t0 + kGap));
+
+    // the time is exact, and the refused id is still good
+    LLTS_EXPECT_FALSE(send(protocol::OrderAction::REPLACE, 24, 21, t0 + kGap - 1));
+    LLTS_EXPECT_TRUE(send(protocol::OrderAction::REPLACE, 24, 21, t0 + kGap));
+
+    // a change in flight: also THROTTLED, but nobody knows until when
+    LLTS_EXPECT_FALSE(send(protocol::OrderAction::REPLACE, 25, 21, t0 + 9 * kGap));
+    LLTS_EXPECT_EQ(s.notes.back().first.reject_reason, static_cast<uint8_t>(RejectReason::THROTTLED));
+    LLTS_EXPECT_EQ(s.notes.back().first.last_price_ticks, 0);
+}
+
 // SUP-04 (Group C decision 5): a core state snapshot is a faithful cut of the replicated
 // history - a core loaded from it and then fed the remaining records ends byte-identical to the
 // core that saw everything; a damaged newest snapshot falls back to the previous one.
@@ -524,6 +568,46 @@ void drive(C& c, RecSink& s, uint64_t clord, uint64_t exec_id) {
     c.report(f, s);
 }
 }  // namespace
+
+// The rate is a recorded parameter: every strategy gets its own bucket, and a core restored from a
+// snapshot refuses with the same time.
+LLTS_TEST(trading_core_message_rate_is_a_recorded_parameter) {
+    core::TradingCoreConfig cfg{};
+    cfg.strategy_slots = 4;
+    cfg.rings = 2;
+    cfg.strategy_limits = loose_limits();
+    cfg.ack_timeout_ns = 0;
+    using TC = core::TradingCore<core::NodeCoreTraits>;
+    auto tc = std::make_unique<TC>(cfg);
+    tc->eng.set_trading_armed(true);
+    RecSink s;
+    protocol::ControlCommand c{};
+    c.cmd_type = static_cast<uint16_t>(protocol::ControlCmdType::UPDATE_PARAM);
+    c.target_id = core::kParamStrategyRate;
+    c.value_ticks = 100;
+    c.param1 = 1;
+    tc->control(c, s);
+    auto send = [](TC& t, RecSink& sink, uint64_t id, uint8_t sid, uint64_t now) {
+        const std::size_t orders = sink.orders.size();
+        t.intent(core::CoreInput{intent(protocol::OrderAction::NEW, id, 0, Side::BUY, 100, 10, sid), 1U,
+                                 static_cast<uint8_t>(sid % 2U), 1U}, now, sink);
+        return sink.orders.size() == orders + 1;
+    };
+    LLTS_EXPECT_TRUE(send(*tc, s, 41, 0, 1'000));
+    LLTS_EXPECT_TRUE(send(*tc, s, 42, 1, 1'000));  // its own bucket
+    LLTS_EXPECT_TRUE(send(*tc, s, 43, 2, 1'000));  // the second member of a group in process 0
+    LLTS_EXPECT_FALSE(send(*tc, s, 44, 0, 2'000));
+
+    auto restored = std::make_unique<TC>(cfg);
+    const auto cut = state_bytes(*tc);
+    capture::ByteReader r{cut.data(), cut.size()};
+    LLTS_REQUIRE(restored->load_state(r));
+    RecSink a, b;
+    LLTS_EXPECT_FALSE(send(*tc, a, 45, 1, 3'000));
+    LLTS_EXPECT_FALSE(send(*restored, b, 45, 1, 3'000));
+    LLTS_EXPECT_EQ(a.notes.back().first.last_price_ticks, 1'000 + 10'000'000);
+    LLTS_EXPECT_EQ(b.notes.back().first.last_price_ticks, 1'000 + 10'000'000);
+}
 
 LLTS_TEST(core_snapshot_plus_suffix_equals_full_history) {
     core::TradingCoreConfig cfg{};
@@ -680,6 +764,40 @@ LLTS_TEST(core_hw_credit_partition_fire_and_reclaim) {
     LLTS_REQUIRE(back->load_state(r));
     LLTS_EXPECT_EQ(back->hw.publishes, 3U);
     LLTS_EXPECT_EQ(back->hw.bank_version, 3U);
+}
+
+// An order ord-gw refused because it was too old (FLAG_STALE on the report) never reached the
+// venue, so it is not one of the venue's consecutive rejects - and does not end a run of them.
+LLTS_TEST(orders_refused_as_too_old_do_not_trip_the_reject_breaker) {
+    core::TradingCoreConfig cfg{};
+    cfg.strategy_slots = 4;
+    cfg.rings = 2;
+    cfg.strategy_limits = loose_limits();
+    cfg.ack_timeout_ns = 0;
+    cfg.max_consecutive_rejects = 3;
+    auto tc = std::make_unique<core::TradingCore<core::NodeCoreTraits>>(cfg);
+    tc->eng.set_trading_armed(true);
+    RecSink s;
+    uint64_t id = 100;
+    const auto refused = [&](uint16_t flags) {
+        ++id;
+        tc->intent(core::CoreInput{intent(protocol::OrderAction::NEW, id, 0, Side::BUY, 100, 1, 0), 1U, 0, 1U}, id, s);
+        auto r = rep(id, ExecType::REJECTED);
+        r.reject_reason = static_cast<uint8_t>(RejectReason::RISK_LIMIT);
+        r.header.flags = flags;
+        tc->report(r, s);
+        LLTS_EXPECT_TRUE(tc->eng.order(id) == nullptr || tc->eng.open_orders(0) == 0U);  // closed either way
+    };
+    refused(protocol::FLAG_NONE);
+    refused(protocol::FLAG_NONE);
+    for (int i = 0; i < 10; ++i) {
+        refused(protocol::FLAG_STALE);
+    }
+    LLTS_EXPECT_EQ(tc->reject_breaker_trips, 0U);
+    LLTS_EXPECT_FALSE(tc->eng.strategy_killed(0));
+    refused(protocol::FLAG_NONE);  // the venue's third in a row
+    LLTS_EXPECT_EQ(tc->reject_breaker_trips, 1U);
+    LLTS_EXPECT_TRUE(tc->eng.strategy_killed(0));
 }
 
 LLTS_TEST_MAIN()
