@@ -73,6 +73,7 @@ struct StrategyProcessIo {
 // Stat slots published by a hosted strategy (same indices as the legacy demo, see node_control.hpp).
 struct StrategyStatIdx {
     std::size_t intents, snapshots, reports, live;
+    std::size_t queued{4}, released{5}, purged{6}, bounced{7};  // only with a queue
 };
 
 using StrategyMain = int (*)(StrategyProcessIo&);
@@ -186,6 +187,12 @@ int run_host_loop(StrategyProcessIo& io, HostT& host, Inherit&& inherit, Strateg
             io.stat(io.node, stat_idx.snapshots, st.snapshots);
             io.stat(io.node, stat_idx.reports, st.reports);
             io.stat(io.node, stat_idx.live, host.live_orders());
+            if constexpr (HostT::kQueue) {
+                io.stat(io.node, stat_idx.queued, st.queued);
+                io.stat(io.node, stat_idx.released, st.released);
+                io.stat(io.node, stat_idx.purged, st.purged);
+                io.stat(io.node, stat_idx.bounced, st.bounced);
+            }
             if (io.publish != nullptr) {
                 io.publish(io.node);
             }

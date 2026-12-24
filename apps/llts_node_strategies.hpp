@@ -23,6 +23,7 @@
 #include "examples/strategies/depth_imbalance_taker.hpp"
 #include "examples/strategies/ema_momentum_taker.hpp"
 #include "examples/strategies/join_touch_mm.hpp"
+#include "examples/strategies/queued_touch_mm.hpp"
 #include "examples/strategies/risk_guarded.hpp"
 #include "examples/strategies/twap_slicer.hpp"
 #include "llts/strategy/market_maker_mvp.hpp"
@@ -65,6 +66,8 @@ inline constexpr std::array kNodeStrategies{
     sup::hosted<examples::JoinTouchMarketMaker>("join_touch_mm", "examples: join/improve the touch, POST_ONLY, replace"),
     sup::hosted<examples::RiskGuarded<examples::JoinTouchMarketMaker>, &make_guarded_join_touch>(
         "guarded_join_touch_mm", "examples: join_touch_mm inside the RiskGuarded wrapper"),
+    sup::hosted<examples::QueuedTouchMarketMaker>("queued_touch_mm",
+                                                  "examples: follows the touch, quotes wait in the host (--strategy-rate)"),
     sup::hosted<examples::EmaMomentumTaker, &make_ema_momentum>("ema_momentum", "examples: EMA momentum IOC taker"),
     sup::hosted<examples::DepthImbalanceTaker, &make_depth_imbalance>(
         "depth_imbalance", "examples: 5-level imbalance taker (IOC + MARKET exits)"),
