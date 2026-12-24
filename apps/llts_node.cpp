@@ -36,6 +36,8 @@
 //   --snapshot-every N     hot-standby core writes a state snapshot every N WAL records (default 200000).
 //   --hw-rule SPEC         HAL-01: core arms one one-shot hardware rule SIDE:le|ge:TRIGGER:QUOTA:QTY[:OFFSET]
 //   --hw-wd-us N           HAL-01: hardware watchdog timeout in microseconds (default 5000).
+//   --strategy-rate N[:B]  the core admits at most N NEW / REPLACE per second from each strategy, B at
+//                          once (default 0 = no limit, B = 1). Cancels are not counted.
 //   --replay               replay this boot's capture offline after shutdown and print the verdict.
 //
 // The supervisor creates every SHM segment (Stage 0), starts the workers in Stage 1..5 order,
@@ -1159,6 +1161,8 @@ int run_hosted(WorkerCtx& w, unsigned sid, sup::StrategyMain main) {
     io.fills = &fills;
     io.host.instrument_id = sup::kInstrument;
     io.host.strategy_id = static_cast<uint8_t>(sid);
+    io.host.max_msgs_per_sec = w.nc->strategy_msgs_per_sec;
+    io.host.burst = w.nc->strategy_burst;
     // IPC-04: (boot_epoch, incarnation) are both encoded, see node_order_ids.hpp
     io.ids = sup::strategy_order_ids(w.nc->boot_epoch, w.slot->generation.load(), static_cast<uint8_t>(sid));
     io.node = &node;
@@ -1649,6 +1653,17 @@ int run_core(WorkerCtx& w) {
                           static_cast<uint8_t>(protocol::ControlScope::GLOBAL), cmd_id++);
         c.header.src_id = 2;
         c.value_ticks = rb;
+        (void)wal.put(Kind::CONTROL_APPLIED, c, xproc_now_ns());
+        decisions->control(c, sink);
+    }
+    // The strategies' message rate: recorded in the same way.
+    if (const auto& l = decisions->eng.strategy_limits(0);
+        w.nc->strategy_msgs_per_sec != l.max_msgs_per_sec || w.nc->strategy_burst != l.burst) {
+        auto c = make_cmd(protocol::ControlCmdType::UPDATE_PARAM, core::kParamStrategyRate,
+                          static_cast<uint8_t>(protocol::ControlScope::GLOBAL), cmd_id++);
+        c.header.src_id = 2;
+        c.value_ticks = static_cast<int64_t>(w.nc->strategy_msgs_per_sec);
+        c.param1 = w.nc->strategy_burst;
         (void)wal.put(Kind::CONTROL_APPLIED, c, xproc_now_ns());
         decisions->control(c, sink);
     }
@@ -3183,6 +3198,8 @@ struct Supervisor {
     uint32_t hw_wd_us{5'000};
     uint32_t reject_breaker{0};  // Group C decision 8: --reject-breaker N (0 = off)
     uint64_t max_order_age_us{sup::kGwMaxOrderAgeNs / 1000U};  // --max-order-age-us N (0 = off)
+    uint64_t strategy_msgs_per_sec{capture::Decisions::kStrategyLimits.max_msgs_per_sec};  // --strategy-rate
+    uint64_t strategy_burst{capture::Decisions::kStrategyLimits.burst};
     uint64_t cmd_id{1};
     uint64_t t0{0};
     uint64_t arm_token{0};  // RSK-06: per-boot random token, handed to core + ctrl only
@@ -3249,6 +3266,8 @@ struct Supervisor {
         nc->hw_wd_timeout_us = hw_wd_us;
         nc->core_reject_breaker = reject_breaker;
         nc->gw_max_order_age_ns = max_order_age_us * 1000U;
+        nc->strategy_msgs_per_sec = strategy_msgs_per_sec;
+        nc->strategy_burst = strategy_burst;
         nc->strat_quote_interval_ns = quote_interval_us * 1'000ULL;
         for (unsigned s = 0; s < sup::kNumStrategies; ++s) {
             std::snprintf(nc->strategy_name[s], sizeof(nc->strategy_name[s]), "%s",
@@ -4134,6 +4153,15 @@ int supervisor_main(int argc, char** argv) {
             s.reject_breaker = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (a == "--max-order-age-us" && i + 1 < argc) {
             s.max_order_age_us = std::strtoull(argv[++i], nullptr, 10);
+        } else if (a == "--strategy-rate" && i + 1 < argc) {
+            unsigned long long rate = 0, burst = 1;
+            const int n = std::sscanf(argv[++i], "%llu:%llu", &rate, &burst);
+            if (n < 1 || rate > 1'000'000'000ULL || burst == 0) {
+                std::fprintf(stderr, "bad --strategy-rate '%s' (N[:BURST])\n", argv[i]);
+                return 1;
+            }
+            s.strategy_msgs_per_sec = rate;
+            s.strategy_burst = rate != 0 ? burst : 0;
         } else if (a == "--replay") {
             s.replay_after = true;
         } else if (a == "--strategy" && i + 1 < argc) {
@@ -4469,7 +4497,7 @@ int main(int argc, char** argv) {
                  "              [--strategy-kill-drill K] [--strategy-leash-ms MS]\n"
                  "              [--jtp-slots N] [--journal-delay-us N] [--journal-stall-ms N]\n"
                  "              [--journal-stall-at-ms T] [--journal-flood N] [--snapshot-every N] [--hw-rule SPEC] [--hw-wd-us N]\n"
-                 "              [--reject-breaker N] [--max-order-age-us N] [--replay]\n"
+                 "              [--reject-breaker N] [--max-order-age-us N] [--strategy-rate N[:BURST]] [--replay]\n"
                  "              [--strategy SID=NAME]...\n"
                  "  %s strategies\n"
                  "  %s replay <run-dir>/capture-<boot-epoch>\n"

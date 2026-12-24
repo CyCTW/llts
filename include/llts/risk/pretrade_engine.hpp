@@ -167,6 +167,9 @@ public:
     // The order passed and is being sent (NEW or REPLACE): consume one rate token.
     LLTS_FORCE_INLINE void on_accepted(uint64_t now_ns) noexcept { bucket_.consume(now_ns); }
 
+    // After THROTTLED: when the rate bucket has its next token.
+    [[nodiscard]] uint64_t next_token_ns() const noexcept { return bucket_.next_available_ns(); }
+
     // Loss limit: realised + mark-to-market P&L at or below -max_loss_ticks.
     [[nodiscard]] bool loss_breached(int64_t pnl_ticks) const noexcept {
         return limits_.max_loss_ticks > 0 && pnl_ticks <= -limits_.max_loss_ticks;

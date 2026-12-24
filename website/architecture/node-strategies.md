@@ -33,6 +33,7 @@ inline constexpr std::array kNodeStrategies{
 - `sup::hosted<S, Make>()` 在編譯期實例化 `run_hosted_strategy<S>()`，註冊表只存名稱與函式指標。策略本身在自己的迴圈內被內聯，熱路徑上沒有虛擬呼叫，和 `TradingPipeline` 內一樣。
 - 未指定的槽位跑 `demo`，也就是原本的示範策略，**程式碼與行為完全不變**；既有節點測試、混沌套件與黃金 hash 都不受影響。
 - 槽位名稱由 supervisor 在 Stage 0 寫進 `NodeControl::strategy_name`（策略程序唯讀）。名稱不在註冊表內時 supervisor 直接以結束碼 1 拒絕啟動。
+- `--strategy-rate N[:BURST]` 限制每個策略每秒最多 N 筆新單與改單，各策略分開計算；撤單不計入，預設 0（不限）。設定以 `UPDATE_PARAM` 寫入 WAL，重播、快照與熱備接管用的是同一個值。沒有開啟[宿主排隊](/guide/strategy-dev#order-queue)的策略，超過時收到 `THROTTLED`；開啟的則等到有額度再送。
 - 不想改本 repo 的註冊表時，可用 `cmake -DLLTS_NODE_STRATEGIES_HEADER=/abs/path/my_registry.hpp` 換成自己的註冊表標頭（同樣定義 `llts::node_registry::kNodeStrategies`）。
 
 **為什麼不用 runtime `dlopen`**：`StrategyConcept` 是樣板 concept，策略要被內聯進迴圈才有意義；`dlopen` 需要穩定的 C ABI 與虛擬介面，會把每個回呼變成間接呼叫，也要處理符號版本、載入失敗與熱替換時的狀態遷移。策略程序本來就能被單獨重啟（supervisor 會批撤該策略殘單再重拉），重新編譯 `llts_node` 換策略的成本很低。因此選擇編譯期註冊表，不實作 `dlopen`。
@@ -95,7 +96,7 @@ flowchart LR
 - **崩潰**：策略程序崩潰時 supervisor 通知 core 批撤該槽位的委託，並遞增 ring 的 `producer_epoch`；寫到一半的 slot 不會被讀到。重啟後的策略程序從空的委託表開始，第一次進入可交易狀態且沒有在場單時，以 core 發布的 `core_strategy_position[sid]` 作為起始 `net_pos`。
 - **core 端處理**：`FairIntentScheduler` 以 deficit round robin 輪流讀各槽位（每輪每槽最多 4 筆），每筆連同來源 ring、venue 健康與准入決策一起寫入 WAL（`STRATEGY_INPUT`），可被 `llts_node replay` 重算。
 
-**fill ring**（`/l<tag>_fl<sid>`，8,192 slot，core → 策略）每個 slot 是一筆 `protocol::ExecutionReport`，只含該槽位擁有的委託。`exec_type` 對應：`NEW_ACK` → `ACCEPTED`；`PARTIAL_FILL` / `FILL` → `EXECUTED`（方向由 `StrategyHost` 的委託表補上，規範化回報不帶方向）；`CANCELED` / `EXPIRED` → `CANCELED`；`REJECTED` → `REJECTED 'O'`（`reject_reason` 為 0 代表 SOR 找不到可用 venue，轉成 `NO_ROUTE`）；`CANCEL_REJECTED` → `REJECTED 'X'`；`exec_id` 不為 0 時是改單被拒（`exec_id` = 後繼 ID）→ `REJECTED 'U'`。core 自己發的撤單被拒時若策略的改單正在途中，宿主不轉送，改單仍算在途；`REPLACED`（以原單為鍵、`exec_id` 為新 ID）→ `REPLACED{orig → 新 ID}`；新 ID 的回報若比 `REPLACED` 先到，宿主會先補一筆 `REPLACED`。
+**fill ring**（`/l<tag>_fl<sid>`，8,192 slot，core → 策略）每個 slot 是一筆 `protocol::ExecutionReport`，只含該槽位擁有的委託。`exec_type` 對應：`NEW_ACK` → `ACCEPTED`；`PARTIAL_FILL` / `FILL` → `EXECUTED`（方向由 `StrategyHost` 的委託表補上，規範化回報不帶方向）；`CANCELED` / `EXPIRED` → `CANCELED`；`REJECTED` → `REJECTED 'O'`（`reject_reason` 為 0 代表 SOR 找不到可用 venue，轉成 `NO_ROUTE`）；新單、改單因 core 的速率限制被拒（`THROTTLED`）時，`last_price_ticks` 帶可以重試的時間（ns），[宿主排隊](/guide/strategy-dev#order-queue)據此重送，其他拒絕一律為 0；`CANCEL_REJECTED` → `REJECTED 'X'`；`exec_id` 不為 0 時是改單被拒（`exec_id` = 後繼 ID）→ `REJECTED 'U'`。core 自己發的撤單被拒時若策略的改單正在途中，宿主不轉送，改單仍算在途；`REPLACED`（以原單為鍵、`exec_id` 為新 ID）→ `REPLACED{orig → 新 ID}`；新 ID 的回報若比 `REPLACED` 先到，宿主會先補一筆 `REPLACED`。
 
 ## 四、回測與節點的差異
 

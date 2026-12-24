@@ -215,6 +215,10 @@ public:
     [[nodiscard]] const StrategyBudget& strategy_limits(uint16_t sid) const noexcept {
         return strat_[sid].risk.limits();
     }
+    // Valid right after on_intent() refused a NEW / REPLACE with THROTTLED: when the strategy's rate
+    // limit admits the next message. 0: refused because the order has a change in flight.
+    [[nodiscard]] uint64_t throttled_until_ns() const noexcept { return throttled_until_ns_; }
+
     [[nodiscard]] bool strategy_killed(uint16_t sid) const noexcept {
         return sid < MaxStrategies && strat_[sid].risk.killed();
     }
@@ -369,6 +373,7 @@ public:
         const protocol::RejectReason rej = s.risk.template check_order<BranchlessRisk>(
             c, risk::Exposure{sp.pos, sp.pending_buy, sp.pending_sell}, now_ns, crosses);
         if (rej != protocol::RejectReason::NONE) {
+            throttled_until_ns_ = rej == protocol::RejectReason::THROTTLED ? s.risk.next_token_ns() : 0;
             return reject(s, rej,
                           rej == protocol::RejectReason::THROTTLED    ? s.stats.rejected_throttle
                           : rej == protocol::RejectReason::SELF_TRADE ? s.stats.rejected_stp
@@ -544,6 +549,7 @@ public:
         if (o.state != CoreOrderState::LIVE && o.state != CoreOrderState::PENDING_NEW) {
             // PENDING_CANCEL / PENDING_REPLACE / UNKNOWN: one change at a time (no re-pricing
             // of a pending replace).
+            throttled_until_ns_ = 0;
             return reject(s, protocol::RejectReason::THROTTLED, s.stats.rejected_change);
         }
         if (LLTS_UNLIKELY(!armed_)) {
@@ -585,6 +591,7 @@ public:
         const protocol::RejectReason rej = s.risk.template check_order<BranchlessRisk>(
             c, risk::Exposure{sp.pos, sp.pending_buy, sp.pending_sell}, now_ns, crosses);
         if (rej != protocol::RejectReason::NONE) {
+            throttled_until_ns_ = rej == protocol::RejectReason::THROTTLED ? s.risk.next_token_ns() : 0;
             return reject(s, rej,
                           rej == protocol::RejectReason::THROTTLED    ? s.stats.rejected_throttle
                           : rej == protocol::RejectReason::SELF_TRADE ? s.stats.rejected_stp
@@ -1648,6 +1655,7 @@ private:
     StpPolicy stp_policy_{StpPolicy::REJECT_INCOMING};
     bool atomic_replace_{false};
     bool armed_{false};
+    uint64_t throttled_until_ns_{0};
     uint64_t duplicate_execs_{0};
     uint64_t unknown_reports_{0};
     uint64_t live_orders_{0};

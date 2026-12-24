@@ -151,7 +151,9 @@ void on_order_state(const llts::strategy::OrderStateEvent& e) noexcept { orders_
 | `max_queued_new` | 最多幾張新單同時等待；超過的以 `THROTTLED` 拒絕 | 16 |
 | `max_drift_ticks` | 中價自決策後移動超過這個距離就放棄；0 = 不檢查 | 0 |
 
-**什麼時候會等：** 同一張單已有改單在途，又要再改；或意圖環已滿。
+**什麼時候會等：** 同一張單已有改單在途，又要再改（`CHANGE_IN_FLIGHT`）；新單、改單超過策略的訊息速率（`RATE_LIMIT`）；或意圖環已滿（`RING_FULL`）。
+
+**訊息速率**就是 core 的 `max_msgs_per_sec` 與 `burst`（見[風控設定](#四、風控設定)），宿主自己也計一份，額度用完就先等，等到下一個 token 的時間立刻送出，不必猜重試時機。撤單不受限。額度以 core 為準：兩邊算得不一樣時，core 會拒絕並附上可以重試的時間，宿主把動作放回原來的順位、沿用原來的 ID，時間到了再送；策略看到的是 `QUEUED`，原因 `CORE_THROTTLED`，不是拒絕。以下情況不放回，照一般拒絕處理：送出後已要求撤單、期間交易停止過、該決策指定 `NEVER`，或這張新單後面已經又送出改單。交易所回的 `THROTTLED` 沒有重試時間，一律當作拒絕。
 
 | 目前的情況 | 新決策 | 結果 |
 | :--- | :--- | :--- |
@@ -161,7 +163,7 @@ void on_order_state(const llts::strategy::OrderStateEvent& e) noexcept { orders_
 | 新單還在等 | 改單 | 直接修改等待中的新單，不送封包；策略收到 `REPLACED`，順位不變 |
 | 新單還在等 | 撤單 | 直接移除，不送封包；策略收到 `CANCELED` |
 
-**送出順序：** 先撤單，再改單，最後新單；同類依先後順序。改單有結果後，等待中的改單會改以後繼 ID 為原單送出；如果委託已經在目標價量上，就省下這一筆（`DROPPED`，原因 `ALREADY_AT_TARGET`）。等待期間成交量已達到改單的新總量時，改送撤單。
+**送出順序：** 先撤單，再改單，最後新單；同類依先後順序。有速率限制時，新決策不會越過已在等待的動作：有改單在等，新單就跟著等。改單有結果後，等待中的改單會改以後繼 ID 為原單送出；如果委託已經在目標價量上，就省下這一筆（`DROPPED`，原因 `ALREADY_AT_TARGET`）。等待期間成交量已達到改單的新總量時，改送撤單。
 
 **風控在送出時才做**，等待中的動作不預扣曝險，所以策略計算部位上限時要把等待中的量算進去（`leg::kAll`，而不是 `kMayTrade`）。
 
@@ -199,7 +201,7 @@ void on_order_state(const llts::strategy::OrderStateEvent& e) noexcept { orders_
 | `max_order_qty`、`max_notional_ticks` | 單筆數量與名目（`price * qty`）上限 | 500 / 1e11 |
 | `price_collar_bps` | 限價偏離參考價（BBO 中價）上限，0 = 關閉；尚無中價時略過 | 500 |
 | `max_open_orders` | 在場委託筆數上限（只檢查新單），0 = 不限 | 0 |
-| `max_msgs_per_sec`、`burst` | 新單、改單的整數 token bucket；超過回傳 `THROTTLED`，**撤單不受限**，0 = 關閉 | 0 |
+| `max_msgs_per_sec`、`burst` | 新單、改單的整數 token bucket；超過回傳 `THROTTLED`，**撤單不受限**，0 = 關閉。開啟[宿主排隊](#order-queue)時改為等到有額度再送 | 0 |
 | `max_loss_ticks` | 以 BBO 中價計算已實現 + 未實現損益，`<= -max_loss_ticks` 即急停並全撤，0 = 關閉 | 0 |
 | `self_trade_prevention` | 新單、市價單或改單會碰到自己反方向在場委託（含撤單在途者）時拒絕（`SELF_TRADE`），不送出 | `false` |
 | `trading_armed`、`kill_flag` | 未武裝或急停時拒絕新單與改單；撤單永遠放行 | `false`（RSK-07）/ `false` |

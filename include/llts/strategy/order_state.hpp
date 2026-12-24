@@ -31,6 +31,7 @@ enum class OrderCause : uint8_t {
     // QUEUED: why it waits
     CHANGE_IN_FLIGHT = 2,  // another change of this order is not answered yet
     RING_FULL = 3,         // the core does not keep up
+    RATE_LIMIT = 15,       // over the strategy's message rate
     // SUPERSEDED / DROPPED: why it is not sent
     NEWER_DECISION = 4,
     CANCELED_BY_STRATEGY = 5,

@@ -148,6 +148,9 @@ public:
     void purge_if_killed(uint32_t killed_mask, uint64_t now_ns) noexcept {
         std::apply([&](auto&... h) noexcept { (h.purge_if_killed(killed_mask, now_ns), ...); }, hosts_);
     }
+    void set_rate_limit(uint64_t msgs_per_sec, uint64_t burst) noexcept {
+        std::apply([&](auto&... h) noexcept { (h.set_rate_limit(msgs_per_sec, burst), ...); }, hosts_);
+    }
     void on_core_changed(uint64_t now_ns) noexcept {
         std::apply([&](auto&... h) noexcept { (h.on_core_changed(now_ns), ...); }, hosts_);
     }
@@ -218,6 +221,7 @@ public:
                   t.untracked_reports += h.stats().untracked_reports, t.timer_calls += h.stats().timer_calls,
                   t.changes_throttled += h.stats().changes_throttled, t.out_of_order += h.stats().out_of_order,
                   t.queued += h.stats().queued, t.released += h.stats().released,
+                  t.bounced += h.stats().bounced,
                   t.superseded += h.stats().superseded, t.expired += h.stats().expired, t.purged += h.stats().purged),
                  ...);
             },

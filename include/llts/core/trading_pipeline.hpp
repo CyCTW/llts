@@ -790,6 +790,7 @@ public:
         for (uint16_t i = 0; i < kMembers; ++i) {
             core_.eng.update_strategy_limits(sid(i), next);
         }
+        host_->set_rate_limit(next.max_msgs_per_sec, next.burst);
     }
 
     // Harnesses that edit book() directly: publish the current book to the core (collar
@@ -1027,6 +1028,8 @@ private:
         h.strategy_id = cfg_.strategy_id;
         h.default_tif = cfg_.default_tif;
         h.market_protection_ticks = cfg_.market_protection_ticks;
+        h.max_msgs_per_sec = cfg_.risk.max_msgs_per_sec;
+        h.burst = cfg_.risk.burst;
         if constexpr (kGroup) {
             std::array<exec::OrderIdGenerator, kMembers> ids{};
             for (std::size_t i = 0; i < kMembers; ++i) {
