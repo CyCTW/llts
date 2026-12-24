@@ -763,6 +763,7 @@ struct NodeControl {
     // gateway session sent (orders outside the view, e.g. left by another session).
     std::atomic<uint32_t> fault_gw_unsent_news[kNumVenues]{};
     std::atomic<uint32_t> fault_sim_foreign_orders[kNumVenues]{};
+    std::atomic<uint32_t> fault_gw_lost_replaced[kNumVenues]{};  // ord-gw loses the next N REPLACED reports
 
     ProcSlot procs[kMaxProcs]{};
     GwOrderView gw_orders[kNumVenues];

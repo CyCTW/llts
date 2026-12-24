@@ -819,7 +819,19 @@ public:
                 eng.revert_unsent_replace(clord, dispatcher(s))) {
                 replace_undone(clord, succ, kUndoneByRecon, now, s);
             }
-            if (const auto* row = rc.gw_report(clord); row != nullptr) {
+            const auto* row = rc.gw_report(clord);
+            // The venue holds the successor of a replace that was in flight then: its REPLACED is lost.
+            if (const uint64_t succ = eng.pending_replacement(clord); succ != 0 && succ == rc.candidate_successors[ci]) {
+                if (const auto* held = rc.gw_report(succ); held != nullptr && held->leaves_qty > 0) {
+                    if (row != nullptr) {
+                        ++recon_leaves_breaks;  // never both: nothing to conclude, both stay reserved
+                    } else {
+                        adopt_successor(*lo, *held, now, s);
+                    }
+                    continue;
+                }
+            }
+            if (row != nullptr) {
                 // As of the snapshot the core has applied every report the venue sent before it, so
                 // more leaves here than at the venue means a fill the core never saw. (Fewer is
                 // normal: the drop copy may already have delivered fills after the snapshot.)
@@ -876,6 +888,27 @@ public:
         rc.active = false;
         rc.clear();
         return true;
+    }
+
+    // Reconciliation found the successor of `o` at the venue and `o` gone: complete the replace as its
+    // lost REPLACED would have, for the core and for the strategy. The leaves are the ledger's (new
+    // total less what traded), because fills the core has yet to see are still to be subtracted. They
+    // differ from the venue's if a fill never got here; the larger one is kept, so that the exposure
+    // is not understated and an order the venue holds is never taken for finished.
+    template <class Sink>
+    void adopt_successor(const CoreOrder& o, const protocol::ExecutionReport& held, uint64_t now, Sink& s) {
+        const int64_t ledger = o.repl_qty - o.cum;
+        if (ledger != held.leaves_qty) {
+            ++recon_leaves_breaks;
+        }
+        const auto owner = static_cast<int32_t>(o.strategy);
+        const auto r = exec::make_exec_report(
+            o.clord, o.repl_clord, protocol::ExecType::REPLACED, protocol::OrderStatus::WORKING,
+            held.last_price_ticks > 0 ? held.last_price_ticks : o.repl_price, static_cast<int32_t>(o.repl_qty),
+            static_cast<int32_t>(std::max<int64_t>(ledger, held.leaves_qty)), o.instrument, o.side, now, o.venue);
+        if (eng.on_exec(r, dispatcher(s))) {
+            notify(s, r, owner);
+        }
     }
 
     // ---- SUP-04 / Group C decision 5: snapshot of the whole decision state -------------------
@@ -1026,8 +1059,12 @@ public:
                     return false;
                 }
                 // The reconciliation itself is not applied again (its table is transient); the replace it
-                // undid is known from the answer the strategy got.
+                // undid or completed is known from the answer the strategy got.
                 const auto& x = out.report;
+                if (x.exec_type == static_cast<uint8_t>(protocol::ExecType::REPLACED) && x.exec_id != 0 &&
+                    eng.pending_replacement(x.client_order_id) == x.exec_id) {
+                    (void)eng.on_exec(x);
+                }
                 if (x.exec_type == static_cast<uint8_t>(protocol::ExecType::CANCEL_REJECTED) &&
                     x.reject_reason == static_cast<uint8_t>(kUndoneByRecon) && x.exec_id != 0 &&
                     eng.pending_replacement(x.client_order_id) == x.exec_id) {

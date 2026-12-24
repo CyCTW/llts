@@ -1765,6 +1765,29 @@ int run_core(WorkerCtx& w) {
     auto sessions_up = [&] {
         return w.nc->session_active[0].load() != 0 && w.nc->session_active[1].load() != 0;
     };
+    // GW-01: venue drop copy (exchange truth, independent of ord-gw). Recorded, then applied when the
+    // core can attribute the fill; duplicates of gateway fills drop out.
+    auto drain_drop_copy = [&](unsigned v, std::size_t limit, uint64_t now) {
+        bool any = false;
+        for (std::size_t k = 0; k < limit; ++k) {
+            const protocol::EventHeader* h = dc[v].peek();
+            if (h == nullptr) {
+                break;
+            }
+            any = true;
+            if (h->type == static_cast<uint16_t>(protocol::EventType::EXECUTION_REPORT)) {
+                protocol::ExecutionReport r{};
+                std::memcpy(&r, h, sizeof(r));
+                if (core::is_hw_clord(r.client_order_id) && eng->order(r.client_order_id) == nullptr) {
+                    hw_drain(now);
+                }
+                (void)wal.put(Kind::DROP_COPY, capture::OnVenue<protocol::ExecutionReport>{r, v, 0}, now);
+                (void)decisions->drop_copy(v, r, sink);
+            }
+            dc[v].consume(h->slot_count);
+        }
+        return any;
+    };
     w.set_ready();
     uint64_t next_pub = 0;
 
@@ -1930,6 +1953,8 @@ int run_core(WorkerCtx& w) {
                 if (h->type == static_cast<uint16_t>(protocol::EventType::CONTROL_COMMAND)) {
                     protocol::ControlCommand end{};
                     std::memcpy(&end, h, sizeof(end));
+                    // Fills from before the snapshot are in the drop copy by now: they count first.
+                    (void)drain_drop_copy(v, kExecSlots, now);
                     (void)wal.put(Kind::RECON_END, capture::OnVenue<protocol::ControlCommand>{end, v, 0}, now);
                     if (decisions->recon_end(v, end, now, sink)) {
                         w.nc->core_recon_runs.fetch_add(1, std::memory_order_relaxed);
@@ -1951,26 +1976,9 @@ int run_core(WorkerCtx& w) {
                 ex[v].consume(h->slot_count);
             }
         }
-        // 2b. GW-01: venue drop copy (exchange truth, independent of ord-gw). Recorded, then
-        //     applied when the core can attribute the fill; duplicates of gateway fills drop out.
+        // 2b. GW-01: venue drop copy.
         for (unsigned v = 0; v < sup::kNumVenues; ++v) {
-            for (int k = 0; k < 64; ++k) {
-                const protocol::EventHeader* h = dc[v].peek();
-                if (h == nullptr) {
-                    break;
-                }
-                work = true;
-                if (h->type == static_cast<uint16_t>(protocol::EventType::EXECUTION_REPORT)) {
-                    protocol::ExecutionReport r{};
-                    std::memcpy(&r, h, sizeof(r));
-                    if (core::is_hw_clord(r.client_order_id) && eng->order(r.client_order_id) == nullptr) {
-                        hw_drain(now);
-                    }
-                    (void)wal.put(Kind::DROP_COPY, capture::OnVenue<protocol::ExecutionReport>{r, v, 0}, now);
-                    (void)decisions->drop_copy(v, r, sink);
-                }
-                dc[v].consume(h->slot_count);
-            }
+            work = drain_drop_copy(v, 64, now) || work;
         }
         // RSK-03: link-down and ack-timeout UNKNOWN transitions happen deterministically inside
         // Decisions::intent() from recorded STRATEGY_INPUT; trigger reconciliation if any timed out.
@@ -2218,6 +2226,11 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
     auto push_exec = [&](const protocol::ExecutionReport& r) { push_blocking(ex, r, w); };
     auto on_terminal = [&](uint64_t clord) noexcept { schedule_retire(clord, xproc_now_ns()); };
     auto on_exec = [&](const protocol::ExecutionReport& r) noexcept {
+        if (r.exec_type == static_cast<uint8_t>(protocol::ExecType::REPLACED) &&
+            w.nc->fault_gw_lost_replaced[v].load(std::memory_order_relaxed) != 0) {
+            w.nc->fault_gw_lost_replaced[v].fetch_sub(1, std::memory_order_relaxed);  // fault injection
+            return;
+        }
         sup::gw_apply_report(view, r, on_terminal);
         push_exec(r);
     };

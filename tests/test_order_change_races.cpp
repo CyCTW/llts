@@ -1156,6 +1156,203 @@ LLTS_TEST(drop_copy_fill_of_a_successor_is_the_same_on_the_standby) {
     LLTS_EXPECT_EQ(standby->core->eng.live_orders(), 1U);
 }
 
+// ---- the venue holds the successor, its REPLACED is lost ------------------------------------------
+
+// The session died with the REPLACED in it. The venue's open orders list B and not A. Reconciliation
+// closed A as never sent and B with it: B stayed live at the venue and nobody managed it.
+LLTS_TEST(reconciliation_hands_a_lost_replace_to_the_successor) {
+    World w;
+    const uint64_t a = w.live_order();
+    const uint64_t b = w.decide(Decide::REPLACE_ORDER, a, 101, 12);
+    w.core_reads_intents();
+    w.reconcile(5'000, {b}, 12);
+    w.host_reads_reports();
+    LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::REPLACED);
+    LLTS_EXPECT_TRUE(w.state(b) == CoreOrderState::LIVE);
+    LLTS_EXPECT_EQ(w.core->ghosts, 0U);
+    LLTS_EXPECT_EQ(w.core->orphans, 0U);
+    LLTS_EXPECT_EQ(w.core->eng.live_orders(), 1U);
+    LLTS_EXPECT_EQ(w.core->eng.open_orders(0), 1U);
+    LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 12);
+    LLTS_EXPECT_EQ(w.core->eng.strategy_pending_buy(0, 1), 12);
+    LLTS_EXPECT_EQ(w.core->sor.venue(0).outstanding, 1U);
+    // the strategy learns it like any other replace, and manages B from then on
+    LLTS_EXPECT_EQ(w.host.stats().replaces_done, 1U);
+    LLTS_EXPECT_EQ(w.host.live_orders(), 1U);
+    LLTS_EXPECT_EQ(w.decide(Decide::CANCEL_ORDER, b), b);
+    w.core_reads_intents();
+    LLTS_EXPECT_EQ(w.cancels_on_wire(b), 1U);
+}
+
+// A timed-out replace with a cancel waiting behind it: the cancel goes to B.
+LLTS_TEST(lost_replace_passes_the_waiting_cancel_to_the_successor) {
+    World w(kTimeout);
+    const uint64_t a = w.live_order();
+    const uint64_t b = w.decide(Decide::REPLACE_ORDER, a, 101);
+    w.core_reads_intents();
+    w.core->intent(core::CoreInput{cancel_of(a), 1U, 0, 1U}, 20, w.sink);
+    LLTS_EXPECT_TRUE(w.clock(60 * kSec));
+    LLTS_REQUIRE(w.state(a) == CoreOrderState::UNKNOWN);
+    w.reconcile(61 * kSec, {b});
+    w.host_reads_reports();
+    LLTS_EXPECT_EQ(w.core->eng.unknown_orders(), 0U);
+    LLTS_EXPECT_TRUE(w.state(b) == CoreOrderState::PENDING_CANCEL);
+    LLTS_EXPECT_EQ(w.cancels_on_wire(a), 0U);
+    LLTS_EXPECT_EQ(w.cancels_on_wire(b), 1U);
+    LLTS_EXPECT_EQ(w.host.stats().replaces_done, 1U);
+    w.from_venue(venue(b, ExecType::CANCELED, 0, 10, 0));
+    w.host_reads_reports();
+    LLTS_EXPECT_EQ(w.host.live_orders(), 0U);
+    LLTS_EXPECT_EQ(w.core->eng.live_orders(), 0U);
+    LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 0);
+}
+
+// The REPLACED was only late: nobody hears of it a second time.
+LLTS_TEST(late_replaced_after_the_reconciliation_changes_nothing) {
+    World w;
+    const uint64_t a = w.live_order();
+    const uint64_t b = w.decide(Decide::REPLACE_ORDER, a, 101);
+    w.core_reads_intents();
+    w.reconcile(5'000, {b});
+    w.host_reads_reports();
+    const std::size_t told = w.sink.up.size();
+    w.from_venue(venue(a, ExecType::REPLACED, 101, 10, 10, b));
+    LLTS_EXPECT_EQ(w.sink.up.size(), told);
+    LLTS_EXPECT_TRUE(w.state(b) == CoreOrderState::LIVE);
+    LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 10);
+    w.from_venue(fill_of(b, 10, 0, 0x611));
+    LLTS_EXPECT_EQ(w.core->eng.account_position(1), 10);
+    LLTS_EXPECT_EQ(w.core->eng.live_orders(), 0U);
+}
+
+// The leaves B gets. Fills of A are known (`traded`), the replace asks for a new total, the venue lists
+// its own number: the larger one counts, a difference is a break, and B stays managed in any case.
+LLTS_TEST(leaves_of_a_reconciled_successor_never_understate_the_exposure) {
+    struct Case {
+        int32_t traded, total, at_venue;
+        int64_t leaves;
+        uint64_t breaks;
+    };
+    for (const Case& c : {Case{0, 10, 10, 10, 0}, Case{4, 10, 6, 6, 0}, Case{0, 12, 12, 12, 0},
+                          Case{0, 10, 7, 10, 1},    // the venue filled 3 the core never saw
+                          Case{4, 10, 9, 9, 1},     // more at the venue than in the ledger
+                          Case{4, 4, 3, 3, 1},      // finished by the ledger, live at the venue
+                          Case{4, 3, 3, 3, 1}}) {
+        World w;
+        const uint64_t a = w.live_order();
+        if (c.traded != 0) {
+            w.from_venue(fill_of(a, c.traded, 10 - c.traded, 0x620));
+            w.host_reads_reports();
+        }
+        const uint64_t b = 0xB0B;
+        auto in = cancel_of(a);
+        in.action = static_cast<uint8_t>(OrderAction::REPLACE);
+        in.client_order_id = b;
+        in.price_ticks = 101;
+        in.qty = c.total;
+        w.core->intent(core::CoreInput{in, 1U, 0, 1U}, 20, w.sink);
+        if (c.total <= c.traded) {  // the core refuses such a replace; an older one may be in the WAL
+            LLTS_REQUIRE(w.core->eng.restore_replace(in));
+        }
+        LLTS_REQUIRE(w.core->eng.pending_replacement(a) == b);
+        w.reconcile(5'000, {b}, c.at_venue);
+        const auto* o = w.core->eng.order(b);
+        LLTS_REQUIRE(o != nullptr);
+        LLTS_EXPECT_TRUE(o->state == CoreOrderState::LIVE);
+        LLTS_EXPECT_EQ(o->leaves, c.leaves);
+        LLTS_EXPECT_EQ(o->cum, c.traded);
+        LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), c.leaves);
+        LLTS_EXPECT_EQ(w.core->eng.strategy_pending_buy(0, 1), c.leaves);
+        LLTS_EXPECT_EQ(w.core->recon_leaves_breaks, c.breaks);
+        LLTS_EXPECT_EQ(w.core->ghosts, 0U);
+        w.core->intent(core::CoreInput{cancel_of(b), 1U, 0, 1U}, 6'000, w.sink);
+        LLTS_EXPECT_EQ(w.cancels_on_wire(b), 1U);
+    }
+}
+
+// The venue filled 3 of B before the snapshot, the drop copy tells the core only afterwards.
+LLTS_TEST(fill_after_the_reconciliation_is_not_subtracted_twice) {
+    World w;
+    const uint64_t a = w.live_order();
+    const uint64_t b = w.decide(Decide::REPLACE_ORDER, a, 101);
+    w.core_reads_intents();
+    w.reconcile(5'000, {b}, 7);
+    LLTS_EXPECT_TRUE(w.core->drop_copy(0, fill_of(b, 3, 7, kFill1), w.sink));
+    LLTS_EXPECT_EQ(w.core->eng.order(b)->leaves, 7);
+    LLTS_EXPECT_TRUE(w.core->drop_copy(0, fill_of(b, 7, 0, kFill2), w.sink));
+    w.host_reads_reports();
+    LLTS_EXPECT_EQ(w.core->eng.account_position(1), 10);
+    LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 0);
+    LLTS_EXPECT_EQ(w.core->eng.live_orders(), 0U);
+    LLTS_EXPECT_EQ(w.host.live_orders(), 0U);
+}
+
+// A snapshot with both A and B cannot be right. Neither is closed and nothing is concluded; the replace
+// stays open with the exposure of both, is counted, and runs into its timeout again.
+LLTS_TEST(snapshot_with_both_sides_of_a_replace_is_a_break) {
+    World w(kTimeout);
+    const uint64_t a = w.live_order();
+    const uint64_t b = w.decide(Decide::REPLACE_ORDER, a, 101);
+    w.core_reads_intents();
+    const int64_t reserved = w.core->eng.account_pending_buy(1);
+    LLTS_EXPECT_TRUE(w.clock(60 * kSec));
+    w.reconcile(61 * kSec, {a, b});
+    LLTS_EXPECT_EQ(w.core->recon_leaves_breaks, 1U);
+    LLTS_EXPECT_EQ(w.core->ghosts, 0U);
+    LLTS_EXPECT_EQ(w.core->orphans, 0U);
+    LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::PENDING_REPLACE);
+    LLTS_EXPECT_TRUE(w.state(b) == CoreOrderState::PENDING_SUCCESSOR);
+    LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), reserved);
+    w.host_reads_reports();
+    LLTS_EXPECT_EQ(w.host.live_orders(), 1U);
+    LLTS_EXPECT_TRUE(w.clock(68 * kSec));  // reconciled again
+    w.reconcile(69 * kSec, {b});
+    LLTS_EXPECT_TRUE(w.state(b) == CoreOrderState::LIVE);
+    LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 10);
+}
+
+// Kill -9 at every WAL position around such a reconciliation, and a standby that follows it.
+LLTS_TEST(reconciled_successor_is_the_same_after_a_restart_and_on_the_standby) {
+    for (const bool canceled : {false, true}) {
+        auto live = replacing_node();
+        if (canceled) {
+            live->intent(OrderAction::CANCEL, kA, kA, 0, 0);
+        }
+        const std::size_t before = live->wal.size();
+        live->reconcile({kB, kOther});
+        LLTS_REQUIRE(live->core->eng.order(kB)->state ==
+                     (canceled ? CoreOrderState::PENDING_CANCEL : CoreOrderState::LIVE));
+
+        Journaled standby;
+        for (const auto& rec : live->wal) {
+            LLTS_EXPECT_TRUE(
+                standby.core->restore(rec.kind, rec.data.data(), static_cast<uint16_t>(rec.data.size()), 0, 0));
+        }
+        for (const uint64_t id : {kA, kB, kOther}) {
+            const auto *x = live->core->eng.order(id), *y = standby.core->eng.order(id);
+            LLTS_REQUIRE(x != nullptr && y != nullptr);
+            LLTS_EXPECT_TRUE(x->state == y->state);
+            LLTS_EXPECT_EQ(x->leaves, y->leaves);
+            LLTS_EXPECT_EQ(x->price, y->price);
+        }
+        LLTS_EXPECT_EQ(standby.core->eng.account_pending_buy(1), live->core->eng.account_pending_buy(1));
+        LLTS_EXPECT_EQ(standby.core->eng.strategy_pending_buy(0, 1), live->core->eng.strategy_pending_buy(0, 1));
+        LLTS_EXPECT_EQ(standby.core->eng.live_orders(), live->core->eng.live_orders());
+
+        for (std::size_t cut = before; cut <= live->wal.size(); ++cut) {
+            auto next = live->replacement(cut);
+            next->reconcile({kB, kOther});
+            LLTS_EXPECT_EQ(next->core->eng.unknown_orders(), 0U);
+            LLTS_EXPECT_EQ(next->core->ghosts, 0U);
+            LLTS_EXPECT_EQ(next->core->orphans, 0U);
+            LLTS_EXPECT_EQ(next->core->eng.live_orders(), 2U);
+            LLTS_EXPECT_EQ(next->core->eng.account_pending_buy(1), 20);
+            LLTS_EXPECT_EQ(next->cancels(kB), canceled ? 1U : 0U);
+            LLTS_EXPECT_EQ(next->cancels(kA), 0U);
+        }
+    }
+}
+
 // ---- loss-limit kill ------------------------------------------------------------------------------
 namespace {
 
