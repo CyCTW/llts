@@ -281,4 +281,26 @@ LLTS_TEST(fix_session_recovers_with_message_limits_and_with_a_receive_thread) {
     }
 }
 
+// Orders time out during a reconciliation the stalled venue does not answer, then the session is lost: what
+// is left over from both is one reconciliation, not one for each.
+LLTS_TEST(lost_session_with_orders_timed_out_is_reconciled_once) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0xAU));
+    LLTS_REQUIRE(n.trades());
+    const uint64_t runs = n.nc->core_recon_runs.load(), session = n.nc->core_session_recons.load();
+    LLTS_REQUIRE(n.stall(kOuch, 8'000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(6'500));  // orders time out after 5 s
+    n.nc->fault_sim_end_session[kOuch].store(1);
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.lost(kOuch) > 0; }));
+    LLTS_REQUIRE(n.trades());
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    std::printf("  reconciliations: %llu, for the session %llu\n",
+                static_cast<unsigned long long>(n.nc->core_recon_runs.load() - runs),
+                static_cast<unsigned long long>(n.nc->core_session_recons.load() - session));
+    LLTS_EXPECT_EQ(n.lost(kOuch), 1ULL);
+    LLTS_EXPECT_EQ(n.nc->core_session_recons.load() - session, 1ULL);
+    LLTS_EXPECT_EQ(n.nc->core_recon_runs.load() - runs, 2ULL);  // the unanswered one and the one after the login
+    n.finish();
+}
+
 LLTS_TEST_MAIN()

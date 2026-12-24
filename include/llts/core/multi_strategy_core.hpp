@@ -103,6 +103,7 @@ struct CoreOrder {
     // venue. Sent (again) once reconciliation finds the order live there.
     bool cancel_owed{false};
     uint8_t tif{0};
+    bool cancel_doubted{false};  // the venue once refused its cancel as "unknown order" (see doubt_cancel)
     // intrusive per-(instrument, side) list of the account's resting orders (for STP)
     int32_t prev{-1};
     int32_t next{-1};
@@ -814,6 +815,7 @@ public:
             now_ns_ = now_ns;
         }
     }
+    [[nodiscard]] uint64_t now() const noexcept { return now_ns_; }
     // PENDING_NEW / PENDING_CANCEL / PENDING_REPLACE without any venue answer for `timeout_ns`. A
     // cancel that times out may be lost: it is owed again if reconciliation finds the order live.
     // Returns a bit set of the venues that got new UNKNOWN orders (bit v = venue v), so the caller
@@ -848,6 +850,25 @@ public:
             }
         }
         return false;
+    }
+    // The venue refused the cancel because it does not know the order, which is open here. Either it just
+    // ended and the report is on its way, or it never got there. The cancel stays unanswered: overdue at
+    // `due_ns`, then reconciled (and sent again if the order is there). Only the first time.
+    bool doubt_cancel(uint64_t clord, uint64_t due_ns, uint64_t timeout_ns) noexcept {
+        const int32_t idx = find(clord);
+        if (idx < 0) {
+            return false;
+        }
+        CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
+        const bool unknown = o.state == CoreOrderState::UNKNOWN && o.prev_state == CoreOrderState::PENDING_CANCEL;
+        if (o.cancel_doubted || (o.state != CoreOrderState::PENDING_CANCEL && !unknown) || due_ns <= timeout_ns) {
+            return false;
+        }
+        o.cancel_doubted = true;
+        o.cancel_owed = true;  // refused, so any reconciliation that finds the order sends it again
+        cancel_ns_[static_cast<std::size_t>(idx)] = 0;  // no gateway holds it back any more
+        o.sent_ns = due_ns - timeout_ns;
+        return true;
     }
     // A cancel just sent is held to a message limit: decided at `decided_ns`, it can go at `due_ns`.
     void cancel_delayed(uint64_t clord, uint64_t decided_ns, uint64_t due_ns) noexcept {
@@ -1042,6 +1063,7 @@ public:
         o.repl_clord = 0;
         o.cancel_after_change = false;
         o.cancel_owed = false;
+        o.cancel_doubted = false;
         StrategySlot& s = strat_[o.strategy];
         reserve(s.pos[o.instrument], acct_[o.instrument], o.side == static_cast<uint8_t>(protocol::Side::BUY), o.leaves);
         ++s.open_orders;

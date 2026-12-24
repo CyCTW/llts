@@ -56,7 +56,9 @@ using Ring = ipc::ShmSpscRing;
 //   v9: same record layouts; a RECON_ROW names the request it answers in exec_id; ADOPT_ORDER of an id the
 //       core has closed takes the order back; a fill of a closed order moves the position; STRATEGY_OUTPUT
 //       reports carry the side of the order
-constexpr uint64_t kVersion = 9;
+//   v10: same record layouts; a cancel refused as UNKNOWN_ORDER is not over: the order is reconciled soon
+//       after; UPDATE_PARAM target 6, how soon
+constexpr uint64_t kVersion = 10;
 
 // Back-pressure policy, as fractions of the ring's frame capacity.
 constexpr uint64_t kAlertNum = 1, kAlertDen = 2;      // >= 50 %: alert (counted, logged)

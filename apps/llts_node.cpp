@@ -1804,6 +1804,12 @@ int run_core(WorkerCtx& w) {
         c.value_ticks = rb;
         set_param(c);
     }
+    if (const uint64_t wait = w.nc->core_refused_cancel_wait_ns; wait != decisions->refused_cancel_wait_ns()) {
+        auto c = make_cmd(protocol::ControlCmdType::UPDATE_PARAM, core::kParamRefusedCancelWait,
+                          static_cast<uint8_t>(protocol::ControlScope::GLOBAL), cmd_id++);
+        c.value_ticks = static_cast<int64_t>(wait);
+        set_param(c);
+    }
     // The message rates: recorded in the same way. One command when every strategy has the same.
     const auto rate_cmd = [&](uint32_t target, uint64_t value, uint64_t param0, uint64_t param1) {
         auto c = make_cmd(protocol::ControlCmdType::UPDATE_PARAM, target,
@@ -2130,6 +2136,20 @@ int run_core(WorkerCtx& w) {
         for (unsigned v = 0; v < sup::kNumVenues; ++v) {
             work = drain_drop_copy(v, 64, now) || work;
         }
+        // Group C decision 8 (chaos S04): a venue session that dropped and came back is
+        // reconciled (cancel-on-disconnect and messages lost on the dead link are resolved
+        // against the venue's open orders) before anything else is assumed about it. This comes
+        // before the timeouts, which that reconciliation settles as well.
+        for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+            const uint64_t d = w.nc->session_drops[v].load(std::memory_order_acquire);
+            if (d != session_drops_seen[v] && reconciled && !decisions->recon[v].active &&
+                w.nc->session_down[v].load(std::memory_order_acquire) == 0 &&
+                w.nc->session_active[v].load(std::memory_order_acquire) != 0) {
+                session_drops_seen[v] = d;
+                start_recon(v, now);
+                w.nc->core_session_recons.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         // RSK-03: link-down and ack-timeout UNKNOWN transitions happen deterministically inside
         // Decisions::intent() from recorded STRATEGY_INPUT; trigger reconciliation if any timed out.
         // While that is not possible (one is running, the session is down) the venue stays marked.
@@ -2139,19 +2159,6 @@ int run_core(WorkerCtx& w) {
                 if ((timed_out & (1U << v)) != 0 && reconciled && !decisions->recon[v].active && up) {
                     start_recon(v, now);
                 }
-            }
-        }
-        // Group C decision 8 (chaos S04): a venue session that dropped and came back is
-        // reconciled (cancel-on-disconnect and messages lost on the dead link are resolved
-        // against the venue's open orders) before anything else is assumed about it.
-        for (unsigned v = 0; v < sup::kNumVenues; ++v) {
-            const uint64_t d = w.nc->session_drops[v].load(std::memory_order_acquire);
-            if (d != session_drops_seen[v] && reconciled && !decisions->recon[v].active &&
-                w.nc->session_down[v].load(std::memory_order_acquire) == 0 &&
-                w.nc->session_active[v].load(std::memory_order_acquire) != 0) {
-                session_drops_seen[v] = d;
-                start_recon(v, now);
-                w.nc->core_session_recons.fetch_add(1, std::memory_order_relaxed);
             }
         }
         if (reconciled) {
@@ -2311,6 +2318,7 @@ int run_core(WorkerCtx& w) {
             w.nc->core_dropcopy_seen.store(decisions->dropcopy_seen, std::memory_order_relaxed);
             w.nc->core_dropcopy_deferred.store(decisions->dropcopy_deferred, std::memory_order_relaxed);
             w.nc->core_recon_leaves_breaks.store(decisions->recon_leaves_breaks, std::memory_order_relaxed);
+            w.nc->core_doubted_cancels.store(decisions->doubted_cancels, std::memory_order_relaxed);
             w.nc->core_late_fills.store(decisions->late_fills, std::memory_order_relaxed);
             w.nc->core_recon_taken_back.store(decisions->taken_back, std::memory_order_relaxed);
             w.nc->core_recon_unseen_qty.store(decisions->taken_back_unseen, std::memory_order_relaxed);
@@ -2453,6 +2461,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
         protocol::ControlCommand cmd{};
         uint64_t session{0};
         uint64_t request{0};
+        uint64_t started_ns{0};
         uint64_t sent_ns{0};
         VenueQueryHdrWire hdr{};
         std::size_t rows{0};
@@ -2531,6 +2540,11 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                 unreconciled = false;
                 session.unreconciled.store(0, std::memory_order_relaxed);
             }
+        }
+        const uint64_t held = now - recon.started_ns;
+        w.nc->gw_recon_hold_ns[v].fetch_add(held, std::memory_order_relaxed);
+        if (held > w.nc->gw_recon_hold_max_ns[v].load(std::memory_order_relaxed)) {
+            w.nc->gw_recon_hold_max_ns[v].store(held, std::memory_order_relaxed);
         }
         w.nc->gw_recon_venue_rows[v].fetch_add(recon.rows, std::memory_order_relaxed);
         w.nc->gw_recon_view_only[v].fetch_add(view_only, std::memory_order_relaxed);
@@ -2766,15 +2780,18 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
         return adm == sup::GwAdmit::SEND;
     };
     auto unknown_cancel = [&](const protocol::OrderIntent& o, uint64_t now) {
-        push_exec(exec::make_exec_report(o.client_order_id, 0, protocol::ExecType::CANCEL_REJECTED,
-                                         protocol::OrderStatus::NONE, 0, 0, 0, o.instrument_id, o.side, now,
-                                         static_cast<uint16_t>(v)));
+        auto r = exec::make_exec_report(o.client_order_id, 0, protocol::ExecType::CANCEL_REJECTED,
+                                        protocol::OrderStatus::NONE, 0, 0, 0, o.instrument_id, o.side, now,
+                                        static_cast<uint16_t>(v));
+        r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::UNKNOWN_ORDER);
+        push_exec(r);
     };
     auto start_recon = [&](const protocol::ControlCommand& c, bool own, uint64_t now) {
         recon.active = true;
         recon.own = own;
         recon.session = session_no;
         recon.cmd = c;
+        recon.started_ns = now;
         send_query(now);
     };
     // With a limit every message goes through `limits`, which calls these.
@@ -3681,6 +3698,7 @@ struct Supervisor {
     sup::NodeControl::HwRuleConfig hw_rule{};
     uint32_t hw_wd_us{5'000};
     uint32_t reject_breaker{0};  // Group C decision 8: --reject-breaker N (0 = off)
+    uint64_t refused_cancel_wait_ns{core::TradingCoreConfig{}.refused_cancel_wait_ns};  // --refused-cancel-wait-ms
     uint64_t max_order_age_us{sup::kGwMaxOrderAgeNs / 1000U};  // --max-order-age-us N (0 = off)
     // --strategy-rate [SID=]N[:BURST]; the core's default for the rest, or an equal share under a limit
     std::array<risk::StrategyRate, sup::kCoreStrategySlots> rates{};
@@ -3894,6 +3912,7 @@ struct Supervisor {
         nc->hw_rule = hw_rule;
         nc->hw_wd_timeout_us = hw_wd_us;
         nc->core_reject_breaker = reject_breaker;
+        nc->core_refused_cancel_wait_ns = refused_cancel_wait_ns;
         nc->gw_max_order_age_ns = max_order_age_us * 1000U;
         for (std::size_t s = 0; s < sup::kCoreStrategySlots; ++s) {
             nc->strategy_msgs_per_sec[s] = rates[s].per_sec;
@@ -4813,6 +4832,8 @@ int supervisor_main(int argc, char** argv) {
             s.hw_rule.price_offset = static_cast<int32_t>(off);
         } else if (a == "--hw-wd-us" && i + 1 < argc) {
             s.hw_wd_us = static_cast<uint32_t>(std::max<unsigned long long>(10, std::strtoull(argv[++i], nullptr, 10)));
+        } else if (a == "--refused-cancel-wait-ms" && i + 1 < argc) {
+            s.refused_cancel_wait_ns = std::strtoull(argv[++i], nullptr, 10) * 1'000'000ULL;
         } else if (a == "--reject-breaker" && i + 1 < argc) {
             s.reject_breaker = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (a == "--max-order-age-us" && i + 1 < argc) {
@@ -5232,7 +5253,7 @@ int main(int argc, char** argv) {
                  "              [--strategy-kill-drill K] [--strategy-leash-ms MS]\n"
                  "              [--jtp-slots N] [--journal-delay-us N] [--journal-stall-ms N]\n"
                  "              [--journal-stall-at-ms T] [--journal-flood N] [--snapshot-every N] [--hw-rule SPEC] [--hw-wd-us N]\n"
-                 "              [--reject-breaker N] [--max-order-age-us N] [--strategy-rate [SID=]N[:BURST]]... [--max-loss-ticks N] [--replay]\n"
+                 "              [--reject-breaker N] [--refused-cancel-wait-ms N] [--max-order-age-us N] [--strategy-rate [SID=]N[:BURST]]... [--max-loss-ticks N] [--replay]\n"
                  "              [--account-rate N] [--venue-rate N] [--cancel-reserve PCT] [--rate-window-us N] [--cancel-drain-ms N]\n"
                  "              [--strategy SID=NAME]...\n"
                  "  %s strategies\n"
