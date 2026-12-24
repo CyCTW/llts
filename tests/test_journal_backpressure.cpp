@@ -391,6 +391,14 @@ long long field(const std::string& out, const char* anchor, const char* key) {
     return std::strtoll(ln.c_str() + p + k.size(), nullptr, 0);
 }
 
+long long count_of(const std::string& out, const std::string& what) {
+    long long n = 0;
+    for (std::size_t p = out.find(what); p != std::string::npos; p = out.find(what, p + what.size())) {
+        ++n;
+    }
+    return n;
+}
+
 long long jf(const NodeRun& r, const char* key) { return field(r.out, "summary: journal", key); }
 
 void dump_on_failure(const NodeRun& r, bool ok) {
@@ -606,9 +614,11 @@ LLTS_TEST(NodeStoppedJournaldGoesCancelOnlyFlattensAndRecovers) {
 LLTS_TEST(NodeSlowJournaldNeverLosesRecords) {
     // A journald that keeps up with only a fraction of the load: alerts, CANCEL_ONLY and
     // recoveries as needed, but never a gap, and the capture replays completely.
-    // 2048 slots (1024 frames): CANCEL_ONLY at 768 records of lag. With 4096 a slow sanitizer
-    // runner produced too little load in 2 s to pass 75 % (it reached only the 50 % alert).
-    const NodeRun r = run_node("--duration-ms 2000 --jtp-slots 2048 --journal-delay-us 3000 --replay");
+    // The load must hold on any runner. The burst after the lock (intents still queued, cancels,
+    // reports) can take 200 records and more, so the 25 % reserve must be well above it: 4096 slots
+    // (2048 frames, reserve 512); with 2048 slots a starved runner ran out of it. A slow runner must
+    // still pass 75 % and recover: at most 64 records per 5 ms, for 8 s.
+    const NodeRun r = run_node("--duration-ms 8000 --jtp-slots 4096 --journal-delay-us 5000 --replay");
     const bool ok = r.status == 0 && jf(r, "gap_first") == 0 && r.out.find("replay: status=OK") != std::string::npos;
     dump_on_failure(r, ok);
     LLTS_EXPECT_TRUE(ok);
@@ -624,8 +634,11 @@ LLTS_TEST(NodeSlowJournaldNeverLosesRecords) {
 }
 
 LLTS_TEST(NodeHungJournaldIsRestartedAndResumesWithoutHoles) {
-    const NodeRun r = run_node("--duration-ms 4000 --journal-stall-ms 3000 --journal-stall-at-ms 300 --replay");
-    const bool ok = r.status == 0 && field(r.out, "summary: crashes", "hangs") >= 1 &&
+    // The watchdog declares journald hung 2 s after it stops, so 4 s of run time left only 1.7 s to
+    // restart it, drain the backlog, reconcile, go flat and re-arm: too short on a slow sanitizer
+    // runner.
+    const NodeRun r = run_node("--duration-ms 10000 --journal-stall-ms 3000 --journal-stall-at-ms 300 --replay");
+    const bool ok = r.status == 0 && field(r.out, "summary: crashes", "hangs") >= 1 && jf(r, "recoveries") >= 1 &&
                     r.out.find("replay: status=OK") != std::string::npos;
     dump_on_failure(r, ok);
     LLTS_EXPECT_TRUE(ok);
@@ -663,10 +676,16 @@ LLTS_TEST(NodeExhaustedReserveIsAnExplicitGapAndStaysFlat) {
 LLTS_TEST(NodeKillNineChaosReplaysAcrossCoreAndMdRestarts) {
     // strategy0, core, md-gw, ord-gw1, journald killed in turn (1.5 s apart).
     const NodeRun r = run_node("--duration-ms 8500 --chaos --replay");
-    const bool ok = r.status == 0 && r.out.find("replay: status=OK") != std::string::npos;
+    const long long crashes = field(r.out, "summary: crashes", "crashes");
+    // The five injected kills, plus one per watchdog hang-kill: a starved sanitizer runner can keep
+    // a strategy from its 250 ms heartbeat. Nothing died in any other way (exit, SIGABRT, SIGSEGV).
+    const bool crashes_ok = count_of(r.out, "CHAOS: kill -9 ") == 5 &&
+                            crashes == 5 + field(r.out, "summary: crashes", "hangs") &&
+                            count_of(r.out, " CRASH ") == crashes && count_of(r.out, ", signal 9) -> ") == crashes;
+    const bool ok = r.status == 0 && crashes_ok && r.out.find("replay: status=OK") != std::string::npos;
     dump_on_failure(r, ok);
+    LLTS_EXPECT_TRUE(crashes_ok);
     LLTS_EXPECT_TRUE(ok);
-    LLTS_EXPECT_EQ(field(r.out, "summary: crashes", "crashes"), 5LL);
     LLTS_EXPECT_EQ(field(r.out, "summary: crashes", "dup_orders"), 0LL);
     LLTS_EXPECT_EQ(jf(r, "gap_first"), 0LL);
     const auto rep = capture::replay_capture(r.capture);

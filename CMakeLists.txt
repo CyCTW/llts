@@ -76,6 +76,10 @@ llts_add_test(test_supervisor_multiprocess tests/test_supervisor_multiprocess.cp
 target_compile_definitions(test_supervisor_multiprocess PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
 add_dependencies(test_supervisor_multiprocess llts_node)
 set_tests_properties(test_supervisor_multiprocess PROPERTIES TIMEOUT 600)
+llts_add_test(test_boot_arm_gate tests/test_boot_arm_gate.cpp)
+target_compile_definitions(test_boot_arm_gate PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
+add_dependencies(test_boot_arm_gate llts_node)
+set_tests_properties(test_boot_arm_gate PROPERTIES TIMEOUT 300)
 
 # Phase 4 Tests
 llts_add_test(test_phase4_open_loop tests/test_phase4_open_loop.cpp)
@@ -196,6 +200,7 @@ endif()
 # watchdogs and, for ASan, the runner itself. They still run in parallel with everything else.
 set_tests_properties(test_gateway_node test_supervisor_multiprocess test_phase4_node_drills
                      test_journal_backpressure_node test_node_safety test_node_order_ids test_node_hw test_node_ctrl
+                     test_boot_arm_gate
                      PROPERTIES RESOURCE_LOCK llts_node_cluster)
 
 add_executable(test_schema_interop_dump tests/test_schema_interop_dump.cpp)
