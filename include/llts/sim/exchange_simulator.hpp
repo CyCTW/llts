@@ -1339,8 +1339,12 @@ private:
              orig_type == static_cast<uint8_t>(exec::OuchInboundType::REPLACE_ORDER))
                 ? protocol::ExecType::CANCEL_REJECTED
                 : protocol::ExecType::REJECTED;
-        record_drop_copy(ts_ns, clord_id, 0, meta.exchange_order_ref, 0, meta.side, etype,
-                         meta.price_ticks, 0, 0);
+        // The drop copy names orders by client id. A NEW refused while that id still works at the venue
+        // (duplicate id) has no record of its own there: REJECTED would close the working order.
+        if (etype != protocol::ExecType::REJECTED || !client_order_working(clord_id)) {
+            record_drop_copy(ts_ns, clord_id, 0, meta.exchange_order_ref, 0, meta.side, etype,
+                             meta.price_ticks, 0, 0);
+        }
         exec::OuchRejected m{
             .timestamp_ns = ts_ns,
             .client_order_id = clord_id,
@@ -1364,6 +1368,15 @@ private:
     [[nodiscard]] ClientOrderMeta lookup_client_meta(uint64_t clord_id) const {
         auto it = client_order_meta_.find(clord_id);
         return (it != client_order_meta_.end()) ? it->second : ClientOrderMeta{};
+    }
+
+    [[nodiscard]] bool client_order_working(uint64_t clord_id) const {
+        const auto ref = clord_to_ref_.find(clord_id);
+        if (ref == clord_to_ref_.end()) {
+            return false;
+        }
+        const auto loc = by_exchange_ref_.find(ref->second);
+        return loc != by_exchange_ref_.end() && loc->second.it->is_client;
     }
 
     void record_drop_copy(uint64_t ts_ns, uint64_t clord_id, uint64_t orig_clord_id,
