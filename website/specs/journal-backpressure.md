@@ -101,6 +101,8 @@ stateDiagram-v2
 
 supervisor 看到 `journal_recovery_ready` 後每 100 ms 最多請求一次 ARM，結果（套用或忽略）都寫進 WAL。
 
+**啟動期間的反壓**：第 5 階段完成解鎖之前，supervisor 不會因為反壓解除而請求 ARM；交易維持未解鎖，由第 5 階段最後一步統一送出。那一步每 200 ms 重送，直到 core 接受，因此啟動期間發生過反壓也不會卡在未解鎖（`tests/test_boot_arm_gate.cpp`）。
+
 ### 耗盡時的安全行為與 GAP
 
 - **不自旋、不覆寫、不靜默丟棄**：ring 滿時該筆紀錄不寫入，第一個缺失的序號 `gap_first`、缺失筆數與種類位元遮罩寫進 NodeControl。

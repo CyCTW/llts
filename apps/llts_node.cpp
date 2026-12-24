@@ -3204,6 +3204,10 @@ struct Supervisor {
     uint64_t cmd_id{1};
     uint64_t t0{0};
     uint64_t arm_token{0};  // RSK-06: per-boot random token, handed to core + ctrl only
+    // SUP-03: set once the last step of the boot (stage 5) has armed trading. Until then only that
+    // step asks for a global ARM; it repeats the request until the core accepts it, so a core
+    // restart or journal back-pressure during the boot needs no ARM of its own.
+    bool boot_armed{false};
     bool pending_core_rearm{false};
     // Post-core-crash ARM is retried (fresh command id) until core accepts it, like Stage 5:
     // a single refusal (e.g. md_synced briefly 0 or WAL not yet admitting after replay) must
@@ -3549,11 +3553,15 @@ struct Supervisor {
                     send_core_cmd(protocol::ControlCmdType::ARM_TRADING, s, protocol::ControlScope::STRATEGY);
                 }
             }
-            nc->arm_request.store(1, std::memory_order_release);
-            log("core replayed + reconciled -> ARM_TRADING requested via ctrl");
-            core_rearm_next_ns = now + 200'000'000ULL;
-            core_rearm_deadline_ns = now + 60'000'000'000ULL;
-            core_rearm_rejects0 = nc->arm_rejects.load(std::memory_order_relaxed);
+            if (boot_armed) {
+                nc->arm_request.store(1, std::memory_order_release);
+                log("core replayed + reconciled -> ARM_TRADING requested via ctrl");
+                core_rearm_next_ns = now + 200'000'000ULL;
+                core_rearm_deadline_ns = now + 60'000'000'000ULL;
+                core_rearm_rejects0 = nc->arm_rejects.load(std::memory_order_relaxed);
+            } else {
+                log("core replayed + reconciled during the boot -> stage 5 will arm");
+            }
         }
         if (core_rearm_next_ns != 0) {
             if (nc->trading_state.load() == static_cast<uint32_t>(sup::TradingState::ARMED) || pending_core_rearm ||
@@ -3591,7 +3599,8 @@ struct Supervisor {
 
     // Journal back-pressure: surface alerts, and once the core reports a clean recovery
     // (lag drained, fresh reconciliation, flat) request a new ARM. The core only accepts an
-    // ARM issued after its recovery barrier; a latched journal fault never re-arms.
+    // ARM issued after its recovery barrier; a latched journal fault never re-arms. During the boot
+    // the ARM is left to stage 5.
     void watch_journal() {
         const uint64_t alerts = nc->journal_alerts.load(std::memory_order_relaxed);
         const uint64_t locks = nc->journal_lock_events.load(std::memory_order_relaxed);
@@ -3606,7 +3615,7 @@ struct Supervisor {
             seen_locks = locks;
         }
         const uint64_t now = xproc_now_ns();
-        if (nc->journal_recovery_ready.load(std::memory_order_acquire) != 0 && nc->journal_fault.load() == 0 &&
+        if (boot_armed && nc->journal_recovery_ready.load(std::memory_order_acquire) != 0 && nc->journal_fault.load() == 0 &&
             nc->shutdown.load() == 0 && !pending_core_rearm && now - last_recovery_arm_ns > 100'000'000ULL) {
             last_recovery_arm_ns = now;
             nc->arm_request.store(1, std::memory_order_release);
@@ -3691,6 +3700,7 @@ struct Supervisor {
             })) {
             return fail("Stage 5 ARM timeout");
         }
+        boot_armed = true;
         log("Stage 5: strategies warm, ARM_TRADING applied -> TRADING=ARMED (boot %.1f ms)",
             static_cast<double>(xproc_now_ns() - nc->stage_ts_ns[0].load()) / 1e6);
         if (journal_delay_us != 0) {
