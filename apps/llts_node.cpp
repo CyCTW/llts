@@ -2136,6 +2136,20 @@ int run_core(WorkerCtx& w) {
         for (unsigned v = 0; v < sup::kNumVenues; ++v) {
             work = drain_drop_copy(v, 64, now) || work;
         }
+        // Group C decision 8 (chaos S04): a venue session that dropped and came back is
+        // reconciled (cancel-on-disconnect and messages lost on the dead link are resolved
+        // against the venue's open orders) before anything else is assumed about it. This comes
+        // before the timeouts, which that reconciliation settles as well.
+        for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+            const uint64_t d = w.nc->session_drops[v].load(std::memory_order_acquire);
+            if (d != session_drops_seen[v] && reconciled && !decisions->recon[v].active &&
+                w.nc->session_down[v].load(std::memory_order_acquire) == 0 &&
+                w.nc->session_active[v].load(std::memory_order_acquire) != 0) {
+                session_drops_seen[v] = d;
+                start_recon(v, now);
+                w.nc->core_session_recons.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         // RSK-03: link-down and ack-timeout UNKNOWN transitions happen deterministically inside
         // Decisions::intent() from recorded STRATEGY_INPUT; trigger reconciliation if any timed out.
         // While that is not possible (one is running, the session is down) the venue stays marked.
@@ -2145,19 +2159,6 @@ int run_core(WorkerCtx& w) {
                 if ((timed_out & (1U << v)) != 0 && reconciled && !decisions->recon[v].active && up) {
                     start_recon(v, now);
                 }
-            }
-        }
-        // Group C decision 8 (chaos S04): a venue session that dropped and came back is
-        // reconciled (cancel-on-disconnect and messages lost on the dead link are resolved
-        // against the venue's open orders) before anything else is assumed about it.
-        for (unsigned v = 0; v < sup::kNumVenues; ++v) {
-            const uint64_t d = w.nc->session_drops[v].load(std::memory_order_acquire);
-            if (d != session_drops_seen[v] && reconciled && !decisions->recon[v].active &&
-                w.nc->session_down[v].load(std::memory_order_acquire) == 0 &&
-                w.nc->session_active[v].load(std::memory_order_acquire) != 0) {
-                session_drops_seen[v] = d;
-                start_recon(v, now);
-                w.nc->core_session_recons.fetch_add(1, std::memory_order_relaxed);
             }
         }
         if (reconciled) {

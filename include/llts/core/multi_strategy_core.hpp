@@ -865,6 +865,7 @@ public:
             return false;
         }
         o.cancel_doubted = true;
+        o.cancel_owed = true;  // refused, so any reconciliation that finds the order sends it again
         cancel_ns_[static_cast<std::size_t>(idx)] = 0;  // no gateway holds it back any more
         o.sent_ns = due_ns - timeout_ns;
         return true;
@@ -1062,6 +1063,7 @@ public:
         o.repl_clord = 0;
         o.cancel_after_change = false;
         o.cancel_owed = false;
+        o.cancel_doubted = false;
         StrategySlot& s = strat_[o.strategy];
         reserve(s.pos[o.instrument], acct_[o.instrument], o.side == static_cast<uint8_t>(protocol::Side::BUY), o.leaves);
         ++s.open_orders;

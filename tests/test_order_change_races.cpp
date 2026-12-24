@@ -1853,6 +1853,58 @@ LLTS_TEST(refused_cancel_of_an_order_the_venue_has_is_sent_again_once) {
     LLTS_EXPECT_EQ(w.cancels_on_wire(a), 2U);
 }
 
+// The session is lost while the core waits. The reconciliation after the login answers this as well: it does
+// not take a second one, nothing is released before it, and the cancel the venue refused is sent again.
+LLTS_TEST(refused_cancel_and_a_lost_session_share_a_reconciliation) {
+    for (const bool at_venue : {false, true}) {
+        for (const bool overdue_first : {false, true}) {
+            World w(kTimeout);
+            const uint64_t a = canceled_order(w, 60 * kSec);
+            venue_at(w, 60 * kSec, refused_cancel(a));
+            uint64_t t = 60 * kSec + kWait / 2;
+            if (overdue_first) {
+                LLTS_EXPECT_TRUE(w.clock(t = 60 * kSec + kWait + 2 * kScan));
+            }
+            w.core->intent(core::clock_input(0U, t), t, w.sink);  // the session is lost
+            LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::UNKNOWN);
+            LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 10);
+            w.core->intent(core::clock_input(0U, 63 * kSec), 63 * kSec, w.sink);
+            w.core->intent(core::clock_input(1U, 64 * kSec), 64 * kSec, w.sink);
+            LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 10);
+            LLTS_EXPECT_EQ(w.core->last_ack_timeout_venues, overdue_first ? 1U : 0U);
+            w.reconcile(64 * kSec, at_venue ? std::vector<uint64_t>{a} : std::vector<uint64_t>{});
+            LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), at_venue ? 10 : 0);
+            LLTS_EXPECT_EQ(w.cancels_on_wire(a), at_venue ? 2U : 1U);
+            LLTS_EXPECT_FALSE(w.clock(66 * kSec));
+            if (at_venue) {
+                w.from_venue(venue(a, ExecType::CANCELED));
+            }
+            LLTS_EXPECT_EQ(w.core->eng.live_orders(), 0U);
+            LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 0);
+        }
+    }
+}
+
+// Closed because the venue did not know it, then in its list after all, and its cancel is refused again: no
+// strategy manages the order any more, so the core has to go on.
+LLTS_TEST(refused_cancel_of_an_order_taken_back_is_reconciled_again) {
+    World w(kTimeout);
+    const uint64_t a = canceled_order(w, 60 * kSec);
+    venue_at(w, 60 * kSec, refused_cancel(a));
+    LLTS_REQUIRE(w.clock(61 * kSec));
+    w.reconcile(61 * kSec, {});
+    LLTS_REQUIRE(w.state(a) == CoreOrderState::REJECTED);
+    w.reconcile(70 * kSec, {a});
+    LLTS_REQUIRE(w.core->taken_back == 1U);
+    venue_at(w, 71 * kSec, refused_cancel(a));
+    LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::PENDING_CANCEL);
+    LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 10);
+    LLTS_EXPECT_TRUE(w.clock(73 * kSec));
+    w.reconcile(73 * kSec, {});
+    LLTS_EXPECT_EQ(w.core->eng.live_orders(), 0U);
+    LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 0);
+}
+
 // Many at once are one reconciliation, and a stream of them is one per kRefusedCancelGapNs.
 LLTS_TEST(refused_cancels_share_a_reconciliation) {
     World w(kTimeout);

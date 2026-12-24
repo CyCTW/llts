@@ -851,12 +851,13 @@ int stop_and_replay(Node& n) {
 // venue answers "unknown order". That refusal alone proves nothing, but the core must not keep such an
 // order, and the exposure it reserves, until something else happens to start a reconciliation.
 // ---------------------------------------------------------------------------------------------
-LLTS_TEST(NodeSettlesCanceledOrdersTheVenueNeverGot) {
+namespace {
+void settle_orders_the_venue_never_got(bool lose_sessions) {
     Node n;
-    LLTS_REQUIRE(n.boot(0x7U));
+    LLTS_REQUIRE(n.boot(lose_sessions ? 0x8U : 0x7U));
     LLTS_REQUIRE(wait_for(20'000, [&] { return n.sent() > 50; }));
     const auto live = [&] { return n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreLiveOrders].load(); };
-    const uint64_t runs0 = n.nc->core_recon_runs.load();
+    uint64_t runs0 = n.nc->core_recon_runs.load();
     n.nc->fault_gw_unsent_news[0].store(4);
     n.nc->fault_gw_unsent_news[1].store(4);
     LLTS_REQUIRE(wait_for(20'000, [&] {
@@ -865,6 +866,13 @@ LLTS_TEST(NodeSettlesCanceledOrdersTheVenueNeverGot) {
     n.nc->trading_state.store(static_cast<uint32_t>(sup::TradingState::LOCKED));
     n.nc->quiesce.store(1);
     const auto t0 = std::chrono::steady_clock::now();
+    if (lose_sessions) {  // while the core waits for what ended those orders
+        LLTS_EXPECT_TRUE(wait_for(5'000, [&] { return n.nc->core_doubted_cancels.load() >= 2; }));
+        runs0 = n.nc->core_recon_runs.load();
+        n.nc->fault_sim_end_session[0].store(1);
+        n.nc->fault_sim_end_session[1].store(1);
+        LLTS_EXPECT_TRUE(wait_for(5'000, [&] { return n.nc->core_session_recons.load() == 2; }));
+    }
     const bool settled = wait_for(15'000, [&] {
         return live() == 0 && n.nc->core_pending_buy.load() == 0 && n.nc->core_pending_sell.load() == 0;
     });
@@ -878,8 +886,17 @@ LLTS_TEST(NodeSettlesCanceledOrdersTheVenueNeverGot) {
                 static_cast<long long>(n.nc->venue_net_fill[0].load() + n.nc->venue_net_fill[1].load()));
     LLTS_EXPECT_TRUE(settled);
     LLTS_EXPECT_EQ(n.nc->core_position.load(), n.nc->venue_net_fill[0].load() + n.nc->venue_net_fill[1].load());
+    if (lose_sessions) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1'500));  // longer than any wait of the core
+        LLTS_EXPECT_EQ(n.nc->core_recon_runs.load() - runs0, 2ULL);     // one per session, none for the cancels
+        LLTS_EXPECT_EQ(n.nc->session_drops[0].load() + n.nc->session_drops[1].load(), 2ULL);
+    }
     LLTS_EXPECT_EQ(stop_and_replay(n), 0);
 }
+}  // namespace
+
+LLTS_TEST(NodeSettlesCanceledOrdersTheVenueNeverGot) { settle_orders_the_venue_never_got(false); }
+LLTS_TEST(NodeSettlesThemWithOneReconciliationWhenTheSessionsAreLost) { settle_orders_the_venue_never_got(true); }
 
 // After an emergency stop no strategy sends anything (the exit gate is closed), and that is when the
 // cancels matter. Here an order never reached the venue and its cancel is lost as well: nobody will ever
