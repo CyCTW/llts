@@ -1,0 +1,67 @@
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+
+namespace llts::exec {
+
+// Why an order session is not up (`ctl <tag> status`, supervisor log).
+enum class SessionDown : uint32_t {
+    NONE = 0,
+    STARTING = 1,     // the gateway process (re)started, its first login is not answered yet
+    PEER_SILENT = 2,  // FIX: neither heartbeats nor an answer to our TestRequest
+    PEER_LOGOUT = 3,  // the venue ended the session
+    REJECTED = 4,     // the venue refused the login
+    SEQ_TOO_LOW = 5,  // FIX: the venue continues with a MsgSeqNum we have already seen
+};
+
+[[nodiscard]] constexpr const char* session_down_text(SessionDown d) noexcept {
+    switch (d) {
+        case SessionDown::NONE: return "none";
+        case SessionDown::STARTING: return "gateway started, login not answered yet";
+        case SessionDown::PEER_SILENT: return "venue stopped answering";
+        case SessionDown::PEER_LOGOUT: return "venue ended the session";
+        case SessionDown::REJECTED: return "venue refused the login";
+        case SessionDown::SEQ_TOO_LOW: return "venue sequence number too low, needs an operator";
+    }
+    return "?";
+}
+
+// Every login attempt uses up a sequence number of the venue. Repeating it would sooner or later reach
+// the number we expect and hide the messages in between, so FIX leaves this case to people.
+[[nodiscard]] constexpr bool may_relogin(SessionDown d) noexcept { return d != SessionDown::SEQ_TOO_LOW; }
+
+// When to log on (again). The first attempt follows kFirstNs after a loss; an attempt that is not answered
+// is repeated after 1, 2, 4, then every 5 seconds. A session that is lost again before it was up for
+// kStableNs goes on where the waiting had got to, so a venue that keeps dropping us is not hammered.
+class ReloginTimer {
+public:
+    static constexpr uint64_t kFirstNs = 100'000'000ULL;
+    static constexpr uint64_t kAnswerNs = 1'000'000'000ULL;
+    static constexpr uint64_t kMaxNs = 5'000'000'000ULL;
+    static constexpr uint64_t kStableNs = 10'000'000'000ULL;
+
+    void logon_sent(uint64_t now_ns) noexcept {
+        tries_ = std::min(tries_ + 1U, 4U);
+        next_ns_ = now_ns + wait_ns();
+    }
+    void up(uint64_t now_ns) noexcept { up_since_ns_ = now_ns; }
+    void lost(uint64_t now_ns) noexcept {
+        if (now_ns - up_since_ns_ >= kStableNs) {
+            tries_ = 0;
+        }
+        next_ns_ = now_ns + wait_ns();
+    }
+    [[nodiscard]] bool due(uint64_t now_ns) const noexcept { return now_ns >= next_ns_; }
+
+private:
+    [[nodiscard]] uint64_t wait_ns() const noexcept {
+        return tries_ == 0 ? kFirstNs : std::min(kAnswerNs << (tries_ - 1U), kMaxNs);
+    }
+
+    uint32_t tries_{0};
+    uint64_t next_ns_{0};
+    uint64_t up_since_ns_{0};
+};
+
+}  // namespace llts::exec
