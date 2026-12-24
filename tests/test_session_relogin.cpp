@@ -104,15 +104,16 @@ struct FixLink {
         while (!down.q.empty()) {
             const std::string m = std::move(down.q.front());
             down.q.pop_front();
+            const bool was = gw->logged_in();
             gw->on_bytes(reinterpret_cast<const uint8_t*>(m.data()), m.size(), now,
                          [&](const protocol::ExecutionReport& r) { reports.push_back(r.client_order_id); });
+            ups += !was && gw->logged_in() ? 1U : 0U;
         }
         gw->heartbeat(now);
         // as in ord_gw_loop
         if (gw->logged_in() != gw_up) {
             gw_up = gw->logged_in();
             if (gw_up) {
-                ++ups;
                 timer.up(now);
             } else {
                 ++losses;
@@ -268,6 +269,21 @@ LLTS_TEST(fix_sequence_too_low_stops_with_the_reason_and_is_not_retried) {
     LLTS_EXPECT_FALSE(l.gw->logged_in());
     LLTS_EXPECT_TRUE(l.gw->down_reason() == SessionDown::SEQ_TOO_LOW);
     LLTS_EXPECT_EQ(l.venue->next_out_seq(), venue_seq);  // no endless exchange of Logouts
+}
+
+// The other way round: the venue refuses a Logon whose number it has seen. It does not answer with a Logon
+// first, so the session never looks up, and the attempts stay spaced out.
+LLTS_TEST(fix_logon_with_a_used_sequence_number_is_refused) {
+    FixLink l;
+    LLTS_REQUIRE(l.run_until(kSec, [&] { return l.gw_up; }));
+    l.run(60 * kSec);
+    l.gw->session().restore_seqs(1, l.gw->session().next_in_seq());
+    l.venue->logout(l.now);
+    const uint64_t logons = l.logons;
+    l.run(20 * kSec);
+    LLTS_EXPECT_EQ(l.ups, 1ULL);
+    LLTS_EXPECT_GE(l.logons, logons + 3);
+    LLTS_EXPECT_LE(l.logons, logons + 7);
 }
 
 LLTS_TEST(ouch_session_tells_why_it_ended_and_can_log_on_again) {
