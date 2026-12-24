@@ -39,12 +39,26 @@
 #include "llts/exec/venue_adapters.hpp"
 #include "llts/ha/ha_fencing.hpp"
 #include "llts/persistence/mmap_segmented_journal.hpp"
+#include "llts/risk/rate_window.hpp"
 
 namespace llts::core {
 
 using CoreRecordKind = persistence::SegmentedRecordKind;
 
 inline constexpr uint32_t kHealthMdStale = 1U << 16;
+// Message limits: how long the oldest cancel still held back by the gateway of venue v has been
+// waiting (0 = none waits; the largest value = that long or longer).
+inline constexpr unsigned kHealthWaitBits = 7;
+inline constexpr uint32_t kHealthWaitMax = (1U << kHealthWaitBits) - 1U;
+inline constexpr uint64_t kHealthWaitUnitNs = 1ULL << 28U;
+[[nodiscard]] constexpr unsigned health_wait_shift(unsigned v) noexcept { return 18U + v * kHealthWaitBits; }
+[[nodiscard]] constexpr uint32_t health_wait(unsigned v, uint64_t since_ns, uint64_t now) noexcept {
+    if (since_ns == 0 || v >= 2) {
+        return 0;
+    }
+    const uint64_t units = (now > since_ns ? now - since_ns : 0U) / kHealthWaitUnitNs + 1U;
+    return (units < kHealthWaitMax ? static_cast<uint32_t>(units) : kHealthWaitMax) << health_wait_shift(v);
+}
 
 // One strategy intent as the core consumed it (WAL STRATEGY_INPUT payload).
 struct CoreInput {
@@ -169,11 +183,15 @@ inline constexpr uint16_t kControlFromCtrl = 1;        // the operator, through 
 
 // UPDATE_PARAM targets understood by TradingCore::control (value in value_ticks).
 inline constexpr uint32_t kParamRejectBreaker = 1;  // TradingCoreConfig::max_consecutive_rejects
-// Message rate of every strategy, each its own bucket: value_ticks = RiskLimits::max_msgs_per_sec,
-// param1 = burst
+// Message rate of the strategies, each its own bucket: value_ticks = RiskLimits::max_msgs_per_sec,
+// param1 = burst, param0 = strategy id + 1 (0 = every strategy)
 inline constexpr uint32_t kParamStrategyRate = 2;
 // --max-loss-ticks: loss limit of every strategy (cash + position at the mid, ticks); 0 = off.
 inline constexpr uint32_t kParamMaxLoss = 3;
+// Message limit of the account / of each connection (risk::RateLimit): value_ticks = limit,
+// param1 = cancel reserve, param0 = window in ns
+inline constexpr uint32_t kParamAccountRate = 4;
+inline constexpr uint32_t kParamVenueRate = 5;
 
 template <typename Traits>
 class TradingCore {
@@ -210,6 +228,10 @@ public:
     uint32_t last_ack_timeout_venues{0};  // venues with timed-out orders and no reconciliation since
     // HAL-01 (Group C decision 6): credit handed to the hardware fast path.
     HwCreditLedger hw{};
+    // Message limits of the account and of each connection. Every message the core causes counts, its
+    // own cancels and hardware orders included. Off by default.
+    risk::RateSchedule account_rate{};
+    std::array<risk::RateSchedule, Traits::kVenues> venue_rate{};
 
     // ARC-04: fixed-capacity, pre-allocated reconciliation table so online reconciliation while
     // ARMED performs zero dynamic heap allocations (sorted on recon_end for deterministic order).
@@ -334,6 +356,10 @@ public:
         next_ack_scan_ns = 0;
         last_ack_timeout_venues = 0;
         hw = HwCreditLedger{};
+        account_rate = {};
+        venue_rate = {};
+        limited_ = false;
+        clock_ns_ = 0;
         for (unsigned v = 0; v < kVenues; ++v) {
             recon[v].active = false;
             recon[v].clear();
@@ -349,6 +375,17 @@ public:
     // HA fencing epoch stamped into every order's header.seq (SUP-04).
     void set_epoch(uint64_t e) noexcept { epoch_ = e == 0 ? 1 : e; }
     [[nodiscard]] uint64_t epoch() const noexcept { return epoch_; }
+
+    // Time of the input about to be applied (its WAL timestamp). Reports and controls carry no time of
+    // their own, but the cancels they cause count against the message limits from now on.
+    void advance(uint64_t now) noexcept { clock_ns_ = std::max(clock_ns_, now); }
+
+    [[nodiscard]] bool rate_limited() const noexcept { return limited_; }
+    // Earliest time a NEW / REPLACE may go to `venue`. Every armed hardware rule may send one message.
+    [[nodiscard]] uint64_t openings_from(unsigned venue) const noexcept {
+        const uint32_t armed = hw.used();
+        return std::max(account_rate.open_from(armed), venue_rate[venue].open_from(venue == 0 ? armed : 0U));
+    }
 
     // One market snapshot the core read: SOR quote, collar reference (BBO mid), Tier 1 market
     // data health and the loss limit mark (a strategy over its max_loss_ticks is killed and its
@@ -381,6 +418,9 @@ public:
             }
             auto o = a.order;
             o.header.seq = ha::make_fenced_seq(epoch_, ++local_seq);
+            if (a.kind == CoreAction::Kind::SEND_CANCEL && rate_limited()) {
+                o.header.ts_ns = std::max(now, clock_ns_);  // the gateway tells how long it has waited
+            }
             const bool is_new = a.kind == CoreAction::Kind::SEND_NEW;
             const bool opening = is_new || a.kind == CoreAction::Kind::SEND_REPLACE;
             if (is_new) {
@@ -399,6 +439,8 @@ public:
                     replace_undone(o.orig_client_order_id, o.client_order_id, protocol::RejectReason::TRADING_LOCKED,
                                    now, s);
                 }
+            } else {
+                count_message(o, std::max(now, clock_ns_));
             }
         };
     }
@@ -438,6 +480,7 @@ public:
 
     template <class Sink>
     void intent(const CoreInput& in, uint64_t now, Sink& s) {
+        advance(now);
         eng.set_now(now);
         for (unsigned v = 0; v < kVenues && v < 2; ++v) {
             const bool up = (in.healthy & (1U << v)) != 0;
@@ -449,7 +492,14 @@ public:
         prev_venue_healthy = in.healthy & 3U;
         if (cfg_.ack_timeout_ns != 0 && now >= next_ack_scan_ns) {
             next_ack_scan_ns = now + kAckScanNs;
-            last_ack_timeout_venues |= eng.mark_ack_timeouts(now, cfg_.ack_timeout_ns);
+            // Cancels decided since then may still be held back by the gateway (message limits).
+            std::array<uint64_t, 2> held_since{};
+            for (unsigned v = 0; v < 2; ++v) {
+                const uint32_t w = (in.healthy >> health_wait_shift(v)) & kHealthWaitMax;
+                const uint64_t age = w * kHealthWaitUnitNs;
+                held_since[v] = w == 0 ? risk::kRateNever : w == kHealthWaitMax || age >= now ? 0U : now - age;
+            }
+            last_ack_timeout_venues |= eng.mark_ack_timeouts(now, cfg_.ack_timeout_ns, held_since);
         }
         if (LLTS_UNLIKELY(in.ring == kClockRing)) {
             return;  // no strategy sent this
@@ -502,6 +552,14 @@ public:
             eng.set_md_stale(cfg_.instrument_id);
         } else if (last_quote_ns != 0) {
             eng.on_market_data(cfg_.instrument_id, last_quote_mid, last_quote_ns, false);
+        }
+        if (rate_limited() && opening) {
+            unsigned venue = x.header.src_id;
+            if (x.action == static_cast<uint8_t>(protocol::OrderAction::REPLACE)) {
+                const CoreOrder* o = eng.order(x.orig_client_order_id);
+                venue = o != nullptr ? o->venue : 0U;
+            }
+            eng.set_rate_gate(openings_from(venue < kVenues ? venue : 0U));
         }
         const auto rej = eng.on_intent(x, now, dispatcher(s, now));
         if (rej != protocol::RejectReason::NONE) {
@@ -674,6 +732,8 @@ public:
         const uint32_t version = static_cast<uint32_t>(e.trigger_rule_id >> 16);
         switch (code) {
             case protocol::HwAuditCode::RULE_FIRED: {
+                account_rate.open(clock_ns_);
+                venue_rate[0].open(clock_ns_);
                 HwRuleInstance* in = hw.find(version, static_cast<uint8_t>(e.trigger_rule_id & 0xFFFFU));
                 if (in == nullptr) {
                     ++hw.unmatched_fires;
@@ -775,10 +835,31 @@ public:
                     }
                 } else if (c.target_id == kParamStrategyRate && c.value_ticks >= 0) {
                     for (uint16_t sid = 0; sid < cfg_.strategy_slots && sid < Traits::kStrategies; ++sid) {
+                        if (c.param0 != 0 && c.param0 != sid + 1U) {
+                            continue;
+                        }
                         risk::RiskLimits l = eng.strategy_limits(sid);
                         l.max_msgs_per_sec = static_cast<uint64_t>(c.value_ticks);
                         l.burst = c.param1;
                         eng.update_strategy_limits(sid, l);
+                    }
+                } else if (c.target_id == kParamAccountRate || c.target_id == kParamVenueRate) {
+                    const risk::RateLimit l{static_cast<uint32_t>(c.value_ticks), static_cast<uint32_t>(c.param1),
+                                            c.param0};
+                    if (c.value_ticks < 0 || c.value_ticks > risk::kMaxRateLimit || !l.valid()) {
+                        break;
+                    }
+                    if (c.target_id == kParamAccountRate) {
+                        account_rate.configure(l, clock_ns_);
+                    } else {
+                        for (auto& v : venue_rate) {
+                            v.configure(l, clock_ns_);
+                        }
+                    }
+                    limited_ = account_rate.on() || venue_rate[0].on();
+                    eng.set_recall_replaces(limited_);
+                    if (!rate_limited()) {
+                        eng.set_rate_gate(0);
                     }
                 }
                 break;
@@ -951,7 +1032,8 @@ public:
         Engine::put_all(w, sor, local_seq, ghosts, orphans, dropcopy_applied, consec_rejects, reject_breaker_trips,
                         dropcopy_seen, dropcopy_deferred,
                         recon_leaves_breaks, foreign_intents, last_quote_mid, last_quote_ns, prev_venue_healthy,
-                        next_ack_scan_ns, last_ack_timeout_venues, cfg_, epoch_, hw);
+                        next_ack_scan_ns, last_ack_timeout_venues, cfg_, epoch_, hw, account_rate, venue_rate, limited_,
+                        clock_ns_);
         return true;
     }
     template <class R>
@@ -964,7 +1046,8 @@ public:
                Engine::get_all(r, sor, local_seq, ghosts, orphans, dropcopy_applied, consec_rejects, reject_breaker_trips,
                                dropcopy_seen, dropcopy_deferred,
                                recon_leaves_breaks, foreign_intents, last_quote_mid, last_quote_ns, prev_venue_healthy,
-                               next_ack_scan_ns, last_ack_timeout_venues, cfg_, epoch_, hw);
+                               next_ack_scan_ns, last_ack_timeout_venues, cfg_, epoch_, hw, account_rate, venue_rate,
+                               limited_, clock_ns_);
     }
 
     [[nodiscard]] bool reconciling() const {
@@ -982,7 +1065,9 @@ public:
     // Every input that decides cancels (a strategy's CANCEL, a fault, CANCEL_ALL, a rejection that
     // trips the breaker, a market mark that trips the loss limit) is therefore applied again, without
     // sending anything; mark_all_unknown() and the reconciliation then send what is still owed.
-    bool restore(Kind k, const uint8_t* p, uint16_t n, uint64_t id, uint64_t version) {
+    // `ts`: the record's own time. What the dead core sent counts from then on.
+    bool restore(Kind k, const uint8_t* p, uint16_t n, uint64_t id, uint64_t version, uint64_t ts = 0) {
+        advance(ts);
         struct Start {
             uint64_t version, capture_id, generation, epoch;
         };
@@ -1019,6 +1104,9 @@ public:
                     }
                 } else {
                     eng.restore_cancel(o.client_order_id);
+                }
+                if (k == Kind::ORDER_INTENT_WAL) {
+                    count_message(o, clock_ns_);
                 }
                 return true;
             case Kind::ORDER_EXEC_APPLIED:
@@ -1182,6 +1270,12 @@ public:
         mix(dropcopy_seen);
         mix(dropcopy_deferred);
         mix(recon_leaves_breaks);
+        if (rate_limited()) {
+            mix(account_rate.open_from());
+            for (const auto& v : venue_rate) {
+                mix(v.open_from());
+            }
+        }
         eng.for_each_live([&](const auto& o) {
             mix(o.clord);
             mix(o.price);
@@ -1199,6 +1293,21 @@ public:
     }
 
 private:
+    void count_message(const protocol::OrderIntent& o, uint64_t now) noexcept {
+        if (!rate_limited() || (o.header.flags & kFlagRecallReplace) != 0) {
+            return;
+        }
+        auto& venue = venue_rate[o.header.src_id < kVenues ? o.header.src_id : 0U];
+        if (o.action == static_cast<uint8_t>(protocol::OrderAction::CANCEL)) {
+            // The answer is due from when the limits let the cancel go, not from now.
+            const uint64_t account_ns = account_rate.cancel(now);
+            eng.cancel_delayed(o.client_order_id, now, std::max(account_ns, venue.cancel(now)));
+        } else {
+            account_rate.open(now);
+            venue.open(now);
+        }
+    }
+
     void apply_kill_gate(const protocol::ControlCommand& c) {
         const auto g = c.value_ticks == 1 ? risk::TradingGateState::ACTIVE : risk::TradingGateState::HALTED;
         const auto scope = static_cast<protocol::ControlScope>(c.scope);
@@ -1213,7 +1322,9 @@ private:
 
     TradingCoreConfig cfg_{};
     uint64_t epoch_{1};
+    uint64_t clock_ns_{0};
     bool restoring_{false};
+    bool limited_{false};  // account_rate or venue_rate is on: asked for every message
 };
 
 // llts_node core: 4 strategy slots, 2 venues, gateway views up to sup::kGwOrderCap (2^15).

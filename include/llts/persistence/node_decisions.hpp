@@ -86,7 +86,9 @@ struct Decisions : core::TradingCore<core::NodeCoreTraits> {
 
     Decisions() : Base(node_config()) {}
 
-    bool restore(Kind k, const uint8_t* p, uint16_t n, uint64_t id) { return Base::restore(k, p, n, id, kVersion); }
+    bool restore(uint64_t ts, Kind k, const uint8_t* p, uint16_t n, uint64_t id) {
+        return Base::restore(k, p, n, id, kVersion, ts);
+    }
 };
 
 }  // namespace llts::capture

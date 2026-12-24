@@ -59,6 +59,15 @@ ctest --test-dir build-release --output-on-failure
 
 選項：`--run-dir DIR`（journal 與 boot_epoch 所在目錄，預設 `/tmp/llts-run-<tag>`）、`--tag HEX`（SHM 名稱前綴，6 個十六進位字元）。
 
+帳戶與連線的訊息上限（預設不限）：
+
+```bash
+# 帳戶與每條連線各 200 筆/s，20% 只給撤單；沒設速率的策略平分剩下的額度
+./examples/node_message_limits.sh
+```
+
+選項與規則見網站的「核心子系統、風控與 OMS」一頁的「帳戶與連線的訊息上限」。
+
 ## Phase 4：開迴路壓測、Cache Warming、Kernel-Bypass 抽象
 
 ```bash

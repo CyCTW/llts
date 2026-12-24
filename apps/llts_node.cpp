@@ -107,6 +107,8 @@
 #include "llts/sim/exchange_simulator.hpp"
 #include "llts/sim/fix_venue_simulator.hpp"
 #include "llts/supervisor/arm_authority.hpp"
+#include "llts/supervisor/arrival_meter.hpp"
+#include "llts/supervisor/gw_send_gate.hpp"
 #include "llts/supervisor/node_control.hpp"
 #include "llts/supervisor/node_order_ids.hpp"
 #include "llts/supervisor/strategy_process.hpp"
@@ -354,6 +356,11 @@ void pipe_write_blocking(ipc::ShmBytePipe& p, const void* d, std::size_t n, uint
     }
 }
 
+// The core's rate window is this much longer than the gateways' (time from decision to wire).
+constexpr uint64_t kCoreRateMarginNs = 1'000'000ULL;
+// A hardware rule is armed at most this often.
+constexpr uint64_t kHwPublishIntervalNs = 200'000'000ULL;
+
 void pipe_send_cb(void* ctx, const char* data, std::size_t len) {
     pipe_write_blocking(*static_cast<ipc::ShmBytePipe*>(ctx), data, len);
 }
@@ -560,7 +567,7 @@ int run_exchange_sim(WorkerCtx& w) {
     w.set_ready();
     // Orphan shutdown: the simulator stands in for the external venue, so it outlives both
     // gateways (their cancels must still be executed and answered).
-    w.drain_budget_ns = 4'000'000'000ULL;
+    w.drain_budget_ns = 4'000'000'000ULL + w.nc->cancel_drain_ns;
     w.drain_done = [&] {
         return w.nc->orphan_role_exited[sup::kSlotOrdGw0].load(std::memory_order_acquire) != 0 &&
                w.nc->orphan_role_exited[sup::kSlotOrdGw1].load(std::memory_order_acquire) != 0;
@@ -580,6 +587,14 @@ int run_exchange_sim(WorkerCtx& w) {
     std::size_t len = 0;
     uint32_t tag = 0;
     std::vector<uint8_t> snapbuf;
+    // Message limits: the venue's own count of what arrived, independent of the gateways' (0, 1: the
+    // client connections, 2: hardware orders, which belong to connection 0).
+    sup::ArrivalMeter arrivals(w.nc->account_permits.on() || w.nc->venue_permits[0].on());
+    const auto arrived = [&](unsigned stream, const uint8_t* p, std::size_t n) {
+        if (arrivals.on() && (stream == 2 || sup::is_order_message(stream, p, n))) {
+            arrivals.message(stream, xproc_now_ns());
+        }
+    };
     // One extra pass after shutdown so the final ledger is published (summary / tests).
     for (bool last_pass = false; !last_pass;) {
         last_pass = w.stop();
@@ -624,6 +639,7 @@ int run_exchange_sim(WorkerCtx& w) {
         if (const uint64_t d = w.nc->session_drops[0].load(std::memory_order_acquire); d != cod_seen) {
             cod_seen = d;
             for (const uint8_t* p = vi[0].peek(len, tag); p != nullptr; p = vi[0].peek(len, tag)) {
+                arrived(0, p, len);
                 vi[0].consume(len);
                 ++lost_in_flight;
             }
@@ -640,8 +656,10 @@ int run_exchange_sim(WorkerCtx& w) {
         }
         for (unsigned v = 0; v < 2 && !frozen; ++v) {
             for (int k = 0; k < 64; ++k) {
+                const uint64_t looked_ns = arrivals.on() ? xproc_now_ns() : 0;
                 const uint8_t* p = vi[v].peek(len, tag);
                 if (p == nullptr) {
+                    arrivals.empty(v, looked_ns);
                     break;
                 }
                 if (v == 0 && w.nc->session_down[0].load(std::memory_order_acquire) != 0) {
@@ -650,6 +668,7 @@ int run_exchange_sim(WorkerCtx& w) {
                     }
                     w.nc->gw_sent_while_down[0].fetch_add(1, std::memory_order_relaxed);  // must stay 0
                 }
+                arrived(v, p, len);
                 if (v == 0) {
                     (void)v0->on_client_wire_bytes(p, len, now);
                 } else {
@@ -663,11 +682,14 @@ int run_exchange_sim(WorkerCtx& w) {
         // The simulator books them in the venue 0 session; their reports reach the core through
         // ord-gw and the drop copy like any other order of that session.
         for (int k = 0; k < 64 && !frozen; ++k) {
+            const uint64_t looked_ns = arrivals.on() ? xproc_now_ns() : 0;
             const uint8_t* p = hwt.peek(len, tag);
             if (p == nullptr) {
+                arrivals.empty(2, looked_ns);
                 break;
             }
             if (len > hal::kOrderPayloadOff) {
+                arrived(2, p, len);
                 (void)v0->on_client_wire_bytes(p + hal::kOrderPayloadOff, len - hal::kOrderPayloadOff, now);
             }
             hwt.consume(len);
@@ -690,6 +712,7 @@ int run_exchange_sim(WorkerCtx& w) {
                 continue;  // fault injection; ord-gw asks again
             }
             for (const uint8_t* p = vi[v].peek(len, tag); p != nullptr; p = vi[v].peek(len, tag)) {
+                arrived(v, p, len);
                 if (v == 0) {
                     (void)v0->on_client_wire_bytes(p, len, now);
                 } else {
@@ -803,6 +826,13 @@ int run_exchange_sim(WorkerCtx& w) {
                 w.nc->venue_live_client_orders[v].store(truth[v].live.size(), std::memory_order_relaxed);
                 w.nc->sim_dropcopy_published[v].store(truth[v].dc_published, std::memory_order_relaxed);
                 w.nc->sim_dropcopy_overflow[v].store(truth[v].dc_overflow, std::memory_order_relaxed);
+            }
+            if (arrivals.on()) {
+                w.nc->venue_peak_msgs_per_s_account.store(arrivals.peak_account(), std::memory_order_relaxed);
+                for (unsigned v = 0; v < 2; ++v) {
+                    w.nc->venue_peak_msgs_per_s[v].store(arrivals.peak(v), std::memory_order_relaxed);
+                    w.nc->venue_msgs[v].store(arrivals.messages(v), std::memory_order_relaxed);
+                }
             }
             next_pub = now + 1'000'000;
             if (frozen) {
@@ -1199,8 +1229,12 @@ int run_hosted(WorkerCtx& w, unsigned sid, sup::StrategyMain main) {
     io.fills = &fills;
     io.host.instrument_id = sup::kInstrument;
     io.host.strategy_id = static_cast<uint8_t>(sid);
-    io.host.max_msgs_per_sec = w.nc->strategy_msgs_per_sec;
-    io.host.burst = w.nc->strategy_burst;
+    io.host.max_msgs_per_sec = w.nc->strategy_msgs_per_sec[sid];
+    io.host.burst = w.nc->strategy_burst[sid];
+    io.rate_for = [](void* p, uint8_t member_sid) {
+        const NodeControl& nc = *static_cast<Node*>(p)->w->nc;
+        return sup::MessageRate{nc.strategy_msgs_per_sec[member_sid], nc.strategy_burst[member_sid]};
+    };
     // IPC-04: (boot_epoch, incarnation) are both encoded, see node_order_ids.hpp
     io.ids = sup::strategy_order_ids(w.nc->boot_epoch, w.slot->generation.load(), static_cast<uint8_t>(sid));
     io.node = &node;
@@ -1338,11 +1372,11 @@ int run_core(WorkerCtx& w) {
     bool prefix_ok = true;
     uint64_t takeover_hb_ns = 0;
     uint64_t apply_count = 0;
-    auto apply_record = [&](Kind k, const uint8_t* p, uint16_t n) {
+    auto apply_record = [&](uint64_t ts, Kind k, const uint8_t* p, uint16_t n) {
         if ((++apply_count & 0x1FFFU) == 0) {
             w.heartbeat();  // long disk catch-ups stay visible to the supervisor's watchdog
         }
-        return decisions->restore(k, p, n, capture_id);  // GAP / CORE_STATE: not a restorable prefix
+        return decisions->restore(ts, k, p, n, capture_id);  // GAP / CORE_STATE: not a restorable prefix
     };
     if (!cold_primary) {
         ipc::ShmSpscRing rpl;
@@ -1403,7 +1437,7 @@ int run_core(WorkerCtx& w) {
                         continue;
                     }
                 }
-                if (prefix_ok && !apply_record(f.kind, f.data, f.len)) {
+                if (prefix_ok && !apply_record(f.header.ts_ns, f.kind, f.data, f.len)) {
                     prefix_ok = false;
                 }
                 applied = f.header.seq;
@@ -1531,6 +1565,7 @@ int run_core(WorkerCtx& w) {
     HwSync hw_sync = HwSync::IDLE;
     uint64_t hw_gen = 0, hw_quiesce_ns = 0, hw_next_hb = 0, hw_hb_seq = 0, hw_next_publish = 0, hw_next_rearm = 0;
     int hw_kill_written = -1;
+    uint32_t hw_held = w.nc->account_permits.on() || w.nc->venue_permits[0].on() ? ~0U : 0U;  // permits; ~0: not known yet
     auto hw_mmio = [&](uint32_t addr, uint64_t v) {
         const hal::ShmMmioRecord m{addr, 0, v};
         while (!hwc.write(&m, sizeof(m), static_cast<uint32_t>(hal::HalOpKind::MMIO_WRITE))) {
@@ -1652,12 +1687,36 @@ int run_core(WorkerCtx& w) {
         // account limit; disarmed (empty bank) as soon as the gate closes.
         const sup::NodeControl::HwRuleConfig& rc = w.nc->hw_rule;
         const auto& led = decisions->hw;
+        // Message limits: an armed rule holds a permit until it can no longer fire, then the permit
+        // counts as used from now. A new core starts with what its predecessor held.
+        auto& account = w.nc->account_permits;
+        auto& venue = w.nc->venue_permits[0];
+        if (hw_held > led.used()) {
+            hw_held = led.used();
+            account.settle(risk::RatePermits::kHardware, hw_held, now);
+            venue.settle(risk::RatePermits::kHardware, hw_held, now);
+        }
+        const auto hold = [&] {
+            if (!account.on() && !venue.on()) {
+                return true;
+            }
+            risk::RatePermits::Permit pa, pv;
+            if (decisions->openings_from(0) > now || !account.hold(now, pa)) {
+                return false;
+            }
+            if (!venue.hold(now, pv)) {
+                account.give_back(pa);
+                return false;
+            }
+            ++hw_held;
+            return true;
+        };
         // A tripped watchdog also withdraws the rule (a locked device would only report every
         // matching signal as RISK_BLOCKED).
         if (gate && !tripped && rc.enabled != 0 && !led.any_live() && led.has_free() && now >= hw_next_publish &&
-            decisions->hw_headroom(static_cast<protocol::Side>(rc.side)) >= rc.quota) {
+            decisions->hw_headroom(static_cast<protocol::Side>(rc.side)) >= rc.quota && hold()) {
             hw_publish(true, static_cast<uint8_t>(led.active_bank ^ 1U), now);
-            hw_next_publish = now + 200'000'000ULL;
+            hw_next_publish = now + kHwPublishIntervalNs;
         } else if ((!gate || tripped) && led.any_live()) {
             hw_publish(false, static_cast<uint8_t>(led.active_bank ^ 1U), now);
         }
@@ -1686,34 +1745,70 @@ int run_core(WorkerCtx& w) {
     };
     // Group C decision 8: the consecutive-reject breaker is a recorded parameter (UPDATE_PARAM),
     // so replay, snapshots and a takeover core apply exactly what the live core did.
+    const auto set_param = [&](protocol::ControlCommand& c) {
+        c.header.src_id = 2;
+        const uint64_t t = xproc_now_ns();
+        (void)wal.put(Kind::CONTROL_APPLIED, c, t);
+        decisions->advance(t);
+        decisions->control(c, sink);
+    };
     if (const uint32_t rb = w.nc->core_reject_breaker; rb != decisions->reject_breaker()) {
         auto c = make_cmd(protocol::ControlCmdType::UPDATE_PARAM, core::kParamRejectBreaker,
                           static_cast<uint8_t>(protocol::ControlScope::GLOBAL), cmd_id++);
-        c.header.src_id = 2;
         c.value_ticks = rb;
-        (void)wal.put(Kind::CONTROL_APPLIED, c, xproc_now_ns());
-        decisions->control(c, sink);
+        set_param(c);
     }
-    // The strategies' message rate: recorded in the same way.
-    if (const auto& l = decisions->eng.strategy_limits(0);
-        w.nc->strategy_msgs_per_sec != l.max_msgs_per_sec || w.nc->strategy_burst != l.burst) {
-        auto c = make_cmd(protocol::ControlCmdType::UPDATE_PARAM, core::kParamStrategyRate,
+    // The message rates: recorded in the same way. One command when every strategy has the same.
+    const auto rate_cmd = [&](uint32_t target, uint64_t value, uint64_t param0, uint64_t param1) {
+        auto c = make_cmd(protocol::ControlCmdType::UPDATE_PARAM, target,
                           static_cast<uint8_t>(protocol::ControlScope::GLOBAL), cmd_id++);
-        c.header.src_id = 2;
-        c.value_ticks = static_cast<int64_t>(w.nc->strategy_msgs_per_sec);
-        c.param1 = w.nc->strategy_burst;
-        (void)wal.put(Kind::CONTROL_APPLIED, c, xproc_now_ns());
-        decisions->control(c, sink);
+        c.value_ticks = static_cast<int64_t>(value);
+        c.param0 = param0;
+        c.param1 = param1;
+        set_param(c);
+    };
+    {
+        const auto& rate = w.nc->strategy_msgs_per_sec;
+        const auto& burst = w.nc->strategy_burst;
+        bool same = true, differs[sup::kCoreStrategySlots]{}, any = false;
+        for (uint16_t s = 0; s < sup::kCoreStrategySlots; ++s) {
+            const auto& l = decisions->eng.strategy_limits(s);
+            differs[s] = rate[s] != l.max_msgs_per_sec || burst[s] != l.burst;
+            any = any || differs[s];
+            same = same && rate[s] == rate[0] && burst[s] == burst[0];
+        }
+        if (same && any) {
+            rate_cmd(core::kParamStrategyRate, rate[0], 0, burst[0]);
+        }
+        for (uint16_t s = 0; s < sup::kCoreStrategySlots && !same; ++s) {
+            if (differs[s]) {
+                rate_cmd(core::kParamStrategyRate, rate[s], s + 1U, burst[s]);
+            }
+        }
+    }
+    // Account and connection limits, with a slightly longer window than the gateways': an order the
+    // core lets through then normally finds its permit there. Only when they changed - a restarted or
+    // standby core goes on counting what its predecessor sent.
+    const auto core_limit = [](risk::RateLimit l) {
+        l.window_ns += l.limit != 0 ? kCoreRateMarginNs : 0U;
+        return l;
+    };
+    const auto changed = [](const risk::RateLimit& want, const risk::RateLimit& has) {
+        return want.limit != has.limit || (want.limit != 0 && want != has);
+    };
+    if (const auto l = core_limit(w.nc->account_permits.config()); changed(l, decisions->account_rate.config())) {
+        rate_cmd(core::kParamAccountRate, l.limit, l.window_ns, l.cancel_reserve);
+    }
+    if (const auto l = core_limit(w.nc->venue_permits[0].config()); changed(l, decisions->venue_rate[0].config())) {
+        rate_cmd(core::kParamVenueRate, l.limit, l.window_ns, l.cancel_reserve);
     }
 
     // The strategies' loss limit: recorded in the same way.
     if (w.nc->max_loss_ticks != decisions->eng.strategy_limits(0).max_loss_ticks) {
         auto c = make_cmd(protocol::ControlCmdType::UPDATE_PARAM, core::kParamMaxLoss,
                           static_cast<uint8_t>(protocol::ControlScope::GLOBAL), cmd_id++);
-        c.header.src_id = 2;
         c.value_ticks = w.nc->max_loss_ticks;
-        (void)wal.put(Kind::CONTROL_APPLIED, c, xproc_now_ns());
-        decisions->control(c, sink);
+        set_param(c);
     }
 
     // Wait for both gateways' sessions (Stage 3), then reconcile (Stage 4).
@@ -1801,7 +1896,7 @@ int run_core(WorkerCtx& w) {
 
     // Orphan shutdown: the quiesce latch makes core cancel everything; stay until nothing is
     // live (venue answers arrive through ord-gw / the drop copy) or 2 s have passed.
-    w.drain_budget_ns = 2'000'000'000ULL;
+    w.drain_budget_ns = 2'000'000'000ULL + w.nc->cancel_drain_ns;
     w.drain_done = [&] { return eng->live_orders() == 0 && !decisions->reconciling(); };
     // One extra pass after shutdown so the final ledger is published (summary / tests).
     HotAllocGuard alloc_guard;
@@ -1820,6 +1915,7 @@ int run_core(WorkerCtx& w) {
         for (auto& r : orq) {
             r.heartbeat(now);
         }
+        decisions->advance(now);
 
         wal.check(now);
         if (!pressure && w.nc->journal_cancel_only.load()) {
@@ -2090,7 +2186,9 @@ int run_core(WorkerCtx& w) {
             const bool md_stale = md_ring_stale || w.nc->md_synced.load(std::memory_order_acquire) == 0;
             const uint32_t health = (w.nc->session_active[0].load(std::memory_order_relaxed) != 0 ? 1U : 0U) |
                                     (w.nc->session_active[1].load(std::memory_order_relaxed) != 0 ? 2U : 0U) |
-                                    (md_stale ? capture::kHealthMdStale : 0U);
+                                    (md_stale ? capture::kHealthMdStale : 0U) |
+                                    core::health_wait(0, w.nc->gw_cancels_since_ns[0].load(std::memory_order_relaxed), now) |
+                                    core::health_wait(1, w.nc->gw_cancels_since_ns[1].load(std::memory_order_relaxed), now);
             uint16_t source = 0;
             const uint32_t served = fair.run_round(
                 [&](uint16_t sid, protocol::OrderIntent& out) noexcept {
@@ -2241,8 +2339,17 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
     w.slot->stat[sup::stat::kGwLogons].fetch_add(1, std::memory_order_relaxed);
 
     constexpr auto is_terminal_status = sup::gw_terminal;
+    // --account-rate / --venue-rate: what may go out now and what waits (nothing without a limit).
+    sup::GwSendGate limits(*w.nc, v);
     auto push_exec = [&](const protocol::ExecutionReport& r) { push_blocking(ex, r, w); };
-    auto on_terminal = [&](uint64_t clord) noexcept { schedule_retire(clord, xproc_now_ns()); };
+    auto on_terminal = [&](uint64_t clord) noexcept {
+        if (limits.on()) {
+            if (sup::GwOrderEntry* e = view.find(clord); e != nullptr) {
+                limits.order_done(*e);
+            }
+        }
+        schedule_retire(clord, xproc_now_ns());
+    };
     auto on_exec = [&](const protocol::ExecutionReport& r) noexcept {
         if (r.exec_type == static_cast<uint8_t>(protocol::ExecType::REPLACED) &&
             w.nc->fault_gw_lost_replaced[v].load(std::memory_order_relaxed) != 0) {
@@ -2250,6 +2357,11 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
             return;
         }
         sup::gw_apply_report(view, r, on_terminal);
+        if (limits.on() && r.exec_type == static_cast<uint8_t>(protocol::ExecType::CANCEL_REJECTED)) {
+            if (sup::GwOrderEntry* e = view.find(r.client_order_id); e != nullptr && e->cancel == sup::GwCancel::SENT) {
+                e->cancel = sup::GwCancel::NONE;  // answered: the core decides what comes next
+            }
+        }
         push_exec(r);
     };
     // Terminal entries inherited from a previous incarnation start their horizon now.
@@ -2270,6 +2382,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
     // No answer within 1 s -> the query is re-sent (fail closed: core stays reconciling).
     struct ReconState {
         bool active{false};
+        bool own{false};  // asked by this gateway for itself: nothing goes to core
         bool have_hdr{false};
         bool complete{false};
         protocol::ControlCommand cmd{};
@@ -2307,7 +2420,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                 e.status = static_cast<uint8_t>(protocol::OrderStatus::REJECTED);
                 e.leaves = 0;
                 sup::gw_drop_successor(view, e, on_terminal);
-                schedule_retire(e.clord, now);
+                on_terminal(e.clord);
             }
         }
         for (auto& e : view.e) {
@@ -2333,6 +2446,10 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                 }
             } else {
                 e->leaves = q.leaves;
+                limits.cancel_was_lost(*e);
+            }
+            if (recon.own) {
+                continue;
             }
             auto r = exec::make_exec_report(q.clord, 0, protocol::ExecType::NONE,
                                             e != nullptr ? static_cast<protocol::OrderStatus>(e->status)
@@ -2342,7 +2459,9 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
             r.header.flags = protocol::FLAG_REPLAY;
             push_exec(r);
         }
-        push_blocking(ex, recon.cmd, w);  // end-of-snapshot marker
+        if (!recon.own) {
+            push_blocking(ex, recon.cmd, w);  // end-of-snapshot marker
+        }
         w.nc->gw_recon_venue_rows[v].fetch_add(recon.rows, std::memory_order_relaxed);
         w.nc->gw_recon_view_only[v].fetch_add(view_only, std::memory_order_relaxed);
         w.nc->gw_recon_venue_only[v].fetch_add(venue_only, std::memory_order_relaxed);
@@ -2436,9 +2555,10 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
     bool ready = false;
     uint64_t next_pub = 0, next_timer = 0;
     // Orphan shutdown: carry core's cancels to the venue and the answers back until core left.
-    w.drain_budget_ns = 3'000'000'000ULL;
+    w.drain_budget_ns = 3'000'000'000ULL + w.nc->cancel_drain_ns;
     w.drain_done = [&] {
-        return w.nc->core_done.load(std::memory_order_acquire) != 0 && orq.peek() == nullptr && !recon.active;
+        return w.nc->core_done.load(std::memory_order_acquire) != 0 && orq.peek() == nullptr && !recon.active &&
+               limits.cancels_waiting() == 0;
     };
     // age of the decision behind a NEW / REPLACE. The clock is read per order: this loop may
     // have been blocked since `now` was taken.
@@ -2453,6 +2573,209 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
             w.nc->gw_sent_age_max_ns[v].store(age, std::memory_order_relaxed);
         }
     };
+    // One intent of the core. The NEW / REPLACE handlers return whether a message went out.
+    auto refuse_stale_epoch = [&](const protocol::OrderIntent& o, uint64_t now) {
+        // SUP-04: written by a core whose epoch has been superseded - never send it.
+        const bool is_new = o.action == static_cast<uint8_t>(protocol::OrderAction::NEW);
+        const bool is_replace = o.action == static_cast<uint8_t>(protocol::OrderAction::REPLACE);
+        auto r = exec::make_exec_report(is_replace ? o.orig_client_order_id : o.client_order_id, 0, is_new ? protocol::ExecType::REJECTED : protocol::ExecType::CANCEL_REJECTED,
+                                        is_new ? protocol::OrderStatus::REJECTED : protocol::OrderStatus::NONE, 0, 0, 0,
+                                        o.instrument_id, o.side, now, static_cast<uint16_t>(v));
+        r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::TRADING_LOCKED);
+        w.nc->gw_stale_epoch_rejects[v].fetch_add(1, std::memory_order_relaxed);
+        push_exec(r);
+    };
+    auto handle_new = [&](const protocol::OrderIntent& o, uint64_t now, uint64_t read_ns, bool open) -> bool {
+        const sup::GwAdmit adm =
+            sup::gw_admit_new(view, o, open, order_fresh(o, read_ns));
+        bool skip_wire = false;
+        if (adm == sup::GwAdmit::SEND) {
+            // Fault injection: view written, process "dies" before the wire.
+            for (uint32_t f = w.nc->fault_gw_unsent_news[v].load(std::memory_order_relaxed); f != 0;) {
+                if (w.nc->fault_gw_unsent_news[v].compare_exchange_weak(f, f - 1U)) {
+                    skip_wire = true;
+                    break;
+                }
+            }
+        }
+        if (adm == sup::GwAdmit::SEND && skip_wire) {
+            ++sent;
+        } else if (adm == sup::GwAdmit::SEND) {
+            note_age(o, read_ns);
+            (void)ad.send_new(o, now);
+            const uint64_t t = xproc_now_ns();
+            if (o.header.ts_ns != 0 && t > o.header.ts_ns) {
+                hist->record(t - o.header.ts_ns);
+                if (o.strategy_id == 1) {
+                    (*s1_hist)[w.nc->fault_window.load(std::memory_order_relaxed) != 0 ? 1U : 0U].record(
+                        t - o.header.ts_ns);
+                }
+            }
+            ++sent;
+        } else {
+            auto r = exec::make_exec_report(o.client_order_id, 0, protocol::ExecType::REJECTED,
+                                            protocol::OrderStatus::REJECTED, 0, 0, 0, o.instrument_id, o.side,
+                                            now, static_cast<uint16_t>(v));
+            if (adm == sup::GwAdmit::REJECT_DUPLICATE) {
+                ++dups;
+                r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::DUPLICATE_ORDER);
+            } else if (adm == sup::GwAdmit::REJECT_LOCKED) {
+                // Exit gate: LOCKED -> cancel-only.
+                ++locked;
+                if (view.find(o.client_order_id) != nullptr) {
+                    schedule_retire(o.client_order_id, now);
+                }
+                r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::TRADING_LOCKED);
+            } else if (adm == sup::GwAdmit::REJECT_TOO_OLD) {
+                // Same reason as core's own stale-market check; FLAG_STALE tells it from
+                // a venue reject (core's consecutive-reject breaker).
+                r.header.flags |= protocol::FLAG_STALE;
+                w.nc->gw_too_old_rejects[v].store(++too_old, std::memory_order_relaxed);
+                if (view.find(o.client_order_id) != nullptr) {
+                    schedule_retire(o.client_order_id, now);
+                }
+                r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::RISK_LIMIT);
+            } else {
+                // GW-02: the view is full -> the order could not be tracked by duplicate
+                // detection / reconciliation / retirement: never send it.
+                if (w.nc->gw_view_full_rejects[v].fetch_add(1, std::memory_order_relaxed) % 1024U == 0) {
+                    std::fprintf(stderr, "[ord-gw %u] order view full (%zu entries): NEW rejected\n", v,
+                                 sup::kGwOrderCap);
+                }
+                r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::NO_ROUTE);
+            }
+            push_exec(r);
+        }
+        return adm == sup::GwAdmit::SEND && !skip_wire;
+    };
+    auto handle_replace = [&](const protocol::OrderIntent& o, uint64_t now, uint64_t read_ns, bool open) -> bool {
+        const sup::GwAdmit adm =
+            sup::gw_admit_replace(view, o, open, order_fresh(o, read_ns));
+        if (adm == sup::GwAdmit::SEND) {
+            note_age(o, read_ns);
+            (void)ad.send_replace(o, now);
+            ++replaces;
+        } else {
+            auto r = exec::make_exec_report(o.orig_client_order_id, 0, protocol::ExecType::CANCEL_REJECTED,
+                                            protocol::OrderStatus::NONE, 0, 0, 0, o.instrument_id, o.side,
+                                            now, static_cast<uint16_t>(v));
+            r.reject_reason = static_cast<uint8_t>(
+                adm == sup::GwAdmit::REJECT_LOCKED      ? protocol::RejectReason::TRADING_LOCKED
+                : adm == sup::GwAdmit::REJECT_DUPLICATE ? protocol::RejectReason::DUPLICATE_ORDER
+                : adm == sup::GwAdmit::REJECT_UNKNOWN   ? protocol::RejectReason::UNKNOWN_ORDER
+                : adm == sup::GwAdmit::REJECT_TOO_OLD   ? protocol::RejectReason::RISK_LIMIT
+                                                        : protocol::RejectReason::NO_ROUTE);
+            locked += adm == sup::GwAdmit::REJECT_LOCKED ? 1U : 0U;
+            if (adm == sup::GwAdmit::REJECT_TOO_OLD) {
+                r.header.flags |= protocol::FLAG_STALE;
+                w.nc->gw_too_old_rejects[v].store(++too_old, std::memory_order_relaxed);
+            }
+            push_exec(r);
+        }
+        return adm == sup::GwAdmit::SEND;
+    };
+    auto unknown_cancel = [&](const protocol::OrderIntent& o, uint64_t now) {
+        push_exec(exec::make_exec_report(o.client_order_id, 0, protocol::ExecType::CANCEL_REJECTED,
+                                         protocol::OrderStatus::NONE, 0, 0, 0, o.instrument_id, o.side, now,
+                                         static_cast<uint16_t>(v)));
+    };
+    auto start_recon = [&](const protocol::ControlCommand& c, bool own, uint64_t now) {
+        recon.active = true;
+        recon.own = own;
+        recon.cmd = c;
+        send_query(now);
+    };
+    // With a limit every message goes through `limits`, which calls these.
+    struct LimitedSink {
+        decltype(refuse_stale_epoch)& stale;
+        decltype(handle_new)& on_new;
+        decltype(handle_replace)& on_replace;
+        decltype(unknown_cancel)& no_order;
+        decltype(start_recon)& recon;
+        decltype(push_exec)& report;
+        decltype(on_terminal)& ended;
+        decltype(order_fresh)& fresh;
+        ha::FencingGate& epoch;
+        sup::GwSendGate& limits;
+        sup::GwOrderView& view;
+        NodeControl& nc;
+        Adapter& ad;
+        uint64_t& cancels;
+        unsigned v;
+
+        static bool is_new(const protocol::OrderIntent& o) {
+            return o.action == static_cast<uint8_t>(protocol::OrderAction::NEW);
+        }
+        bool opening(const protocol::OrderIntent& o) {
+            const uint64_t t = xproc_now_ns();
+            if (!epoch.admit(ha::fence_epoch_of(o.header.seq))) {
+                stale(o, t);
+                return true;
+            }
+            sup::GwSendGate::Permit p;
+            const bool open = sup::exit_gate_open(nc);
+            // Refused anyway (gate closed, too old): that takes no permit and must not wait for one.
+            const bool claimed = open && fresh(o, t);
+            if (claimed && !limits.claim_open(t, p)) {
+                return false;
+            }
+            if (is_new(o) ? on_new(o, t, t, open) : on_replace(o, t, t, open)) {
+                limits.sent(p, xproc_now_ns());
+            } else if (claimed) {
+                limits.give_back(p);
+            }
+            return true;
+        }
+        void send_cancel(const sup::GwOrderEntry& e) {
+            (void)ad.send_cancel(e.clord, e.instrument, xproc_now_ns());
+            ++cancels;
+        }
+        void refuse(const protocol::OrderIntent& o, protocol::ExecType type, protocol::OrderStatus st) {
+            auto r = exec::make_exec_report(is_new(o) ? o.client_order_id : o.orig_client_order_id, 0, type, st, 0, 0, 0,
+                                            o.instrument_id, o.side, xproc_now_ns(), static_cast<uint16_t>(v));
+            r.header.flags |= protocol::FLAG_STALE;  // not a venue reject (consecutive-reject breaker)
+            r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::THROTTLED);
+            report(r);
+        }
+        // Never sent; its id stays known until it is retired, like any other order that ended.
+        void close(const protocol::OrderIntent& o, protocol::OrderStatus st) {
+            if (sup::GwOrderEntry* e = view.insert(o.client_order_id); e != nullptr) {
+                *e = sup::GwOrderEntry{o.client_order_id, o.price_ticks, o.qty, 0, o.instrument_id, o.side,
+                                       static_cast<uint8_t>(st), o.strategy_id, 1};
+                ended(o.client_order_id);
+            }
+        }
+        void overflow(const protocol::OrderIntent& o) {
+            if (!is_new(o)) {
+                recalled(o);
+            } else if (view.find(o.client_order_id) == nullptr) {
+                close(o, protocol::OrderStatus::REJECTED);
+                refuse(o, protocol::ExecType::REJECTED, protocol::OrderStatus::REJECTED);
+            }
+        }
+        void withdrawn(const protocol::OrderIntent& o) {
+            if (view.find(o.client_order_id) == nullptr) {
+                close(o, protocol::OrderStatus::CANCELED);
+                report(exec::make_exec_report(o.client_order_id, 0, protocol::ExecType::CANCELED,
+                                              protocol::OrderStatus::CANCELED, 0, 0, 0, o.instrument_id, o.side,
+                                              xproc_now_ns(), static_cast<uint16_t>(v)));
+            }
+        }
+        void recalled(const protocol::OrderIntent& o) {
+            refuse(o, protocol::ExecType::CANCEL_REJECTED, protocol::OrderStatus::NONE);
+        }
+        void unknown(const protocol::OrderIntent& o) { no_order(o, xproc_now_ns()); }
+        void request(const protocol::ControlCommand& c) { recon(c, false, xproc_now_ns()); }
+    };
+    LimitedSink limited{refuse_stale_epoch, handle_new, handle_replace, unknown_cancel, start_recon, push_exec, on_terminal,
+                        order_fresh, epoch_gate, limits, view, *w.nc, ad, cancels, v};
+    constexpr auto limit_clock = [] { return xproc_now_ns(); };
+    // Cancels wait for permits, so the orders they are for may have ended meanwhile, and what was sent
+    // before a disconnect may be lost. Both are settled against the venue's open orders before the
+    // first message of a new session (or gateway process).
+    limits.take_over(xproc_now_ns());
+    bool check_venue = limits.on();
+    uint64_t not_resent = 0;
     HotAllocGuard alloc_guard;
     uint64_t session_down_until = 0;
     while (!w.stop()) {
@@ -2477,6 +2800,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                     continue;
                 }
                 session_down_until = 0;
+                check_venue = limits.on();
                 w.nc->session_down[v].store(0, std::memory_order_release);
                 w.slot->stat[sup::stat::kGwLogons].fetch_add(1, std::memory_order_relaxed);  // re-logon
             }
@@ -2557,6 +2881,20 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
         if (recon.active) {
             work = poll_recon(now) || work;
         }
+        if (limits.on() && active && !recon.active) {
+            if constexpr (requires { ad.session().stats().app_not_resent; }) {
+                if (const uint64_t n = ad.session().stats().app_not_resent; n != not_resent) {
+                    not_resent = n;
+                    check_venue = true;
+                }
+            }
+            if (check_venue) {
+                check_venue = false;
+                start_recon({}, true, now);
+            } else {
+                work = limits.release(64, limit_clock, limited) != 0 || work;
+            }
+        }
         for (int k = 0; k < 64 && active && !recon.active; ++k) {
             if (rx && rx->state() != exec::GatewayState::OPEN) {
                 break;
@@ -2573,114 +2911,39 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                     // GW-01: ask the venue for its open orders; the rows go to core once the
                     // answer and every report written before it have been processed (below).
                     // Orders behind this request wait until then.
-                    recon.active = true;
-                    recon.cmd = c;
-                    send_query(now);
+                    if (limits.on()) {
+                        const auto when = limits.request(c);
+                        if (when == sup::GwSendGate::Request::FULL) {
+                            break;
+                        }
+                        if (when == sup::GwSendGate::Request::QUEUED) {
+                            orq.consume(h->slot_count);
+                            continue;
+                        }
+                    }
+                    start_recon(c, false, now);
                     orq.consume(h->slot_count);
                     break;
                 }
             } else if (h->type == static_cast<uint16_t>(protocol::EventType::ORDER_INTENT)) {
                 protocol::OrderIntent o{};
                 std::memcpy(&o, h, sizeof(o));
-                if (!epoch_gate.admit(ha::fence_epoch_of(o.header.seq))) {
-                    // SUP-04: written by a core whose epoch has been superseded - never send it.
-                    const bool is_new = o.action == static_cast<uint8_t>(protocol::OrderAction::NEW);
-                    const bool is_replace = o.action == static_cast<uint8_t>(protocol::OrderAction::REPLACE);
-                    auto r = exec::make_exec_report(is_replace ? o.orig_client_order_id : o.client_order_id, 0, is_new ? protocol::ExecType::REJECTED : protocol::ExecType::CANCEL_REJECTED,
-                                                    is_new ? protocol::OrderStatus::REJECTED : protocol::OrderStatus::NONE, 0, 0, 0,
-                                                    o.instrument_id, o.side, now, static_cast<uint16_t>(v));
-                    r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::TRADING_LOCKED);
-                    w.nc->gw_stale_epoch_rejects[v].fetch_add(1, std::memory_order_relaxed);
-                    push_exec(r);
+                if (limits.on()) {
+                    if (o.action != static_cast<uint8_t>(protocol::OrderAction::CANCEL)) {
+                        limits.opening(o, limited);
+                    } else if (epoch_gate.admit(ha::fence_epoch_of(o.header.seq))) {
+                        limits.cancel(o, limit_clock, limited);
+                    } else {
+                        refuse_stale_epoch(o, now);
+                    }
+                } else if (!epoch_gate.admit(ha::fence_epoch_of(o.header.seq))) {
+                    refuse_stale_epoch(o, now);
                 } else if (o.action == static_cast<uint8_t>(protocol::OrderAction::NEW)) {
-                    const uint64_t read_ns = xproc_now_ns();
-                    const sup::GwAdmit adm =
-                        sup::gw_admit_new(view, o, sup::exit_gate_open(*w.nc), order_fresh(o, read_ns));
-                    bool skip_wire = false;
-                    if (adm == sup::GwAdmit::SEND) {
-                        // Fault injection: view written, process "dies" before the wire.
-                        for (uint32_t f = w.nc->fault_gw_unsent_news[v].load(std::memory_order_relaxed); f != 0;) {
-                            if (w.nc->fault_gw_unsent_news[v].compare_exchange_weak(f, f - 1U)) {
-                                skip_wire = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (adm == sup::GwAdmit::SEND && skip_wire) {
-                        ++sent;
-                    } else if (adm == sup::GwAdmit::SEND) {
-                        note_age(o, read_ns);
-                        (void)ad.send_new(o, now);
-                        const uint64_t t = xproc_now_ns();
-                        if (o.header.ts_ns != 0 && t > o.header.ts_ns) {
-                            hist->record(t - o.header.ts_ns);
-                            if (o.strategy_id == 1) {
-                                (*s1_hist)[w.nc->fault_window.load(std::memory_order_relaxed) != 0 ? 1U : 0U].record(
-                                    t - o.header.ts_ns);
-                            }
-                        }
-                        ++sent;
-                    } else {
-                        auto r = exec::make_exec_report(o.client_order_id, 0, protocol::ExecType::REJECTED,
-                                                        protocol::OrderStatus::REJECTED, 0, 0, 0, o.instrument_id, o.side,
-                                                        now, static_cast<uint16_t>(v));
-                        if (adm == sup::GwAdmit::REJECT_DUPLICATE) {
-                            ++dups;
-                            r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::DUPLICATE_ORDER);
-                        } else if (adm == sup::GwAdmit::REJECT_LOCKED) {
-                            // Exit gate: LOCKED -> cancel-only.
-                            ++locked;
-                            if (view.find(o.client_order_id) != nullptr) {
-                                schedule_retire(o.client_order_id, now);
-                            }
-                            r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::TRADING_LOCKED);
-                        } else if (adm == sup::GwAdmit::REJECT_TOO_OLD) {
-                            // Same reason as core's own stale-market check; FLAG_STALE tells it from
-                            // a venue reject (core's consecutive-reject breaker).
-                            r.header.flags |= protocol::FLAG_STALE;
-                            w.nc->gw_too_old_rejects[v].store(++too_old, std::memory_order_relaxed);
-                            if (view.find(o.client_order_id) != nullptr) {
-                                schedule_retire(o.client_order_id, now);
-                            }
-                            r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::RISK_LIMIT);
-                        } else {
-                            // GW-02: the view is full -> the order could not be tracked by duplicate
-                            // detection / reconciliation / retirement: never send it.
-                            if (w.nc->gw_view_full_rejects[v].fetch_add(1, std::memory_order_relaxed) % 1024U == 0) {
-                                std::fprintf(stderr, "[ord-gw %u] order view full (%zu entries): NEW rejected\n", v,
-                                             sup::kGwOrderCap);
-                            }
-                            r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::NO_ROUTE);
-                        }
-                        push_exec(r);
-                    }
+                    (void)handle_new(o, now, xproc_now_ns(), sup::exit_gate_open(*w.nc));
                 } else if (o.action == static_cast<uint8_t>(protocol::OrderAction::REPLACE)) {
-                    const uint64_t read_ns = xproc_now_ns();
-                    const sup::GwAdmit adm =
-                        sup::gw_admit_replace(view, o, sup::exit_gate_open(*w.nc), order_fresh(o, read_ns));
-                    if (adm == sup::GwAdmit::SEND) {
-                        note_age(o, read_ns);
-                        (void)ad.send_replace(o, now);
-                        ++replaces;
-                    } else {
-                        auto r = exec::make_exec_report(o.orig_client_order_id, 0, protocol::ExecType::CANCEL_REJECTED,
-                                                        protocol::OrderStatus::NONE, 0, 0, 0, o.instrument_id, o.side,
-                                                        now, static_cast<uint16_t>(v));
-                        r.reject_reason = static_cast<uint8_t>(
-                            adm == sup::GwAdmit::REJECT_LOCKED      ? protocol::RejectReason::TRADING_LOCKED
-                            : adm == sup::GwAdmit::REJECT_DUPLICATE ? protocol::RejectReason::DUPLICATE_ORDER
-                            : adm == sup::GwAdmit::REJECT_UNKNOWN   ? protocol::RejectReason::UNKNOWN_ORDER
-                            : adm == sup::GwAdmit::REJECT_TOO_OLD   ? protocol::RejectReason::RISK_LIMIT
-                                                                    : protocol::RejectReason::NO_ROUTE);
-                        locked += adm == sup::GwAdmit::REJECT_LOCKED ? 1U : 0U;
-                        if (adm == sup::GwAdmit::REJECT_TOO_OLD) {
-                            r.header.flags |= protocol::FLAG_STALE;
-                            w.nc->gw_too_old_rejects[v].store(++too_old, std::memory_order_relaxed);
-                        }
-                        push_exec(r);
-                    }
+                    (void)handle_replace(o, now, xproc_now_ns(), sup::exit_gate_open(*w.nc));
                 } else {
-                    sup::GwOrderEntry* e = view.find(o.client_order_id);
+                    const sup::GwOrderEntry* e = view.find(o.client_order_id);
                     if (e != nullptr && !is_terminal_status(e->status)) {
                         if (w.nc->fault_gw_lost_cancels[v].load(std::memory_order_relaxed) != 0) {
                             w.nc->fault_gw_lost_cancels[v].fetch_sub(1, std::memory_order_relaxed);  // fault injection
@@ -2689,9 +2952,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                         }
                         ++cancels;
                     } else {
-                        push_exec(exec::make_exec_report(o.client_order_id, 0, protocol::ExecType::CANCEL_REJECTED,
-                                                         protocol::OrderStatus::NONE, 0, 0, 0, o.instrument_id, o.side, now,
-                                                         static_cast<uint16_t>(v)));
+                        unknown_cancel(o, now);
                     }
                 }
             }
@@ -2701,13 +2962,14 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
             // SUP-04: read the epoch first, then see the queue empty - every older intent has been
             // handled, and the gate rejects any that still arrives.
             const uint64_t e = epoch_gate.current_epoch();
-            if (e > w.nc->gw_fenced_epoch[v].load(std::memory_order_relaxed) && orq.peek() == nullptr) {
+            if (e > w.nc->gw_fenced_epoch[v].load(std::memory_order_relaxed) && orq.peek() == nullptr &&
+                limits.openings_waiting() == 0) {
                 (void)epoch_gate.admit(e);
                 w.nc->gw_fenced_epoch[v].store(e, std::memory_order_release);
             }
         }
         if (now >= next_timer) {
-            ad.heartbeat(now);
+            ad.heartbeat(limits.on() ? xproc_now_ns() : now);  // (limits: messages are sent later than `now`)
             next_timer = now + 100'000'000;
         }
         if (now >= next_pub) {
@@ -2752,7 +3014,11 @@ int run_ord_gw(WorkerCtx& w, unsigned v) {
         auto ad = std::make_unique<exec::OuchVenueAdapter>(0);
         return ord_gw_loop(w, v, *ad);
     }
-    auto ad = std::make_unique<exec::FixVenueAdapter>(1, exec::fix::FixSessionConfig{"LLTS", "VENUE", 1'000'000'000ULL, true});
+    exec::fix::FixSessionConfig fix_cfg{"LLTS", "VENUE", 1'000'000'000ULL, true};
+    // Resent orders would be messages nobody counted. With a limit the gateway asks the venue what it
+    // has and sends the missing cancels again, as new messages.
+    fix_cfg.resend_app = !w.nc->account_permits.on() && !w.nc->venue_permits[1].on();
+    auto ad = std::make_unique<exec::FixVenueAdapter>(1, fix_cfg);
     // Resume sequence numbers from SHM: a restarted gateway continues the same FIX session.
     ad->session().restore_seqs(w.nc->fix_seq.next_out_seq.load(), w.nc->fix_seq.next_in_seq.load());
     ad->set_persist(&w.nc->fix_seq);
@@ -2938,7 +3204,7 @@ int run_journald(WorkerCtx& w) {
     }
     w.set_ready();
     // Orphan shutdown: keep appending until core wrote its final record (then drain as usual).
-    w.drain_budget_ns = 3'000'000'000ULL;
+    w.drain_budget_ns = 3'000'000'000ULL + w.nc->cancel_drain_ns;
     w.drain_done = [&] { return w.nc->core_done.load(std::memory_order_acquire) != 0; };
     uint64_t next_pub = 0, stop_seen = 0;
     bool fsize_capped = false;
@@ -3276,8 +3542,17 @@ struct Supervisor {
     uint32_t hw_wd_us{5'000};
     uint32_t reject_breaker{0};  // Group C decision 8: --reject-breaker N (0 = off)
     uint64_t max_order_age_us{sup::kGwMaxOrderAgeNs / 1000U};  // --max-order-age-us N (0 = off)
-    uint64_t strategy_msgs_per_sec{capture::Decisions::kStrategyLimits.max_msgs_per_sec};  // --strategy-rate
-    uint64_t strategy_burst{capture::Decisions::kStrategyLimits.burst};
+    // --strategy-rate [SID=]N[:BURST]; the core's default for the rest, or an equal share under a limit
+    std::array<risk::StrategyRate, sup::kCoreStrategySlots> rates{};
+    std::array<bool, sup::kCoreStrategySlots> rate_named{};  // set with SID=
+    // Message limits per exchange account and per connection (0 = no limit).
+    uint32_t account_rate{0};           // --account-rate N
+    uint32_t venue_rate{0};             // --venue-rate N
+    uint32_t cancel_reserve_pct{risk::kDefaultCancelReservePct};  // --cancel-reserve PCT
+    uint64_t rate_window_ns{risk::kDefaultRateWindowNs};          // --rate-window-us N
+    uint64_t cancel_drain_ms{10'000};                             // --cancel-drain-ms N
+    uint64_t next_backlog_log_ns{0}, backlog_since_ns{0};
+    bool backlog_seen{false};
     int64_t max_loss_ticks{capture::Decisions::kStrategyLimits.max_loss_ticks};  // --max-loss-ticks N (0 = off)
     uint64_t cmd_id{1};
     uint64_t t0{0};
@@ -3303,6 +3578,113 @@ struct Supervisor {
         std::printf("\n");
         std::fflush(stdout);
         va_end(ap);
+    }
+
+    [[nodiscard]] bool rate_limited() const { return account_rate != 0 || venue_rate != 0; }
+    [[nodiscard]] risk::RateLimit account_limit() const {
+        return risk::make_rate_limit(account_rate, cancel_reserve_pct, rate_window_ns);
+    }
+    [[nodiscard]] risk::RateLimit venue_limit() const {
+        return risk::make_rate_limit(venue_rate, cancel_reserve_pct, rate_window_ns);
+    }
+
+    // Which strategies trade, what each may send, and whether that fits the limits. False: do not start.
+    bool plan_rates() {
+        for (unsigned p = 0; p < sup::kNumStrategies; ++p) {
+            const auto* e = sup::find_strategy(node_registry::kNodeStrategies,
+                                               strategy_names[p].empty() ? std::string_view("demo") : strategy_names[p]);
+            for (std::size_t m = 0; e != nullptr && m < e->members; ++m) {
+                rates[p + m * sup::kNumStrategies].present = true;
+            }
+        }
+        for (std::size_t s = 0; s < rates.size(); ++s) {
+            if (rate_named[s] && !rates[s].present) {
+                std::fprintf(stderr, "refusing to start: --strategy-rate %zu=...: no strategy trades with that id\n", s);
+                return false;
+            }
+        }
+        const auto account = account_limit(), venue = venue_limit();
+        // Rules are armed one at a time, at most every kHwPublishIntervalNs.
+        const auto hardware = hw_rule.enabled != 0 && rate_limited()
+                                  ? static_cast<uint32_t>(rate_window_ns / kHwPublishIntervalNs + 1U) : 0U;
+        if (const std::string why = risk::plan_rates(account, venue, hardware, rates); !why.empty()) {
+            std::fprintf(stderr, "refusing to start: %s\n", why.c_str());
+            return false;
+        }
+        for (auto& r : rates) {
+            if (rate_limited() ? !r.present : !r.given) {
+                r.per_sec = rate_limited() ? 1 : capture::Decisions::kStrategyLimits.max_msgs_per_sec;
+                r.burst = rate_limited() ? 1 : capture::Decisions::kStrategyLimits.burst;
+            }
+        }
+        if (!rate_limited()) {
+            return true;
+        }
+        log("message limits: account %u/s (%u only for cancels), each connection %u/s (%u only for cancels), window %.3f s",
+            account.limit, account.cancel_reserve, venue.limit, venue.cancel_reserve,
+            static_cast<double>(rate_window_ns) / 1e9);
+        for (std::size_t s = 0; s < rates.size(); ++s) {
+            if (rates[s].present) {
+                log("  strategy %zu '%s': %llu/s, burst %llu (%s)", s,
+                    strategy_names[s % sup::kNumStrategies].empty() ? "demo" : strategy_names[s % sup::kNumStrategies].c_str(),
+                    static_cast<unsigned long long>(rates[s].per_sec), static_cast<unsigned long long>(rates[s].burst),
+                    rates[s].given ? "--strategy-rate" : "equal share of what is left");
+            }
+        }
+        if (hardware != 0) {
+            log("  hardware rule: %u/s set aside", hardware);
+        }
+        return true;
+    }
+
+    [[nodiscard]] uint64_t cancels_waiting() const {
+        uint64_t n = 0;
+        for (const auto& w : nc->gw_cancels_waiting) {
+            n += w.load(std::memory_order_acquire);
+        }
+        return n;
+    }
+
+    // Cancels held back by the limits: how many, and when the last one goes out.
+    void watch_backlog() {
+        const uint64_t now = xproc_now_ns();
+        if (!rate_limited() || now < next_backlog_log_ns) {
+            return;
+        }
+        const uint64_t n = cancels_waiting();
+        if (n == 0) {
+            backlog_since_ns = now;
+        }
+        if (now - backlog_since_ns > 100'000'000ULL) {  // a cancel that waits a moment is no news
+            log("cancels waiting for the message limit: OUCH=%llu FIX=%llu, all sent in %.0f ms",
+                static_cast<unsigned long long>(nc->gw_cancels_waiting[0].load()),
+                static_cast<unsigned long long>(nc->gw_cancels_waiting[1].load()), static_cast<double>(sup::cancels_done_in_ns(*nc, now)) / 1e6);
+            next_backlog_log_ns = now + 1'000'000'000ULL;
+            backlog_seen = true;
+        } else if (backlog_seen && n == 0) {
+            log("cancels waiting for the message limit: none left");
+            backlog_seen = false;
+        }
+    }
+
+    // A cancel must not get lost because the node stops: wait for the ones still held back, but not
+    // longer than --cancel-drain-ms.
+    void send_waiting_cancels() {
+        const auto pending = [&] { return cancels_waiting() + orq[0].used_slots() + orq[1].used_slots(); };
+        if (!rate_limited() || nc->shutdown.load() != 0 || nc->stage.load() < 3 || pending() == 0) {
+            return;
+        }
+        log("shutdown: %llu cancel(s) wait for the message limit, sending them first (at most %llu ms)",
+            static_cast<unsigned long long>(cancels_waiting()), static_cast<unsigned long long>(cancel_drain_ms));
+        send_core_cmd(protocol::ControlCmdType::DISARM_TRADING, 0, protocol::ControlScope::GLOBAL);
+        if (wait_until(cancel_drain_ms, [&] { return pending() == 0; })) {
+            log("shutdown: every waiting cancel has been sent");
+        } else {
+            log("shutdown: TIMEOUT, %llu cancel(s) were NOT sent (OUCH=%llu FIX=%llu): their orders may still be live",
+                static_cast<unsigned long long>(cancels_waiting()),
+                static_cast<unsigned long long>(nc->gw_cancels_waiting[0].load()),
+                static_cast<unsigned long long>(nc->gw_cancels_waiting[1].load()));
+        }
     }
 
     bool stage0() {
@@ -3345,8 +3727,17 @@ struct Supervisor {
         nc->hw_wd_timeout_us = hw_wd_us;
         nc->core_reject_breaker = reject_breaker;
         nc->gw_max_order_age_ns = max_order_age_us * 1000U;
-        nc->strategy_msgs_per_sec = strategy_msgs_per_sec;
-        nc->strategy_burst = strategy_burst;
+        for (std::size_t s = 0; s < sup::kCoreStrategySlots; ++s) {
+            nc->strategy_msgs_per_sec[s] = rates[s].per_sec;
+            nc->strategy_burst[s] = rates[s].burst;
+        }
+        if (rate_limited()) {
+            nc->account_permits.configure(account_limit(), xproc_now_ns());
+            for (auto& p : nc->venue_permits) {
+                p.configure(venue_limit(), xproc_now_ns());
+            }
+            nc->cancel_drain_ns = cancel_drain_ms * 1'000'000ULL;
+        }
         nc->max_loss_ticks = max_loss_ticks;
         nc->strat_quote_interval_ns = quote_interval_us * 1'000ULL;
         for (unsigned s = 0; s < sup::kNumStrategies; ++s) {
@@ -3670,6 +4061,7 @@ struct Supervisor {
             }
         }
         watch_journal();
+        watch_backlog();
         for (unsigned v = 0; v < sup::kNumVenues; ++v) {
             if (pending_gw_recon[v] && nc->session_active[v].load() != 0 && nc->core_reconciled.load() != 0) {
                 pending_gw_recon[v] = false;
@@ -3707,6 +4099,9 @@ struct Supervisor {
 
     int run() {
         t0 = xproc_now_ns();
+        if (!plan_rates()) {
+            return 1;
+        }
         unlink_all();
         if (!stage0()) {
             unlink_all();
@@ -4022,6 +4417,7 @@ struct Supervisor {
     }
 
     int shutdown_all(int rc) {
+        send_waiting_cancels();
         nc->shutdown.store(1, std::memory_order_release);
         const uint64_t deadline = xproc_now_ns() + 3'000'000'000ULL;
         for (;;) {
@@ -4141,6 +4537,18 @@ struct Supervisor {
             static_cast<unsigned long long>(nc->gw_sent_age_max_ns[1].load()),
             static_cast<unsigned long long>(nc->gw_too_old_rejects[0].load()),
             static_cast<unsigned long long>(nc->gw_too_old_rejects[1].load()));
+        if (rate_limited()) {
+            const auto both = [](const auto& a) {
+                return static_cast<unsigned long long>(a[0].load() + a[1].load());
+            };
+            log("summary: message limits account=%u/s connection=%u/s | most within 1 s at the exchange: account=%llu "
+                "OUCH=%llu FIX=%llu | cancels delayed=%llu pruned=%llu unsent=%llu | orders held back=%llu withdrawn=%llu",
+                account_rate, venue_rate, static_cast<unsigned long long>(nc->venue_peak_msgs_per_s_account.load()),
+                static_cast<unsigned long long>(nc->venue_peak_msgs_per_s[0].load()),
+                static_cast<unsigned long long>(nc->venue_peak_msgs_per_s[1].load()), both(nc->gw_cancels_delayed),
+                both(nc->gw_cancels_pruned), static_cast<unsigned long long>(cancels_waiting()),
+                both(nc->gw_openings_delayed), both(nc->gw_openings_withdrawn));
+        }
         const uint64_t gen = nc->sim_msgs.load();
         const uint64_t fwd = nc->md_fwd_msgs.load();
         const uint64_t gap = nc->md_gap_msgs.load();
@@ -4241,14 +4649,52 @@ int supervisor_main(int argc, char** argv) {
         } else if (a == "--max-order-age-us" && i + 1 < argc) {
             s.max_order_age_us = std::strtoull(argv[++i], nullptr, 10);
         } else if (a == "--strategy-rate" && i + 1 < argc) {
-            unsigned long long rate = 0, burst = 1;
-            const int n = std::sscanf(argv[++i], "%llu:%llu", &rate, &burst);
-            if (n < 1 || rate > 1'000'000'000ULL || burst == 0) {
-                std::fprintf(stderr, "bad --strategy-rate '%s' (N[:BURST])\n", argv[i]);
+            // [SID=]N[:BURST], repeatable; without SID it is the rate of every strategy not named
+            const std::string v = argv[++i];
+            const auto eq = v.find('=');
+            unsigned long long sid = sup::kCoreStrategySlots, rate = 0, burst = 1;
+            char rest = 0;
+            const bool named = eq != std::string::npos;
+            const int n = std::sscanf(v.c_str() + (named ? eq + 1 : 0), "%llu%c%llu", &rate, &rest, &burst);
+            if ((named && (std::sscanf(v.c_str(), "%llu=", &sid) != 1 || sid >= sup::kCoreStrategySlots)) || n < 1 || n == 2 ||
+                (n == 3 && rest != ':') || rate > 1'000'000'000ULL || burst == 0) {
+                std::fprintf(stderr, "bad --strategy-rate '%s' ([SID=]N[:BURST], SID < %zu)\n", v.c_str(),
+                             sup::kCoreStrategySlots);
                 return 1;
             }
-            s.strategy_msgs_per_sec = rate;
-            s.strategy_burst = rate != 0 ? burst : 0;
+            for (std::size_t k = 0; k < s.rates.size(); ++k) {
+                if (named ? k == sid : !s.rate_named[k]) {
+                    s.rates[k].given = true;
+                    s.rates[k].per_sec = rate;
+                    s.rates[k].burst = rate != 0 ? burst : 0;
+                    s.rate_named[k] = named;
+                }
+            }
+        } else if ((a == "--account-rate" || a == "--venue-rate" || a == "--cancel-reserve" || a == "--rate-window-us" ||
+                    a == "--cancel-drain-ms") && i + 1 < argc) {
+            char* end = nullptr;
+            const std::string v = argv[++i];
+            const unsigned long long n = std::strtoull(v.c_str(), &end, 10);
+            const unsigned long long most = a == "--cancel-reserve" ? 99U
+                                            : a == "--rate-window-us" ? 60'000'000U
+                                            : a == "--cancel-drain-ms" ? 600'000U
+                                                                       : risk::kMaxRateLimit;
+            const unsigned long long least = a == "--rate-window-us" ? 1'000'000U : 0U;
+            if (v.empty() || v[0] < '0' || v[0] > '9' || *end != 0 || n < least || n > most) {
+                std::fprintf(stderr, "bad %s '%s' (%llu to %llu)\n", a.c_str(), v.c_str(), least, most);
+                return 1;
+            }
+            if (a == "--account-rate") {
+                s.account_rate = static_cast<uint32_t>(n);
+            } else if (a == "--venue-rate") {
+                s.venue_rate = static_cast<uint32_t>(n);
+            } else if (a == "--cancel-reserve") {
+                s.cancel_reserve_pct = static_cast<uint32_t>(n);
+            } else if (a == "--rate-window-us") {
+                s.rate_window_ns = n * 1000U;
+            } else {
+                s.cancel_drain_ms = n;
+            }
         } else if (a == "--max-loss-ticks" && i + 1 < argc) {
             char* end = nullptr;
             const long long n = std::strtoll(argv[++i], &end, 10);
@@ -4323,6 +4769,16 @@ int ctl_status(const NodeControl& nc) {
                 static_cast<unsigned long long>(nc.core_unknown_orders.load()), nc.core_reconciled.load(),
                 nc.hw_device_ready.load(), static_cast<unsigned long long>(nc.hw_fired.load()),
                 static_cast<long long>(nc.hw_reserved.load()));
+    if (nc.account_permits.on() || nc.venue_permits[0].on()) {
+        const uint64_t waiting = nc.gw_cancels_waiting[0].load() + nc.gw_cancels_waiting[1].load();
+        std::printf("limits: account=%u/s connection=%u/s  cancels unsent=%llu (OUCH=%llu FIX=%llu) all_sent_in_ms=%.0f  "
+                    "orders held back=%llu\n",
+                    nc.account_permits.config().limit, nc.venue_permits[0].config().limit,
+                    static_cast<unsigned long long>(waiting), static_cast<unsigned long long>(nc.gw_cancels_waiting[0].load()),
+                    static_cast<unsigned long long>(nc.gw_cancels_waiting[1].load()),
+                    static_cast<double>(sup::cancels_done_in_ns(nc, xproc_now_ns())) / 1e6,
+                    static_cast<unsigned long long>(nc.gw_openings_waiting[0].load() + nc.gw_openings_waiting[1].load()));
+    }
     for (std::size_t s = 0; s < sup::kNumSlots; ++s) {
         const ProcSlot& p = nc.procs[s];
         std::printf("  slot %2zu %-14s pid=%-7d state=%u restarts=%u gen=%u\n", s,
@@ -4592,8 +5048,8 @@ int main(int argc, char** argv) {
                  "              [--strategy-kill-drill K] [--strategy-leash-ms MS]\n"
                  "              [--jtp-slots N] [--journal-delay-us N] [--journal-stall-ms N]\n"
                  "              [--journal-stall-at-ms T] [--journal-flood N] [--snapshot-every N] [--hw-rule SPEC] [--hw-wd-us N]\n"
-                 "              [--reject-breaker N] [--max-order-age-us N] [--strategy-rate N[:BURST]]\n"
-                 "              [--max-loss-ticks N] [--replay]\n"
+                 "              [--reject-breaker N] [--max-order-age-us N] [--strategy-rate [SID=]N[:BURST]]... [--max-loss-ticks N] [--replay]\n"
+                 "              [--account-rate N] [--venue-rate N] [--cancel-reserve PCT] [--rate-window-us N] [--cancel-drain-ms N]\n"
                  "              [--strategy SID=NAME]...\n"
                  "  %s strategies\n"
                  "  %s replay <run-dir>/capture-<boot-epoch>\n"

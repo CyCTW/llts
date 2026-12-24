@@ -47,10 +47,13 @@ using Ring = ipc::ShmSpscRing;
 //       again; md-gw does not publish a book that had no room for an order; MARKET_READ holds the price
 //       positions were marked at (40 bytes, was 32), so that a loss-limit kill is restored; an ARM of
 //       a strategy by the supervisor no longer lifts its kill; UPDATE_PARAM target 3, the loss limit
-//   v7: same record layouts; a STRATEGY_INPUT with ring 0xFFFF carries the time only (ack timeouts
+//   v7: same record layouts; UPDATE_PARAM targets 4 and 5 (account and connection message limits) and
+//       param0 of target 2 (one strategy's rate); a CANCEL with flag 0x0100 recalls a held replace;
+//       STRATEGY_INPUT health bits 18-31, how long cancels have been waiting in the gateways
+//   v8: same record layouts; a STRATEGY_INPUT with ring 0xFFFF carries the time only (ack timeouts
 //       while the strategies are silent); reconciliation hands a replace whose REPLACED was lost to
 //       its successor; DUPLICATE_ORDER no longer closes the order that has the id
-constexpr uint64_t kVersion = 7;
+constexpr uint64_t kVersion = 8;
 
 // Back-pressure policy, as fractions of the ring's frame capacity.
 constexpr uint64_t kAlertNum = 1, kAlertDen = 2;      // >= 50 %: alert (counted, logged)
@@ -493,7 +496,7 @@ private:
 };
 
 // Durable records (from_seq, through] from the journal directory, in order. Returns the last
-// applied seq, or ~0 on a gap / undecodable record / apply failure.
+// applied seq, or ~0 on a gap / undecodable record / apply failure. apply(ts, kind, payload, bytes).
 template <class Apply>
 uint64_t apply_durable(const std::string& dir, uint64_t from_seq, uint64_t through, Apply apply) {
     if (through <= from_seq) {
@@ -501,8 +504,8 @@ uint64_t apply_durable(const std::string& dir, uint64_t from_seq, uint64_t throu
     }
     uint64_t count = from_seq;
     bool valid = true;
-    const auto scan = Journal::scan_directory(dir, [&](uint64_t seq, uint64_t, Kind k, const uint8_t* p, uint16_t n) {
-        valid = valid && seq == ++count && apply(k, p, n);
+    const auto scan = Journal::scan_directory(dir, [&](uint64_t seq, uint64_t ts, Kind k, const uint8_t* p, uint16_t n) {
+        valid = valid && seq == ++count && apply(ts, k, p, n);
     }, from_seq, through);
     if (!valid || scan.status != persistence::JournalScanStatus::OK || count != through) {
         return ~0ULL;
@@ -525,7 +528,7 @@ bool restore(Ring& ring, const std::string& dir, Apply apply, uint64_t from_seq 
     }
     for (uint64_t seq = std::max(ack, from_seq) + 1; seq <= last; ++seq) {
         const Frame f = frame_at(ring, seq);
-        if (f.header.seq != seq || f.len > sizeof(f.data) || !apply(f.kind, f.data, f.len)) {
+        if (f.header.seq != seq || f.len > sizeof(f.data) || !apply(f.header.ts_ns, f.kind, f.data, f.len)) {
             return false;
         }
     }

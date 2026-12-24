@@ -264,6 +264,7 @@ inline ReplayReport replay_capture(const std::string& dir) {
         OnVenue<protocol::ControlCommand> end{};
         State s{};
         bool ok = true;
+        d->advance(r.ts);
         switch (r.kind) {
             case Kind::CORE_START:
                 ok = decode(p, n, st);
@@ -276,7 +277,7 @@ inline ReplayReport replay_capture(const std::string& dir) {
                     d = std::make_unique<Decisions>();
                     for (std::size_t i = 0; i < at; ++i) {
                         const Rec& q = log[i];
-                        if (!d->restore(q.kind, q.data.data(), static_cast<uint16_t>(q.data.size()), man.capture_id)) {
+                        if (!d->restore(q.ts, q.kind, q.data.data(), static_cast<uint16_t>(q.data.size()), man.capture_id)) {
                             d = std::make_unique<Decisions>();  // live core faulted and started empty too
                             break;
                         }
@@ -356,7 +357,7 @@ inline ReplayReport replay_capture(const std::string& dir) {
             case Kind::HW_PUBLISH:
             case Kind::HW_AUDIT:
                 // HAL-01: hardware credit decisions are ledger updates (no output).
-                ok = d->restore(r.kind, p, n, man.capture_id);
+                ok = d->restore(r.ts, r.kind, p, n, man.capture_id);
                 if (ok) {
                     ++rep.hw_records;
                 }

@@ -199,6 +199,14 @@ public:
         });
     }
 
+    void set_rate_limit(std::size_t i, uint64_t msgs_per_sec, uint64_t burst) noexcept {
+        for_each_member([&]<std::size_t I>(auto& h) noexcept {
+            if (I == i) {
+                h.set_rate_limit(msgs_per_sec, burst);
+            }
+        });
+    }
+
     [[nodiscard]] uint8_t member_strategy_id(std::size_t i) const noexcept {
         return static_cast<uint8_t>(base_sid_ + i * stride_);
     }
