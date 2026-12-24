@@ -1,6 +1,7 @@
 #include "tests/test_framework.hpp"
 
 #include <cstdint>
+#include <cstdio>
 #include <vector>
 
 #include "llts/exec/order_id_codec.hpp"
@@ -465,6 +466,65 @@ LLTS_TEST(ExchangeSimulatorFifoOrderTypesReplacePriorityAndStp) {
 }
 
 // RSK-03: LinkDown / Timeout -> UNKNOWN (exposure kept); the UNKNOWN row resolves late reports.
+// A refused replace leaves the original working. The drop copy must say so (CANCEL_REJECTED, like a
+// refused cancel): whoever rebuilds the open orders from it would otherwise drop a live order.
+LLTS_TEST(RefusedReplaceKeepsTheOriginalOpenInTheDropCopy) {
+    struct Case {
+        const char* why;
+        OuchReplaceOrder req;
+    };
+    const Case cases[] = {
+        {"post-only would cross", {1, 2, 10, 105, OuchTif::POST_ONLY, 1}},
+        {"FOK cannot be filled", {1, 2, 10, 104, OuchTif::FOK, 1}},
+        {"successor id in use", {1, 7, 10, 101, OuchTif::DAY, 1}},
+        {"no quantity", {1, 2, 0, 101, OuchTif::DAY, 1}},
+        {"other instrument", {1, 2, 10, 101, OuchTif::DAY, 9}},
+    };
+    for (const Case& c : cases) {
+        ExchangeSimulator ex(1);
+        ex.set_record_drop_copy(true);
+        // the open client orders as the drop copy alone tells them
+        const auto open_by_drop_copy = [&] {
+            std::vector<uint64_t> open;
+            for (const auto& r : ex.drop_copy_log()) {
+                if (r.exec_type == ExecType::NEW_ACK) {
+                    std::erase(open, r.orig_client_order_id);
+                    open.push_back(r.client_order_id);
+                } else if (r.leaves_qty == 0 && r.exec_type != ExecType::CANCEL_REJECTED) {
+                    std::erase(open, r.client_order_id);
+                }
+            }
+            return open;
+        };
+        ex.submit_enter(OuchEnterOrder{90, Side::SELL, 5, 1, 105, OuchTif::DAY, OuchOrderType::LIMIT, StpMode::NONE, 0,
+                                       ExchangeSimulator::kBackgroundFirmId, 9999},
+                        1, false);
+        ex.submit_enter(OuchEnterOrder{7, Side::BUY, 3, 1, 90, OuchTif::DAY, OuchOrderType::LIMIT, StpMode::NONE, 1, 1, 1},
+                        2, true);
+        ex.submit_enter(OuchEnterOrder{1, Side::BUY, 10, 1, 100, OuchTif::DAY, OuchOrderType::LIMIT, StpMode::NONE, 1, 1, 1},
+                        3, true);
+        const std::size_t before = ex.drop_copy_log().size();
+        ex.submit_replace(c.req, 4, true);
+        LLTS_REQUIRE(ex.drop_copy_log().size() == before + 1U);
+        const auto& refusal = ex.drop_copy_log().back();
+        LLTS_EXPECT_EQ(refusal.client_order_id, 1ULL);
+        LLTS_EXPECT_TRUE(refusal.exec_type == ExecType::CANCEL_REJECTED);
+        LLTS_EXPECT_EQ(ex.query_open_orders().orders.size(), 2U);
+        const bool same = open_by_drop_copy() == std::vector<uint64_t>{7, 1};
+        if (!same) {
+            std::printf("  %s: the drop copy lost the original\n", c.why);
+        }
+        LLTS_EXPECT_TRUE(same);
+        // the original still trades
+        ex.submit_enter(OuchEnterOrder{91, Side::SELL, 10, 1, 100, OuchTif::DAY, OuchOrderType::LIMIT, StpMode::NONE, 0,
+                                       ExchangeSimulator::kBackgroundFirmId, 9999},
+                        5, false);
+        LLTS_EXPECT_TRUE(ex.drop_copy_log().back().exec_type == ExecType::FILL);
+        LLTS_EXPECT_EQ(ex.drop_copy_log().back().client_order_id, 1ULL);
+        LLTS_EXPECT_TRUE(open_by_drop_copy() == std::vector<uint64_t>{7});
+    }
+}
+
 LLTS_TEST(oms_link_down_and_ack_timeout_mark_unknown) {
     PreTradeRiskConfig rcfg{};
     rcfg.trading_armed = true;
