@@ -8,7 +8,8 @@
 //
 //   * a cancel that crosses the REPLACED of the same order reaches the successor;
 //   * a refused cancel the core sent on its own is not mistaken for a refused replace;
-//   * a venue rejection keyed by the successor id leaves the original working on both sides;
+//   * a venue rejection keyed by the successor id leaves the original working on both sides, also
+//     after the venue had acknowledged that id;
 //   * a replace the core undoes on its own (not recorded, or never seen by the gateway) is
 //     answered to the strategy;
 //   * a watchdog / fault / kill cancel reaches an order with a replace in flight, also when the
@@ -206,8 +207,8 @@ LLTS_TEST(cancel_follows_a_chain_of_replaces_and_respects_ownership) {
     LLTS_EXPECT_TRUE(w.state(c) == CoreOrderState::PENDING_CANCEL);
 }
 
-// The other direction: the venue acknowledged the successor before it confirmed the replace. The
-// strategy already works with B, the core still waits for REPLACED.
+// The other direction: the venue acknowledged the successor before it confirmed the replace. Both
+// sides wait for REPLACED; a cancel that names B (operator, node tool) waits with them.
 LLTS_TEST(cancel_of_an_acknowledged_successor_waits_for_replaced) {
     World w;
     const uint64_t a = w.live_order();
@@ -215,8 +216,9 @@ LLTS_TEST(cancel_of_an_acknowledged_successor_waits_for_replaced) {
     w.core_reads_intents();
     w.from_venue(venue(b, ExecType::NEW_ACK, 101, 0, 10));
     w.host_reads_reports();
-    LLTS_REQUIRE(w.decide(Decide::CANCEL_ORDER, b) == b);
-    w.core_reads_intents();
+    LLTS_EXPECT_EQ(w.decide(Decide::CANCEL_ORDER, b), 0U);  // not the strategy's order yet
+    w.core->intent(core::CoreInput{cancel_of(b), 1U, 0, 1U}, 20, w.sink);
+    LLTS_EXPECT_EQ(w.cancels_on_wire(b), 0U);
     w.from_venue(venue(a, ExecType::REPLACED, 101, 10, 10, b));
     LLTS_EXPECT_EQ(w.cancels_on_wire(b), 1U);
     w.from_venue(venue(b, ExecType::CANCELED, 0, 10, 0));
@@ -307,6 +309,72 @@ LLTS_TEST(rejected_successor_id_keeps_the_original_on_both_sides) {
         LLTS_EXPECT_EQ(w.decide(Decide::CANCEL_ORDER, a), a);
         w.core_reads_intents();
         LLTS_EXPECT_EQ(w.cancels_on_wire(a), 1U);
+    }
+}
+
+// The venue acknowledges the replacement id first and then refuses it (FIX: ExecType New, then
+// Rejected, both with ClOrdID = B). An ACK of B does not prove the replace: the core keeps waiting,
+// and so must the host. It used to move to B, so the refusal named an order it no longer knew and
+// A kept working with nobody managing it.
+LLTS_TEST(successor_acknowledged_then_refused_keeps_the_original_on_both_sides) {
+    struct Refusal {
+        bool by_successor;
+        ExecType how;
+    };
+    for (const Refusal f : {Refusal{true, ExecType::REJECTED}, Refusal{true, ExecType::CANCEL_REJECTED},
+                            Refusal{false, ExecType::CANCEL_REJECTED}}) {
+        World w;
+        const uint64_t a = w.live_order();
+        const uint64_t b = w.decide(Decide::REPLACE_ORDER, a, 101, 12);
+        w.core_reads_intents();
+        w.from_venue(venue(b, ExecType::NEW_ACK, 101, 0, 12));
+        w.host_reads_reports();
+        // nothing decided yet, on either side
+        LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::PENDING_REPLACE);
+        LLTS_EXPECT_EQ(w.host.stats().replaces_done, 0U);
+        w.from_venue(venue(f.by_successor ? b : a, f.how));
+        w.host_reads_reports();
+        LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::LIVE);
+        LLTS_EXPECT_TRUE(w.state(b) == CoreOrderState::REJECTED);
+        LLTS_EXPECT_EQ(w.core->eng.account_pending_buy(1), 10);
+        LLTS_EXPECT_EQ(w.host.live_orders(), 1U);
+        LLTS_EXPECT_EQ(w.host.stats().replaces_done, 0U);
+        LLTS_EXPECT_EQ(w.host.stats().replaces_refused, 1U);
+        LLTS_EXPECT_EQ(w.host.stats().untracked_reports, 0U);
+        LLTS_EXPECT_EQ(w.strat.rejected(exec::OuchInboundType::REPLACE_ORDER), 1U);
+        // the strategy still controls A
+        LLTS_EXPECT_EQ(w.decide(Decide::CANCEL_ORDER, a), a);
+        w.core_reads_intents();
+        LLTS_EXPECT_EQ(w.cancels_on_wire(a), 1U);
+        w.from_venue(venue(a, ExecType::CANCELED, 0, 10, 0));
+        w.host_reads_reports();
+        LLTS_EXPECT_EQ(w.host.live_orders(), 0U);
+        LLTS_EXPECT_EQ(w.core->eng.live_orders(), 0U);
+    }
+}
+
+// The same ACK followed by what does prove the replace: both sides move to B, once.
+LLTS_TEST(successor_acknowledged_then_confirmed_moves_both_sides) {
+    for (const bool fill : {false, true}) {
+        World w;
+        const uint64_t a = w.live_order();
+        const uint64_t b = w.decide(Decide::REPLACE_ORDER, a, 101, 12);
+        w.core_reads_intents();
+        w.from_venue(venue(b, ExecType::NEW_ACK, 101, 0, 12));
+        if (fill) {
+            w.from_venue(venue(b, ExecType::PARTIAL_FILL, 101, 5, 7, 900));
+        }
+        w.from_venue(venue(a, ExecType::REPLACED, 101, 12, 12, b));
+        w.host_reads_reports();
+        LLTS_EXPECT_TRUE(w.state(a) == CoreOrderState::REPLACED);
+        LLTS_EXPECT_TRUE(w.state(b) == CoreOrderState::LIVE);
+        LLTS_EXPECT_EQ(w.host.stats().replaces_done, 1U);
+        LLTS_EXPECT_EQ(w.host.stats().untracked_reports, 0U);
+        LLTS_EXPECT_EQ(w.host.live_orders(), 1U);
+        LLTS_EXPECT_EQ(w.host.net_position(), fill ? 5 : 0);
+        LLTS_EXPECT_EQ(w.decide(Decide::CANCEL_ORDER, b), b);
+        w.core_reads_intents();
+        LLTS_EXPECT_EQ(w.cancels_on_wire(b), 1U);
     }
 }
 
