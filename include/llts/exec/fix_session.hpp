@@ -10,6 +10,7 @@
 
 #include "llts/common/platform.hpp"
 #include "llts/exec/fix_codec.hpp"
+#include "llts/exec/session_relogin.hpp"
 
 namespace llts::exec::fix {
 
@@ -58,6 +59,7 @@ struct FixSessionStats {
     uint64_t seq_too_low{0};
     uint64_t parse_errors{0};
     uint64_t timeouts{0};
+    uint64_t logons_received{0};
 };
 
 // FIX 4.4 session layer (initiator or acceptor).
@@ -71,6 +73,8 @@ struct FixSessionStats {
 //     SequenceReset-GapFill (so do application messages with FixSessionConfig::resend_app off).
 //   - SequenceReset (GapFill and Reset modes), Heartbeat / TestRequest liveness, Logout.
 //   - Optional FixSeqPersist so a restarted gateway resumes its sequence numbers.
+//   - The session never logs on again by itself: when active() is false, down_reason() tells why, and the
+//     owner calls on_connect() + logon() (exec::ReloginTimer says when).
 //
 // Zero allocation after construction. Transport is a plain function pointer.
 template <std::size_t StoreCapacity = 4096>
@@ -106,10 +110,17 @@ public:
     }
 
     // New TCP connection: parser state is per connection, sequence numbers are per session.
+    // What an initiator sent on the previous connection is not resent, only gap-filled: those are orders,
+    // decided on a market that is gone, and the reconciliation that follows a logon would take one that
+    // arrives after it for lost. An acceptor's reports are still resent.
     void on_connect() noexcept {
         parser_->reset();
         state_ = FixSessionState::DISCONNECTED;
+        down_ = SessionDown::NONE;
         test_req_outstanding_ = false;
+        if (cfg_.initiator) {
+            resend_floor_ = next_out_;
+        }
     }
 
     void logon(uint64_t now_ns, bool reset_seq = false) noexcept {
@@ -196,6 +207,7 @@ public:
         } else if (test_req_outstanding_ && now_ns - test_req_sent_ns_ >= hb) {
             ++stats_.timeouts;
             state_ = FixSessionState::DISCONNECTED;
+            down_ = SessionDown::PEER_SILENT;
             return false;
         }
         return true;
@@ -203,6 +215,8 @@ public:
 
     [[nodiscard]] FixSessionState state() const noexcept { return state_; }
     [[nodiscard]] bool active() const noexcept { return state_ == FixSessionState::ACTIVE; }
+    // Why the session ended; NONE while it is up or a logon is on its way.
+    [[nodiscard]] SessionDown down_reason() const noexcept { return down_; }
     [[nodiscard]] uint64_t next_out_seq() const noexcept { return next_out_; }
     [[nodiscard]] uint64_t next_in_seq() const noexcept { return next_in_; }
     [[nodiscard]] const FixSessionStats& stats() const noexcept { return stats_; }
@@ -308,8 +322,9 @@ private:
         uint64_t gap_start = 0;
         for (uint64_t s = begin; s <= end; ++s) {
             const StoredMsg& m = store_[s & (StoreCapacity - 1U)];
-            stats_.app_not_resent += m.seq == s && !cfg_.resend_app ? 1U : 0U;
-            if (m.seq == s && cfg_.resend_app) {
+            const bool resend = cfg_.resend_app && s >= resend_floor_;
+            stats_.app_not_resent += m.seq == s && !resend ? 1U : 0U;
+            if (m.seq == s && resend) {
                 if (gap_start != 0) {
                     send_gap_fill(gap_start, s, now_ns);
                     gap_start = 0;
@@ -332,6 +347,16 @@ private:
         }
     }
 
+    // MsgSeqNum lower than expected without PossDup is a fatal session error.
+    void seq_too_low(uint64_t now_ns) noexcept {
+        ++stats_.seq_too_low;
+        if (state_ != FixSessionState::CLOSED) {  // once: the peer's answer is too low as well
+            logout(now_ns);
+        }
+        state_ = FixSessionState::CLOSED;
+        down_ = SessionDown::SEQ_TOO_LOW;
+    }
+
     template <typename OnApp>
     void handle(const FixMessageView& m, uint64_t now_ns, OnApp& on_app) noexcept {
         last_rx_ns_ = now_ns;
@@ -339,11 +364,15 @@ private:
         const char t = m.msg_type;
 
         if (t == msg_type::Logon) {
+            ++stats_.logons_received;
             if (m.flag(tag::ResetSeqNumFlag)) {
                 next_in_ = 1;
                 if (!cfg_.initiator) {
                     next_out_ = 1;
                 }
+            }
+            if (m.seq < next_in_ && !m.flag(tag::PossDupFlag)) {
+                return seq_too_low(now_ns);  // not a session to trade on: every later message would be too low
             }
             if (!cfg_.initiator) {
                 // Acceptor answers every Logon (also a re-logon from a restarted initiator).
@@ -355,6 +384,7 @@ private:
             } else {
                 state_ = FixSessionState::ACTIVE;
             }
+            down_ = SessionDown::NONE;
         }
 
         if (t == msg_type::SequenceReset) {
@@ -417,13 +447,7 @@ private:
                 ++stats_.possdup_ignored;
                 return;
             }
-            // MsgSeqNum lower than expected without PossDup is a fatal session error.
-            ++stats_.seq_too_low;
-            if (t != msg_type::Logon) {
-                logout(now_ns);
-                state_ = FixSessionState::CLOSED;
-            }
-            return;
+            return seq_too_low(now_ns);
         }
         if (m.seq > next_in_) {
             ++stats_.gapped_ignored;
@@ -459,10 +483,11 @@ private:
                 send_heartbeat(now_ns, m.get(tag::TestReqID));
                 break;
             case msg_type::Logout:
-                if (state_ != FixSessionState::LOGOUT_SENT) {
+                if (state_ != FixSessionState::LOGOUT_SENT && state_ != FixSessionState::CLOSED) {
                     logout(now_ns);
                 }
                 state_ = FixSessionState::CLOSED;
+                down_ = SessionDown::PEER_LOGOUT;
                 break;
             case msg_type::Reject:
                 break;
@@ -477,8 +502,10 @@ private:
     std::size_t sender_len_{0};
     std::size_t target_len_{0};
     FixSessionState state_{FixSessionState::DISCONNECTED};
+    SessionDown down_{SessionDown::NONE};
     uint64_t next_out_{1};
     uint64_t next_in_{1};
+    uint64_t resend_floor_{0};  // application messages below it are not resent
     uint64_t last_tx_ns_{0};
     uint64_t last_rx_ns_{0};
     bool test_req_outstanding_{false};

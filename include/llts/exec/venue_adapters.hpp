@@ -9,6 +9,7 @@
 #include "llts/exec/fix_codec.hpp"
 #include "llts/exec/fix_session.hpp"
 #include "llts/exec/ouch_codec.hpp"
+#include "llts/exec/session_relogin.hpp"
 #include "llts/exec/soupbintcp_codec.hpp"
 #include "llts/protocol/canonical_events.hpp"
 
@@ -71,6 +72,7 @@ public:
     void on_connect() noexcept {
         parser_->reset();
         logged_in_ = false;
+        down_ = SessionDown::NONE;
     }
 
     // Firm / account / STP mode stamped on every ENTER (TradingPipeline: PipelineConfig).
@@ -147,10 +149,12 @@ public:
         (void)parser_->feed(data, len, [&](SoupPacketType t, const uint8_t* p, std::size_t plen) noexcept {
             if (t == SoupPacketType::LOGIN_ACCEPTED) {
                 logged_in_ = true;
+                down_ = SessionDown::NONE;
                 return;
             }
             if (t == SoupPacketType::END_OF_SESSION || t == SoupPacketType::LOGIN_REJECTED) {
                 logged_in_ = false;
+                down_ = t == SoupPacketType::LOGIN_REJECTED ? SessionDown::REJECTED : SessionDown::PEER_LOGOUT;
                 return;
             }
             if (t != SoupPacketType::SEQUENCED_DATA) {
@@ -169,6 +173,8 @@ public:
     }
 
     [[nodiscard]] bool logged_in() const noexcept { return logged_in_; }
+    [[nodiscard]] SessionDown down_reason() const noexcept { return down_; }
+    [[nodiscard]] bool gap_open() const noexcept { return false; }
     [[nodiscard]] uint64_t decode_errors() const noexcept { return decode_errors_; }
 
     [[nodiscard]] bool translate(const OuchOutboundDecoded& d, uint64_t now_ns,
@@ -234,6 +240,7 @@ private:
     WireSendFn fn_{nullptr};
     std::unique_ptr<SoupBinTcpStreamParser<>> parser_;
     bool logged_in_{false};
+    SessionDown down_{SessionDown::NONE};
     uint64_t decode_errors_{0};
 };
 
@@ -288,6 +295,9 @@ public:
     void on_connect() noexcept { session_.on_connect(); }
     void logon(uint64_t now_ns, bool reset = false) noexcept { session_.logon(now_ns, reset); }
     [[nodiscard]] bool logged_in() const noexcept { return session_.active(); }
+    [[nodiscard]] SessionDown down_reason() const noexcept { return session_.down_reason(); }
+    // Messages of the venue are missing and have been asked for again.
+    [[nodiscard]] bool gap_open() const noexcept { return session_.resend_pending(); }
 
     bool send_new(const protocol::OrderIntent& in, uint64_t now_ns) noexcept {
         return session_.send_app(fix::msg_type::NewOrderSingle, now_ns, [&](fix::FixWriter& w) noexcept {
