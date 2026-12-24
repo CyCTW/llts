@@ -13,7 +13,9 @@
 
 ## 快速建置與驗證（macOS Apple Silicon / Linux）
 
-GitHub Actions CI（`.github/workflows/ci.yml`）會於每次 push / PR 自動執行 `gen_schema.py --check`、VitePress 文件建置，以及 macOS Debug（ASan+UBSan）/ TSan / Release 全部非 RTL CTest（Verilator RTL 目標於本機安裝 Verilator 後自動納入 CTest）。
+**合併前必須在本機跑完整回歸**：在乾淨的工作區、以 PR 的最終 commit 執行 `scripts/regression.sh`（Debug ASan+UBSan / TSan / Release、RTL、混沌、重播比對），三種組態都通過且 0 warning，並以 `npm run docs:build` 建置文件，才能合併。之後若再有 commit，就要重跑。RTL 測試需要安裝 Verilator。
+
+GitHub Actions CI（`.github/workflows/ci.yml`）於每次 push / PR 只執行 `gen_schema.py --check` 與 VitePress 文件建置。macOS Debug / TSan / Release 的非 RTL CTest 只在手動觸發（Actions → CI → Run workflow）時執行。
 
 ```bash
 # 重新生成（或驗證）單一事實來源通用訊息格式（4 份輸出：

@@ -35,7 +35,7 @@ inline uint64_t ticks_to_ns(uint64_t now_ticks, const ClockCalib& c) noexcept {
 ### 無鎖環形佇列（SPSC / SPMC Sequenced Ring）
 - **128-byte Cache Line 對齊**：`write_idx` 與 `read_idx` 皆以 `alignas(128)` 隔離（同時滿足 x86 64B 與 Apple Silicon 128B 避免 False Sharing）。
 - **影子索引快取（Cached Peer Index）**：生產者本地保留 `cached_read_idx`，僅在本地快取顯示佇列滿時才執行一次 `read_idx.load(std::memory_order_acquire)`，大幅降低 MESI/MOESI 快取行跨核彈跳（Ping-Pong）。
-- **ARM64 弱記憶體序嚴格驗證**：所有跨核同步皆精準配對 `memory_order_release`（提交）與 `memory_order_acquire`（讀取），杜絕依賴 x86 TSO 隱含順序的隱性競態，並在 CI 中以 Apple Silicon + ThreadSanitizer 連續壓力驗證。
+- **ARM64 弱記憶體序嚴格驗證**：所有跨核同步皆精準配對 `memory_order_release`（提交）與 `memory_order_acquire`（讀取），杜絕依賴 x86 TSO 隱含順序的隱性競態，並在合併前的本機完整回歸中以 Apple Silicon + ThreadSanitizer 連續壓力驗證。
 - **SPMC 慢消費者保護**：行情廣播採 SPMC 序列 Ring，各策略維護各自 `read_idx`；快路徑生產者**絕不等待慢消費者**，若某策略落後超過 Ring 深度則於消費端偵測序列覆寫（Overrun）並主動觸發該策略之 `FLAG_STALE` 重建。
 
 ### `SlabObjectPool`（零配置侵入式物件池 + Generation Handle）

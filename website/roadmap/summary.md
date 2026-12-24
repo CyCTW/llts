@@ -95,7 +95,7 @@ flowchart LR
 | 控制 / 觀測 | **最小控制面與遙測（組 C 決策 7）**：本地 CLI `llts_node ctl`（status / stats / arm / disarm / kill / restore / reconcile / estop / oob-kill / oob-reset）經 `llts-ctrl` 簽署後送入 core 並回報結果，操作員 DISARM 會擋下自動重新武裝；`llts-telemetryd` 讀取行情延遲與 T2T 統計並發布快照。**Prometheus 匯出、T0–T5 `TraceSpan`／Probe Ring、RBAC 與 gRPC 遠端介面延後至 Linux 階段**；存取控制僅靠 SHM 檔案權限 | Linux 階段 |
 | 協定 | FIX Session 只實作本系統需要的子集（無加密、Reject / Logout 邊界情況不完整） | Phase 3 |
 | 硬體 | **RTL 未合成、未做時序收斂**，250 / 322.26 MHz 是假設；TX 假設 MAC 永遠 ready；cut-through 觸發前不檢查 FCS；一包最多一單；沒有實體 FPGA；節點內硬體快路徑僅支援單一一次性規則，且與軟體單共用模擬 venue 0 OUCH 會話 | Phase 5 |
-| 硬體 / CI | GitHub Actions CI（`.github/workflows/ci.yml`）會跑 schema `--check`、文件建置與 macOS Debug/TSan/Release 全部非 RTL CTest，但**不跑 Verilator**；本機安裝 Verilator 後才完整執行 RTL lint 與共模擬 | Phase 5 / BLD-02 |
+| 硬體 / CI | 合併前必須在本機以 PR 的最終 commit 跑完整 `scripts/regression.sh`（含 RTL lint 與共模擬，需安裝 Verilator）。GitHub Actions CI（`.github/workflows/ci.yml`）只在每次 push / PR 跑 schema `--check` 與文件建置；macOS Debug/TSan/Release 的非 RTL CTest 改為手動觸發，且**不跑 Verilator** | Phase 5 / BLD-02 |
 | 回測 | 行情為合成資料；佇列回測沒有市場衝擊；交易所內部處理時間假設為 0；延遲分佈來自 M3 `Lapp` | Phase 6 |
 | 時鐘 | 時鐘跳動只靠牆鐘 vs 單調鐘偵測，沒有 PTP / 交易所時戳交叉檢查 | Phase 6 |
 
