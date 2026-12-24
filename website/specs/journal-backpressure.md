@@ -147,7 +147,7 @@ supervisor 看到 `journal_recovery_ready` 後每 100 ms 最多請求一次 ARM�
 | 3 | 紀錄配置與版本 2 相同；撤單與改單交錯時的決策改變：改單被拒的 `STRATEGY_OUTPUT` 以 `exec_id` 帶後繼 ID，後繼 ID 被拒時改以原單回報，core 取消沒送成的改單時多一筆 `STRATEGY_OUTPUT`，替換 core 對帳後補送前任已決定的撤單，並由 `STRATEGY_OUTPUT` 得知前任在對帳時還原的改單 | 版本 2 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`，不會誤判成 `MISMATCH`。每次冷啟動都建立新 capture，升級不需轉檔 |
 | 4 | 紀錄配置與版本 3 相同；新單、改單因 core 的速率限制被拒時，`STRATEGY_OUTPUT` 的 `last_price_ticks` 帶可以重試的時間（之前為 0）；`UPDATE_PARAM` 新增目標 2（`--strategy-rate`，每個策略的訊息速率） | 版本 3 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION` |
 | 5 | 紀錄配置與版本 4 相同；改單的後繼單還沒收到 `REPLACED` 時，`DROP_COPY` 裡它的成交會直接套用（先完成改單，再記成交），之前留給閘道路徑 | 版本 4 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`。每次冷啟動都建立新 capture，升級不需轉檔 |
-| 6 | 撤單有自己的 ACK 計時：交易所一直沒有回應時，委託轉為 `UNKNOWN` 並觸發對帳，仍在場就再送一次撤單；L3 委託簿放不下委託時，`md-gw` 改為標記行情失效並重新要快照，不再發布不完整的簿 | 版本 5 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`。每次冷啟動都建立新 capture，升級不需轉檔 |
+| 6 | 撤單有自己的 ACK 計時：交易所一直沒有回應時，委託轉為 `UNKNOWN` 並觸發對帳，仍在場就再送一次撤單；L3 委託簿放不下委託時，`md-gw` 改為標記行情失效並重新要快照，不再發布不完整的簿；`MARKET_READ` 由 32 B 增為 40 B，多了計價用的中價，虧損上限的急停因此能在重啟後還原；supervisor 自動送的策略 ARM 不再解除急停；`UPDATE_PARAM` 新增目標 3（`--max-loss-ticks`） | 版本 5 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`。每次冷啟動都建立新 capture，升級不需轉檔 |
 
 每次 supervisor 冷啟動（`boot_epoch` 遞增）建立一個**不可重用**的 capture 目錄：
 
@@ -161,7 +161,7 @@ supervisor 看到 `journal_recovery_ready` 後每 100 ms 最多請求一次 ARM�
 | 紀錄 | 誰寫 | 內容 | 用途 |
 | :--- | :--- | :--- | :--- |
 | `CORE_START` | core | 版本、capture id、generation、fencing epoch | 標記一次 core 啟動；replay 在此重建替換 core 的狀態，並套回該實例的 epoch（委託 `header.seq` 的高位） |
-| `MARKET_READ` | core | 發布 id（含 md generation）、exchange seq、接收時間、整個 256 B 快照的 CRC、本批消費筆數 | 每輪迴圈只套用最新一筆雙邊報價（SOR 報價是覆寫語意，且同一批之間不處理任何意圖，因此等價） |
+| `MARKET_READ` | core | 發布 id（含 md generation）、exchange seq、接收時間、整個 256 B 快照的 CRC、本批消費筆數、計價用的中價 `mark`（版本 6 起，共 40 B） | 每輪迴圈只套用最新一筆雙邊報價（SOR 報價是覆寫語意，且同一批之間不處理任何意圖，因此等價） |
 | `STRATEGY_INPUT` | core | 原始意圖 + 來源 ring + 本輪 venue 健康 + 准入閘門結果 | 策略不確定性、跨 ring 順序、健康與 ARMED 狀態都變成資料 |
 | `ORDER_EXEC_APPLIED` | core | 交易所回報 | 回報定序以 core 消費順序為準 |
 | `CONTROL_APPLIED` / `CONTROL_IGNORED` | core | 控制指令（含來源 0=supervisor 1=ctrl 2=core 內部） | 是否套用取決於即時狀態，因此把「決定」記下來 |
@@ -189,7 +189,7 @@ llts_node replay /tmp/run/capture-1                                   # 或事�
 
 1. **manifest**：版本與 capture id 必須相符。
 2. **market/**：每個 `MD_START` 建立新的 `capture::Market(generation)`，依序套用所有輸入，重建每一筆發布；只保留 core 讀過的發布。
-3. **journal/**：以全新的 `capture::Decisions` 依序套用輸入；每個 `MARKET_READ` 必須對應一筆重建的發布且 **CRC 完全一致**、發布 id 單調遞增；每個輸入產生的輸出必須與下一筆（或數筆）紀錄**種類與位元組完全相同**；遇到第二個 `CORE_START` 時，以當時 live core 相同的 `restore()` 規則從前綴重建；最後 `CORE_STATE` 必須相等。
+3. **journal/**：以全新的 `capture::Decisions` 依序套用輸入；每個 `MARKET_READ` 必須對應一筆重建的發布且 **CRC 與 `mark` 完全一致**、發布 id 單調遞增；每個輸入產生的輸出必須與下一筆（或數筆）紀錄**種類與位元組完全相同**；遇到第二個 `CORE_START` 時，以當時 live core 相同的 `restore()` 規則從前綴重建；最後 `CORE_STATE` 必須相等。
 
 | 結果 | 結束碼 | 意義 |
 | :--- | :-: | :--- |

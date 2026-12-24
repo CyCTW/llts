@@ -581,6 +581,8 @@ struct NodeControl {
     std::atomic<uint64_t> core_reject_breaker_trips{0};
     uint64_t strategy_msgs_per_sec{0};  // --strategy-rate, set in Stage 0: the core's limit (recorded
     uint64_t strategy_burst{0};         // UPDATE_PARAM); a strategy that queues counts it as well
+    int64_t max_loss_ticks{0};          // --max-loss-ticks, set in Stage 0 (recorded UPDATE_PARAM); 0 = off
+    std::atomic<uint64_t> core_loss_kills{0};              // strategies killed by it
     std::atomic<uint32_t> core_strategy_killed_mask{0};    // bit s: core strategy slot s killed
     std::atomic<uint32_t> fault_sim_reject_ms[kNumVenues]{};  // S05: venue rejects every NEW for N ms
     std::atomic<uint64_t> sim_rejects_injected[kNumVenues]{};

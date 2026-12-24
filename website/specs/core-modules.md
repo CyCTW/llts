@@ -273,11 +273,14 @@ session 斷線、對帳中或 ord-gw 重啟時沒有人讀訂單環，環裡的�
   3. 補上 `jtp` 中尚未持久化的尾端（`restore(..., from_seq)`），把所有未終結的單轉為 `UNKNOWN`，寫入帶新 epoch 的 `CORE_START`。
   4. 等兩個 `ord-gw` 都公布 `gw_fenced_epoch[v] ≥` 新 epoch，再走 Stage 4 對帳，然後由 supervisor 重新上膛。
 - **接手後補送撤單**：舊主已決定的撤單可能還沒寫進 WAL、還在委託 ring（會被 `FencingGate` 拒絕），或因改單在途而延後（只記在 `cancel_after_change`）。新主因此這樣處理：
-  - 還原時重新套用每一筆「會決定撤單」的輸入，但不送出：策略的 `CANCEL`、`STRATEGY_FAULTED`（含同一程序的所有策略群組成員）、`CANCEL_ALL`、讓連續拒單熔斷觸發的 `REJECTED`（熔斷門檻與 kill flag 也一併還原）。
+  - 還原時重新套用每一筆「會決定撤單」的輸入，但不送出：策略的 `CANCEL`、`STRATEGY_FAULTED`（含同一程序的所有策略群組成員）、`CANCEL_ALL`、讓連續拒單熔斷觸發的 `REJECTED`、讓虧損上限觸發的 `MARKET_READ`（門檻與 kill flag 也一併還原）。
   - `mark_all_unknown()` 把這些單標為 `cancel_owed`；對帳確認單子仍在交易所時補送一次撤單。改單在途的單則在改單有結果時撤掉存活的那張。
   - 重送撤單是安全的：交易所若已撤掉，只會回 `CANCEL_REJECTED`。`NEW` / `REPLACE` 仍然絕不重送。
   - 對帳還原的改單，還原時由對應的 `STRATEGY_OUTPUT`（改單被拒、原因 `NO_ROUTE`）得知並再還原一次，因此預扣曝險與舊主一致。
-  - 不需要新的 WAL 紀錄種類。唯一無法推回的是由行情觸發的虧損上限（`MARKET_READ` 只存 CRC）；節點設定 `max_loss_ticks = 0`，未啟用此功能。
+  - 不需要新的 WAL 紀錄種類。`MARKET_READ` 帶有當時計價用的中價（`mark`，0 = 該筆行情過期或沒有雙邊報價，未計價），還原時以同一個價格重新計算損益，所以虧損上限在同一筆行情觸發，已觸發的急停在 core 重啟、熱備接管與離線重播後都還在。
+- **策略急停只有操作員能解除** {#strategy-kill}：虧損上限（`--max-loss-ticks`）或連續拒單熔斷觸發後，該策略不能再下新單或改單，撤單照常。只有 `llts_node ctl arm --strategy N` 能解除。supervisor 在程序重啟後自動送的策略 ARM 只結束 `STRATEGY_FAULTED`，不會解除急停；解除過的急停在重啟後也不會再出現。
+  - 解除時持倉與損益不歸零。若虧損仍超過上限，下一筆雙邊行情會立即再次觸發，需先處理部位或以較高的上限重新啟動節點。
+  - 整個節點冷啟動會建立新的 capture，不帶入前一次的部位與急停。
 - **閘道端 fencing**：`ord-gw` 在每筆 `ORDER_INTENT` 送上線前用 `ha::FencingGate` 檢查 `fence_epoch_of(header.seq)`。舊 epoch 的 NEW 回 `REJECTED`，CANCEL/REPLACE 回 `CANCEL_REJECTED`，計入 `gw_stale_epoch_rejects[v]`。`ord-gw` 先讀取目前 epoch、再確認 `orq` 已清空，才公布 `gw_fenced_epoch[v]`。
 - **舊主自我隔離**：主 core 每圈都檢查 `HaNode::still_primary()`。epoch 已被取走時立即退出，不再寫任何 ring。
 - **崩潰處理**：supervisor 只把「已綁定的主 core」（`ha_primary_pid`）或「尚未綁定的 epoch 持有者」的死亡當成主 core 崩潰並 fence ring。熱備崩潰只會重啟，交易不受影響；重啟後的熱備會從快照開始。

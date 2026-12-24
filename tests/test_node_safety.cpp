@@ -19,6 +19,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -932,6 +933,71 @@ LLTS_TEST(NodeHotStandbyTakesOverWithANewFencingEpoch) {
     sent = n.sent();
     LLTS_EXPECT_TRUE(wait_for(20'000, [&] { return n.sent() > sent + 20; }));
     LLTS_EXPECT_EQ(n.nc->core_unknown_orders.load(), 0ULL);
+    LLTS_EXPECT_EQ(stop_and_replay(n), 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// --max-loss-ticks: a strategy the loss limit stopped stays stopped over a standby takeover and a
+// restart of its own process (the supervisor arms every strategy again after both), until the
+// operator releases it. The capture replays, i.e. an offline core comes to the same kills.
+// ---------------------------------------------------------------------------------------------
+LLTS_TEST(NodeLossLimitKillOutlivesTakeoverAndStrategyRestart) {
+    // The first loss at all stops a strategy, mostly within a second. About one boot in ten both gain
+    // from the start and may never lose: then take another node.
+    std::unique_ptr<Node> node;
+    const auto killed = [&] { return node->nc->core_strategy_killed_mask.load() & 0x3U; };
+    for (int i = 0; i < 6 && (node == nullptr || killed() == 0); ++i) {
+        node.reset();
+        node = std::make_unique<Node>();
+        LLTS_REQUIRE(node->boot(0x9U, {"--max-loss-ticks", "1"}));
+        (void)wait_for(10'000, [&] { return killed() != 0; });
+    }
+    LLTS_REQUIRE(killed() != 0);
+    Node& n = *node;
+    const unsigned k = (killed() & 1U) != 0 ? 0U : 1U;  // the other one may follow at any time
+    const auto stays_stopped = [&] {
+        const auto refused = [&] { return n.nc->procs[sup::kSlotCore].stat[sup::stat::kCoreRejected].load(); };
+        const uint64_t accepted = n.nc->core_strategy_accepted[k].load();
+        const uint64_t r0 = refused();
+        const bool tried = wait_for(10'000, [&] { return refused() > r0 + 50; });  // it does ask
+        // Killed once each: a kill that somebody lifted would trip again with the next quote.
+        const bool once = wait_for(2'000, [&] {
+            return n.nc->core_loss_kills.load() == static_cast<uint64_t>(std::popcount(killed()));
+        });
+        return tried && once && (killed() & (1U << k)) != 0 && n.nc->core_strategy_accepted[k].load() == accepted;
+    };
+    LLTS_EXPECT_TRUE(stays_stopped());
+
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->ha_standby_warm.load() == 1; }));
+    const uint64_t takeovers = n.nc->ha_takeovers.load();  // (a starved primary may have been replaced before)
+    const pid_t p1 = n.nc->ha_primary_pid.load();
+    ::kill(p1, SIGKILL);
+    LLTS_REQUIRE(wait_for(20'000, [&] {
+        return n.nc->ha_takeovers.load() > takeovers && n.nc->ha_primary_pid.load() != p1 &&
+               n.nc->core_reconciled.load() != 0;
+    }));
+    // armed again: the supervisor's ARMs of the single strategies came before the global one
+    LLTS_REQUIRE(wait_for(30'000, [&] { return n.armed(); }));
+    LLTS_EXPECT_TRUE(stays_stopped());
+
+    auto& slot = n.nc->procs[sup::kSlotStrategy0 + k];
+    const uint32_t restarts = slot.restarts.load();
+    ::kill(slot.pid.load(), SIGKILL);
+    LLTS_REQUIRE(wait_for(20'000, [&] {
+        return slot.restarts.load() > restarts && slot.state.load() == static_cast<uint32_t>(sup::ProcState::READY);
+    }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));  // the supervisor arms it again
+    LLTS_EXPECT_TRUE(stays_stopped());
+
+    // The operator's release. With this limit the next loss stops the strategy again.
+    const uint64_t kills = n.nc->core_loss_kills.load();
+    const uint64_t accepted = n.nc->core_strategy_accepted[k].load();
+    const pid_t cli = test::spawn_exe(LLTS_NODE_PATH, {"ctl", n.tag_hex, "arm", "--strategy", std::to_string(k)});
+    LLTS_REQUIRE(cli > 0);
+    LLTS_EXPECT_EQ(test::wait_exit(cli), 0);
+    LLTS_EXPECT_TRUE(wait_for(10'000, [&] {
+        return n.nc->core_loss_kills.load() > kills || n.nc->core_strategy_accepted[k].load() > accepted;
+    }));
     LLTS_EXPECT_EQ(stop_and_replay(n), 0);
 }
 

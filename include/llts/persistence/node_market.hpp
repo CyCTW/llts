@@ -1,5 +1,6 @@
 #pragma once
 
+#include "llts/core/trading_core.hpp"
 #include "llts/ha/ha_fencing.hpp"
 #include "llts/md/ab_feed_arbiter.hpp"
 #include "llts/md/gap_recovery_manager.hpp"
@@ -146,17 +147,12 @@ private:
     bool have_header{false};
 };
 
-// MARKET_READ payload: the publication the core applied to its SOR quote, identified by its
-// fenced publication id, and the number of publications consumed in that batch (the newest
-// two-sided one is applied; the others cannot influence any decision).
-struct Read {
-    uint64_t seq, exchange_seq, receive_ns;
-    uint32_t crc;
-    uint32_t consumed;
-};
+// MARKET_READ payload. Of the publications consumed in one batch only the newest two-sided one is
+// applied and recorded; the others cannot influence any decision.
+using Read = core::CoreMarketRead;
 inline Read reference(const protocol::MarketBook5Snapshot& snap) {
     return {snap.header.seq, snap.exchange_seq, snap.header.ts_ns,
-            persistence::crc32c_update(0, reinterpret_cast<const uint8_t*>(&snap), sizeof(snap)), 0};
+            core::mark_of(snap), persistence::crc32c_update(0, reinterpret_cast<const uint8_t*>(&snap), sizeof(snap)), 0};
 }
 
 }  // namespace llts::capture

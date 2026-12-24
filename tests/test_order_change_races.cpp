@@ -17,7 +17,9 @@
 //   * a cancel that is lost times out, whatever the order was told before, and is sent again;
 //   * a reconciliation only undoes replaces that were in flight when it started;
 //   * a venue drop-copy fill of a successor whose REPLACED has not arrived (or never does) is
-//     applied, exactly once, also across a core restart or a standby takeover.
+//     applied, exactly once, also across a core restart or a standby takeover;
+//   * a loss-limit kill, decided by a market mark, outlives the core that decided it: only the
+//     operator lifts it.
 
 #include "tests/test_framework.hpp"
 
@@ -28,6 +30,7 @@
 
 #include "llts/core/trading_core.hpp"
 #include "llts/exec/venue_adapters.hpp"
+#include "llts/persistence/node_market.hpp"
 #include "llts/strategy/strategy_host.hpp"
 
 using namespace llts;
@@ -1151,6 +1154,147 @@ LLTS_TEST(drop_copy_fill_of_a_successor_is_the_same_on_the_standby) {
     follow();
     LLTS_EXPECT_EQ(standby->core->eng.account_position(1), 10);
     LLTS_EXPECT_EQ(standby->core->eng.live_orders(), 1U);
+}
+
+// ---- loss-limit kill ------------------------------------------------------------------------------
+namespace {
+
+constexpr uint16_t kFromSupervisor = 0, kFromOperator = 1;
+
+void quote(Journaled& n, int64_t mid) {
+    static uint64_t pub = 0;
+    protocol::MarketBook5Snapshot ms{};
+    ms.header = protocol::make_header<protocol::MarketBook5Snapshot>(++pub, ++n.t, 0, protocol::FLAG_END_OF_PACKET);
+    ms.instrument_id = 1;
+    ms.bid_levels = ms.ask_levels = 1;
+    ms.bids[0] = {mid - 1, 50};
+    ms.asks[0] = {mid + 1, 50};
+    auto read = capture::reference(ms);
+    read.consumed = 1;
+    n.put(CoreKind::MARKET_READ, read);
+    n.core->quote(ms, n.t, n);
+}
+
+void arm_strategy(Journaled& n, uint32_t sid, uint16_t from) {
+    protocol::ControlCommand c{};
+    c.header = protocol::make_header<protocol::ControlCommand>(1, ++n.t, from);
+    c.cmd_type = static_cast<uint16_t>(protocol::ControlCmdType::ARM_TRADING);
+    c.scope = static_cast<uint8_t>(protocol::ControlScope::STRATEGY);
+    c.target_id = sid;
+    n.put(CoreKind::CONTROL_APPLIED, c);
+    n.core->control(c, n);
+}
+
+// Strategy 0 bought 10 at 1000 and has kA2 resting; strategy 2 has kOther. A mid of 995 is a loss of 50.
+constexpr uint64_t kBought = 41, kA2 = 42;
+std::unique_ptr<Journaled> exposed_node() {
+    auto n = std::make_unique<Journaled>();
+    n->core->eng.set_trading_armed(true);
+    n->control(protocol::ControlCmdType::UPDATE_PARAM, protocol::ControlScope::GLOBAL, core::kParamMaxLoss, 50);
+    quote(*n, 1'000);
+    n->intent(OrderAction::NEW, kBought, 0, 1'000, 0);
+    n->intent(OrderAction::NEW, kA2, 0, 990, 0);
+    n->intent(OrderAction::NEW, kOther, 0, 989, 2);
+    n->report(venue(kBought, ExecType::NEW_ACK, 1'000, 0, 10));
+    n->report(venue(kA2, ExecType::NEW_ACK, 990, 0, 10));
+    n->report(venue(kOther, ExecType::NEW_ACK, 989, 0, 10));
+    n->report(venue(kBought, ExecType::FILL, 1'000, 10, 0, 0x601));
+    quote(*n, 996);
+    return n;
+}
+
+bool new_is_refused(Journaled& n, uint64_t id, uint8_t sid) {
+    n.core->eng.set_trading_armed(true);  // the global gate is another matter
+    n.intent(OrderAction::NEW, id, 0, 980, sid);
+    return n.core->eng.order(id) == nullptr;
+}
+
+}  // namespace
+
+// The kill was decided by a quote, of which the WAL kept only a checksum: a restarted core, or the
+// standby, traded on. It has to stay stopped at every point the old core can die, with the cancels
+// it owes, and whoever restarted the processes must not lift it: only the operator does.
+LLTS_TEST(loss_limit_kill_survives_a_core_restart) {
+    auto live = exposed_node();
+    LLTS_REQUIRE(!live->core->eng.strategy_killed(0));
+    const std::size_t before = live->wal.size();
+    quote(*live, 995);
+    LLTS_REQUIRE(live->core->eng.strategy_killed(0));
+    LLTS_REQUIRE(live->cancels(kA2) == 1U);
+    quote(*live, 1'020);  // recovering prices do not lift it either
+    for (std::size_t cut = before; cut <= live->wal.size(); ++cut) {
+        auto next = live->replacement(cut);
+        const bool killed = cut > before;
+        LLTS_EXPECT_EQ(next->core->eng.strategy_killed(0), killed);
+        LLTS_EXPECT_FALSE(next->core->eng.strategy_killed(2));
+        next->reconcile({kA2, kOther});
+        LLTS_EXPECT_EQ(next->cancels(kA2), killed ? 1U : 0U);  // whatever became of the first one
+        LLTS_EXPECT_EQ(next->cancels(kOther), 0U);
+        // the supervisor puts the strategies back to work after a core restart
+        arm_strategy(*next, 0, kFromSupervisor);
+        LLTS_EXPECT_EQ(next->core->eng.strategy_killed(0), killed);
+        LLTS_EXPECT_EQ(new_is_refused(*next, 50, 0), killed);
+        LLTS_EXPECT_FALSE(new_is_refused(*next, 51, 2));
+        arm_strategy(*next, 0, kFromOperator);
+        LLTS_EXPECT_FALSE(next->core->eng.strategy_killed(0));
+    }
+}
+
+// The operator's release is on record too: it is not undone by a later restart.
+LLTS_TEST(released_loss_limit_kill_stays_released_after_a_restart) {
+    auto live = exposed_node();
+    quote(*live, 995);
+    arm_strategy(*live, 0, kFromSupervisor);
+    LLTS_EXPECT_TRUE(live->core->eng.strategy_killed(0));
+    LLTS_EXPECT_TRUE(live->replacement(live->wal.size())->core->eng.strategy_killed(0));
+    quote(*live, 999);
+    arm_strategy(*live, 0, kFromOperator);
+    LLTS_EXPECT_FALSE(live->core->eng.strategy_killed(0));
+    auto next = live->replacement(live->wal.size());
+    LLTS_EXPECT_FALSE(next->core->eng.strategy_killed(0));
+    LLTS_EXPECT_FALSE(new_is_refused(*next, 50, 0));
+    // the limit itself is still there
+    quote(*next, 995);
+    LLTS_EXPECT_TRUE(next->core->eng.strategy_killed(0));
+}
+
+// The restored core also needs the marks before the kill: a fill is checked against the last one,
+// and without any the whole purchase looks like a loss. Same state as the live core at every record.
+LLTS_TEST(restored_marks_neither_invent_nor_miss_a_loss_limit_kill) {
+    auto live = std::make_unique<Journaled>();
+    auto standby = std::make_unique<Journaled>();
+    std::size_t applied = 0;
+    const auto follow = [&] {
+        for (; applied < live->wal.size(); ++applied) {
+            const auto& rec = live->wal[applied];
+            LLTS_EXPECT_TRUE(
+                standby->core->restore(rec.kind, rec.data.data(), static_cast<uint16_t>(rec.data.size()), 0, 0));
+        }
+        for (const uint16_t sid : {uint16_t{0}, uint16_t{2}}) {
+            LLTS_EXPECT_EQ(standby->core->eng.strategy_killed(sid), live->core->eng.strategy_killed(sid));
+            LLTS_EXPECT_EQ(standby->core->eng.strategy_pnl_ticks(sid), live->core->eng.strategy_pnl_ticks(sid));
+        }
+    };
+    live->core->eng.set_trading_armed(true);
+    live->control(protocol::ControlCmdType::UPDATE_PARAM, protocol::ControlScope::GLOBAL, core::kParamMaxLoss, 50);
+    follow();
+    quote(*live, 1'000);
+    follow();
+    live->intent(OrderAction::NEW, kBought, 0, 1'000, 0);
+    live->intent(OrderAction::NEW, kOther, 0, 1'003, 2);
+    follow();
+    live->report(venue(kBought, ExecType::FILL, 1'000, 10, 0, 0x601));  // no loss at 1000
+    follow();
+    LLTS_EXPECT_FALSE(live->core->eng.strategy_killed(0));
+    quote(*live, 997);
+    follow();
+    live->report(venue(kOther, ExecType::FILL, 1'003, 10, 0, 0x602));  // a loss of 60 at 997: killed by the fill
+    follow();
+    LLTS_EXPECT_TRUE(live->core->eng.strategy_killed(2));
+    LLTS_EXPECT_FALSE(live->core->eng.strategy_killed(0));
+    quote(*live, 995);
+    follow();
+    LLTS_EXPECT_TRUE(live->core->eng.strategy_killed(0));
 }
 
 LLTS_TEST_MAIN()

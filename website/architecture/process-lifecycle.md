@@ -95,7 +95,7 @@ flowchart TB
 | :--- | :--- | :--- |
 | `status` | 唯讀 | 階段、`TRADING`、`oob_kill`、`operator_hold`、ARM 次數／拒絕遮罩、journal、core 部位、硬體快路徑與各槽位 pid／狀態／重啟次數 |
 | `stats` | 唯讀 | telemetryd 遙測快照：行情延遲、各 venue T2T、下單／行情速率、journal lag 與快照年齡 |
-| `arm` / `disarm` | CLI 信箱 → ctrl → `cc` → core | 全域 ARM 經 `CoreArmAuthority` 完整檢核；`arm --strategy N` 為策略層 ARM |
+| `arm` / `disarm` | CLI 信箱 → ctrl → `cc` → core | 全域 ARM 經 `CoreArmAuthority` 完整檢核；`arm --strategy N` 為策略層 ARM，也是解除該策略急停（虧損上限、連續拒單熔斷）的唯一方法 |
 | `kill` / `restore` | 同上 | `KILL_SWITCH`，`--strategy N` / `--instrument N` / 預設全域；`restore` 需授權 |
 | `reconcile VENUE` | 同上 | 對該 venue 發起三方對帳 |
 | `estop` | `oob_kill` + CLI 信箱 → ctrl → core | 急停（組 C 決策 8，混沌 S14N）：先立 OOB kill 關閉所有出口閘門，再經 ctrl 送 `CANCEL_ALL`，core 解除武裝並撤銷所有在場單；恢復需 `oob-reset` 再 `arm` |

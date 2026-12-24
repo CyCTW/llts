@@ -134,11 +134,37 @@ struct TradingCoreConfig {
     uint32_t max_consecutive_rejects{0};
 };
 
+// MARKET_READ payload: which publication the core applied (fenced publication id; the prices are
+// rebuilt from md-gw's own capture and checked against `crc`), how many it consumed in that batch,
+// and the one thing in it that later state depends on: the price positions were marked at. With it
+// the WAL alone tells whether a loss limit tripped, which a restarted or standby core has to know.
+struct CoreMarketRead {
+    uint64_t seq, exchange_seq, receive_ns;
+    int64_t mark;  // see mark_of(); 0 = positions were not marked
+    uint32_t crc;
+    uint32_t consumed;
+};
+static_assert(sizeof(CoreMarketRead) == 40);
+
+// The price a snapshot marks positions at: the mid, or 0 if it is stale or not two-sided.
+[[nodiscard]] inline int64_t mark_of(const protocol::MarketBook5Snapshot& ms) noexcept {
+    if ((ms.header.flags & protocol::FLAG_STALE) != 0 || ms.bid_levels == 0 || ms.ask_levels == 0) {
+        return 0;
+    }
+    return (ms.bids[0].price_ticks + ms.asks[0].price_ticks) / 2;
+}
+
+// Where a ControlCommand came from (header.src_id, set by the core before it is recorded).
+inline constexpr uint16_t kControlFromSupervisor = 0;  // automatic: process restarts, faults
+inline constexpr uint16_t kControlFromCtrl = 1;        // the operator, through llts-ctrl
+
 // UPDATE_PARAM targets understood by TradingCore::control (value in value_ticks).
 inline constexpr uint32_t kParamRejectBreaker = 1;  // TradingCoreConfig::max_consecutive_rejects
 // Message rate of every strategy, each its own bucket: value_ticks = RiskLimits::max_msgs_per_sec,
 // param1 = burst
 inline constexpr uint32_t kParamStrategyRate = 2;
+// --max-loss-ticks: loss limit of every strategy (cash + position at the mid, ticks); 0 = off.
+inline constexpr uint32_t kParamMaxLoss = 3;
 
 template <typename Traits>
 class TradingCore {
@@ -330,7 +356,7 @@ public:
                 last_quote_mid = mid;
                 last_quote_ns = now;
                 eng.set_reference_price(inst, mid);
-                (void)eng.mark_to_market(inst, mid, dispatcher(s));
+                (void)eng.mark_to_market(inst, mark_of(ms), dispatcher(s));
             }
             eng.on_market_data(inst, mid, now, stale);
         } else if (stale) {
@@ -683,7 +709,12 @@ public:
                 if (strategy) {
                     for_each_sid_of(c.target_id, [&](uint16_t sid) {
                         eng.set_strategy_state(sid, StrategyState::ACTIVE);
-                        eng.clear_strategy_kill(sid);  // operator re-arm after a loss kill
+                        // A kill (loss limit, reject breaker) is lifted by the operator only. The
+                        // supervisor arms every strategy again after a process restart: that ends the
+                        // FAULTED state and nothing else.
+                        if (c.header.src_id != kControlFromSupervisor) {
+                            eng.clear_strategy_kill(sid);
+                        }
                     });
                 } else {
                     eng.set_trading_armed(true);
@@ -710,6 +741,12 @@ public:
                 // Recorded parameters (replay and snapshots see the same value as the live core).
                 if (c.target_id == kParamRejectBreaker && c.value_ticks >= 0) {
                     cfg_.max_consecutive_rejects = static_cast<uint32_t>(c.value_ticks);
+                } else if (c.target_id == kParamMaxLoss && c.value_ticks >= 0) {
+                    for (uint16_t sid = 0; sid < cfg_.strategy_slots && sid < Traits::kStrategies; ++sid) {
+                        risk::RiskLimits l = eng.strategy_limits(sid);
+                        l.max_loss_ticks = c.value_ticks;
+                        eng.update_strategy_limits(sid, l);
+                    }
                 } else if (c.target_id == kParamStrategyRate && c.value_ticks >= 0) {
                     for (uint16_t sid = 0; sid < cfg_.strategy_slots && sid < Traits::kStrategies; ++sid) {
                         risk::RiskLimits l = eng.strategy_limits(sid);
@@ -883,8 +920,8 @@ public:
     // before a crash. Live orders are reconciled with the gateways afterwards.
     // Cancels are different: one that was decided must happen, and sending it twice is harmless.
     // Every input that decides cancels (a strategy's CANCEL, a fault, CANCEL_ALL, a rejection that
-    // trips the breaker) is therefore applied again, without sending anything; mark_all_unknown()
-    // and the reconciliation then send what is still owed.
+    // trips the breaker, a market mark that trips the loss limit) is therefore applied again, without
+    // sending anything; mark_all_unknown() and the reconciliation then send what is still owed.
     bool restore(Kind k, const uint8_t* p, uint16_t n, uint64_t id, uint64_t version) {
         struct Start {
             uint64_t version, capture_id, generation, epoch;
@@ -998,8 +1035,18 @@ public:
                 }
                 return true;
             }
-            case Kind::MARKET_READ:
-                return n == 32;
+            case Kind::MARKET_READ: {
+                // Only the mark: quotes, reference price and md age come with the next live snapshot.
+                CoreMarketRead m{};
+                if (!decode_record(p, n, m)) {
+                    return false;
+                }
+                eng.set_now(m.receive_ns);
+                restoring_ = true;
+                (void)eng.mark_to_market(cfg_.instrument_id, m.mark, dispatcher(null));
+                restoring_ = false;
+                return true;
+            }
             case Kind::RECON_REQUEST:
             case Kind::CONTROL_IGNORED:
                 return decode_record(p, n, c);
@@ -1047,6 +1094,7 @@ public:
             mix(eng.strategy_pending_buy(s, inst));
             mix(eng.strategy_pending_sell(s, inst));
             mix(eng.strategy_state(s));
+            mix(eng.strategy_killed(s));
             mix(eng.open_orders(s));
             const auto& st = eng.stats(s);
             mix(st.intents);
