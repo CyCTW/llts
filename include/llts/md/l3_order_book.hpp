@@ -198,11 +198,17 @@ public:
     }
 
     // Zero-allocation in-place re-anchoring around a new center price, preserving exact FIFO order.
-    void reanchor(int64_t new_center_price) noexcept {
+    // The move is all or nothing: false (and an untouched book) if one side would have more levels
+    // outside the new window than its overflow array holds.
+    bool reanchor(int64_t new_center_price) noexcept {
         const int64_t new_anchor =
             new_center_price - static_cast<int64_t>(LadderTicks / 2U) * tick_size_;
         if (anchored_ && new_anchor == anchor_price_) {
-            return;
+            return true;
+        }
+        if (levels_outside(bid_ladder_, bid_overflow_, bid_overflow_count_, new_anchor) > MaxOverflowLevels ||
+            levels_outside(ask_ladder_, ask_overflow_, ask_overflow_count_, new_anchor) > MaxOverflowLevels) {
+            return false;
         }
 
         // Snapshot all active levels (both sides) into stack-bounded scratch arrays?
@@ -260,7 +266,7 @@ public:
                         n->level_idx = new_idx;
                         cur = Handle::from_raw(n->next_raw);
                     }
-                } else if (ov_cnt < MaxOverflowLevels) {
+                } else {  // always fits: checked above
                     std::size_t pos = ov_cnt;
                     for (std::size_t k = 0; k < ov_cnt; ++k) {
                         if (is_bid ? (lv.price_ticks > ov_arr[k].price_ticks)
@@ -289,6 +295,7 @@ public:
 
         relocate_side(bid_ladder_, bid_overflow_, bid_overflow_count_, true);
         relocate_side(ask_ladder_, ask_overflow_, ask_overflow_count_, false);
+        return true;
     }
 
     // Add a new L3 resting order (FIFO tail insertion at its price level).
@@ -732,6 +739,22 @@ private:
             }
         }
 
+        // Active levels with an index in [lo, hi).
+        [[nodiscard]] std::size_t count(std::size_t lo, std::size_t hi) const noexcept {
+            std::size_t n = 0;
+            for (std::size_t w = lo >> 6; w < l2_masks.size() && (w << 6) < hi; ++w) {
+                uint64_t m = l2_masks[w];
+                if (const std::size_t base = w << 6; lo > base) {
+                    m &= ~0ULL << (lo - base);
+                }
+                if (const std::size_t end = (w + 1U) << 6; hi < end) {
+                    m &= ~0ULL >> (end - hi);
+                }
+                n += static_cast<std::size_t>(std::popcount(m));
+            }
+            return n;
+        }
+
         [[nodiscard]] LLTS_FORCE_INLINE uint32_t highest_set() const noexcept {
             if (LLTS_UNLIKELY(l1_mask == 0)) {
                 return kInvalidIdx;
@@ -850,10 +873,33 @@ private:
 
     [[nodiscard]] LLTS_FORCE_INLINE bool price_to_ladder_idx(int64_t price_ticks,
                                                              uint32_t& out_idx) const noexcept {
-        if (price_ticks < anchor_price_) {
+        return price_to_idx_at(anchor_price_, price_ticks, out_idx);
+    }
+
+    // Levels of one side that a window starting at `new_anchor` leaves to the overflow array.
+    [[nodiscard]] std::size_t levels_outside(const SideLadder& ladder,
+                                             const std::array<PriceLevel, MaxOverflowLevels>& ov_arr,
+                                             std::size_t ov_cnt, int64_t new_anchor) const noexcept {
+        constexpr auto kTicks = static_cast<int64_t>(LadderTicks);
+        std::size_t outside = ladder.count(0, LadderTicks);
+        if (const int64_t move = new_anchor - anchor_price_; move % tick_size_ == 0) {
+            const int64_t shift = move / tick_size_;
+            outside -= ladder.count(static_cast<std::size_t>(std::clamp(shift, int64_t{0}, kTicks)),
+                                    static_cast<std::size_t>(std::clamp(kTicks + shift, int64_t{0}, kTicks)));
+        }  // else: no old price is on the new grid
+        for (std::size_t i = 0; i < ov_cnt; ++i) {
+            uint32_t idx = 0;
+            outside += price_to_idx_at(new_anchor, ov_arr[i].price_ticks, idx) ? 0U : 1U;
+        }
+        return outside;
+    }
+
+    [[nodiscard]] LLTS_FORCE_INLINE bool price_to_idx_at(int64_t anchor, int64_t price_ticks,
+                                                         uint32_t& out_idx) const noexcept {
+        if (price_ticks < anchor) {
             return false;
         }
-        const int64_t diff = price_ticks - anchor_price_;
+        const int64_t diff = price_ticks - anchor;
         if (tick_size_ == 1) {
             if (diff < static_cast<int64_t>(LadderTicks)) {
                 out_idx = static_cast<uint32_t>(diff);
@@ -933,8 +979,7 @@ private:
         const std::size_t ov_cnt =
             (side == protocol::Side::BUY) ? bid_overflow_count_ : ask_overflow_count_;
         if (ov_cnt >= MaxOverflowLevels / 2U) {
-            reanchor(price_ticks);
-            if (price_to_ladder_idx(price_ticks, idx)) {
+            if (reanchor(price_ticks) && price_to_ladder_idx(price_ticks, idx)) {
                 SideLadder& ladder = (side == protocol::Side::BUY) ? bid_ladder_ : ask_ladder_;
                 PriceLevel& lv = ladder.levels[idx];
                 const bool was_empty = (lv.order_count == 0);
