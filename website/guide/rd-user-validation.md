@@ -130,6 +130,7 @@
 | `md::BookDepth<N>`（含 `depth_imbalance_bps`、`sweep_vwap_ticks`）、`L3OrderBook::top_depth<N>()` | `include/llts/md/l3_order_book.hpp` |
 | `OuchEnterOrderTemplate::set_tif / set_order_type` | `include/llts/exec/ouch_codec.hpp` |
 | `OwnOrderTracker`、`OwnOrder`、`OwnFill` | `include/llts/strategy/own_order_tracker.hpp` |
+| `OwnOrderBook`、`OwnOrderView`、`LegMask`（依價位與狀態查詢自有委託） | `include/llts/strategy/own_order_book.hpp`，說明見[策略開發](/guide/strategy-dev#own-order-book) |
 | `TradingPipeline::submit_decisions / cancel_all_open / trip_kill_switch / clear_kill_switch / update_risk_config` | `include/llts/core/trading_pipeline.hpp` |
 | `risk::RiskLimits`、`risk::PreTradeRiskEngine`、`risk::AccountLimits`、`risk::rules`（取代 `PipelineRiskGuard`、`StrategyBudget` 的獨立實作） | `include/llts/risk/pretrade_engine.hpp`、`include/llts/risk/risk_rules.hpp` |
 | `OrderStateMachine::for_each_open / update_risk_config` | `include/llts/exec/order_state_machine.hpp` |

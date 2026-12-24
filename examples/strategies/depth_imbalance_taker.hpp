@@ -10,7 +10,7 @@
 #include <cstdint>
 
 #include "llts/strategy/market_maker_mvp.hpp"
-#include "llts/strategy/own_order_tracker.hpp"
+#include "llts/strategy/own_order_book.hpp"
 
 namespace llts::examples {
 
@@ -72,12 +72,19 @@ public:
         const std::size_t al = cfg_.depth_levels < depth.ask_levels ? cfg_.depth_levels : depth.ask_levels;
         const int64_t worst_bid = bl > 0 ? depth.bids[bl - 1].price_ticks : 0;
         const int64_t worst_ask = al > 0 ? depth.asks[al - 1].price_ticks : 0;
-        orders_.for_each_live([&](const strategy::OwnOrder& o) noexcept {
-            if (o.side == protocol::Side::BUY && bl > 0 && o.price_ticks >= worst_bid) {
-                bq = bq > o.leaves_qty ? (bq - o.leaves_qty) : 0;
-            } else if (o.side == protocol::Side::SELL && al > 0 && o.price_ticks <= worst_ask) {
-                aq = aq > o.leaves_qty ? (aq - o.leaves_qty) : 0;
+        orders_.for_each_order(protocol::Side::BUY, strategy::leg::kCurrent, [&](const auto& o) noexcept {
+            if (bl == 0 || o.price_ticks < worst_bid) {
+                return false;  // best price first: the rest is further out
             }
+            bq = bq > o.leaves_qty ? (bq - o.leaves_qty) : 0;
+            return true;
+        });
+        orders_.for_each_order(protocol::Side::SELL, strategy::leg::kCurrent, [&](const auto& o) noexcept {
+            if (al == 0 || o.price_ticks > worst_ask) {
+                return false;
+            }
+            aq = aq > o.leaves_qty ? (aq - o.leaves_qty) : 0;
+            return true;
         });
         const int64_t total_q = bq + aq;
         const int64_t imb_bps =
@@ -93,18 +100,17 @@ public:
             const bool reversal = is_long ? (imb_bps < -cfg_.imbalance_threshold_bps)
                                           : (imb_bps > cfg_.imbalance_threshold_bps);
             const bool stop = pnl_ticks <= -cfg_.stop_loss_ticks || reversal;
-            const strategy::OwnOrder* tp = orders_.working(exit_side);
+            const strategy::OwnOrderView* tp = orders_.first(exit_side, strategy::leg::kAll);
             if (stop) {
                 if (tp != nullptr) {
-                    if (!tp->change_in_flight) {
+                    if (!tp->changing()) {
                         out.push({.action = strategy::QuoteActionKind::CANCEL_ORDER,
                                   .side = exit_side,
                                   .orig_clord_id = tp->clord_id});
-                        orders_.mark_change_sent(tp->clord_id);
                     }
                     return;
                 }
-                if (orders_.live_count() != 0) {
+                if (orders_.size() != 0) {
                     return;
                 }
                 out.push({.action = strategy::QuoteActionKind::NEW_ORDER,
@@ -117,7 +123,7 @@ public:
                 ++stats_.market_exits;
                 return;
             }
-            if (orders_.live_count() == 0) {
+            if (orders_.size() == 0) {
                 const int64_t tp_px = is_long ? (avg_px_ + cfg_.take_profit_ticks)
                                               : (avg_px_ - cfg_.take_profit_ticks);
                 if (tp_px > 0) {
@@ -134,7 +140,7 @@ public:
         }
 
         // ---- flat: evaluate 5-level depth imbalance + sweep-VWAP cost ----
-        if (orders_.live_count() != 0) {
+        if (orders_.size() != 0) {
             return;
         }
         if (last_entry_ns_ != 0 && now_ns >= last_entry_ns_ && (now_ns - last_entry_ns_) < cfg_.cooldown_ns) {
@@ -176,8 +182,10 @@ public:
     }
 
     void on_order_submitted(protocol::Side side, uint64_t id, int64_t px, uint32_t qty) noexcept {
-        orders_.add(side, id, px, qty);
+        (void)orders_.on_order_submitted(side, id, px, qty);
     }
+
+    void on_order_state(const strategy::OrderStateEvent& e) noexcept { orders_.on_order_state(e); }
 
     void on_exec_report(const exec::OuchOutboundDecoded& rpt) noexcept {
         strategy::OwnFill f{};
@@ -199,11 +207,8 @@ public:
         pos_ = new_pos;
     }
 
-    void on_decision_rejected(const strategy::StrategyDecision& d, protocol::RejectReason) noexcept {
+    void on_decision_rejected(const strategy::StrategyDecision&, protocol::RejectReason) noexcept {
         ++stats_.local_rejects;
-        if (d.action != strategy::QuoteActionKind::NEW_ORDER) {
-            orders_.on_local_reject(d.orig_clord_id);
-        }
     }
 
     struct Stats {
@@ -219,11 +224,11 @@ public:
 
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
     [[nodiscard]] int64_t strategy_position() const noexcept { return pos_; }
-    [[nodiscard]] const strategy::OwnOrderTracker<>& tracker() const noexcept { return orders_; }
+    [[nodiscard]] const strategy::OwnOrderBook<16>& orders() const noexcept { return orders_; }
 
 private:
     DepthImbalanceConfig cfg_{};
-    strategy::OwnOrderTracker<> orders_{};
+    strategy::OwnOrderBook<16> orders_{};
     uint64_t last_entry_ns_{0};
     int64_t pos_{0};
     int64_t avg_px_{0};
@@ -231,6 +236,7 @@ private:
 };
 
 static_assert(strategy::StrategyConcept<DepthImbalanceTaker>);
+static_assert(strategy::HasOrderStateHook<DepthImbalanceTaker>);
 static_assert(strategy::HasDecisionRejectHook<DepthImbalanceTaker>);
 static_assert(strategy::HasBookDepthHook<DepthImbalanceTaker>);
 

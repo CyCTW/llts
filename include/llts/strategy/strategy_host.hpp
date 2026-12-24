@@ -113,7 +113,7 @@ struct HostStats {
     return d;
 }
 
-template <StrategyConcept S, std::size_t MaxOrders = 256>
+template <StrategyConcept S, std::size_t MaxOrders = kMaxOwnOrders>
 class StrategyHost {
 public:
     StrategyHost(S& strat, HostConfig cfg, exec::OrderIdGenerator ids) noexcept

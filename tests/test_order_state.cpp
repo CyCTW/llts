@@ -194,20 +194,22 @@ struct LoggingMaker : examples::JoinTouchMarketMaker {
         news += e.action == OrderAction::NEW ? 1U : 0U;
         replaces += e.action == OrderAction::REPLACE ? 1U : 0U;
         cancels += e.action == OrderAction::CANCEL ? 1U : 0U;
+        examples::JoinTouchMarketMaker::on_order_state(e);
     }
 };
 
-// A wrapper has the hook exactly when the strategy inside has it.
+// A leg has the hook exactly when the strategy inside has it. RiskGuarded always has it: it keeps
+// an order book of its own.
 template <typename S>
 constexpr bool kGuarded = strategy::HasOrderStateHook<examples::RiskGuarded<S>>;
 template <typename S>
 constexpr bool kLeg = strategy::HasOrderStateHook<backtest::LegStrategy<backtest::SingleStrategyCoordinator<S>>>;
-static_assert(kGuarded<LoggingMaker> && !kGuarded<examples::JoinTouchMarketMaker>);
-static_assert(kLeg<LoggingMaker> && !kLeg<examples::JoinTouchMarketMaker>);
-static_assert(kLeg<examples::RiskGuarded<LoggingMaker>> && !kLeg<examples::RiskGuarded<examples::JoinTouchMarketMaker>>);
+static_assert(kGuarded<LoggingMaker> && kGuarded<Quiet>);
+static_assert(kLeg<LoggingMaker> && !kLeg<Quiet>);
+static_assert(kLeg<examples::RiskGuarded<LoggingMaker>> && kLeg<examples::RiskGuarded<Quiet>>);
 }  // namespace
 
-// In a full backtest: same result with and without the hook, and every wrapper delivers the same
+// In a full backtest: same result with and without a listener, and every wrapper delivers the same
 // events as the bare strategy.
 LLTS_TEST(order_state_backtest_unchanged_and_forwarded_by_wrappers) {
     using namespace backtest;

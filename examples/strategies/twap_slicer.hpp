@@ -19,7 +19,7 @@
 #include <cstdint>
 
 #include "llts/strategy/market_maker_mvp.hpp"
-#include "llts/strategy/own_order_tracker.hpp"
+#include "llts/strategy/own_order_book.hpp"
 
 namespace llts::examples {
 
@@ -61,8 +61,10 @@ public:
     }
 
     void on_order_submitted(protocol::Side side, uint64_t id, int64_t px, uint32_t qty) noexcept {
-        orders_.add(side, id, px, qty);
+        (void)orders_.on_order_submitted(side, id, px, qty);
     }
+
+    void on_order_state(const strategy::OrderStateEvent& e) noexcept { orders_.on_order_state(e); }
 
     void on_exec_report(const exec::OuchOutboundDecoded& rpt) noexcept {
         strategy::OwnFill fill{};
@@ -72,11 +74,8 @@ public:
         }
     }
 
-    void on_decision_rejected(const strategy::StrategyDecision& d, protocol::RejectReason) noexcept {
+    void on_decision_rejected(const strategy::StrategyDecision&, protocol::RejectReason) noexcept {
         ++stats_.local_rejects;
-        if (d.action != strategy::QuoteActionKind::NEW_ORDER) {
-            orders_.on_local_reject(d.orig_clord_id);
-        }
     }
 
     struct Stats {
@@ -91,7 +90,7 @@ public:
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
     [[nodiscard]] int64_t filled_qty() const noexcept { return filled_qty_; }
     [[nodiscard]] bool done() const noexcept { return filled_qty_ >= cfg_.target_qty; }
-    [[nodiscard]] const strategy::OwnOrderTracker<>& tracker() const noexcept { return orders_; }
+    [[nodiscard]] const strategy::OwnOrderBook<16>& orders() const noexcept { return orders_; }
 
 private:
     void evaluate(const md::TopOfBook& tob, int64_t /*net_pos*/, uint64_t now_ns,
@@ -107,21 +106,20 @@ private:
         const uint64_t slice_period = cfg_.duration_ns / cfg_.num_slices;
         const bool past_deadline = elapsed >= cfg_.duration_ns;
         const int64_t remaining_total = cfg_.target_qty - filled_qty_;
-        const int64_t working = orders_.working_qty(cfg_.side);
-        const strategy::OwnOrder* live = orders_.working(cfg_.side);
+        const int64_t working = orders_.total(cfg_.side, strategy::leg::kCurrent).qty;
+        const strategy::OwnOrderView* live = orders_.first(cfg_.side, strategy::leg::kAll);
 
         // 1) Past parent deadline: cancel any resting child order, then sweep remaining with MARKET.
         if (past_deadline && cfg_.market_sweep_on_deadline) {
             if (live != nullptr) {
-                if (!live->change_in_flight) {
+                if (!live->changing()) {
                     out.push({.action = strategy::QuoteActionKind::CANCEL_ORDER,
                               .side = cfg_.side,
                               .orig_clord_id = live->clord_id});
-                    orders_.mark_change_sent(live->clord_id);
                 }
                 return;
             }
-            if (!market_swept_ && remaining_total > 0 && orders_.live_count() == 0) {
+            if (!market_swept_ && remaining_total > 0 && orders_.size() == 0) {
                 out.push({.action = strategy::QuoteActionKind::NEW_ORDER,
                           .side = cfg_.side,
                           .orig_clord_id = 0,
@@ -137,7 +135,7 @@ private:
 
         // 2) Active child order: if passive window expired, convert it to an aggressive IOC replace.
         if (live != nullptr) {
-            if (!escalated_ && !live->change_in_flight &&
+            if (!escalated_ && !live->changing() &&
                 now_ns >= slice_posted_ns_ && (now_ns - slice_posted_ns_) >= cfg_.passive_timeout_ns) {
                 const int64_t agg_px = cfg_.side == protocol::Side::BUY
                                            ? (tob.ask_price + cfg_.aggressive_slippage_ticks)
@@ -150,7 +148,6 @@ private:
                               .price_ticks = agg_px,
                               .qty = static_cast<uint32_t>(live->leaves_qty),
                               .tif = exec::OuchTif::IOC});
-                    orders_.mark_change_sent(live->clord_id);
                     escalated_ = true;
                     ++stats_.ioc_replaces;
                 }
@@ -159,7 +156,7 @@ private:
         }
 
         // 3) No working child order: check whether the schedule allows posting the next slice.
-        if (working > 0 || orders_.live_count() != 0) {
+        if (working > 0 || orders_.size() != 0) {
             return;
         }
         const uint64_t due_slices =
@@ -188,7 +185,7 @@ private:
     }
 
     TwapSlicerConfig cfg_{};
-    strategy::OwnOrderTracker<> orders_{};
+    strategy::OwnOrderBook<16> orders_{};
     uint64_t start_ns_{0};
     uint64_t slice_posted_ns_{0};
     uint32_t slice_idx_{0};
@@ -199,6 +196,7 @@ private:
 };
 
 static_assert(strategy::StrategyConcept<TwapSlicer>);
+static_assert(strategy::HasOrderStateHook<TwapSlicer>);
 static_assert(strategy::HasDecisionRejectHook<TwapSlicer>);
 
 }  // namespace llts::examples

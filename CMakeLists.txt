@@ -70,6 +70,7 @@ llts_add_test(test_unified_risk tests/test_unified_risk.cpp)
 llts_add_test(test_group_c_core tests/test_group_c_core.cpp)
 llts_add_test(test_order_change_races tests/test_order_change_races.cpp)
 llts_add_test(test_order_state tests/test_order_state.cpp)
+llts_add_test(test_own_order_book tests/test_own_order_book.cpp)
 llts_add_test(test_ha_failover tests/test_ha_failover.cpp)
 llts_add_test(test_supervisor_multiprocess tests/test_supervisor_multiprocess.cpp)
 target_compile_definitions(test_supervisor_multiprocess PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
@@ -251,6 +252,9 @@ target_link_libraries(bench_phase0 PRIVATE llts::core llts::alloc_guard)
 
 add_executable(bench_journal_wal benchmarks/bench_journal_wal.cpp)
 target_link_libraries(bench_journal_wal PRIVATE llts::core)
+
+add_executable(bench_own_order_book benchmarks/bench_own_order_book.cpp)
+target_link_libraries(bench_own_order_book PRIVATE llts::core)
 
 add_executable(bench_phase1 benchmarks/bench_phase1.cpp)
 target_link_libraries(bench_phase1 PRIVATE llts::core llts::alloc_guard)

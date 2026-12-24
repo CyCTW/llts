@@ -24,7 +24,7 @@
 
 ```cpp
 #include "llts/strategy/market_maker_mvp.hpp"
-#include "llts/strategy/own_order_tracker.hpp"
+#include "llts/strategy/own_order_book.hpp"
 
 class MyStrategy {
 public:
@@ -36,7 +36,7 @@ public:
 
     // NEW 通過本地風控且已寫入傳輸層之後呼叫（REPLACE 不會呼叫，見下表）。
     void on_order_submitted(llts::protocol::Side side, uint64_t clord_id, int64_t px, uint32_t qty) noexcept {
-        orders_.add(side, clord_id, px, qty);
+        (void)orders_.on_order_submitted(side, clord_id, px, qty);
     }
 
     // 交易所的每一筆 OUCH 回報（ACCEPTED / EXECUTED / CANCELED / REPLACED / REJECTED）。
@@ -45,17 +45,20 @@ public:
         if (orders_.on_exec_report(rpt, &fill)) { /* fill.side / fill.qty / fill.price_ticks */ }
     }
 
+    // 選用，但用 OwnOrderBook 就一定要有：每個動作送出時呼叫。委託簿靠它知道哪些改單、撤單在途。
+    void on_order_state(const llts::strategy::OrderStateEvent& e) noexcept { orders_.on_order_state(e); }
+
     // 選用：決策被策略宿主在本地拒絕（THROTTLED、UNKNOWN_ORDER、INVALID_QTY、市價單無對側價 INVALID_PRICE、
     // 出口封鎖 TRADING_LOCKED）時呼叫。core 的風控拒絕改以 REJECTED 回報非同步送回（組 C 決議 1）。
+    // 委託簿只相信真的送出去的動作，所以這裡沒有東西要還原。
     void on_decision_rejected(const llts::strategy::StrategyDecision& d,
-                              llts::protocol::RejectReason why) noexcept {
-        if (d.action != llts::strategy::QuoteActionKind::NEW_ORDER) orders_.on_local_reject(d.orig_clord_id);
-    }
+                              llts::protocol::RejectReason why) noexcept;
 
 private:
-    llts::strategy::OwnOrderTracker<> orders_{};
+    llts::strategy::OwnOrderBook<> orders_{};
 };
 static_assert(llts::strategy::StrategyConcept<MyStrategy>);
+static_assert(llts::strategy::HasOrderStateHook<MyStrategy>);  // 簽名寫錯時在這裡就會發現
 ```
 
 策略必須可複製（`Backtester::reset` 以 prototype 複製出新策略；`TradingPipeline::dry_run` 在副本上計算決策），所以不要在策略內放不可複製的成員或指向外部可變狀態的裸指標。轉發型的代理策略（例如多腿回測的 `LegStrategy`）不能搭配 `dry_run`，因為副本仍會呼叫到真正的協調者。
@@ -65,16 +68,70 @@ static_assert(llts::strategy::StrategyConcept<MyStrategy>);
 | 項目 | 實際行為 | 策略要注意的事 |
 | :--- | :--- | :--- |
 | `on_book_update` 的時機 | 每個 MoldUDP64 封包套用完畢、且最後一則訊息帶 `FLAG_END_OF_PACKET` 時呼叫一次 | 不是每則 ITCH 訊息都呼叫；沒有計時器回呼，沒有行情就不會被叫醒（可用 `Backtester::run_until` + `submit_decisions` 驅動定時分片） |
-| `on_book_depth`（選用） | 策略實作 `on_book_depth(const md::BookDepth<5>&, net_pos, now_ns, out)`（滿足 `HasBookDepthHook`）時，管線改傳 Top-5 深度（含 `tob`、`depth_imbalance_bps()`、`sweep_vwap_ticks()`） | 不實作的策略零成本（不呼叫 `extract_top_levels`）；五檔量同樣**包含自己的掛單**，計算失衡時請用 `OwnOrderTracker` 扣除 |
-| `TopOfBook` 的內容 | 最佳一檔的價、量、筆數；**包含自己的掛單**（我方委託也會出現在 ITCH） | 「改善一檔」的策略會看到自己就是最佳價，要用 `OwnOrderTracker` 判斷最佳價是否只有自己，否則會一路追自己的報價 |
-| `net_pos` | OMS 已成交的淨部位，**不含**在途委託 | 硬上限要自己加上 `working_qty(side)`，否則掛單成交後會超過 |
+| `on_book_depth`（選用） | 策略實作 `on_book_depth(const md::BookDepth<5>&, net_pos, now_ns, out)`（滿足 `HasBookDepthHook`）時，管線改傳 Top-5 深度（含 `tob`、`depth_imbalance_bps()`、`sweep_vwap_ticks()`） | 不實作的策略零成本（不呼叫 `extract_top_levels`）；五檔量同樣**包含自己的掛單**，計算失衡時請用 `OwnOrderBook` 扣除 |
+| `TopOfBook` 的內容 | 最佳一檔的價、量、筆數；**包含自己的掛單**（我方委託也會出現在 ITCH） | 「改善一檔」的策略會看到自己就是最佳價，要用 `OwnOrderBook` 判斷最佳價是否只有自己（`at(side, px, leg::kResting)`），否則會一路追自己的報價 |
+| `net_pos` | OMS 已成交的淨部位，**不含**在途委託 | 硬上限要自己加上 `total(side, leg::kMayTrade).qty`，否則掛單成交後會超過 |
 | `DecisionBatch` | 固定容量 2（`items[2]`），多推會被丟掉 | 一次最多兩個動作；需要更多動作時分多個 tick 或用 `submit_decisions` |
 | `NEW_ORDER` | 產生 ClOrdID → 送入 core → `on_order_submitted` | core 風控拒絕會以 `REJECTED 'O'` 回報**非同步**送回（與節點相同）；只有宿主本地拒絕才走 `on_decision_rejected` |
-| `REPLACE_ORDER` | 原生改單：產生新 ClOrdID，`qty` 為新總量；**不呼叫** `on_order_submitted` | 新 ID 只能從 `REPLACED` 回報得知（`OwnOrderTracker` 會處理）；core 預設非原子預扣（最壞同時計入舊單與新單剩餘量，`PipelineConfig::atomic_replace = true` 改為只計差額） |
-| `on_order_state`（選用） | 策略實作 `on_order_state(const strategy::OrderStateEvent&)`（滿足 `HasOrderStateHook`，`strategy/order_state.hpp`）時，宿主每送出一個 `NEW`／`REPLACE`／`CANCEL` 就通知一次（`phase = SENT`），`NEW` 的通知緊接在 `on_order_submitted` 之後 | 改單的後繼 ID、目標價與目標總量、市價單轉換後的實際限價，只有這裡拿得到。被拒絕的決策，以及 core 自己發的撤單（批撤、急停）不會通知；`SENT` 只代表已交給 core，仍可能收到 `REJECTED`。轉發回呼的包裝策略要一併轉發，並以 `requires HasOrderStateHook<Inner>` 限制，否則內層收不到或白付成本 |
-| 在途異動 | 每張單同時只允許一個 CANCEL 或 REPLACE 在途；第二個回傳 `THROTTLED`，不送封包 | 自己標記在途（`mark_change_sent`），等回報或 `on_decision_rejected` 再清除 |
-| `EXECUTED` 回報 | 只有 ClOrdID、量、價、剩餘量，**沒有買賣方向** | 方向要用自己的委託表查（`OwnOrderTracker::on_exec_report` 回傳 `OwnFill.side`） |
+| `REPLACE_ORDER` | 原生改單：產生新 ClOrdID，`qty` 為新總量；**不呼叫** `on_order_submitted` | 新 ID 只能從 `REPLACED` 回報得知（`OwnOrderBook` 會處理）；core 預設非原子預扣（最壞同時計入舊單與新單剩餘量，`PipelineConfig::atomic_replace = true` 改為只計差額） |
+| `on_order_state`（選用） | 策略實作 `on_order_state(const strategy::OrderStateEvent&)`（滿足 `HasOrderStateHook`，`strategy/order_state.hpp`）時，宿主每送出一個 `NEW`／`REPLACE`／`CANCEL` 就通知一次（`phase = SENT`），`NEW` 的通知緊接在 `on_order_submitted` 之後 | 改單的後繼 ID、目標價與目標總量、市價單轉換後的實際限價，只有這裡拿得到。被拒絕的決策，以及 core 自己發的撤單（批撤、急停）不會通知；`SENT` 只代表已交給 core，仍可能收到 `REJECTED`。轉發回呼的包裝策略要一併轉發，並以 `requires HasOrderStateHook<Inner>` 限制（包裝器自己不用這個回呼時），否則內層收不到或白付成本 |
+| 在途異動 | 每張單同時只允許一個 CANCEL 或 REPLACE 在途；第二個回傳 `THROTTLED`，不送封包 | 送之前先看 `OwnOrderView::changing()`；`OwnOrderBook` 由 `on_order_state` 與回報得知在途狀態，不必自己標記或清除 |
+| `EXECUTED` 回報 | 只有 ClOrdID、量、價、剩餘量，**沒有買賣方向** | 方向要用自己的委託表查（`OwnOrderBook::on_exec_report` 回傳 `OwnFill.side`） |
 | `REJECTED` 回報 | `orig_msg_type` 是 `'O'`（新單）、`'X'`（撤單）、`'U'`（改單） | 新單被拒才代表委託結束；改撤單被拒時原委託仍在 |
+
+### 自有委託簿 `OwnOrderBook` {#own-order-book}
+
+`strategy::OwnOrderBook<MaxOrders = 256>`（`include/llts/strategy/own_order_book.hpp`）把策略自己的委託依「價位 × 狀態」整理好。策略自己持有它，並把上面三個回呼原封不動轉進去；它不改變任何送單行為，也不配置記憶體。
+
+改單途中，一張單會同時牽涉兩個以上的價位，每個價位上的那一部分稱為一條腿（leg），各有一個狀態：
+
+| 狀態（`leg::`） | 意思 |
+| :--- | :--- |
+| `kNewFlying` | 新單已送出，還沒有回應 |
+| `kWorking` | 掛在交易所，沒有變更在途 |
+| `kLeavingFlying` | 在目前的價位；撤單或改單已送出 |
+| `kArrivingFlying` | 已送出的改單的目標價 |
+| `kNewQueued`、`kLeavingQueued`、`kArrivingQueued`、`kTransitFlying` | 供宿主排隊功能使用。宿主目前一律立刻送出，所以不會出現 |
+
+**每個查詢都必須寫明要算哪些狀態**，沒有預設值，少寫就不能編譯。常用的組合：
+
+| 遮罩 | 包含 | 用途 |
+| :--- | :--- | :--- |
+| `kResting` | 市場上看得到的量 | 從行情扣掉自己的掛單 |
+| `kMayTrade` | 最壞情況可能成交的量；改單途中，舊價與新價都算 | 部位上限 |
+| `kTarget` | 所有變更都成功後的樣子 | 判斷報價是否已經在想要的價位 |
+| `kCurrent` | 每張單剛好一次，在目前的價位 | 逐張處理，例如全部撤單 |
+
+```cpp
+using namespace llts::strategy;
+const LevelQty mine = orders_.at(Side::BUY, tob.bid_price, leg::kResting);  // 最佳買價上有多少是自己的
+const bool alone = mine.qty == tob.bid_qty;
+const int64_t worst = net_pos + orders_.total(Side::BUY, leg::kMayTrade).qty;  // 全部成交後的部位
+
+if (const OwnOrderView* o = orders_.first(Side::BUY, leg::kAll); o != nullptr && !o->changing()) {
+    // 沒有變更在途，可以改單或撤單
+}
+```
+
+| 函式 | 回答的問題 |
+| :--- | :--- |
+| `at(side, px, mask)`、`split_at(side, px)` | 這個價位有多少量、幾張單；後者依八種狀態分開列出 |
+| `best(side, mask)`、`top(side, mask, span)` | 最佳價，以及由最佳價往外的前幾檔 |
+| `total(side, mask)` | 整邊的合計（固定時間） |
+| `find(id)`、`first(side, mask)`、`for_each_order(side, mask, fn)` | 依目前的 ID、依價位與先後順序找委託 |
+| `can_add(batched)` | 還能不能再放一張新單；只有把 `MaxOrders` 設得比宿主的 256 小時才需要問 |
+
+使用時要注意：
+
+- **三個回呼都要轉**，包括 `on_order_state`。漏掉它，委託簿就不知道有變更在途。`untracked_reports()` 應恆為 0。
+- **同價位的先後是送出的順序。** venue 由 core 選擇，回報不帶 venue，所以有多個交易所時不能拿來估計某一家的排隊位置。
+- 改單後的順位依交易所而定，由建構參數 `ReplacePriority` 指定。預設 `ALWAYS_LOST`（一律重排，如 OUCH 5.0）；`KEPT_ON_REDUCE` 是同價減量時保留順位（如本專案的模擬器）。
+- 市價單先以中價出現，收到 `SENT` 後改用實際送出的保護限價。
+- `OwnOrderView` 的指標只在下一次餵入回呼之前有效。
+
+容量與結構：每邊一個連續、依價格排序的陣列，每條腿 16 B，最佳價在尾端。一張單最多三條腿，每邊固定 `3 × MaxOrders` 格，所以不會滿，也不需要擴充。`./build-release/bench_own_order_book` 可量測在自己機器上的成本。
+
+較簡單的 `OwnOrderTracker` 仍然保留，適合只送 IOC、從不改單或撤單的策略（例如 `pairs_spread.hpp`）。
 
 ## 三、每筆委託的 TIF、OrderType 與交易所語意
 

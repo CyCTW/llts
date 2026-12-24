@@ -18,7 +18,7 @@
 
 #include "llts/strategy/market_maker_mvp.hpp"
 #include "llts/strategy/order_state.hpp"
-#include "llts/strategy/own_order_tracker.hpp"
+#include "llts/strategy/own_order_book.hpp"
 
 namespace llts::examples {
 
@@ -63,7 +63,7 @@ public:
     }
 
     void on_order_submitted(protocol::Side side, uint64_t id, int64_t px, uint32_t qty) noexcept {
-        orders_.add(side, id, px, qty);
+        (void)orders_.on_order_submitted(side, id, px, qty);
         inner_.on_order_submitted(side, id, px, qty);
     }
 
@@ -78,17 +78,14 @@ public:
     }
 
     void on_decision_rejected(const strategy::StrategyDecision& d, protocol::RejectReason why) noexcept {
-        if (d.action != strategy::QuoteActionKind::NEW_ORDER) {
-            orders_.on_local_reject(d.orig_clord_id);
-        }
         reject_to_inner(d, why);
     }
 
-    // Preserve HasOrderStateHook of the inner strategy.
-    void on_order_state(const strategy::OrderStateEvent& e) noexcept
-        requires strategy::HasOrderStateHook<Inner>
-    {
-        inner_.on_order_state(e);
+    void on_order_state(const strategy::OrderStateEvent& e) noexcept {
+        orders_.on_order_state(e);
+        if constexpr (strategy::HasOrderStateHook<Inner>) {
+            inner_.on_order_state(e);
+        }
     }
 
     struct Stats {
@@ -99,7 +96,7 @@ public:
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
     [[nodiscard]] bool halted() const noexcept { return halted_; }
     [[nodiscard]] int64_t strategy_position() const noexcept { return pos_; }
-    [[nodiscard]] const strategy::OwnOrderTracker<>& tracker() const noexcept { return orders_; }
+    [[nodiscard]] const strategy::OwnOrderBook<16>& orders() const noexcept { return orders_; }
     [[nodiscard]] const Inner& inner() const noexcept { return inner_; }
 
 private:
@@ -116,14 +113,14 @@ private:
             }
         }
         if (halted_) {
-            orders_.for_each_live([&](const strategy::OwnOrder& o) noexcept {
-                if (!o.change_in_flight && out.count < out.items.size()) {
-                    out.push({.action = strategy::QuoteActionKind::CANCEL_ORDER, .side = o.side,
-                              .orig_clord_id = o.clord_id, .price_ticks = 0, .qty = 0});
-                }
-            });
-            for (std::size_t i = 0; i < out.count; ++i) {
-                orders_.mark_change_sent(out.items[i].orig_clord_id);
+            for (const protocol::Side side : {protocol::Side::BUY, protocol::Side::SELL}) {
+                orders_.for_each_order(side, strategy::leg::kCurrent, [&](const strategy::OwnOrderView& o) noexcept {
+                    if (!o.changing() && out.count < out.items.size()) {
+                        out.push({.action = strategy::QuoteActionKind::CANCEL_ORDER, .side = o.side,
+                                  .orig_clord_id = o.clord_id, .price_ticks = 0, .qty = 0});
+                    }
+                    return out.count < out.items.size();
+                });
             }
             return;
         }
@@ -143,16 +140,13 @@ private:
                     continue;
                 }
             }
-            if (d.action != strategy::QuoteActionKind::NEW_ORDER) {
-                orders_.mark_change_sent(d.orig_clord_id);
-            }
             out.push(d);
         }
     }
 
     [[nodiscard]] protocol::Side resolve_side(const strategy::StrategyDecision& d) const noexcept {
         if (d.action == strategy::QuoteActionKind::REPLACE_ORDER) {
-            if (const strategy::OwnOrder* o = orders_.find(d.orig_clord_id)) {
+            if (const strategy::OwnOrderView* o = orders_.find(d.orig_clord_id)) {
                 return o->side;
             }
         }
@@ -170,10 +164,10 @@ private:
         if (side != protocol::Side::BUY && side != protocol::Side::SELL) {
             return false;
         }
-        const int64_t working = orders_.working_qty(side);
+        const int64_t working = orders_.total(side, strategy::leg::kCurrent).qty;
         int64_t add = d.qty;
         if (d.action == strategy::QuoteActionKind::REPLACE_ORDER) {
-            const strategy::OwnOrder* o = orders_.find(d.orig_clord_id);
+            const strategy::OwnOrderView* o = orders_.find(d.orig_clord_id);
             add -= o != nullptr ? o->leaves_qty : 0;  // only the up-sizing counts
         }
         return side == protocol::Side::BUY ? pos_ + working + add > cfg_.max_position
@@ -188,18 +182,18 @@ private:
         const bool is_market = d.action == strategy::QuoteActionKind::NEW_ORDER &&
                                d.order_type == exec::OuchOrderType::MARKET;
         bool hit = false;
-        orders_.for_each_live([&](const strategy::OwnOrder& o) noexcept {
-            if (o.side != side && o.clord_id != d.orig_clord_id) {
-                hit = hit || is_market || (side == protocol::Side::BUY ? o.price_ticks <= d.price_ticks
-                                                                       : o.price_ticks >= d.price_ticks);
-            }
+        const protocol::Side other = side == protocol::Side::BUY ? protocol::Side::SELL : protocol::Side::BUY;
+        orders_.for_each_order(other, strategy::leg::kCurrent, [&](const strategy::OwnOrderView& o) noexcept {
+            hit = is_market || (side == protocol::Side::BUY ? o.price_ticks <= d.price_ticks
+                                                            : o.price_ticks >= d.price_ticks);
+            return false;  // best price first: the others cross only if this one does
         });
         return hit;
     }
 
     Inner inner_{};
     RiskGuardConfig cfg_{};
-    strategy::OwnOrderTracker<> orders_{};
+    strategy::OwnOrderBook<16> orders_{};
     int64_t cash_{0};
     int64_t pos_{0};
     int64_t peak_{0};

@@ -6,12 +6,12 @@
 // move (frequent cancel / replace), lean the quotes against inventory and stop adding to a side
 // once |position| reaches a hard cap; flatten nothing aggressively.
 //
-// Uses only the public StrategyConcept + OwnOrderTracker. Integer only, no allocation.
+// Uses only the public StrategyConcept + OwnOrderBook. Integer only, no allocation.
 
 #include <cstdint>
 
 #include "llts/strategy/market_maker_mvp.hpp"
-#include "llts/strategy/own_order_tracker.hpp"
+#include "llts/strategy/own_order_book.hpp"
 
 namespace llts::examples {
 
@@ -66,8 +66,10 @@ public:
     }
 
     void on_order_submitted(protocol::Side side, uint64_t id, int64_t px, uint32_t qty) noexcept {
-        orders_.add(side, id, px, qty);
+        (void)orders_.on_order_submitted(side, id, px, qty);
     }
+
+    void on_order_state(const strategy::OrderStateEvent& e) noexcept { orders_.on_order_state(e); }
 
     void on_exec_report(const exec::OuchOutboundDecoded& rpt) noexcept {
         strategy::OwnFill f{};
@@ -79,13 +81,10 @@ public:
         }
     }
 
-    // Optional pipeline hook: a cancel / replace we marked as in flight never left the process
-    // (local risk reject or THROTTLED) -> clear the mark so the side is re-decided next tick.
-    void on_decision_rejected(const strategy::StrategyDecision& d, protocol::RejectReason) noexcept {
+    // Optional hook: a decision never left the process (local risk reject or THROTTLED). The order
+    // book only believes what was sent, so there is nothing to undo; the next tick decides again.
+    void on_decision_rejected(const strategy::StrategyDecision&, protocol::RejectReason) noexcept {
         ++stats_.local_rejects;
-        if (d.action != strategy::QuoteActionKind::NEW_ORDER) {
-            orders_.on_local_reject(d.orig_clord_id);
-        }
     }
 
     struct Stats {
@@ -98,8 +97,7 @@ public:
         uint64_t venue_rejects{0};
     };
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
-    [[nodiscard]] const strategy::OwnOrderTracker<>& tracker() const noexcept { return orders_; }
-    [[nodiscard]] const strategy::OwnOrderTracker<>& orders() const noexcept { return orders_; }
+    [[nodiscard]] const strategy::OwnOrderBook<16>& orders() const noexcept { return orders_; }
 
 protected:
     [[nodiscard]] exec::OuchTif tif() const noexcept {
@@ -107,8 +105,8 @@ protected:
     }
 
     void manage_side(protocol::Side side, bool allowed, int64_t px, strategy::DecisionBatch& out) noexcept {
-        const strategy::OwnOrder* o = orders_.working(side);
-        if (o != nullptr && o->change_in_flight) {
+        const strategy::OwnOrderView* o = orders_.first(side, strategy::leg::kAll);
+        if (o != nullptr && o->changing()) {
             ++stats_.skipped_in_flight;
             return;
         }
@@ -116,7 +114,6 @@ protected:
             if (o != nullptr) {
                 out.push({.action = strategy::QuoteActionKind::CANCEL_ORDER, .side = side,
                           .orig_clord_id = o->clord_id, .price_ticks = 0, .qty = 0});
-                orders_.mark_change_sent(o->clord_id);
                 ++stats_.cancels;
             }
             return;
@@ -131,18 +128,18 @@ protected:
         } else if (o->price_ticks != px) {
             out.push({.action = strategy::QuoteActionKind::REPLACE_ORDER, .side = side,
                       .orig_clord_id = o->clord_id, .price_ticks = px, .qty = cfg_.quote_qty, .tif = tif()});
-            orders_.mark_change_sent(o->clord_id);
             ++stats_.replaces;
         }
     }
 
     JoinTouchMmConfig cfg_{};
-    strategy::OwnOrderTracker<> orders_{};
+    strategy::OwnOrderBook<16> orders_{};
     uint64_t last_quote_ns_{0};
     Stats stats_{};
 };
 
 static_assert(strategy::StrategyConcept<JoinTouchMarketMaker>);
+static_assert(strategy::HasOrderStateHook<JoinTouchMarketMaker>);
 static_assert(strategy::HasDecisionRejectHook<JoinTouchMarketMaker>);
 
 }  // namespace llts::examples
