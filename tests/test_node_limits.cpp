@@ -351,7 +351,7 @@ LLTS_TEST(shutdown_waits_for_the_cancels_but_not_forever) {
         LLTS_REQUIRE(n.leave_orders_at_the_venue(1000));  // 10 s of cancels
         LLTS_REQUIRE(n.kill9(sup::kSlotOrdGw0));
         LLTS_REQUIRE(wait_for(30'000, [&] { return n.waiting() > 600; }));
-        LLTS_EXPECT_EQ(test::wait_exit(n.sup), 0);
+        LLTS_EXPECT_EQ(test::wait_exit(n.sup), enough ? 0 : sup::kStopOrdersLeft);
         n.sup = -1;
         const std::string out = slurp(n.log_path);
         LLTS_EXPECT_TRUE(out.find("wait for the message limit, sending them first") != std::string::npos);

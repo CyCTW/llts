@@ -3,6 +3,7 @@
 // Helpers for multi-process tests: re-exec the current test binary in a child role
 // (posix_spawn instead of fork, so sanitizer runtimes start cleanly in every child).
 
+#include <signal.h>
 #include <spawn.h>
 #if defined(__APPLE__)
 #include <sys/proc.h>
@@ -21,7 +22,8 @@
 
 namespace llts::test {
 
-inline pid_t spawn_exe(const std::string& exe, const std::vector<std::string>& args) {
+// own_group: like a command typed into a terminal, kill(-pid, SIGINT) is Ctrl-C.
+inline pid_t spawn_exe(const std::string& exe, const std::vector<std::string>& args, bool own_group = false) {
     std::vector<char*> argv;
     argv.push_back(const_cast<char*>(exe.c_str()));
     for (const auto& a : args) {
@@ -33,8 +35,20 @@ inline pid_t spawn_exe(const std::string& exe, const std::vector<std::string>& a
             Leftovers::get().node(args[i + 1]);
         }
     }
+    posix_spawnattr_t attr;
+    ::posix_spawnattr_init(&attr);
+    if (own_group) {
+        sigset_t usual;  // regression.sh starts ctest with SIGINT ignored
+        sigemptyset(&usual);
+        sigaddset(&usual, SIGINT);
+        ::posix_spawnattr_setsigdefault(&attr, &usual);
+        ::posix_spawnattr_setpgroup(&attr, 0);
+        ::posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF);
+    }
     pid_t pid = 0;
-    if (::posix_spawn(&pid, exe.c_str(), nullptr, nullptr, argv.data(), environ) != 0) {
+    const int rc = ::posix_spawn(&pid, exe.c_str(), nullptr, &attr, argv.data(), environ);
+    ::posix_spawnattr_destroy(&attr);
+    if (rc != 0) {
         return -1;
     }
     Leftovers::get().process(pid);

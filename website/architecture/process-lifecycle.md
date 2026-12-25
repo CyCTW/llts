@@ -103,9 +103,10 @@ flowchart TB
 | `estop` | `oob_kill` + CLI 信箱 → ctrl → core | 急停（組 C 決策 8，混沌 S14N）：先立 OOB kill 關閉所有出口閘門，再經 ctrl 送 `CANCEL_ALL`，core 解除武裝並撤銷所有在場單；恢復需 `oob-reset` 再 `arm` |
 | `accept-diff OUCH\|FIX N` | CLI 信箱 → ctrl → core | 確認部位差額（`UPDATE_PARAM`），見[部位差額與人工確認](/specs/journal-backpressure#position-diff) |
 | `reset-seq FIX [--force]` | CLI 信箱鎖 → `NodeControl` → ord-gw 1 | 以 `ResetSeqNumFlag=Y` 重新登入，後果與步驟見[由我方重置 FIX 序號](/specs/core-modules#reset-seq) |
+| `stop` | 直接寫 `NodeControl` → supervisor | [正常停止節點](#停止節點)：撤單並確認、讀完行情、對帳、寫完日誌，再結束。等到結束才返回 |
 | `oob-kill` / `oob-reset` | 直接寫 `oob_kill` | 帶外急停不經 ctrl 與 core；重設僅在 core 不是 `ARMED` 時允許 |
 
-信箱一次只服務一個 CLI（`cli_owner` 為其 pid，持有者已死時可接手）。ctrl 回覆 `SUBMITTED`／`REFUSED` 與 `command_id`；core 對每個 ctrl 來源指令寫回 `APPLIED`、`IGNORED` 或 `REJECTED`（含 ARM 拒絕遮罩），CLI 以結束碼回報：0 已套用、1 用法錯誤、2 找不到節點、4 拒絕／忽略、5 逾時、6 已套用但仍有掛單（只有 `kill --strategy`）。ctrl 在 push 與回覆之間崩潰時，重啟的 ctrl 會以新的 `command_id` 再送一次；所有可轉送的指令皆為冪等。
+信箱一次只服務一個 CLI（`cli_owner` 為其 pid，持有者已死時可接手）。ctrl 回覆 `SUBMITTED`／`REFUSED` 與 `command_id`；core 對每個 ctrl 來源指令寫回 `APPLIED`、`IGNORED` 或 `REJECTED`（含 ARM 拒絕遮罩），CLI 以結束碼回報：0 已套用、1 用法錯誤、2 找不到節點、4 拒絕／忽略、5 逾時、6 仍有掛單（`kill --strategy` 與 `stop`）。ctrl 在 push 與回覆之間崩潰時，重啟的 ctrl 會以新的 `command_id` 再送一次；所有可轉送的指令皆為冪等。
 
 操作員 `disarm`、`estop` 或全域 `kill` 會設 `operator_hold`：之後 core 接管或 journal 恢復觸發的自動 `arm_request` 由 ctrl 丟棄並計入 `ctrl_auto_arm_suppressed`，直到操作員再下 `arm`。恢復流程不會推翻操作員的決定。
 
@@ -147,7 +148,44 @@ core 對 journald 心跳停止 500 ms 就進入 `CANCEL_ONLY` 的條件不用這
 
 ### 停止節點
 
-`NodeControl::shutdown` 是對 supervisor 的停止要求，子程序不看它。supervisor 收到後依序：送完還在等訊息額度的撤單、凍結行情來源、等 md-gw 讀完並比對筆數（`md drain`，只在有 `--md-rate` 時），最後才設 `workers_stop` 讓子程序離開。比對不符時結束碼為 1。
+正常停止只有一條路徑。以下四種方式走的都是它：
+
+- `llts_node ctl <tag> stop`，會等到節點結束，並回報結果。
+- 在節點的終端按 Ctrl-C（SIGINT）。
+- 對 supervisor 送 SIGTERM 或 SIGHUP（例如 `systemd`、`launchd`，或關閉終端）。
+- `--duration-ms` 到期。
+
+supervisor 依序執行：
+
+| 步驟 | 內容 | 時限 |
+| :--- | :--- | :--- |
+| 1. 停止送新單並撤單 | core 不再接受新單與改單，硬體規則撤下，撤掉全部掛單。被交易所拒絕的撤單每秒再送一次。掛單歸零後，再向兩個交易所查詢一次，確認真的沒有掛單 | `--cancel-drain-ms`，預設 10 秒 |
+| 2. 讀完行情 | 凍結行情來源，等 md-gw 讀完並比對筆數（`md drain`）。停止前 md-gw 或模擬器重啟過時，筆數已重新計算，改為等到 0.1 秒內沒有新行情 | 2 秒；有 `--md-rate` 時 30 秒 |
+| 3. 對帳 | 比較本地與每個交易所的部位 | 2 秒 |
+| 4. 寫完日誌、停程序 | 設 `workers_stop`；core 寫下最後狀態，journald 全部落盤後離開 | 3 秒，之後 `SIGKILL` |
+
+啟動途中收到要求時，直接從第 4 步開始，因為還沒有任何委託。
+
+**停止途中有程序當掉或停住**：第 1 到第 3 步仍需要它的才會重啟，例如少了 ord-gw 就沒有人撤單，少了 ctrl 就不能 `ctl estop`。策略與 telemetryd 不再啟動。進入第 4 步後不啟動任何程序，也不會把正在離開的程序當成停住。重啟的 core 與 ord-gw 接續停止：不再上膛，並撤完剩下的掛單。
+
+**停止有總時限**：每一步都有上表的時限，程序不斷當掉也不會延長。到時限仍沒完成時，輸出會寫明是哪一步、還有哪些單，結束碼不是 0。
+
+supervisor 的結束碼：
+
+| 結束碼 | 意義 |
+| :--- | :--- |
+| 0 | 沒有掛單，行情、部位與日誌都核對完成 |
+| 6 | **時限內仍有委託沒有確認結束**。輸出會逐筆列出交易所、委託編號、策略、買賣、數量、價格與狀態。請到交易所確認這些單 |
+| 1 | 節點自己的紀錄沒有掛單，但有其他問題：連線中斷所以無法向交易所確認、部位不符且沒有人確認過或無法比較、日誌沒寫完、沒有讀完行情（筆數不符，或停止途中行情程序當掉） |
+
+`ctl stop` 的結束碼：0 與 6 同上，其他問題為 4，等不到結果為 5。
+
+**再按一次 Ctrl-C**：不再等交易所，直接進到第 4 步。日誌仍會寫完，沒有確認的單一樣會列出，結束碼為 6。0.5 秒內的重複訊號算同一次，因為終端與外層腳本可能各送一次。`ctl stop` 重複執行只會跟著等，不會變成強制。
+
+**子程序不理會這三種訊號。** Ctrl-C 會送給終端裡的每一個程序；子程序若跟著結束，就沒有人撤單了。它們只聽 supervisor 的指示。要演練單一程序當掉，請用 `kill -9`。
+
+**急停不依賴這條路徑。** 停止卡住或 supervisor 沒有反應時，`ctl estop` 與 `ctl oob-kill` 照常有效。
+
 
 ---
 

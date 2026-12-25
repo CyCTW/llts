@@ -92,7 +92,7 @@ flowchart LR
 | 網路 | 行情 A/B 是兩條 SHM 位元組管道、ord-gw 與交易所之間是 SHM pipe，不是真正的 UDP Multicast / TCP；**SBE 尚未實作**，COD 僅為模擬交易所選項（GW-05）；HA 主備在同一台主機、共用 SHM，STONITH 為同主機 `SIGKILL`、複寫為 SHM ring，沒有跨機 fencing 與網路複寫（SUP-04） | Phase 3 |
 | 耐久 | **`StrictWal` 不保證斷電耐久**：macOS `msync(MS_SYNC)`/`fsync` 只交給磁碟控制器，需 `F_FULLFSYNC`（毫秒級）；`kill -9` 模型（OS 存活）下不遺失 | Phase 2 |
 | 耐久 | 磁碟滿以 `RLIMIT_FSIZE` 模擬，未測真實檔案系統滿載 / EIO | Phase 6 |
-| 控制 / 觀測 | **最小控制面與遙測（組 C 決策 7）**：本地 CLI `llts_node ctl`（status / stats / arm / disarm / kill / restore / reconcile / estop / oob-kill / oob-reset）經 `llts-ctrl` 簽署後送入 core 並回報結果，操作員 DISARM 會擋下自動重新武裝；`llts-telemetryd` 讀取行情延遲與 T2T 統計並發布快照。**Prometheus 匯出、T0–T5 `TraceSpan`／Probe Ring、RBAC 與 gRPC 遠端介面延後至 Linux 階段**；存取控制僅靠 SHM 檔案權限 | Linux 階段 |
+| 控制 / 觀測 | **最小控制面與遙測（組 C 決策 7）**：本地 CLI `llts_node ctl`（status / stats / arm / disarm / kill / restore / reconcile / estop / oob-kill / oob-reset / stop）經 `llts-ctrl` 簽署後送入 core 並回報結果，操作員 DISARM 會擋下自動重新武裝；`llts-telemetryd` 讀取行情延遲與 T2T 統計並發布快照。**Prometheus 匯出、T0–T5 `TraceSpan`／Probe Ring、RBAC 與 gRPC 遠端介面延後至 Linux 階段**；存取控制僅靠 SHM 檔案權限 | Linux 階段 |
 | 協定 | FIX Session 只實作本系統需要的子集（無加密、Reject / Logout 邊界情況不完整） | Phase 3 |
 | 硬體 | **RTL 未合成、未做時序收斂**，250 / 322.26 MHz 是假設；TX 假設 MAC 永遠 ready；cut-through 觸發前不檢查 FCS；一包最多一單；沒有實體 FPGA；節點內硬體快路徑僅支援單一一次性規則，且與軟體單共用模擬 venue 0 OUCH 會話 | Phase 5 |
 | 硬體 / CI | 合併前必須在本機以 PR 的最終 commit 跑完整 `scripts/regression.sh`（含 RTL lint 與共模擬，需安裝 Verilator）。GitHub Actions CI（`.github/workflows/ci.yml`）只在每次 push / PR 跑 schema `--check` 與文件建置；macOS Debug/TSan/Release 的非 RTL CTest 改為手動觸發，且**不跑 Verilator** | Phase 5 / BLD-02 |

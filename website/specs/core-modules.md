@@ -467,7 +467,7 @@ EXEC ID CONFLICT: 1 fill(s) NOT counted, the position may be wrong by them. Last
 | `--venue-rate N` | 0（不限） | 每條連線每秒最多 N 筆 |
 | `--cancel-reserve PCT` | 20 | 上限中只給撤單使用的比例；兩種上限都套用，無條件進位 |
 | `--rate-window-us N` | 1010000 | 計數的時間長度，至少 1 秒 |
-| `--cancel-drain-ms N` | 10000 | 正常關機時，最多等多久讓延後的撤單送完 |
+| `--cancel-drain-ms N` | 10000 | [正常停止](/architecture/process-lifecycle#停止節點)時，最多等多久讓全部撤單送完並確認 |
 | `--strategy-rate [SID=]N[:BURST]` | 平分 | 單一策略的新單與改單速率 |
 
 完整的啟動範例：`examples/node_message_limits.sh`。
@@ -492,7 +492,7 @@ core 決定的時間和實際送出的時間不同：閘道停頓後，積下來
 - 要撤的新單還留在閘道時，直接取消，不送交易所。
 - 斷線期間累積的撤單，重新連線後先和交易所核對，已經結束的委託不再送撤單，不浪費額度。
 - 撤單的 ACK 逾時從預計送出的時間起算；仍在閘道排隊的撤單不算逾時。已經送出、沒有回應的撤單仍會逾時。
-- 正常關機會先等撤單送完，最多等 `--cancel-drain-ms`。超過時記錄還有幾筆沒送出，然後照常關機；這些委託可能仍在場上。
+- 正常停止會先等撤單送完並確認，最多等 `--cancel-drain-ms`。超過時逐筆列出沒有確認的委託，以結束碼 6 結束；這些委託可能仍在場上。
 
 **看現在的狀態。** `llts_node ctl <tag> status` 有上限時多一行，例如 422 筆撤單在等待，約 5 秒後送完：
 

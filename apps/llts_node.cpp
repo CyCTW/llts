@@ -45,7 +45,12 @@
 //   --max-loss-ticks N     kill a strategy whose cash + position at the mid falls to -N ticks or below
 //                          (default 0 = off). Stays killed, also across core restarts and takeovers,
 //                          until `llts_node ctl arm --strategy SID`.
+//   --cancel-drain-ms N    a stop waits at most N ms until every order is confirmed as closed (default 10000).
 //   --replay               replay this boot's capture offline after shutdown and print the verdict.
+//
+// `llts_node ctl <tag> stop`, SIGINT (Ctrl-C), SIGTERM, SIGHUP and the end of --duration-ms all stop the node the
+// same way, see Supervisor::stop_node(). Exit code 6: orders may still be open at the venues, they are listed.
+// The signal a second time: do not wait for the venues any longer. The other processes ignore these signals.
 //
 // Environment (for tests):
 //   LLTS_NODE_EXIT_WITH=PID[:START]  shut the node down when that process is gone, however it ended. Not set
@@ -849,7 +854,7 @@ int run_exchange_sim(WorkerCtx& w) {
                 next_sched = sched.next();
                 work = true;
             }
-        } else if (now >= next_flow) {
+        } else if (now >= next_flow && w.nc->sim_pause.load(std::memory_order_relaxed) == 0) {
             if (now >= orders_held_until) {
                 flow0.step(*v0, now);
             }
@@ -2259,6 +2264,7 @@ int run_core(WorkerCtx& w) {
         faulted_pending[s] = eng->strategy_state(s) == core::StrategyState::FAULTED;
     }
     bool quiesced = false;
+    w.nc->stop.core_quiet.store(0, std::memory_order_relaxed);
     uint64_t next_clock_check = 0, next_position_check = 0, exec_reuse_seen = 0;
     // Back-pressure state machine (journal_cancel_only latched by Producer::check / faults):
     //   pressure      : CANCEL_ALL recorded + applied, market reads frozen, NEW rejected
@@ -2918,6 +2924,9 @@ int run_core(WorkerCtx& w) {
             w.stat(sup::stat::kCoreStpRejects, stp);
             w.stat(sup::stat::kCoreMassCanceled, mc);
             w.stat(sup::stat::kCoreLiveOrders, eng->live_orders());
+            if (quiesced && reconciled) {
+                w.nc->stop.core_quiet.store(1, std::memory_order_release);
+            }
             w.stat(sup::stat::kCoreReconGhosts, decisions->ghosts);
             w.stat(sup::stat::kCoreReconOrphans, decisions->orphans);
             w.nc->core_dropcopy_applied.store(decisions->dropcopy_applied, std::memory_order_relaxed);
@@ -2976,6 +2985,14 @@ int run_core(WorkerCtx& w) {
         std::fprintf(stderr, "[core] supervisor gone: orphan shutdown, %zu live order(s) at exit\n",
                      static_cast<std::size_t>(eng->live_orders()));
     }
+    std::size_t listed = 0;
+    eng->for_each_live([&](const core::CoreOrder& o) {
+        if (listed < sup::StopReport::kListed) {
+            w.nc->stop.orders[listed++] = {o.clord, o.price, o.leaves, o.strategy, o.venue, o.side, static_cast<uint8_t>(o.state)};
+        }
+    });
+    w.nc->stop.open.store(eng->live_orders(), std::memory_order_relaxed);
+    w.nc->stop.known.store(1, std::memory_order_release);
     // Final state for the offline replay's end-to-end comparison.
     (void)wal.put(Kind::CORE_STATE, decisions->state(), xproc_now_ns());
     wal.check(xproc_now_ns());
@@ -4471,6 +4488,43 @@ bool strategy_exists(const NodeControl& nc, std::size_t sid) {
     return sid / sup::kNumStrategies < (e != nullptr ? e->members : 1U);
 }
 
+// SIGINT, SIGTERM and SIGHUP ask for the same stop as `ctl stop`. The handler only counts.
+std::atomic<uint32_t> g_stop_signals{0};
+std::atomic<int> g_stop_signal{0};
+static_assert(std::atomic<uint32_t>::is_always_lock_free && std::atomic<int>::is_always_lock_free);
+constexpr int kStopSignals[] = {SIGINT, SIGTERM, SIGHUP};
+extern "C" void on_stop_signal(int sig) {
+    g_stop_signal.store(sig);
+    g_stop_signals.fetch_add(1);
+}
+// One Ctrl-C can arrive twice: from the terminal and passed on by a wrapper.
+constexpr uint64_t kSameSignalNs = 500'000'000ULL;
+
+void catch_stop_signals() {
+    for (const int sig : kStopSignals) {
+        struct sigaction now {};
+        if (::sigaction(sig, nullptr, &now) == 0 && now.sa_handler == SIG_IGN) {
+            continue;  // nohup, or started in the background by a script
+        }
+        struct sigaction a {};
+        a.sa_handler = on_stop_signal;
+        a.sa_flags = SA_RESTART;
+        sigemptyset(&a.sa_mask);
+        (void)::sigaction(sig, &a, nullptr);
+    }
+}
+
+const char* order_state_name(uint8_t state) {
+    switch (static_cast<core::CoreOrderState>(state)) {
+        case core::CoreOrderState::PENDING_NEW: return "new order not confirmed";
+        case core::CoreOrderState::LIVE: return "open, no cancel on its way";
+        case core::CoreOrderState::PENDING_CANCEL: return "cancel not confirmed";
+        case core::CoreOrderState::PENDING_REPLACE: return "change not confirmed";
+        case core::CoreOrderState::UNKNOWN: return "outcome not known";
+        default: return "?";
+    }
+}
+
 struct Supervisor {
     std::string exe;
     std::string run_dir;
@@ -4573,6 +4627,9 @@ struct Supervisor {
     common::ProcessIdentity owner{};  // LLTS_NODE_EXIT_WITH; pid 0 = none
     bool owner_gone{false};
     uint64_t next_owner_check_ns{0};
+    uint32_t signals_seen{0};
+    uint64_t first_signal_ns{0};
+    bool hurry{false};  // told to stop twice: do not wait for the venues any longer
 
     void log(const char* fmt, ...) __attribute__((format(printf, 2, 3))) {
         va_list ap;
@@ -4829,24 +4886,196 @@ struct Supervisor {
         }
     }
 
-    // A cancel must not get lost because the node stops: wait for the ones still held back, but not
-    // longer than --cancel-drain-ms.
-    void send_waiting_cancels() {
-        const auto pending = [&] { return cancels_waiting() + orq[0].used_slots() + orq[1].used_slots(); };
-        if (!rate_limited() || owner_gone || nc->stage.load() < 3 || pending() == 0) {
+    // Nothing waits any longer: whoever started the node is gone, it was told to stop twice, or it is told
+    // to stop while something else (the start, a drill) is still being waited for.
+    [[nodiscard]] bool interrupted() const {
+        return owner_gone || hurry || (stop_phase() == sup::StopPhase::NONE && nc->shutdown.load() != 0);
+    }
+    [[nodiscard]] sup::StopPhase stop_phase() const { return static_cast<sup::StopPhase>(nc->stop.phase.load()); }
+    void enter(sup::StopPhase p) { nc->stop.phase.store(static_cast<uint32_t>(p), std::memory_order_release); }
+
+    void watch_signals() {
+        const uint32_t n = g_stop_signals.load();
+        if (n == signals_seen) {
             return;
         }
-        log("shutdown: %llu cancel(s) wait for the message limit, sending them first (at most %llu ms)",
-            static_cast<unsigned long long>(cancels_waiting()), static_cast<unsigned long long>(cancel_drain_ms));
-        send_core_cmd(protocol::ControlCmdType::DISARM_TRADING, 0, protocol::ControlScope::GLOBAL);
-        if (wait_until(cancel_drain_ms, [&] { return pending() == 0; })) {
-            log("shutdown: every waiting cancel has been sent");
-        } else {
-            log("shutdown: TIMEOUT, %llu cancel(s) were NOT sent (OUCH=%llu FIX=%llu): their orders may still be live",
-                static_cast<unsigned long long>(cancels_waiting()),
-                static_cast<unsigned long long>(nc->gw_cancels_waiting[0].load()),
-                static_cast<unsigned long long>(nc->gw_cancels_waiting[1].load()));
+        signals_seen = n;
+        const uint64_t now = xproc_now_ns();
+        const int sig = g_stop_signal.load();
+        const char* name = sig == SIGINT ? "SIGINT" : sig == SIGTERM ? "SIGTERM" : "SIGHUP";
+        if (first_signal_ns == 0) {
+            first_signal_ns = now;
+            log("%s: stopping. Once more: do not wait for the venues any longer", name);
+            nc->shutdown.store(1, std::memory_order_release);
+        } else if (now - first_signal_ns > kSameSignalNs && !hurry) {
+            hurry = true;
+            log("%s again: not waiting any longer", name);
         }
+    }
+
+    // What may still be open: credit of the hardware first, core shows an order of it before it takes back the credit.
+    [[nodiscard]] uint64_t orders_open() const {
+        const auto credit = static_cast<uint64_t>(std::max<int64_t>(0, nc->hw_reserved.load(std::memory_order_acquire)));
+        return credit + nc->procs[sup::kSlotCore].stat[sup::stat::kCoreLiveOrders].load(std::memory_order_acquire);
+    }
+
+    // No new orders, everything canceled, and the venues asked whether really nothing is open. At most
+    // --cancel-drain-ms. A cancel that was refused is sent again every second. True: both venues have said so.
+    bool cancel_orders() {
+        const auto count = [](uint64_t n) { return static_cast<unsigned long long>(n); };
+        nc->quiesce.store(1, std::memory_order_release);  // core admits nothing and takes the hardware rule away
+        send_core_cmd(protocol::ControlCmdType::CANCEL_ALL, 0, protocol::ControlScope::GLOBAL);
+        const bool waited = cancels_waiting() != 0;
+        if (waited) {
+            log("shutdown: %llu cancel(s) wait for the message limit, sending them first (at most %llu ms)",
+                count(cancels_waiting()), count(cancel_drain_ms));
+        }
+        const auto quiet = [&] {
+            return nc->stop.core_quiet.load(std::memory_order_acquire) != 0 && orders_open() == 0 && cancels_waiting() == 0 &&
+                   orq[0].used_slots() + orq[1].used_slots() == 0;
+        };
+        const auto connected = [&] { return nc->session_active[0].load() != 0 && nc->session_active[1].load() != 0; };
+        uint64_t next = xproc_now_ns() + 1'000'000'000ULL, runs = 0;
+        bool asked = false;  // again every second: the question is lost with the session or the process that carries it
+        const bool agreed = wait_until(cancel_drain_ms, [&] {
+            const uint64_t now = xproc_now_ns();
+            const bool none = quiet();
+            if (now >= next) {
+                next = now + 1'000'000'000ULL;
+                asked = false;
+                if (!none) {
+                    log("stop: %llu order(s) not confirmed as closed yet", count(orders_open()));
+                    send_core_cmd(protocol::ControlCmdType::CANCEL_ALL, 0, protocol::ControlScope::GLOBAL);
+                }
+            }
+            if (!none || !connected()) {
+                return false;
+            }
+            if (!asked) {
+                asked = true;
+                runs = nc->core_recon_runs.load();
+                for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+                    send_core_cmd(protocol::ControlCmdType::RECONCILE_REQUEST, v, protocol::ControlScope::GATEWAY);
+                }
+                return false;
+            }
+            return nc->core_recon_runs.load() - runs >= sup::kNumVenues;
+        });
+        if (waited && cancels_waiting() == 0) {
+            log("shutdown: every waiting cancel has been sent");
+        } else if (cancels_waiting() != 0) {
+            log("shutdown: %s, %llu cancel(s) were NOT sent (OUCH=%llu FIX=%llu): their orders may still be live",
+                hurry ? "not waited for" : "TIMEOUT", count(cancels_waiting()), count(nc->gw_cancels_waiting[0].load()),
+                count(nc->gw_cancels_waiting[1].load()));
+        }
+        if (agreed) {
+            log("stop: no order open, the venues agree");
+        } else if (quiet()) {
+            log("stop: no order open as far as this node knows. The venues could NOT be asked (OUCH %s, FIX %s)",
+                nc->session_active[0].load() != 0 ? "connected" : "not connected",
+                nc->session_active[1].load() != 0 ? "connected" : "not connected");
+        }
+        return agreed;
+    }
+
+    // The positions of core and venues, once no fill can come any more. False: they differ and nobody has accepted
+    // it, or a venue that gives figures could not be compared.
+    bool compare_positions() {
+        const uint64_t from = xproc_now_ns();
+        bool ok = true;
+        const auto state = [&](unsigned v) {
+            const sup::PositionReport& r = nc->position_report[v][0];
+            return r.as_of_ns.load() > from ? static_cast<sup::PositionState>(r.state.load(std::memory_order_acquire))
+                                            : sup::PositionState::UNKNOWN;
+        };
+        const auto agree = [&](unsigned v) {
+            return state(v) == sup::PositionState::EQUAL || state(v) == sup::PositionState::ACCEPTED;
+        };
+        const auto comparable = [&](unsigned v) {
+            return nc->session_active[v].load() != 0 && nc->venue_position[v].record.load() != 0;
+        };
+        (void)wait_until(2'000, [&] { return (agree(0) || !comparable(0)) && (agree(1) || !comparable(1)); });
+        for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+            const sup::PositionReport& r = nc->position_report[v][0];
+            const auto here = static_cast<long long>(r.core.load());
+            if (agree(v)) {
+                log("stop: position %s here=%lld venue=%lld%s", kSessionName[v], here, static_cast<long long>(r.venue.load()),
+                    state(v) == sup::PositionState::ACCEPTED ? " (difference accepted by an operator)" : "");
+            } else if (state(v) == sup::PositionState::OPEN) {
+                ok = false;
+                log("stop: position %s here=%lld venue=%lld: they DIFFER and nobody has accepted it", kSessionName[v], here,
+                    static_cast<long long>(r.venue.load()));
+            } else {
+                const bool figures = nc->venue_position[v].record.load() != 0;
+                ok = ok && !figures;
+                log("stop: position %s here=%lld could NOT be compared%s", kSessionName[v], here,
+                    figures ? "" : ": the venue gives no figures");
+            }
+        }
+        return ok;
+    }
+
+    // The one way to stop a running node: `ctl stop`, SIGINT, SIGTERM, SIGHUP, the end of --duration-ms.
+    // Exit code 0: nothing open, everything read, compared and written. An emergency stop does not need it.
+    int stop_node(int rc = 0) {
+        nc->shutdown.store(1, std::memory_order_release);
+        if (const uint64_t by = nc->stop.by.load(); by != 0) {
+            log("operator %llu: ctl stop", static_cast<unsigned long long>(by));
+        }
+        if (owner_gone || nc->stage.load() < 4) {
+            return shutdown_all(rc);  // no order was possible yet
+        }
+        const auto md_starts = [&] {
+            return nc->procs[sup::kSlotMdGw].generation.load() + nc->procs[sup::kSlotExchangeSim].generation.load();
+        };
+        const uint32_t md_started = md_starts();
+        enter(sup::StopPhase::CANCEL);
+        if (!cancel_orders()) {
+            rc = rc == 0 ? 1 : rc;
+        }
+        enter(sup::StopPhase::MARKET);
+        // The count is exact only as long as no process of the market data was restarted: a load run insists on that.
+        const bool counted = md_rate > 0 || md_started == 2;
+        if (counted ? !drain_md(md_rate > 0 ? 30'000 : 2'000) : (!drain_md_uncounted(2'000) || md_starts() != md_started)) {
+            log("stop: the market data was NOT read to its end");
+            rc = rc == 0 ? 1 : rc;
+        }
+        enter(sup::StopPhase::COMPARE);
+        if (!compare_positions()) {
+            rc = rc == 0 ? 1 : rc;
+        }
+        return shutdown_all(rc);
+    }
+
+    // After the processes have left: what is still open, and whether the journals are complete.
+    int stop_result(int rc) {
+        if (stop_phase() == sup::StopPhase::NONE) {
+            return rc;
+        }
+        const sup::StopReport& r = nc->stop;
+        const bool known = r.known.load(std::memory_order_acquire) != 0;
+        const uint64_t open = known ? r.open.load() : orders_open();
+        if (open != 0 || !known) {
+            rc = sup::kStopOrdersLeft;
+            log("stop: NOT CONFIRMED: %llu order(s) may still be open at the venues%s", static_cast<unsigned long long>(open),
+                known ? "" : " (last count, core did not leave a list)");
+            for (std::size_t i = 0; known && i < open && i < sup::StopReport::kListed; ++i) {
+                const auto& o = r.orders[i];
+                log("  %-4s order %llu  strategy %u  %s %lld @ %lld  %s", kSessionName[o.venue % sup::kNumVenues],
+                    static_cast<unsigned long long>(o.clord), o.strategy,
+                    o.side == static_cast<uint8_t>(protocol::Side::BUY) ? "BUY" : "SELL", static_cast<long long>(o.leaves),
+                    static_cast<long long>(o.price), order_state_name(o.state));
+            }
+            if (known && open > sup::StopReport::kListed) {
+                log("  and %llu more", static_cast<unsigned long long>(open - sup::StopReport::kListed));
+            }
+        }
+        if (nc->journal_fault.load() == 0 && (nc->journal_done.load() == 0 || nc->raw_done.load() == 0)) {
+            log("stop: the %s journal is NOT complete", nc->journal_done.load() == 0 ? "core" : "market data");
+            rc = rc == 0 ? 1 : rc;
+        }
+        log("stop: %s", rc == 0 ? "complete" : "finished with the problems above");
+        return rc;
     }
 
     bool stage0() {
@@ -5000,7 +5229,20 @@ struct Supervisor {
         }
         envp.push_back(nullptr);
         pid_t pid = 0;
-        if (::posix_spawn(&pid, exe.c_str(), nullptr, nullptr, argv, envp.data()) != 0) {
+        // Ctrl-C reaches every process of the terminal. Only the supervisor acts on it: the others would be
+        // gone before their orders are canceled. Blocked from the first moment on, not only once they run.
+        sigset_t blocked;
+        sigemptyset(&blocked);
+        for (const int sig : kStopSignals) {
+            sigaddset(&blocked, sig);
+        }
+        posix_spawnattr_t attr;
+        ::posix_spawnattr_init(&attr);
+        ::posix_spawnattr_setsigmask(&attr, &blocked);
+        ::posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+        const int failed = ::posix_spawn(&pid, exe.c_str(), nullptr, &attr, argv, envp.data());
+        ::posix_spawnattr_destroy(&attr);
+        if (failed != 0) {
             log("spawn failed for slot %zu", slot);
             return false;
         }
@@ -5014,7 +5256,7 @@ struct Supervisor {
             if (pred()) {
                 return true;
             }
-            if (owner_gone) {
+            if (interrupted()) {
                 return false;
             }
             reap_and_watch();
@@ -5086,6 +5328,7 @@ struct Supervisor {
                     break;
                 }
                 nc->trading_state.store(static_cast<uint32_t>(sup::TradingState::LOCKED), std::memory_order_release);
+                nc->stop.core_quiet.store(0);
                 nc->core_replayed.store(0);
                 nc->core_reconciled.store(0);
                 for (auto& r : orq) {
@@ -5095,6 +5338,7 @@ struct Supervisor {
                     (void)r.recover_after_producer_crash();
                 }
                 (void)jtp.recover_after_producer_crash();
+                nc->stop.core_quiet.store(0, std::memory_order_release);  // the next one has to find that out itself
                 pending_core_rearm = true;
                 // SUP-04: the hot standby that took (or will take) the next epoch binds the rings
                 // only after this point.
@@ -5134,8 +5378,16 @@ struct Supervisor {
             default:
                 break;
         }
+        if (stop_phase() != sup::StopPhase::NONE && !stop_needs(spec.role)) {
+            log("  not started again: the node is stopping");
+            return;
+        }
         (void)spawn(slot);
     }
+
+    // Who cancels, confirms, reads the market to its end, compares and records, and ctrl for `ctl estop`. The
+    // others have nothing left to do.
+    [[nodiscard]] static constexpr bool stop_needs(Role r) { return r != Role::STRATEGY && r != Role::TELEMETRYD; }
 
     void strategy_down(unsigned s) {
         if (nc->strategy_down_ns[s].load(std::memory_order_relaxed) == 0) {
@@ -5146,6 +5398,7 @@ struct Supervisor {
     void reap_and_watch() {
         nc->supervisor_heartbeat_ns.store(xproc_now_ns(), std::memory_order_relaxed);
         watch_owner();
+        watch_signals();
         int status = 0;
         for (;;) {
             const pid_t p = ::waitpid(-1, &status, WNOHANG);
@@ -5210,7 +5463,9 @@ struct Supervisor {
                                                         : protocol::ControlCmdType::ARM_TRADING,
                               s, protocol::ControlScope::STRATEGY);
             }
-            if (boot_armed) {
+            if (stop_phase() != sup::StopPhase::NONE) {
+                log("core replayed + reconciled: it goes on with the stop");
+            } else if (boot_armed) {
                 nc->arm_request.store(1, std::memory_order_release);
                 log("core replayed + reconciled -> ARM_TRADING requested via ctrl");
                 core_rearm_next_ns = now + 200'000'000ULL;
@@ -5448,17 +5703,12 @@ struct Supervisor {
         if (owner_gone) {
             return shutdown_all(1);
         }
-        if (md_rate > 0) {
-            if (!wait_until(30'000, [&] {
-                    return nc->sim_msgs.load() >= md_min_messages && nc->md_lat_count.load() >= md_min_samples;
-                })) {
-                return fail("MD sample target timeout");
-            }
-            if (!drain_md()) {
-                return fail("MD drain timeout or inconsistent counters");
-            }
+        if (md_rate > 0 && nc->shutdown.load() == 0 && !wait_until(30'000, [&] {
+                return nc->sim_msgs.load() >= md_min_messages && nc->md_lat_count.load() >= md_min_samples;
+            }) && nc->shutdown.load() == 0) {
+            return fail("MD sample target timeout");
         }
-        return shutdown_all(0);
+        return stop_node();
     }
 
     void run_for_ms(uint64_t ms) {
@@ -5468,17 +5718,36 @@ struct Supervisor {
     // Freeze both sources of ITCH (the schedule AND incoming client orders). The simulator
     // still serves snapshots and idle heartbeats, so even a lost tail is detectable. Only
     // compare against the final message count once the producer has acknowledged the freeze.
-    bool drain_md() {
+    bool drain_md(uint64_t timeout_ms) {
         nc->sim_pause.store(1, std::memory_order_release);
         auto accounted = [&] {
             return nc->md_fwd_msgs.load() + nc->md_gap_msgs.load() + nc->md_snap_skipped_msgs.load();
         };
-        const bool caught_up = wait_until(30'000, [&] {
+        const bool caught_up = wait_until(timeout_ms, [&] {
             return nc->sim_frozen.load(std::memory_order_acquire) != 0 && accounted() >= nc->sim_msgs.load();
         });
         const bool ok = caught_up && accounted() == nc->sim_msgs.load();
         log("md drain: %s after freeze (generated=%llu accounted=%llu)", ok ? "complete" : "FAILED",
             static_cast<unsigned long long>(nc->sim_msgs.load()), static_cast<unsigned long long>(accounted()));
+        return ok;
+    }
+
+    // The same after a restart of md-gw or the simulator, whose counts have started over: until nothing more arrives.
+    bool drain_md_uncounted(uint64_t timeout_ms) {
+        nc->sim_pause.store(1, std::memory_order_release);
+        uint64_t seen = ~0ULL, since = 0;
+        const bool ok = wait_until(timeout_ms, [&] {
+            const uint64_t msgs = nc->md_fwd_msgs.load() + nc->md_gap_msgs.load() + nc->md_snap_skipped_msgs.load();
+            if (nc->sim_frozen.load(std::memory_order_acquire) == 0 || msgs != seen) {
+                seen = msgs;
+                since = xproc_now_ns();
+                return false;
+            }
+            // (a gateway that stands still reads nothing either)
+            return nc->procs[sup::kSlotMdGw].heartbeat_ns.load(std::memory_order_relaxed) >= since + 100'000'000ULL;
+        });
+        log("md drain: %s after freeze, without a comparison: a process of the market data was started again before the stop",
+            ok ? "nothing more arrived" : "FAILED, it had no end");
         return ok;
     }
 
@@ -5617,13 +5886,19 @@ struct Supervisor {
     }
 
     int fail(const char* what) {
+        if (!owner_gone && nc->shutdown.load() != 0) {
+            log("asked to stop during the start");
+            return stop_node();
+        }
         log("FATAL: %s", what);
-        return shutdown_all(1);
+        return stop_node(1);
     }
 
     int shutdown_all(int rc) {
         nc->shutdown.store(1, std::memory_order_release);
-        send_waiting_cancels();
+        if (stop_phase() != sup::StopPhase::NONE) {
+            enter(sup::StopPhase::PROCESSES);
+        }
         nc->workers_stop.store(1, std::memory_order_release);
         const uint64_t deadline = xproc_now_ns() + 3'000'000'000ULL;
         for (;;) {
@@ -5657,6 +5932,9 @@ struct Supervisor {
             sleep_us(1000);
         }
         summary();
+        rc = stop_result(rc);
+        nc->stop.result.store(1U + static_cast<uint32_t>(rc), std::memory_order_relaxed);
+        enter(sup::StopPhase::DONE);
         sup::unlink_node_shm(names.n);
         if (replay_after && !owner_gone) {
             const auto r = capture::replay_capture(capture);
@@ -5710,8 +5988,7 @@ struct Supervisor {
             static_cast<unsigned long long>(nc->core_reject_breaker_trips.load()));
         log("summary: arm_rejects=%llu last_arm_reject_mask=0x%x oob_kill=%u",
             static_cast<unsigned long long>(nc->arm_rejects.load()), nc->last_arm_reject_mask.load(), nc->oob_kill.load());
-        log("summary: crashes=%llu hangs=%llu arms=%llu core_pos=%lld venue_net=%lld (not quiesced: fills in flight at "
-            "shutdown may differ) dup_orders=%llu stp_rejects=%llu",
+        log("summary: crashes=%llu hangs=%llu arms=%llu core_pos=%lld venue_net=%lld dup_orders=%llu stp_rejects=%llu",
             static_cast<unsigned long long>(nc->crashes_handled.load()), static_cast<unsigned long long>(nc->hangs_detected.load()),
             static_cast<unsigned long long>(nc->arm_count.load()), static_cast<long long>(nc->core_position.load()),
             static_cast<long long>(nc->venue_net_fill[0].load() + nc->venue_net_fill[1].load()),
@@ -5959,6 +6236,7 @@ int supervisor_main(int argc, char** argv) {
         s.run_dir = "/tmp/llts-run-" + std::string(s.names.n.tag);
     }
     std::signal(SIGPIPE, SIG_IGN);
+    catch_stop_signals();
     return s.run();
 }
 
@@ -6003,6 +6281,9 @@ int ctl_status(const NodeControl& nc) {
                 static_cast<unsigned long long>(nc.core_unknown_orders.load()), nc.core_reconciled.load(),
                 nc.hw_device_ready.load(), static_cast<unsigned long long>(nc.hw_fired.load()),
                 static_cast<long long>(nc.hw_reserved.load()));
+    if (const uint32_t p = nc.stop.phase.load(); p != 0 || nc.shutdown.load() != 0) {
+        std::printf("STOPPING: %s\n", sup::kStopPhaseText[std::min<uint32_t>(p, static_cast<uint32_t>(sup::StopPhase::DONE))]);
+    }
     const uint64_t now_ns = xproc_now_ns();
     const auto ago = [now_ns](uint64_t t) { return now_ns > t ? static_cast<double>(now_ns - t) / 1e9 : 0.0; };
     if (const uint64_t since = nc.recovery_since_ns.load(); since != 0) {
@@ -6342,6 +6623,48 @@ int ctl_kill_strategy(NodeControl& nc, uint32_t s, uint64_t op, uint64_t timeout
     return kCtlNotDone;
 }
 
+// ctl stop: the same as SIGINT / SIGTERM to the supervisor. Waits for the end and returns what the supervisor returns.
+// Does not go through ctrl and core: they may be what is broken.
+int ctl_stop(NodeControl& nc, uint64_t op, uint64_t timeout_ms) {
+    const auto alive = [&] { return ::kill(nc.supervisor_pid, 0) == 0 || errno != ESRCH; };
+    if (nc.shutdown.load(std::memory_order_acquire) == 0) {
+        nc.stop.by.store(op, std::memory_order_relaxed);
+        nc.shutdown.store(1, std::memory_order_release);
+    } else {
+        std::printf("the node is being stopped already\n");
+    }
+    // The longest a stop takes by its own limits, and a little more.
+    const uint64_t longest = nc.cancel_drain_ns / 1'000'000U + (nc.md_rate_steps_per_sec != 0 ? 30'000U : 2'000U) + 8'000U;
+    uint32_t shown = 0;
+    const auto over = [&] {
+        const uint32_t p = nc.stop.phase.load(std::memory_order_acquire);
+        if (p != shown && p < static_cast<uint32_t>(sup::StopPhase::DONE)) {
+            shown = p;
+            std::printf("%s\n", sup::kStopPhaseText[p]);
+            std::fflush(stdout);
+        }
+        return p == static_cast<uint32_t>(sup::StopPhase::DONE);
+    };
+    bool there = true;
+    const bool done = cli_wait(timeout_ms != 0 ? timeout_ms : longest, [&] { return over() || !(there = alive()); }) && there;
+    if (!done && !over()) {
+        std::fprintf(stderr, there ? "ctl: the node has not stopped yet, it goes on with it (see status)\n"
+                                   : "ctl: the supervisor is gone before it had finished; the other processes cancel and leave "
+                                     "on their own. Check the open orders at the venues\n");
+        return 5;
+    }
+    const int rc = static_cast<int>(nc.stop.result.load(std::memory_order_relaxed)) - 1;
+    if (rc == sup::kStopOrdersLeft) {
+        std::printf("stopped, but NOT CONFIRMED: %llu order(s) may still be open at the venues, listed in the output of the node\n",
+                    static_cast<unsigned long long>(nc.stop.open.load()));
+    } else if (rc != 0) {
+        std::printf("stopped with problems, see the output of the node\n");
+    } else {
+        std::printf("stopped, no open orders\n");
+    }
+    return rc == 0 || rc == sup::kStopOrdersLeft ? rc : 4;
+}
+
 // ctl accept-diff: the core compares with its own numbers of that moment. Fills on their way settle
 // within a moment, so "still changing" is asked again until the timeout.
 int ctl_accept_diff(NodeControl& nc, uint32_t venue, uint32_t instrument, int64_t diff, uint64_t op, uint64_t timeout_ms) {
@@ -6377,13 +6700,15 @@ int ctl_accept_diff(NodeControl& nc, uint32_t venue, uint32_t instrument, int64_
 int ctl_main(int argc, char** argv) {
     if (argc < 4) {
         std::fprintf(stderr,
-                     "usage: %s ctl <tag> status|stats|arm|disarm|kill|restore|reconcile VENUE|estop|oob-kill|oob-reset\n"
+                     "usage: %s ctl <tag> status|stats|arm|disarm|kill|restore|reconcile VENUE|estop|oob-kill|oob-reset|stop\n"
                      "       accept-diff OUCH|FIX DIFFERENCE   (position here minus venue, see status)\n"
                      "       reset-seq FIX [--force]           (login with ResetSeqNumFlag=Y, see the manual)\n"
                      "       [--strategy N | --instrument N] [--operator N] [--timeout-ms N]\n"
                      "       kill: no new orders. With --strategy N also cancels the orders of that strategy and waits until\n"
                      "       they are gone (exit code 6: some are still open). Without it, or with --instrument N, open\n"
-                     "       orders STAY at the venues: use estop to cancel all of them\n",
+                     "       orders STAY at the venues: use estop to cancel all of them\n"
+                     "       stop: cancel everything, confirm, compare, write the journals, end the node (as Ctrl-C does).\n"
+                     "       Waits for the end. Exit code 6: orders may still be open, the node lists them\n",
                      argv[0]);
         return 1;
     }
@@ -6393,7 +6718,7 @@ int ctl_main(int argc, char** argv) {
     auto scope = protocol::ControlScope::GLOBAL;
     uint32_t target = 0;
     uint64_t op = 1000U + static_cast<uint64_t>(::getuid());
-    uint64_t timeout_ms = 3000;
+    uint64_t timeout_ms = verb == "stop" ? 0 : 3000;  // stop: as long as it takes by its own limits
     int i = 4;
     if (verb == "reconcile") {
         if (argc < 5) {
@@ -6475,6 +6800,9 @@ int ctl_main(int argc, char** argv) {
     using T = protocol::ControlCmdType;
     if (verb == "status") {
         return ctl_status(nc);
+    }
+    if (verb == "stop") {
+        return ctl_stop(nc, op, timeout_ms);
     }
     if (verb == "stats") {
         return ctl_stats(nc, timeout_ms);
@@ -6609,7 +6937,7 @@ int main(int argc, char** argv) {
                  "  %s strategies\n"
                  "  %s replay <run-dir>/capture-<boot-epoch>\n"
                  "  %s hw-sim <shm-prefix>\n"
-                 "  %s ctl <tag> status|stats|arm|disarm|kill|restore|reconcile VENUE|estop|oob-kill|oob-reset [opts]\n",
+                 "  %s ctl <tag> status|stats|arm|disarm|kill|restore|reconcile VENUE|estop|oob-kill|oob-reset|stop [opts]\n",
                  argv[0], argv[0], argv[0], argv[0], argv[0]);
     return 1;
 }
