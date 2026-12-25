@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <deque>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -41,6 +42,7 @@ struct FixLink {
     uint64_t now{kSec};
     uint64_t stalled_until{0};
     bool connected{false}, gw_up{false};
+    bool start_over{false};  // the venue has no numbers: it waits for a Logon and answers it with a reset
     uint64_t logons{0}, ups{0}, losses{0};
     SessionDown why{SessionDown::NONE};
     std::vector<uint64_t> venue_orders;  // ClOrdIDs, in order of arrival
@@ -90,6 +92,14 @@ struct FixLink {
                 if (!connected && !is_logon(m)) {
                     continue;
                 }
+                if (start_over) {
+                    if (is_logon(m)) {
+                        start_over = false;
+                        connected = true;
+                        venue->accept_with_reset(now);
+                    }
+                    continue;
+                }
                 connected = true;
                 venue->on_bytes(reinterpret_cast<const uint8_t*>(m.data()), m.size(), now, [&](const fix::FixMessageView& v) {
                     uint64_t id = 0;
@@ -97,7 +107,7 @@ struct FixLink {
                     venue_orders.push_back(id);
                 });
             }
-            if (connected && (!venue->on_timer(now) || venue->state() == fix::FixSessionState::CLOSED)) {
+            if (connected && !start_over && (!venue->on_timer(now) || venue->state() == fix::FixSessionState::CLOSED)) {
                 connected = false;
             }
         }
@@ -284,6 +294,244 @@ LLTS_TEST(fix_logon_with_a_used_sequence_number_is_refused) {
     LLTS_EXPECT_EQ(l.ups, 1ULL);
     LLTS_EXPECT_GE(l.logons, logons + 3);
     LLTS_EXPECT_LE(l.logons, logons + 7);
+}
+
+// ---- The venue restarts ------------------------------------------------------------------------------
+// It has forgotten the orders it had; the connection may survive (a load balancer in between), so nobody
+// tells the gateway. What was sent before must not become an order there again.
+namespace {
+
+enum class Restart {
+    LOST,      // the numbers start at 1 again, nobody says so
+    RESET,     // the same, but the Logon answers with ResetSeqNumFlag=Y (and nothing before a Logon counts)
+    KEPT_OUT,  // it goes on with its own numbers, but does not know what it had received
+};
+
+void restart_venue(FixLink& l, Restart how) {
+    const uint64_t out = l.venue->next_out_seq();
+    l.venue = std::make_unique<fix::FixSession<>>(l.venue_cfg);
+    l.venue->set_transport(&l.down, &Pipe::send);
+    if (how == Restart::KEPT_OUT) {
+        l.venue->restore_seqs(out, 1);
+    }
+    l.venue_orders.clear();
+    l.start_over = how == Restart::RESET;
+}
+
+// Orders 1..n, all of them at the venue.
+void trade(FixLink& l, uint64_t n) {
+    LLTS_REQUIRE(l.run_until(kSec, [&] { return l.gw_up; }));
+    for (uint64_t i = 1; i <= n; ++i) {
+        l.order(i);
+        l.report(i);
+        l.step();
+    }
+    l.run(100 * kMs);
+    LLTS_REQUIRE(l.venue_orders.size() == n && l.reports.size() == n);
+}
+
+}  // namespace
+
+LLTS_TEST(fix_venue_that_lost_its_numbers_gets_no_old_order_and_the_session_stops) {
+    FixLink l;
+    trade(l, 200);
+    restart_venue(l, Restart::LOST);
+    l.order(201);  // the venue sees 203 where it expects 1 and asks for everything
+    LLTS_REQUIRE(l.run_until(5 * kSec, [&] { return !l.gw_up; }));
+    LLTS_EXPECT_TRUE(l.gw->down_reason() == SessionDown::SEQ_TOO_LOW);
+    // It reports on, until its numbers have reached the one we expect, and then logs out.
+    const uint64_t expected = l.gw->session().next_in_seq();
+    while (l.venue->next_out_seq() < expected + 50) {
+        l.report(9'000);
+    }
+    l.venue->logout(l.now);
+    const uint64_t logons = l.logons;
+    l.run(30 * kSec);
+    LLTS_EXPECT_TRUE(l.venue_orders.empty());
+    LLTS_EXPECT_EQ(l.reports.size(), 200U);  // nothing of the new numbering was taken for the old one
+    LLTS_EXPECT_FALSE(l.gw->logged_in());
+    LLTS_EXPECT_TRUE(l.gw->down_reason() == SessionDown::SEQ_TOO_LOW);
+    LLTS_EXPECT_EQ(l.logons, logons);
+    LLTS_EXPECT_EQ(l.gw->session().next_in_seq(), expected);
+}
+
+// The venue's numbers are fine, so its ResendRequest is valid.
+LLTS_TEST(fix_venue_that_asks_for_everything_gets_no_old_order) {
+    FixLink l;
+    trade(l, 200);
+    const uint64_t breaks = l.gw->breaks();
+    restart_venue(l, Restart::KEPT_OUT);
+    l.order(201);
+    LLTS_REQUIRE(l.run_until(5 * kSec, [&] { return l.in_step(); }));
+    LLTS_EXPECT_TRUE(l.venue_orders.empty());
+    LLTS_EXPECT_EQ(l.gw->breaks(), breaks + 1);  // orders of this connection are gone: reconcile
+    l.order(202);
+    l.run(100 * kMs);
+    LLTS_EXPECT_TRUE((l.venue_orders == std::vector<uint64_t>{202}));
+    LLTS_EXPECT_EQ(l.losses, 0ULL);
+}
+
+LLTS_TEST(fix_venue_that_resets_the_numbers_is_logged_on_again) {
+    FixLink l;
+    trade(l, 200);
+    for (int i = 0; i < 5; ++i) {
+        const uint64_t ups = l.ups, id = 1'000 + static_cast<uint64_t>(i) * 10;
+        restart_venue(l, Restart::RESET);
+        l.order(id);  // goes nowhere
+        LLTS_REQUIRE(l.run_until(20 * kSec, [&] { return l.ups > ups && l.in_step(); }));
+        LLTS_EXPECT_TRUE(l.why == SessionDown::PEER_SILENT);
+        LLTS_EXPECT_TRUE(l.venue_orders.empty());
+        LLTS_EXPECT_LE(l.gw->session().next_out_seq(), 5ULL);
+        l.order(id + 1);
+        l.report(id + 1);
+        l.run(100 * kMs);
+        LLTS_EXPECT_TRUE((l.venue_orders == std::vector<uint64_t>{id + 1}));
+        LLTS_EXPECT_EQ(l.reports.back(), id + 1);
+        // Later losses are handled in the new numbers.
+        l.stalled_until = l.now + 2'500 * kMs;
+        l.run(2'500 * kMs);
+        LLTS_REQUIRE(l.run_until(20 * kSec, [&] { return l.gw_up && l.in_step(); }));
+        LLTS_EXPECT_EQ(l.venue_orders.size(), 1U);
+    }
+    LLTS_EXPECT_EQ(l.gw->session().stats().seq_too_low, 0ULL);
+}
+
+// Resets in the middle of a session, message by message.
+LLTS_TEST(fix_resets_during_a_session) {
+    const auto send = [](FixLink& l, char type, uint64_t seq, auto&& fields) {
+        fix::FixWriter w;
+        w.begin(type, "VENUE", "LLTS", seq, l.now);
+        fields(w);
+        const std::string_view f = w.finish();
+        l.gw->on_bytes(reinterpret_cast<const uint8_t*>(f.data()), f.size(), l.now,
+                       [&](const protocol::ExecutionReport& r) { l.reports.push_back(r.client_order_id); });
+    };
+    const auto none = [](fix::FixWriter&) {};
+    {  // SequenceReset-Reset goes up: what is in between never comes. MsgSeqNum does not matter.
+        FixLink l;
+        trade(l, 20);
+        const uint64_t next = l.gw->session().next_in_seq(), breaks = l.gw->breaks();
+        send(l, fix::msg_type::SequenceReset, 1, [&](fix::FixWriter& w) { w.add_u64(fix::tag::NewSeqNo, next + 10); });
+        LLTS_EXPECT_TRUE(l.gw->logged_in());
+        LLTS_EXPECT_EQ(l.gw->session().next_in_seq(), next + 10);
+        LLTS_EXPECT_EQ(l.gw->breaks(), breaks + 1);
+        send(l, fix::msg_type::Heartbeat, next + 10, none);
+        LLTS_EXPECT_TRUE(l.gw->logged_in() && !l.gw->gap_open());
+        // It must not go down.
+        send(l, fix::msg_type::SequenceReset, next + 11, [&](fix::FixWriter& w) { w.add_u64(fix::tag::NewSeqNo, 1); });
+        LLTS_EXPECT_FALSE(l.gw->logged_in());
+        LLTS_EXPECT_TRUE(l.gw->down_reason() == SessionDown::SEQ_TOO_LOW);
+    }
+    {  // GapFill below the expected number: a repeated one is ignored, a new one is an error.
+        FixLink l;
+        trade(l, 20);
+        const uint64_t next = l.gw->session().next_in_seq();
+        const auto fill = [&](bool dup) {
+            send(l, fix::msg_type::SequenceReset, 3, [&](fix::FixWriter& w) {
+                if (dup) {
+                    w.add_char(fix::tag::PossDupFlag, 'Y');
+                }
+                w.add_char(fix::tag::GapFillFlag, 'Y');
+                w.add_u64(fix::tag::NewSeqNo, 5);
+            });
+        };
+        fill(true);
+        LLTS_EXPECT_TRUE(l.gw->logged_in());
+        LLTS_EXPECT_EQ(l.gw->session().next_in_seq(), next);
+        fill(false);
+        LLTS_EXPECT_TRUE(l.gw->down_reason() == SessionDown::SEQ_TOO_LOW);
+    }
+    {  // The venue starts over with a Logon of its own: it is answered in the same way, once.
+        FixLink l;
+        trade(l, 20);
+        const uint64_t breaks = l.gw->breaks();
+        l.up.q.clear();
+        for (int i = 0; i < 2; ++i) {  // the second one answers ours
+            send(l, fix::msg_type::Logon, 1, [](fix::FixWriter& w) { w.add_char(fix::tag::ResetSeqNumFlag, 'Y'); });
+        }
+        LLTS_EXPECT_TRUE(l.gw->logged_in());
+        LLTS_EXPECT_EQ(l.gw->breaks(), breaks + 1);
+        LLTS_REQUIRE(l.up.q.size() == 1);
+        LLTS_EXPECT_TRUE(is_logon(l.up.q[0]) && l.up.q[0].find("\00134=1\001") != std::string::npos &&
+                         l.up.q[0].find("\001141=Y\001") != std::string::npos);
+        LLTS_EXPECT_EQ(l.gw->session().next_out_seq(), 2ULL);
+        LLTS_EXPECT_EQ(l.gw->session().next_in_seq(), 2ULL);
+        send(l, fix::msg_type::ResendRequest, 2, [](fix::FixWriter& w) {
+            w.add_u64(fix::tag::BeginSeqNo, 1);
+            w.add_u64(fix::tag::EndSeqNo, 0);
+        });
+        for (const auto& m : l.up.q) {
+            LLTS_EXPECT_TRUE(m.find("\00135=D\001") == std::string::npos);
+        }
+    }
+}
+
+// Any range, at any time, over reconnects, resets and more orders than are stored: each order goes out once.
+LLTS_TEST(fix_no_resend_request_brings_an_order_back) {
+    auto gw = std::make_unique<FixVenueAdapter>(uint8_t{1}, fix::FixSessionConfig{"LLTS", "VENUE", kSec, true});
+    Pipe up;
+    gw->set_transport(&up, &Pipe::send);
+    uint64_t now = kSec, rnd = 0x9E3779B97F4A7C15ULL, id = 0, requests = 0, frames = 0;
+    std::set<std::string> sent;
+    const auto pick = [&](uint64_t n) {
+        rnd ^= rnd << 13U;
+        rnd ^= rnd >> 7U;
+        rnd ^= rnd << 17U;
+        return rnd % n;
+    };
+    const auto recv = [&](char type, uint64_t seq, auto&& fields) {
+        fix::FixWriter w;
+        w.begin(type, "VENUE", "LLTS", seq, now);
+        fields(w);
+        const std::string_view f = w.finish();
+        gw->on_bytes(reinterpret_cast<const uint8_t*>(f.data()), f.size(), now, [](const protocol::ExecutionReport&) {});
+    };
+    const auto connect = [&](bool reset) {
+        gw->on_connect();
+        gw->logon(now);
+        recv(fix::msg_type::Logon, reset ? 1 : gw->session().next_in_seq(), [&](fix::FixWriter& w) {
+            if (reset) {
+                w.add_char(fix::tag::ResetSeqNumFlag, 'Y');
+            }
+        });
+    };
+    connect(false);
+    for (int i = 0; i < 60'000; ++i) {
+        now += kMs;
+        protocol::OrderIntent o{};
+        o.client_order_id = ++id;
+        o.orig_client_order_id = id / 2;
+        o.qty = 1;
+        o.price_ticks = 100;
+        o.instrument_id = 1;
+        o.side = static_cast<uint8_t>(protocol::Side::BUY);
+        LLTS_REQUIRE(i % 3 == 0 ? gw->send_new(o, now) : i % 3 == 1 ? gw->send_replace(o, now) : gw->send_cancel(id, 1, now));
+        if (pick(20) == 0) {
+            const uint64_t next = gw->session().next_out_seq();
+            const uint64_t begin = pick(4) == 0 ? pick(3) : pick(next + 2);
+            const uint64_t end = pick(2) == 0 ? 0 : begin + pick(next + 2);
+            recv(fix::msg_type::ResendRequest, gw->session().next_in_seq(), [&](fix::FixWriter& w) {
+                w.add_u64(fix::tag::BeginSeqNo, begin);
+                w.add_u64(fix::tag::EndSeqNo, end);
+            });
+            ++requests;
+        } else if (pick(2'000) == 0) {
+            connect(pick(2) == 0);
+        }
+        for (; !up.q.empty(); up.q.pop_front()) {
+            const std::string& m = up.q.front();
+            for (const char* t : {"\00135=D\001", "\00135=G\001", "\00135=F\001"}) {
+                if (m.find(t) != std::string::npos) {
+                    ++frames;
+                    const std::size_t at = m.find("\00111=") + 4;
+                    LLTS_REQUIRE(sent.insert(t + m.substr(at, m.find('\001', at) - at)).second);
+                }
+            }
+        }
+    }
+    LLTS_EXPECT_EQ(frames, 60'000ULL);
+    LLTS_EXPECT_GT(requests, 2'000ULL);
+    LLTS_EXPECT_TRUE(gw->logged_in());
 }
 
 LLTS_TEST(ouch_session_tells_why_it_ended_and_can_log_on_again) {

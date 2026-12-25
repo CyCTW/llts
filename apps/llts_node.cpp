@@ -448,6 +448,10 @@ int run_exchange_sim(WorkerCtx& w) {
     }
     auto v0 = std::make_unique<sim::ExchangeSimulator>(sup::kInstrument);
     auto v1 = std::make_unique<sim::FixVenueSimulator>(sup::kInstrument);
+    // A restarted venue has lost its orders and trades, but it does not use an ExecID twice.
+    const uint64_t incarnation = w.slot->generation.load();
+    v0->set_first_exec_id((incarnation - 1) << 40U | 1U);
+    v1->engine().set_first_exec_id((incarnation - 1) << 40U | 1U);
     sim::FastPrng rng_a(0xA11CE ^ w.nc->boot_epoch);
     sim::FastPrng rng_b(0xB0B ^ (w.nc->boot_epoch << 8));
     uint64_t md_packets = 0, drop_a = 0, drop_b = 0, drop_both = 0, snaps = 0;
@@ -505,11 +509,30 @@ int run_exchange_sim(WorkerCtx& w) {
         std::unordered_map<uint64_t, LiveOrder> live;
     };
     Truth truth[2];
+    // The highest order id of each strategy that ever got here (strategies count up), for the orders a
+    // previous incarnation had and this one does not remember.
+    uint64_t before[2][sup::kCoreStrategySlots];
+    for (unsigned v = 0; v < 2; ++v) {
+        for (std::size_t s = 0; s < sup::kCoreStrategySlots; ++s) {
+            before[v][s] = w.nc->venue_last_order[v][s].load();
+        }
+    }
+    const auto seen_before = [&](unsigned v, uint64_t clord) {
+        const std::size_t s = exec::OrderIdCodec::strategy_id(clord);
+        const uint64_t n = exec::OrderIdCodec::sequence(clord);
+        if (core::is_hw_clord(clord) || s >= sup::kCoreStrategySlots || foreign_entry) {
+            return false;
+        }
+        if (n > w.nc->venue_last_order[v][s].load(std::memory_order_relaxed)) {
+            w.nc->venue_last_order[v][s].store(n, std::memory_order_relaxed);
+        }
+        return n <= before[v][s];
+    };
     auto on_dc = [&](unsigned v, const sim::ExchangeSimulator::DropCopyRecord& r) {
         Truth& t = truth[v];
         switch (r.exec_type) {
             case protocol::ExecType::NEW_ACK:
-                if (!t.acked.insert(r.client_order_id).second) {
+                if (!t.acked.insert(r.client_order_id).second || seen_before(v, r.client_order_id)) {
                     ++t.dups;
                 }
                 ++t.acks;
@@ -523,6 +546,8 @@ int run_exchange_sim(WorkerCtx& w) {
             case protocol::ExecType::PARTIAL_FILL:
             case protocol::ExecType::FILL: {
                 t.net += r.side == protocol::Side::BUY ? r.exec_qty : -r.exec_qty;
+                w.nc->venue_net_fill_ever[v].fetch_add(r.side == protocol::Side::BUY ? r.exec_qty : -r.exec_qty,
+                                                       std::memory_order_relaxed);
                 if (r.leaves_qty == 0) {
                     t.live.erase(r.client_order_id);
                 } else if (auto it = t.live.find(r.client_order_id); it != t.live.end()) {
@@ -586,7 +611,37 @@ int run_exchange_sim(WorkerCtx& w) {
     uint64_t silent_until[2]{};
     uint64_t fix_logons = 0, fix_orders_at_logon = 0;
     bool fix_unreconciled = false;
+    // OUCH: without a login on this connection nothing counts. A real venue would close it.
+    bool ouch_open = false, ouch_closed = false;
+    const auto read_ouch_client = [&](const uint8_t* p, std::size_t n) {
+        ouch_open = ouch_open || (n > 2 && p[2] == static_cast<uint8_t>(exec::SoupPacketType::LOGIN_REQUEST));
+        if (ouch_open) {
+            (void)v0->on_client_wire_bytes(p, n, now);
+        } else if (!ouch_closed) {
+            ouch_closed = true;
+            uint8_t f[exec::kSoupHeaderSize];
+            const std::size_t k = exec::SoupBinTcpCodec::encode_frame(exec::SoupPacketType::END_OF_SESSION, nullptr, 0, f, sizeof(f));
+            pipe_write_blocking(vo[0], f, k);
+        }
+    };
+    // FIX: what a restarted venue still knows of its session. A connection survives the restart, as it
+    // does behind a load balancer.
+    const auto fix_restart = incarnation > 1 ? static_cast<sup::SimFixRestart>(w.nc->sim_fix_restart.load())
+                                             : sup::SimFixRestart::LOST;
+    bool fix_start_over = fix_restart == sup::SimFixRestart::RESET;
+    v1->session().restore_seqs(fix_restart == sup::SimFixRestart::KEPT_OUT ? w.nc->sim_fix_seq.next_out_seq.load() : 1U, 1U);
+    v1->session().set_persist(&w.nc->sim_fix_seq);
     const auto read_fix_client = [&](const uint8_t* p, std::size_t n) {
+        if (fix_start_over) {
+            if (std::string_view(reinterpret_cast<const char*>(p), n).find("\00135=A\001") == std::string_view::npos) {
+                return;
+            }
+            fix_start_over = false;
+            v1->session().accept_with_reset(now);
+            fix_orders_at_logon = 0;
+            fix_unreconciled = true;
+            return;
+        }
         v1->on_client_bytes(p, n, now);
         if (const uint64_t l = v1->session().stats().logons_received; l != fix_logons) {
             fix_logons = l;
@@ -688,7 +743,7 @@ int run_exchange_sim(WorkerCtx& w) {
         }
         if (now >= orders_held_until && !held_orders.empty()) {
             for (const auto& m : held_orders) {
-                (void)v0->on_client_wire_bytes(m.data(), m.size(), now);
+                read_ouch_client(m.data(), m.size());
             }
             held_orders.clear();
         }
@@ -710,7 +765,7 @@ int run_exchange_sim(WorkerCtx& w) {
                 if (v == 0 && now < orders_held_until && sup::is_order_message(0, p, len)) {
                     held_orders.emplace_back(p, p + len);
                 } else if (v == 0) {
-                    (void)v0->on_client_wire_bytes(p, len, now);
+                    read_ouch_client(p, len);
                 } else {
                     read_fix_client(p, len);
                 }
@@ -728,7 +783,7 @@ int run_exchange_sim(WorkerCtx& w) {
                 arrivals.empty(2, looked_ns);
                 break;
             }
-            if (len > hal::kOrderPayloadOff) {
+            if (len > hal::kOrderPayloadOff && ouch_open) {
                 arrived(2, p, len);
                 (void)v0->on_client_wire_bytes(p + hal::kOrderPayloadOff, len - hal::kOrderPayloadOff, now);
             }
@@ -754,7 +809,7 @@ int run_exchange_sim(WorkerCtx& w) {
             for (const uint8_t* p = vi[v].peek(len, tag); p != nullptr; p = vi[v].peek(len, tag)) {
                 arrived(v, p, len);
                 if (v == 0) {
-                    (void)v0->on_client_wire_bytes(p, len, now);
+                    read_ouch_client(p, len);
                 } else {
                     read_fix_client(p, len);
                 }
@@ -2645,16 +2700,29 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
         session.logons.fetch_add(1, std::memory_order_relaxed);
         w.slot->stat[sup::stat::kGwLogons].fetch_add(1, std::memory_order_relaxed);
     };
+    const auto set_reason = [&](exec::SessionDown why) {
+        const auto r = static_cast<uint32_t>(why);
+        if constexpr (requires { ad.session().too_low_seq(); }) {
+            if (why == exec::SessionDown::SEQ_TOO_LOW && session.down_reason.load(std::memory_order_relaxed) != r) {
+                std::fprintf(stderr, "[ord-gw %u] the venue sent MsgSeqNum %llu, expected %llu, without a reset: "
+                             "session closed, no further login\n", v,
+                             static_cast<unsigned long long>(ad.session().too_low_seq()),
+                             static_cast<unsigned long long>(ad.session().next_in_seq()));
+            }
+        }
+        session.down_reason.store(r, std::memory_order_release);
+    };
     const auto set_down = [&](exec::SessionDown why, uint64_t t) {
         session.logons_at_loss.store(session.logons.load(std::memory_order_relaxed), std::memory_order_relaxed);
         session.since_ns.store(t, std::memory_order_relaxed);
-        session.down_reason.store(static_cast<uint32_t>(why), std::memory_order_release);
+        set_reason(why);
     };
     if (session.down_reason.load() == 0) {  // else: the previous process ended because the session was lost
         set_down(exec::SessionDown::STARTING, xproc_now_ns());
     }
     log_on(xproc_now_ns());
     bool ready = false, up = false;
+    uint64_t breaks = 0;
     uint64_t last_rx = session.last_rx_ns.load(std::memory_order_relaxed);
     uint64_t next_pub = 0, next_timer = 0;
     // Orphan shutdown: carry core's cancels to the venue and the answers back until core left.
@@ -2884,7 +2952,6 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
     // first message of a new session (or gateway process).
     limits.take_over(xproc_now_ns());
     bool check_venue = limits.on();
-    uint64_t not_resent = 0;
     HotAllocGuard alloc_guard;
     uint64_t session_down_until = 0;
     while (!w.stop()) {
@@ -2975,8 +3042,8 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
             last_rx = now;
             work = true;
         }
-        if (rx && ready && !ad.logged_in()) {
-            rx->callback().on_disconnect();
+        if (rx && ready && !ad.logged_in() && exec::may_relogin(ad.down_reason())) {
+            rx->callback().on_disconnect();  // (else: a new process would log on again)
         }
         const bool active = ad.logged_in() && (!rx || rx->state() == exec::GatewayState::OPEN);
         if (LLTS_UNLIKELY(active != up)) {
@@ -2987,12 +3054,21 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                 check_venue = limits.on();
                 session.since_ns.store(now, std::memory_order_relaxed);
                 session.down_reason.store(0, std::memory_order_release);
+                breaks = ad.breaks();
             } else {
                 // Counted first: when core sees the session up again it also sees that it must reconcile it.
                 w.nc->session_drops[v].fetch_add(1, std::memory_order_acq_rel);
                 relogin.lost(now);
                 set_down(ad.down_reason(), now);
             }
+        } else if (LLTS_UNLIKELY(active && ad.breaks() != breaks)) {
+            // The session goes on, but orders sent on it never arrived, or answers never will: like a new one.
+            breaks = ad.breaks();
+            new_session();
+            check_venue = limits.on();
+            w.nc->session_drops[v].fetch_add(1, std::memory_order_acq_rel);
+            std::fprintf(stderr, "[ord-gw %u] the venue lost messages of this session or reset its sequence numbers: "
+                         "reconciling, no new orders until then\n", v);
         }
         w.nc->session_active[v].store(active ? 1U : 0U, std::memory_order_release);
         if (rx && rx->state() != exec::GatewayState::OPEN) {
@@ -3004,7 +3080,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
         if (LLTS_UNLIKELY(!active)) {
             const exec::SessionDown why = ad.down_reason();
             if (why != exec::SessionDown::NONE) {
-                session.down_reason.store(static_cast<uint32_t>(why), std::memory_order_relaxed);
+                set_reason(why);
             }
             if (exec::may_relogin(why) && relogin.due(now)) {
                 log_on(now);
@@ -3018,12 +3094,6 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
             work = poll_recon(now) || work;
         }
         if (limits.on() && active && !recon.active) {
-            if constexpr (requires { ad.session().stats().app_not_resent; }) {
-                if (const uint64_t n = ad.session().stats().app_not_resent; n != not_resent) {
-                    not_resent = n;
-                    check_venue = true;
-                }
-            }
             if (check_venue) {
                 check_venue = false;
                 start_recon({}, true, now);
@@ -3164,10 +3234,7 @@ int run_ord_gw(WorkerCtx& w, unsigned v) {
         auto ad = std::make_unique<exec::OuchVenueAdapter>(0);
         return ord_gw_loop(w, v, *ad);
     }
-    exec::fix::FixSessionConfig fix_cfg{"LLTS", "VENUE", 1'000'000'000ULL, true};
-    // Resent orders would be messages nobody counted. With a limit the gateway asks the venue what it
-    // has and sends the missing cancels again, as new messages.
-    fix_cfg.resend_app = !w.nc->account_permits.on() && !w.nc->venue_permits[1].on();
+    const exec::fix::FixSessionConfig fix_cfg{"LLTS", "VENUE", 1'000'000'000ULL, true};
     auto ad = std::make_unique<exec::FixVenueAdapter>(1, fix_cfg);
     // Resume sequence numbers from SHM: a restarted gateway continues the same FIX session.
     ad->session().restore_seqs(w.nc->fix_seq.next_out_seq.load(), w.nc->fix_seq.next_in_seq.load());
@@ -3666,7 +3733,7 @@ struct Supervisor {
     bool chaos{false};
     bool split_gateway_rx{false};
     struct SessionLog {
-        bool down{false};
+        uint32_t down{0};  // exec::SessionDown as logged last
         uint64_t since_ns{0};
         uint64_t next_ns{0};
     } session_log[sup::kNumVenues];
@@ -3832,23 +3899,23 @@ struct Supervisor {
             const sup::GwSession& s = nc->gw_session[v];
             SessionLog& l = session_log[v];
             const uint32_t why = s.down_reason.load(std::memory_order_acquire);
-            if (why == 0 && l.down) {
-                l.down = false;
+            if (why == 0 && l.down != 0) {
+                l.down = 0;
                 log("session %s up again after %.0f ms (%llu login attempts)", kSessionName[v],
                     static_cast<double>(now - l.since_ns) / 1e6,
                     static_cast<unsigned long long>(s.logons.load() - s.logons_at_loss.load()));
-            } else if (why != 0 && (!l.down || now >= l.next_ns)) {
-                log("session %s %sDOWN for %.1f s: %s (%llu login attempts)", kSessionName[v], l.down ? "still " : "",
+            } else if (why != 0 && (l.down != why || now >= l.next_ns)) {
+                log("session %s %sDOWN for %.1f s: %s (%llu login attempts)", kSessionName[v], l.down != 0 ? "still " : "",
                     static_cast<double>(now - s.since_ns.load()) / 1e9,
                     exec::session_down_text(static_cast<exec::SessionDown>(why)),
                     static_cast<unsigned long long>(s.logons.load() - s.logons_at_loss.load()));
-                if (!l.down) {
+                if (l.down == 0) {
                     l.since_ns = s.since_ns.load();
                     l.next_ns = now + 5'000'000'000ULL;
                 } else {
                     l.next_ns = now + 30'000'000'000ULL;
                 }
-                l.down = true;
+                l.down = why;
             }
         }
     }

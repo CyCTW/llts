@@ -30,9 +30,9 @@ struct FixSessionConfig {
     // A ResendRequest (or part of the resent range) can itself be lost. If the gap has not
     // closed after this long, the request is re-issued from the current next_in.
     uint64_t resend_timeout_ns{200'000'000ULL};
-    // false: a ResendRequest is answered with SequenceReset-GapFill only. Resent orders would be
-    // messages outside a message limit, and late ones; the owner of the session sends what is still
-    // needed again (FixSessionStats::app_not_resent counts what was skipped).
+    // false: a ResendRequest is answered with SequenceReset-GapFill only (order sessions, see
+    // FixVenueAdapter). FixSessionStats::app_not_resent counts what was skipped, breaks() tells when it
+    // matters.
     bool resend_app{true};
 };
 
@@ -60,6 +60,7 @@ struct FixSessionStats {
     uint64_t parse_errors{0};
     uint64_t timeouts{0};
     uint64_t logons_received{0};
+    uint64_t resets_received{0};  // the peer started its numbers over (Logon) or jumped ahead (SequenceReset)
 };
 
 // FIX 4.4 session layer (initiator or acceptor).
@@ -72,6 +73,9 @@ struct FixSessionStats {
 //     PossDupFlag=Y + OrigSendingTime; admin messages and evicted entries become
 //     SequenceReset-GapFill (so do application messages with FixSessionConfig::resend_app off).
 //   - SequenceReset (GapFill and Reset modes), Heartbeat / TestRequest liveness, Logout.
+//   - MsgSeqNum lower than expected without PossDupFlag or a reset: nothing in the message counts (also
+//     not a ResendRequest), Logout, session closed. What still arrives on a closed session is ignored.
+//   - Logon with ResetSeqNumFlag=Y starts both directions over at 1; SequenceReset-Reset only goes up.
 //   - Optional FixSeqPersist so a restarted gateway resumes its sequence numbers.
 //   - The session never logs on again by itself: when active() is false, down_reason() tells why, and the
 //     owner calls on_connect() + logon() (exec::ReloginTimer says when).
@@ -118,6 +122,7 @@ public:
         state_ = FixSessionState::DISCONNECTED;
         down_ = SessionDown::NONE;
         test_req_outstanding_ = false;
+        reset_sent_ = false;
         if (cfg_.initiator) {
             resend_floor_ = next_out_;
         }
@@ -126,15 +131,20 @@ public:
     void logon(uint64_t now_ns, bool reset_seq = false) noexcept {
         if (reset_seq) {
             restore_seqs(1, 1);
+            resend_floor_ = 1;
         }
-        begin_admin(msg_type::Logon, now_ns);
-        writer_.add_u64(tag::EncryptMethod, 0);
-        writer_.add_u64(tag::HeartBtInt, cfg_.heartbeat_interval_ns / 1'000'000'000ULL);
-        if (reset_seq) {
-            writer_.add_char(tag::ResetSeqNumFlag, 'Y');
-        }
-        flush_admin(now_ns);
+        send_logon(now_ns, reset_seq);
         state_ = FixSessionState::LOGON_SENT;
+    }
+
+    // An acceptor that lost its sequence numbers answers the peer's Logon: both sides start over, the
+    // Logon was message 1.
+    void accept_with_reset(uint64_t now_ns) noexcept {
+        restore_seqs(1, 2);
+        state_ = FixSessionState::ACTIVE;
+        down_ = SessionDown::NONE;
+        last_rx_ns_ = now_ns;
+        send_logon(now_ns, true);
     }
 
     void logout(uint64_t now_ns) noexcept {
@@ -221,6 +231,10 @@ public:
     [[nodiscard]] uint64_t next_in_seq() const noexcept { return next_in_; }
     [[nodiscard]] const FixSessionStats& stats() const noexcept { return stats_; }
     [[nodiscard]] bool resend_pending() const noexcept { return resend_pending_; }
+    // Goes up when the session stays up but messages are gone for good: the peer does not have orders sent
+    // on this connection, or it skipped numbers of its own. Open orders have to be reconciled.
+    [[nodiscard]] uint64_t breaks() const noexcept { return breaks_; }
+    [[nodiscard]] uint64_t too_low_seq() const noexcept { return too_low_seq_; }  // SEQ_TOO_LOW: what came
 
 private:
     struct StoredMsg {
@@ -251,6 +265,17 @@ private:
         if (tx_fn_ != nullptr) {
             tx_fn_(tx_ctx_, frame.data(), frame.size());
         }
+    }
+
+    void send_logon(uint64_t now_ns, bool reset_seq) noexcept {
+        begin_admin(msg_type::Logon, now_ns);
+        writer_.add_u64(tag::EncryptMethod, 0);
+        writer_.add_u64(tag::HeartBtInt, cfg_.heartbeat_interval_ns / 1'000'000'000ULL);
+        if (reset_seq) {
+            writer_.add_char(tag::ResetSeqNumFlag, 'Y');
+        }
+        flush_admin(now_ns);
+        reset_sent_ = reset_seq;
     }
 
     void begin_admin(char type, uint64_t now_ns) noexcept {
@@ -319,11 +344,21 @@ private:
         if (begin < 1) {
             begin = 1;
         }
-        uint64_t gap_start = 0;
-        for (uint64_t s = begin; s <= end; ++s) {
+        if (begin > end) {
+            return;
+        }
+        // What is no longer stored is only gap-filled.
+        const uint64_t oldest = next_out_ > StoreCapacity ? next_out_ - StoreCapacity : 1U;
+        const uint64_t first = begin > oldest ? begin : (end < oldest ? end + 1U : oldest);
+        bool lost = !cfg_.resend_app && resend_floor_ != 0 && begin < oldest && resend_floor_ < oldest && end >= resend_floor_;
+        uint64_t gap_start = begin < first ? begin : 0;
+        for (uint64_t s = first; s <= end; ++s) {
             const StoredMsg& m = store_[s & (StoreCapacity - 1U)];
             const bool resend = cfg_.resend_app && s >= resend_floor_;
-            stats_.app_not_resent += m.seq == s && !resend ? 1U : 0U;
+            if (m.seq == s && !resend) {
+                ++stats_.app_not_resent;
+                lost = lost || s >= resend_floor_;
+            }
             if (m.seq == s && resend) {
                 if (gap_start != 0) {
                     send_gap_fill(gap_start, s, now_ns);
@@ -345,11 +380,16 @@ private:
         if (gap_start != 0) {
             send_gap_fill(gap_start, end + 1U, now_ns);
         }
+        if (lost) {
+            ++breaks_;
+            resend_floor_ = next_out_;  // asked for once more: already known
+        }
     }
 
     // MsgSeqNum lower than expected without PossDup is a fatal session error.
-    void seq_too_low(uint64_t now_ns) noexcept {
+    void seq_too_low(uint64_t seq, uint64_t now_ns) noexcept {
         ++stats_.seq_too_low;
+        too_low_seq_ = seq;
         if (state_ != FixSessionState::CLOSED) {  // once: the peer's answer is too low as well
             logout(now_ns);
         }
@@ -359,32 +399,47 @@ private:
 
     template <typename OnApp>
     void handle(const FixMessageView& m, uint64_t now_ns, OnApp& on_app) noexcept {
+        const char t = m.msg_type;
+        if (state_ == FixSessionState::CLOSED && (cfg_.initiator || t != msg_type::Logon)) {
+            return;  // the rest of a connection that is over; an initiator logs on over a new one
+        }
         last_rx_ns_ = now_ns;
         test_req_outstanding_ = false;
-        const char t = m.msg_type;
 
         if (t == msg_type::Logon) {
             ++stats_.logons_received;
+            bool answer = false;
             if (m.flag(tag::ResetSeqNumFlag)) {
+                ++stats_.resets_received;
                 next_in_ = 1;
+                resend_pending_ = false;
+                resend_target_ = 0;
                 if (!cfg_.initiator) {
                     next_out_ = 1;
+                } else if (!reset_sent_) {
+                    // Not asked for by us. A Logon of ours it answers was message 1. (Should the peer not
+                    // count it, it asks for 1 again and gets a GapFill.)
+                    answer = state_ == FixSessionState::ACTIVE;
+                    next_out_ = answer ? 1U : 2U;
+                    resend_floor_ = next_out_;
+                    ++breaks_;
                 }
+                reset_sent_ = false;
             }
-            if (m.seq < next_in_ && !m.flag(tag::PossDupFlag)) {
-                return seq_too_low(now_ns);  // not a session to trade on: every later message would be too low
+            if (m.seq < next_in_) {  // (a Logon is never resent)
+                return seq_too_low(m.seq, now_ns);  // not a session to trade on: every later message would be too low
             }
-            if (!cfg_.initiator) {
+            state_ = FixSessionState::ACTIVE;
+            if (!cfg_.initiator || answer) {
                 // Acceptor answers every Logon (also a re-logon from a restarted initiator).
-                state_ = FixSessionState::ACTIVE;
-                begin_admin(msg_type::Logon, now_ns);
-                writer_.add_u64(tag::EncryptMethod, 0);
-                writer_.add_u64(tag::HeartBtInt, cfg_.heartbeat_interval_ns / 1'000'000'000ULL);
-                flush_admin(now_ns);
-            } else {
-                state_ = FixSessionState::ACTIVE;
+                send_logon(now_ns, answer);
             }
             down_ = SessionDown::NONE;
+        }
+
+        const bool reset_mode = t == msg_type::SequenceReset && !m.flag(tag::GapFillFlag);  // ignores MsgSeqNum
+        if (m.seq < next_in_ && !m.flag(tag::PossDupFlag) && !reset_mode) {
+            return seq_too_low(m.seq, now_ns);
         }
 
         if (t == msg_type::SequenceReset) {
@@ -392,7 +447,7 @@ private:
             if (!m.get_u64(tag::NewSeqNo, new_seq)) {
                 return;
             }
-            if (m.flag(tag::GapFillFlag)) {
+            if (!reset_mode) {
                 if (m.seq > next_in_) {
                     if (m.seq > resend_target_) {
                         resend_target_ = m.seq;
@@ -408,13 +463,22 @@ private:
                     next_in_ = new_seq;
                     ++stats_.gap_fills_received;
                 }
-                if (resend_pending_ && next_in_ > resend_target_) {
-                    resend_pending_ = false;
-                }
+            } else if (new_seq < next_in_) {
+                return seq_too_low(new_seq, now_ns);  // it can only go up
             } else if (new_seq > next_in_) {
-                next_in_ = new_seq;  // Reset mode ignores MsgSeqNum
+                next_in_ = new_seq;  // the messages in between are not coming
+                ++stats_.resets_received;
+                ++breaks_;
+            }
+            if (resend_pending_ && next_in_ > resend_target_) {
+                resend_pending_ = false;
             }
             persist();
+            return;
+        }
+
+        if (m.seq < next_in_) {
+            ++stats_.possdup_ignored;
             return;
         }
 
@@ -429,7 +493,7 @@ private:
             if (m.seq == next_in_) {
                 ++next_in_;
                 persist();
-            } else if (m.seq > next_in_) {
+            } else {
                 if (m.seq > resend_target_) {
                     resend_target_ = m.seq;
                 }
@@ -442,13 +506,6 @@ private:
             return;
         }
 
-        if (m.seq < next_in_) {
-            if (m.flag(tag::PossDupFlag)) {
-                ++stats_.possdup_ignored;
-                return;
-            }
-            return seq_too_low(now_ns);
-        }
         if (m.seq > next_in_) {
             ++stats_.gapped_ignored;
             if (m.seq > resend_target_) {
@@ -505,7 +562,10 @@ private:
     SessionDown down_{SessionDown::NONE};
     uint64_t next_out_{1};
     uint64_t next_in_{1};
-    uint64_t resend_floor_{0};  // application messages below it are not resent
+    uint64_t resend_floor_{0};  // application messages below it are not resent, and not missed
+    uint64_t breaks_{0};
+    uint64_t too_low_seq_{0};
+    bool reset_sent_{false};
     uint64_t last_tx_ns_{0};
     uint64_t last_rx_ns_{0};
     bool test_req_outstanding_{false};

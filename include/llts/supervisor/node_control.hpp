@@ -498,6 +498,13 @@ struct GwSession {
     std::atomic<uint64_t> last_rx_ns{0};    // last message from the venue
 };
 
+// What exchange-sim still knows of its FIX session after a restart (its orders and trades are gone).
+enum class SimFixRestart : uint32_t {
+    LOST = 0,      // nothing, and it does not say so: MsgSeqNum 1 again
+    RESET = 1,     // nothing; it waits for a Logon and answers it with ResetSeqNumFlag=Y
+    KEPT_OUT = 2,  // its own numbers, but not what it had received
+};
+
 struct NodeControl {
     std::atomic<uint64_t> magic{0};
     uint64_t schema_hash{0};
@@ -640,6 +647,7 @@ struct NodeControl {
     // The venue neither reads nor answers the order session of venue v for N ms (it stopped or hangs).
     std::atomic<uint32_t> fault_sim_silent_ms[kNumVenues]{};
     std::atomic<uint32_t> fault_sim_end_session[kNumVenues]{};  // the venue ends the session
+    std::atomic<uint32_t> sim_fix_restart{0};                   // SimFixRestart, read when exchange-sim starts
     std::atomic<uint64_t> venue_new_before_recon{0};            // exchange-sim, FIX: NEW / REPLACE between a
                                                                 // logon and the reconciliation (must stay 0)
     std::atomic<uint64_t> session_drops[kNumVenues]{};          // ord-gw: sessions lost (drills included)
@@ -736,7 +744,10 @@ struct NodeControl {
     std::atomic<uint64_t> core_recon_runs{0};
 
     // Exchange-side truth published by exchange-sim
-    std::atomic<int64_t> venue_net_fill[kNumVenues]{};
+    std::atomic<int64_t> venue_net_fill[kNumVenues]{};       // since exchange-sim (re)started: a restart loses its trades
+    std::atomic<int64_t> venue_net_fill_ever[kNumVenues]{};  // over all restarts (tests)
+    std::atomic<uint64_t> venue_last_order[kNumVenues][kCoreStrategySlots]{};  // highest sequence accepted per strategy
+    exec::fix::FixSeqPersist sim_fix_seq{};                  // exchange-sim's side of the FIX session
     std::atomic<uint64_t> venue_acks[kNumVenues]{};
     std::atomic<uint64_t> venue_duplicate_orders[kNumVenues]{};
     std::atomic<uint64_t> venue_live_client_orders[kNumVenues]{};
