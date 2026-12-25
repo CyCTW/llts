@@ -13,6 +13,7 @@
 #include "llts/common/clock.hpp"
 #include "llts/common/platform.hpp"
 #include "llts/exec/fix_session.hpp"
+#include "llts/exec/session_relogin.hpp"
 #include "llts/ipc/shm_region.hpp"
 #include "llts/ha/ha_fencing.hpp"
 #include "llts/protocol/canonical_events.hpp"
@@ -809,6 +810,7 @@ struct NodeControl {
     std::atomic<uint64_t> gw_replaces_sent[kNumVenues]{};  // RSK-10 native REPLACE frames per venue
     std::atomic<uint64_t> gw_view_full_rejects[kNumVenues]{};  // GW-02: NEW refused, view full
     uint64_t gw_max_order_age_ns{kGwMaxOrderAgeNs};            // --max-order-age-us, set in Stage 0
+    uint64_t gw_ouch_silence_ns{exec::SilenceTimer::kDefaultLimitNs};  // --ouch-silence-ms, set in Stage 0
     std::atomic<uint64_t> gw_too_old_rejects[kNumVenues]{};    // NEW / REPLACE refused, too old
     std::atomic<uint64_t> gw_sent_age_max_ns[kNumVenues]{};    // oldest NEW / REPLACE put on the wire
     // GW-01 three-way reconciliation (Group C decision 3): core ledger <-> ord-gw view <-> venue.

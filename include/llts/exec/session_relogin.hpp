@@ -9,7 +9,7 @@ namespace llts::exec {
 enum class SessionDown : uint32_t {
     NONE = 0,
     STARTING = 1,     // the gateway process (re)started, its first login is not answered yet
-    PEER_SILENT = 2,  // FIX: neither heartbeats nor an answer to our TestRequest
+    PEER_SILENT = 2,  // FIX: neither heartbeats nor an answer to our TestRequest; OUCH: SilenceTimer
     PEER_LOGOUT = 3,  // the venue ended the session
     REJECTED = 4,     // the venue refused the login
     SEQ_TOO_LOW = 5,  // FIX: the venue continues with a MsgSeqNum we have already seen, without a reset
@@ -62,6 +62,37 @@ private:
     uint32_t tries_{0};
     uint64_t next_ns_{0};
     uint64_t up_since_ns_{0};
+};
+
+// SoupBinTCP has no TestRequest: each side sends a heartbeat after a second without anything else, and a
+// peer that was not heard from for `limit` is gone. Only time in which we looked counts: after a pause of our
+// own (SIGSTOP, a machine too busy to run us) what the venue sent meanwhile may not have been read yet.
+class SilenceTimer {
+public:
+    static constexpr uint64_t kVenueHeartbeatNs = 1'000'000'000ULL;
+    static constexpr uint64_t kDefaultLimitNs = 15'000'000'000ULL;  // what the SoupBinTCP specification suggests
+    static constexpr uint64_t kMinLimitNs = 2 * kVenueHeartbeatNs;
+    static constexpr uint64_t kMaxStepNs = 200'000'000ULL;  // twice the interval ord-gw asks at
+
+    explicit SilenceTimer(uint64_t limit_ns) noexcept : limit_ns_(limit_ns) {}
+
+    // To be asked regularly while the session is up. last_rx_ns: when anything arrived last.
+    [[nodiscard]] bool expired(uint64_t last_rx_ns, uint64_t now_ns) noexcept {
+        if (last_rx_ns != last_rx_ns_) {
+            last_rx_ns_ = last_rx_ns;
+            silent_ns_ = 0;
+        } else {
+            silent_ns_ += std::min(now_ns - asked_ns_, kMaxStepNs);
+        }
+        asked_ns_ = now_ns;
+        return silent_ns_ >= limit_ns_;
+    }
+
+private:
+    uint64_t limit_ns_;
+    uint64_t last_rx_ns_{0};
+    uint64_t asked_ns_{0};
+    uint64_t silent_ns_{0};
 };
 
 }  // namespace llts::exec

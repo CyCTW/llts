@@ -121,7 +121,7 @@ set_tests_properties(test_node_limits PROPERTIES TIMEOUT 900 RESOURCE_LOCK llts_
 llts_add_test(test_node_sessions tests/test_node_sessions.cpp)
 target_compile_definitions(test_node_sessions PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
 add_dependencies(test_node_sessions llts_node)
-set_tests_properties(test_node_sessions PROPERTIES TIMEOUT 600 RESOURCE_LOCK llts_node_cluster)
+set_tests_properties(test_node_sessions PROPERTIES TIMEOUT 900 RESOURCE_LOCK llts_node_cluster)
 llts_add_test(test_node_venue_restart tests/test_node_venue_restart.cpp)
 target_compile_definitions(test_node_venue_restart PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
 add_dependencies(test_node_venue_restart llts_node)

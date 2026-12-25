@@ -409,10 +409,6 @@ public:
                         exec::OuchDecodeStatus::OK) {
                         process_inbound_ouch(msg, now_ns, /*is_client=*/true);
                     }
-                } else if (ptype == exec::SoupPacketType::CLIENT_HEARTBEAT) {
-                    uint8_t hb[exec::kSoupHeaderSize];
-                    const std::size_t n = exec::SoupBinTcpCodec::encode_heartbeat(true, hb, sizeof(hb));
-                    emit_exec_wire(hb, n);
                 } else if (ptype == exec::SoupPacketType::LOGIN_REQUEST) {
                     exec::SoupLoginAccepted acc{};
                     std::memcpy(acc.session.data(), session_.data(), 10);
@@ -423,6 +419,14 @@ public:
                     emit_exec_wire(frame, n);
                 }
             });
+    }
+
+    // SoupBinTCP: due after a second in which the client was sent nothing else. It does not answer the
+    // client's heartbeats, so the owner of the connection keeps the time.
+    void emit_exec_heartbeat() {
+        uint8_t hb[exec::kSoupHeaderSize];
+        const std::size_t n = exec::SoupBinTcpCodec::encode_heartbeat(true, hb, sizeof(hb));
+        emit_exec_wire(hb, n);
     }
 
     // Direct structured order submission (used for client tests or synthetic background flow).
