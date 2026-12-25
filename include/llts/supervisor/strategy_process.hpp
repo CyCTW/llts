@@ -71,6 +71,7 @@ struct StrategyProcessIo {
     void (*idle)(void* node, bool did_work){nullptr};
     void (*stat)(void* node, std::size_t idx, uint64_t v){nullptr};
     void (*orders_waiting)(void* node, uint64_t n){nullptr};  // only strategies with a queue
+    void (*members_muted)(void* node, uint32_t mask){nullptr};  // only groups: who its watchdog has shut up
     // The loop did not run for this long: the market data it has, and what waits in the ring, is old. 0 = off.
     uint64_t pause_limit_ns{0};
     void (*paused)(void* node, uint64_t gap_ns){nullptr};
@@ -135,6 +136,13 @@ int run_host_loop(StrategyProcessIo& io, HostT& host, Inherit&& inherit, Strateg
         era = io.era != nullptr ? io.era(io.node) : TradingEra{};
         if (io.orders_waiting != nullptr) {
             io.orders_waiting(io.node, 0);  // not what the process before this one left
+        }
+    }
+    constexpr bool kGroup = requires { host.faulted_mask(); };
+    [[maybe_unused]] uint32_t muted = 0;
+    if constexpr (kGroup) {
+        if (io.members_muted != nullptr) {
+            io.members_muted(io.node, 0);  // (the same: not what the process before this one left)
         }
     }
     while (!io.stop(io.node)) {
@@ -231,6 +239,12 @@ int run_host_loop(StrategyProcessIo& io, HostT& host, Inherit&& inherit, Strateg
             // Last, so the strategy has seen everything new. Do not sleep past the next release.
             work = host.poll(now, sink, stale_feed) > 0 || work;
             work = work || host.next_wakeup_ns() <= now + 50'000;
+        }
+        if constexpr (kGroup) {
+            if (const uint32_t m = host.faulted_mask(); m != muted && io.members_muted != nullptr) {
+                muted = m;
+                io.members_muted(io.node, m);
+            }
         }
         if (now >= next_pub) {
             const auto st = host.stats();

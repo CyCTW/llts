@@ -256,6 +256,14 @@ public:
     [[nodiscard]] const md::BookDepth<5>& book() const noexcept { return std::get<0>(hosts_).book(); }
     [[nodiscard]] const MemberStats& member_stats(std::size_t i) const noexcept { return stats_[i]; }
     [[nodiscard]] uint64_t faults() const noexcept { return faults_; }
+    // Bit i = member i is faulted (muted for good).
+    [[nodiscard]] uint32_t faulted_mask() const noexcept {
+        uint32_t m = 0;
+        for (std::size_t i = 0; i < kSize; ++i) {
+            m |= stats_[i].faulted ? 1U << i : 0U;
+        }
+        return m;
+    }
     [[nodiscard]] uint64_t unrouted_reports() const noexcept { return unrouted_; }
     template <std::size_t I>
     [[nodiscard]] auto& host() noexcept {

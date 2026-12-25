@@ -1634,6 +1634,9 @@ int run_hosted(WorkerCtx& w, unsigned sid, sup::StrategyMain main) {
         s.orders_waiting.store(n, std::memory_order_relaxed);
         s.orders_waiting_ns.store(c.slot->heartbeat_ns.load(std::memory_order_relaxed), std::memory_order_release);
     };
+    io.members_muted = [](void* p, uint32_t mask) {
+        static_cast<Node*>(p)->w->slot->members_muted.store(mask, std::memory_order_release);
+    };
     io.pause_limit_ns = w.nc->pause_limit_ns;
     io.paused = [](void* p, uint64_t gap_ns) { static_cast<Node*>(p)->w->paused(gap_ns); };
     io.loop_begin = [](void* p) {
@@ -2235,7 +2238,11 @@ int run_core(WorkerCtx& w) {
     for (uint16_t s = 0; s < sup::kNumStrategies; ++s) {
         fair.set_active(s, true);
     }
+    // (A core that takes over while a strategy is down goes on with it: the supervisor waits for the answer.)
     bool faulted_pending[sup::kNumStrategies]{};
+    for (uint16_t s = 0; s < sup::kNumStrategies; ++s) {
+        faulted_pending[s] = eng->strategy_state(s) == core::StrategyState::FAULTED;
+    }
     bool quiesced = false;
     uint64_t next_clock_check = 0, next_position_check = 0, exec_reuse_seen = 0;
     // Back-pressure state machine (journal_cancel_only latched by Producer::check / faults):
@@ -2281,12 +2288,31 @@ int run_core(WorkerCtx& w) {
             wait_for_md(sup::MdWait::MD_GW_SILENT);
         }
     };
+    // The strategy of the rule hangs, seen without the supervisor, which may be busy. Looked at every 1 ms
+    // only: its page is written in every pass of the strategy.
+    bool hw_strategy_silent = false;
+    common::HeartbeatWatch hw_strategy;
+    uint64_t hw_next_strategy_check = 0;
+    auto watch_hw_strategy = [&](uint64_t now) {
+        if (w.nc->hw_rule.enabled == 0 || now < hw_next_strategy_check) {
+            return;
+        }
+        hw_next_strategy_check = now + 1'000'000ULL;
+        const uint16_t sid = w.nc->hw_rule.strategy_id;
+        const ProcSlot& p = w.nc->procs[sup::kSlotStrategy0 + sid % sup::kNumStrategies];
+        const uint64_t hb = p.heartbeat_ns.load(std::memory_order_relaxed);
+        hw_strategy_silent = (hb != 0 && hw_strategy.expired(hb, now, w.nc->strategy_leash_ns)) ||
+                             ((p.members_muted.load(std::memory_order_relaxed) >> (sid / sup::kNumStrategies)) & 1U) != 0;
+    };
     // Everything that keeps the rule off the device, each on its own: the market data coming back ends
     // only the stop it caused.
     auto hw_stops = [&] {
         const uint16_t sid = w.nc->hw_rule.strategy_id;
         const bool killed = eng->strategy_killed(sid) ||
                             eng->inline_risk().effective_gate(0, sid, sup::kInstrument) != risk::TradingGateState::ACTIVE;
+        // Down until the strategy may trade again. The flag comes first and does not depend on the command.
+        const bool down = w.nc->strategy_down_ns[sid % sup::kNumStrategies].load(std::memory_order_acquire) != 0 ||
+                          eng->strategy_state(sid) == core::StrategyState::FAULTED || hw_strategy_silent;
         return (md_stale() ? sup::kHwStopMarketData : 0U) |
                (w.nc->trading_state.load(std::memory_order_acquire) != static_cast<uint32_t>(sup::TradingState::ARMED)
                     ? sup::kHwStopLocked : 0U) |
@@ -2295,7 +2321,7 @@ int run_core(WorkerCtx& w) {
                         w.nc->journal_fault.load(std::memory_order_acquire) != 0
                     ? sup::kHwStopCancelOnly : 0U) |
                (killed ? sup::kHwStopKilled : 0U) | (decisions->reconciling() ? sup::kHwStopReconciling : 0U) |
-               (quiesced ? sup::kHwStopShutdown : 0U);
+               (quiesced ? sup::kHwStopShutdown : 0U) | (down ? sup::kHwStopStrategyDown : 0U);
     };
     // The position against each venue, one by one: opposite differences must not cancel out.
     std::array<sup::PositionTrack, sup::kNumVenues> tracks{};
@@ -2575,6 +2601,8 @@ int run_core(WorkerCtx& w) {
                 if (t == protocol::ControlCmdType::STRATEGY_FAULTED) {
                     faulted_pending[c.target_id] = true;
                     w.nc->last_mass_cancel_ns.store(xproc_now_ns(), std::memory_order_relaxed);
+                } else if (t == protocol::ControlCmdType::ARM_TRADING && strategy && cmd_src == sup::CmdSource::SUPERVISOR) {
+                    faulted_pending[c.target_id] = false;  // it has its answer: a late one would be for the next crash
                 } else if (t == protocol::ControlCmdType::ARM_TRADING && !strategy) {
                     if (pressure) {
                         w.nc->journal_recoveries.fetch_add(1, std::memory_order_relaxed);
@@ -2668,6 +2696,7 @@ int run_core(WorkerCtx& w) {
             }
         }
         if (reconciled) {
+            watch_hw_strategy(now);
             hw_step(now, hw_stops());
         }
         w.nc->core_unknown_orders.store(eng->unknown_orders(), std::memory_order_relaxed);
@@ -2815,13 +2844,15 @@ int run_core(WorkerCtx& w) {
             }
         }
 
-        // 5. faulted strategies: report when the mass cancel has fully completed
+        // 5. faulted strategies: report when the mass cancel has fully completed, and nothing can come from the
+        //    hardware any more
         for (unsigned s = 0; s < sup::kNumStrategies; ++s) {
             uint32_t open = 0;
             for (std::size_t m = s; m < sup::kCoreStrategySlots; m += sup::kNumStrategies) {
                 open += eng->open_orders(static_cast<uint16_t>(m));
             }
-            if (faulted_pending[s] && open == 0) {
+            const bool hw_credit = w.nc->hw_rule.strategy_id % sup::kNumStrategies == s && decisions->hw.any_used();
+            if (faulted_pending[s] && open == 0 && !hw_credit) {
                 faulted_pending[s] = false;
                 w.nc->strategy_cancel_done_ns[s].store(xproc_now_ns(), std::memory_order_relaxed);
                 w.nc->strategy_cancel_done[s].fetch_add(1, std::memory_order_release);
@@ -3848,6 +3879,7 @@ int run_hw_sim(WorkerCtx& w) {
     uint64_t rx_frames = 0, tx_frames = 0;
     bool killed = true;  // the core's last kill bit
     uint64_t unkilled_ns = 0;
+    const auto& strategy_down = w.nc->strategy_down_ns[w.nc->hw_rule.strategy_id % sup::kNumStrategies];
     auto flush = [&] {
         for (const auto& e : out.audits) {
             while (!audit.try_push(e)) {
@@ -3893,7 +3925,8 @@ int run_hw_sim(WorkerCtx& w) {
         }
         std::size_t len = 0;
         uint32_t tag = 0;
-        for (int k = 0; k < 256; ++k) {
+        const uint32_t hold = w.nc->fault_hw_hold.load(std::memory_order_acquire);
+        for (int k = 0; k < 256 && (hold & 1U) == 0; ++k) {
             const uint8_t* p = cmd.peek(len, tag);
             if (p == nullptr) {
                 break;
@@ -3904,12 +3937,20 @@ int run_hw_sim(WorkerCtx& w) {
                 dev->mmio_write(m.addr, m.value);
                 if (m.addr == hal::kHalAddrArmKill) {
                     const bool kill = (m.value >> 32U) != 0;
+                    const auto stopped = [&](uint64_t since, std::atomic<uint64_t>& last, std::atomic<uint64_t>& longest) {
+                        const uint64_t took = xproc_now_ns() - since;
+                        last.store(took, std::memory_order_relaxed);
+                        longest.store(std::max(took, longest.load(std::memory_order_relaxed)), std::memory_order_relaxed);
+                    };
                     const uint64_t since = w.nc->md_feed.unsynced_ns.load(std::memory_order_acquire);
                     if (kill && !killed && since > unkilled_ns && w.nc->md_synced.load(std::memory_order_acquire) == 0) {
-                        const uint64_t took = xproc_now_ns() - since;
-                        w.nc->hw_md_stop_ns.store(took, std::memory_order_relaxed);
-                        w.nc->hw_md_stop_max_ns.store(std::max(took, w.nc->hw_md_stop_max_ns.load(std::memory_order_relaxed)),
-                                                      std::memory_order_relaxed);
+                        stopped(since, w.nc->hw_md_stop_ns, w.nc->hw_md_stop_max_ns);
+                    }
+                    if (const uint64_t down = strategy_down.load(std::memory_order_acquire); kill && !killed && down > unkilled_ns) {
+                        stopped(down, w.nc->hw_down_stop_ns, w.nc->hw_down_stop_max_ns);
+                    }
+                    if (kill && !killed) {
+                        w.nc->hw_killed_at_ns.store(xproc_now_ns(), std::memory_order_release);
                     }
                     unkilled_ns = !kill && killed ? xproc_now_ns() : unkilled_ns;
                     killed = kill;
@@ -3923,6 +3964,10 @@ int run_hw_sim(WorkerCtx& w) {
             const uint8_t* p = md.peek(len, tag);
             if (p == nullptr) {
                 break;
+            }
+            if ((hold & 2U) != 0) {
+                md.consume(len);
+                continue;
             }
             // MoldUDP64: session[10] seq[8] count[2] then {len[2] message}...
             if (len >= 20) {
@@ -3944,6 +3989,9 @@ int run_hw_sim(WorkerCtx& w) {
                         ++rx_frames;
                         if (!out.frames.empty() && w.nc->md_synced.load(std::memory_order_acquire) == 0) {
                             w.nc->hw_fired_unsynced.fetch_add(out.frames.size(), std::memory_order_relaxed);
+                        }
+                        if (!out.frames.empty() && strategy_down.load(std::memory_order_acquire) != 0) {
+                            w.nc->hw_fired_strategy_down.fetch_add(out.frames.size(), std::memory_order_relaxed);
                         }
                         flush();
                     }
@@ -4754,6 +4802,7 @@ struct Supervisor {
         nc->snapshot_every = snapshot_every;
         nc->hw_rule = hw_rule;
         nc->hw_wd_timeout_us = hw_wd_us;
+        nc->strategy_leash_ns = strategy_leash_ms * 1'000'000ULL;
         nc->core_reject_breaker = reject_breaker;
         nc->core_refused_cancel_wait_ns = refused_cancel_wait_ns;
         nc->gw_max_order_age_ns = max_order_age_us * 1000U;
@@ -4926,6 +4975,7 @@ struct Supervisor {
             WIFSIGNALED(status) ? "signal" : "exit", WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
         switch (spec.role) {
             case Role::STRATEGY: {
+                strategy_down(spec.instance);
                 strategy_cancel_baseline[spec.instance] = nc->strategy_cancel_done[spec.instance].load(std::memory_order_acquire);
                 send_core_cmd(protocol::ControlCmdType::STRATEGY_FAULTED, spec.instance, protocol::ControlScope::STRATEGY);
                 nc->strategy_faults_sent.fetch_add(1, std::memory_order_relaxed);
@@ -4997,6 +5047,12 @@ struct Supervisor {
         (void)spawn(slot);
     }
 
+    void strategy_down(unsigned s) {
+        if (nc->strategy_down_ns[s].load(std::memory_order_relaxed) == 0) {
+            nc->strategy_down_ns[s].store(xproc_now_ns(), std::memory_order_release);
+        }
+    }
+
     void reap_and_watch() {
         nc->supervisor_heartbeat_ns.store(xproc_now_ns(), std::memory_order_relaxed);
         watch_owner();
@@ -5027,6 +5083,9 @@ struct Supervisor {
                 log("HUNG %s#%u (no heartbeat for %.1f ms) -> SIGKILL", sup::role_name(sup::kSlotSpecs[s].role),
                     sup::kSlotSpecs[s].instance, static_cast<double>(watch[s].silent_ns()) / 1e6);
                 ps.state.store(static_cast<uint32_t>(ProcState::FAULTED));
+                if (sup::kSlotSpecs[s].role == Role::STRATEGY) {
+                    strategy_down(sup::kSlotSpecs[s].instance);
+                }
                 ::kill(pid, SIGKILL);
                 ::kill(pid, SIGCONT);
             }
@@ -5036,6 +5095,7 @@ struct Supervisor {
             if (pending_strategy_rearm[s] && slot_ready(sup::kSlotStrategy0 + s) &&
                 nc->strategy_cancel_done[s].load(std::memory_order_acquire) > strategy_cancel_baseline[s] && nc->core_reconciled.load() != 0) {
                 pending_strategy_rearm[s] = false;
+                nc->strategy_down_ns[s].store(0, std::memory_order_release);  // (core still has it FAULTED)
                 send_core_cmd(protocol::ControlCmdType::ARM_TRADING, s, protocol::ControlScope::STRATEGY);
                 log("strategy %u restarted and mass cancel confirmed -> re-armed", s);
             }
@@ -5043,9 +5103,10 @@ struct Supervisor {
         if (pending_core_rearm && nc->core_reconciled.load() != 0 && slot_ready(nc->ha_primary_slot.load())) {
             pending_core_rearm = false;
             for (unsigned s = 0; s < sup::kNumStrategies; ++s) {
-                if (!pending_strategy_rearm[s]) {
-                    send_core_cmd(protocol::ControlCmdType::ARM_TRADING, s, protocol::ControlScope::STRATEGY);
-                }
+                // The old core may have taken the news of a crash and died before it was on record: say it again.
+                send_core_cmd(pending_strategy_rearm[s] ? protocol::ControlCmdType::STRATEGY_FAULTED
+                                                        : protocol::ControlCmdType::ARM_TRADING,
+                              s, protocol::ControlScope::STRATEGY);
             }
             if (boot_armed) {
                 nc->arm_request.store(1, std::memory_order_release);
@@ -5889,6 +5950,12 @@ int ctl_status(const NodeControl& nc) {
         std::printf("  market data lost -> device off: last %.3f ms, longest %.3f ms, orders sent meanwhile=%llu\n",
                     static_cast<double>(nc.hw_md_stop_ns.load()) / 1e6, static_cast<double>(nc.hw_md_stop_max_ns.load()) / 1e6,
                     static_cast<unsigned long long>(nc.hw_fired_unsynced.load()));
+        if (nc.hw_down_stop_max_ns.load() != 0) {
+            std::printf("  strategy lost -> device off: last %.3f ms, longest %.3f ms, orders sent meanwhile=%llu\n",
+                        static_cast<double>(nc.hw_down_stop_ns.load()) / 1e6,
+                        static_cast<double>(nc.hw_down_stop_max_ns.load()) / 1e6,
+                        static_cast<unsigned long long>(nc.hw_fired_strategy_down.load()));
+        }
     }
     if (nc.account_permits.on() || nc.venue_permits[0].on()) {
         const uint64_t waiting = nc.gw_cancels_waiting[0].load() + nc.gw_cancels_waiting[1].load();
