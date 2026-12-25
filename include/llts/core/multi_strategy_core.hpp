@@ -151,6 +151,7 @@ class MultiStrategyCore {
 public:
     static constexpr std::size_t kHashCap = MaxOrders * 2U;
     static constexpr std::size_t kDedupCap = 65536;
+    static constexpr unsigned kVenueMask = 3;  // up to 4 venues
 
     using Tier1Risk = risk::InlinePreTradeRisk<MaxInstruments, 1, MaxStrategies>;
 
@@ -187,6 +188,7 @@ public:
         for (auto& a : acct_) {
             a = PosState{};
         }
+        venue_pos_ = {};
         ref_px_.fill(0);
         mark_px_.fill(0);
         for (auto& b : book_heads_) {
@@ -973,12 +975,14 @@ public:
                     ap.pending_buy -= q;
                     sp.pos += q;
                     ap.pos += q;
+                    venue_pos_[o.venue & kVenueMask][o.instrument] += q;
                     sp.cash -= px * q;
                 } else {
                     sp.pending_sell -= q;
                     ap.pending_sell -= q;
                     sp.pos -= q;
                     ap.pos -= q;
+                    venue_pos_[o.venue & kVenueMask][o.instrument] -= q;
                     sp.cash += px * q;
                 }
                 ++s.stats.fills;
@@ -1241,6 +1245,10 @@ public:
     }
     [[nodiscard]] int64_t strategy_cash(uint16_t sid, uint32_t inst) const noexcept { return strat_[sid].pos[inst].cash; }
     [[nodiscard]] int64_t account_position(uint32_t inst) const noexcept { return acct_[inst].pos; }
+    // The part of it that was traded at one venue.
+    [[nodiscard]] int64_t venue_position(unsigned venue, uint32_t inst) const noexcept {
+        return venue_pos_[venue & kVenueMask][inst];
+    }
     [[nodiscard]] int64_t account_pending_buy(uint32_t inst) const noexcept { return acct_[inst].pending_buy; }
     [[nodiscard]] int64_t account_pending_sell(uint32_t inst) const noexcept { return acct_[inst].pending_sell; }
     [[nodiscard]] uint32_t open_orders(uint16_t sid) const noexcept { return strat_[sid].open_orders; }
@@ -1265,7 +1273,7 @@ public:
         w.put(index_.get(), sizeof(int32_t) * kHashCap);
         w.put(index_keys_.get(), sizeof(uint64_t) * kHashCap);
         w.put(dedup_.get(), sizeof(uint64_t) * kDedupCap);
-        put_all(w, free_list_, free_top_, retired_, retired_head_, retired_tail_, strat_, acct_, book_heads_, acct_limits_,
+        put_all(w, free_list_, free_top_, retired_, retired_head_, retired_tail_, strat_, acct_, venue_pos_, book_heads_, acct_limits_,
                 ref_px_, mark_px_, stp_policy_, atomic_replace_, armed_, duplicate_execs_, unknown_reports_,
                 live_orders_, unknown_orders_, recall_replaces_);
     }
@@ -1275,7 +1283,7 @@ public:
                r.get(orders_.get(), sizeof(CoreOrder) * MaxOrders) &&
                r.get(cancel_ns_.get(), sizeof(uint64_t) * MaxOrders) && r.get(index_.get(), sizeof(int32_t) * kHashCap) &&
                r.get(index_keys_.get(), sizeof(uint64_t) * kHashCap) && r.get(dedup_.get(), sizeof(uint64_t) * kDedupCap) &&
-               get_all(r, free_list_, free_top_, retired_, retired_head_, retired_tail_, strat_, acct_, book_heads_,
+               get_all(r, free_list_, free_top_, retired_, retired_head_, retired_tail_, strat_, acct_, venue_pos_, book_heads_,
                        acct_limits_, ref_px_, mark_px_, stp_policy_, atomic_replace_, armed_, duplicate_execs_,
                        unknown_reports_, live_orders_, unknown_orders_, recall_replaces_);
     }
@@ -1380,6 +1388,7 @@ private:
         s.pos[o.instrument].pos += signed_q;
         s.pos[o.instrument].cash -= (r.last_price_ticks > 0 ? r.last_price_ticks : o.price) * signed_q;
         acct_[o.instrument].pos += signed_q;
+        venue_pos_[o.venue & kVenueMask][o.instrument] += signed_q;
         ++s.stats.fills;
         return true;
     }
@@ -1848,6 +1857,7 @@ private:
     uint64_t retired_tail_{0};
     std::array<StrategySlot, MaxStrategies> strat_{};
     std::array<PosState, MaxInstruments> acct_{};
+    std::array<std::array<int64_t, MaxInstruments>, kVenueMask + 1U> venue_pos_{};
     std::array<int32_t, MaxInstruments * 2U> book_heads_{};
     AccountLimits acct_limits_{};
     std::array<int64_t, MaxInstruments> ref_px_{};

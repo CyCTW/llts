@@ -581,6 +581,34 @@ int run_exchange_sim(WorkerCtx& w) {
         }
         return n <= before[v][s];
     };
+    const auto die_at = [&](uint32_t point) {
+        if (LLTS_UNLIKELY(w.nc->fault_sim_die_in_fill.load(std::memory_order_relaxed) == point)) {
+            w.nc->fault_sim_die_in_fill.store(0);
+            (void)::raise(SIGKILL);
+        }
+    };
+    // What is left to do for the fill in hand: tell the drop copy, then add it to the total.
+    const auto book_fill = [&](unsigned v, unsigned wait_ms = 0) {
+        sup::VenueFillInHand& f = w.nc->venue_fill_in_hand[v];
+        if (f.step.load(std::memory_order_acquire) == sup::VenueFillInHand::TELL) {
+            die_at(1);
+            bool told = dc[v].try_push(f.report);
+            for (; !told && wait_ms > 0; --wait_ms) {
+                w.heartbeat();
+                sleep_us(1'000);
+                told = dc[v].try_push(f.report);
+            }
+            ++(told ? truth[v].dc_published : truth[v].dc_overflow);
+            die_at(2);
+            f.step.store(sup::VenueFillInHand::TOTAL, std::memory_order_release);
+        }
+        if (f.step.load(std::memory_order_relaxed) == sup::VenueFillInHand::TOTAL) {
+            die_at(3);
+            w.nc->venue_net_fill_ever[v].store(f.total, std::memory_order_release);
+            die_at(4);
+            f.step.store(sup::VenueFillInHand::NONE, std::memory_order_release);
+        }
+    };
     auto on_dc = [&](unsigned v, const sim::ExchangeSimulator::DropCopyRecord& r) {
         Truth& t = truth[v];
         switch (r.exec_type) {
@@ -598,9 +626,10 @@ int run_exchange_sim(WorkerCtx& w) {
                 break;
             case protocol::ExecType::PARTIAL_FILL:
             case protocol::ExecType::FILL: {
+                sup::VenuePosition& pos = w.nc->venue_position[v];
+                pos.begin();  // the new net position and the drop copy of the fill belong together
                 t.net += r.side == protocol::Side::BUY ? r.exec_qty : -r.exec_qty;
-                w.nc->venue_net_fill_ever[v].fetch_add(r.side == protocol::Side::BUY ? r.exec_qty : -r.exec_qty,
-                                                       std::memory_order_relaxed);
+                pos.net[0].store(t.net, std::memory_order_relaxed);
                 if (r.leaves_qty == 0) {
                     t.live.erase(r.client_order_id);
                 } else if (auto it = t.live.find(r.client_order_id); it != t.live.end()) {
@@ -616,11 +645,13 @@ int run_exchange_sim(WorkerCtx& w) {
                                                 r.price_ticks, static_cast<int32_t>(r.exec_qty),
                                                 static_cast<int32_t>(r.leaves_qty), r.instrument_id,
                                                 static_cast<uint8_t>(r.side), r.ts_ns, static_cast<uint16_t>(v));
-                if (dc[v].try_push(x)) {
-                    ++t.dc_published;
-                } else {
-                    ++t.dc_overflow;
-                }
+                sup::VenueFillInHand& f = w.nc->venue_fill_in_hand[v];
+                f.report = x;
+                f.total = w.nc->venue_net_fill_ever[v].load(std::memory_order_relaxed) +
+                          (r.side == protocol::Side::BUY ? r.exec_qty : -r.exec_qty);
+                f.step.store(sup::VenueFillInHand::TELL, std::memory_order_release);
+                book_fill(v);
+                pos.end();
                 break;
             }
             case protocol::ExecType::CANCELED:
@@ -632,6 +663,21 @@ int run_exchange_sim(WorkerCtx& w) {
                 break;
         }
     };
+    // The process before this one may have died in the middle of a fill. Its gateway report is gone with it.
+    for (unsigned v = 0; v < 2; ++v) {
+        book_fill(v, 1'000);
+    }
+    // The trade record of this incarnation starts empty; 0 = no figures.
+    const auto new_record = [&](uint64_t record) {
+        for (unsigned v = 0; v < 2; ++v) {
+            w.nc->venue_position[v].begin();
+            w.nc->venue_position[v].record.store(record, std::memory_order_relaxed);
+            w.nc->venue_position[v].net[0].store(truth[v].net, std::memory_order_relaxed);
+            w.nc->venue_position[v].end();
+        }
+        return record;
+    };
+    uint64_t position_record = new_record(w.nc->fault_sim_no_positions.load() != 0 ? 0 : incarnation);
     v0->set_record_drop_copy(false);
     v0->set_drop_copy_sink([&](const sim::ExchangeSimulator::DropCopyRecord& r) { on_dc(0, r); });
     v1->engine().set_drop_copy_sink([&](const sim::ExchangeSimulator::DropCopyRecord& r) { on_dc(1, r); });
@@ -982,6 +1028,16 @@ int run_exchange_sim(WorkerCtx& w) {
         if (now >= next_fix_timer && !silent[1]) {
             v1->on_timer(now);
             next_fix_timer = now + 100'000'000;
+        }
+        if (const uint64_t rec = w.nc->fault_sim_no_positions.load(std::memory_order_relaxed) != 0 ? 0 : incarnation;
+            LLTS_UNLIKELY(rec != position_record)) {
+            position_record = new_record(rec);
+        }
+        for (unsigned v = 0; v < 2; ++v) {
+            if (LLTS_UNLIKELY(w.nc->fault_sim_untold_fill[v].load(std::memory_order_relaxed) != 0)) {
+                truth[v].net += w.nc->fault_sim_untold_fill[v].exchange(0);
+                (void)new_record(position_record);
+            }
         }
         if (now >= next_pub || last_pass) {
             w.stat(sup::stat::kSimMdPackets, md_packets);
@@ -2110,11 +2166,12 @@ int run_core(WorkerCtx& w) {
     }
     bool faulted_pending[sup::kNumStrategies]{};
     bool quiesced = false;
-    uint64_t next_clock_check = 0;
+    uint64_t next_clock_check = 0, next_position_check = 0;
     // Back-pressure state machine (journal_cancel_only latched by Producer::check / faults):
     //   pressure      : CANCEL_ALL recorded + applied, market reads frozen, NEW rejected
     //   drained       : lag 0 -> fresh reconciliation with both venues
-    //   ready         : no live orders here or at the venues, position == venue fills
+    //   ready         : no live orders here or at the venues, position == venue fills per venue, or the
+    //                   operator has accepted exactly that difference (ctl accept-diff)
     //                   -> journal_recovery_ready + barrier; only an ARM issued after the
     //                   barrier re-arms. A latched journal_fault never recovers in-process.
     bool pressure = false, recovery_started = false;
@@ -2140,11 +2197,119 @@ int run_core(WorkerCtx& w) {
                (killed ? sup::kHwStopKilled : 0U) | (decisions->reconciling() ? sup::kHwStopReconciling : 0U) |
                (quiesced ? sup::kHwStopShutdown : 0U);
     };
-    auto venues_flat = [&] {
-        return eng->live_orders() == 0 && w.nc->venue_live_client_orders[0].load() == 0 &&
-               w.nc->venue_live_client_orders[1].load() == 0 &&
-               eng->account_position(sup::kInstrument) ==
-                   w.nc->venue_net_fill[0].load() + w.nc->venue_net_fill[1].load();
+    // The position against each venue, one by one: opposite differences must not cancel out.
+    std::array<sup::PositionTrack, sup::kNumVenues> tracks{};
+    auto position_cut = [&](unsigned v, uint64_t now) {  // true: tracks[v] was compared just now
+        const sup::VenuePosition& p = w.nc->venue_position[v];
+        if (!reconciled || w.nc->session_active[v].load(std::memory_order_acquire) == 0 || decisions->recon[v].active) {
+            tracks[v].interrupt();
+            return false;
+        }
+        const uint64_t s = p.seq.load(std::memory_order_acquire);
+        const uint64_t record = p.record.load(std::memory_order_relaxed);
+        const int64_t net = p.net[0].load(std::memory_order_relaxed);
+        if (record == 0) {
+            tracks[v].interrupt();
+            return false;
+        }
+        const bool drained = dc[v].peek() == nullptr;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if ((s & 1U) != 0 || !drained || p.seq.load(std::memory_order_relaxed) != s) {
+            return false;
+        }
+        tracks[v].cut(record, eng->venue_position(v, sup::kInstrument) - net, now);
+        return true;
+    };
+    auto accepted_diff = [&](unsigned v) -> const core::AcceptedDiff& {
+        return decisions->accepted_diff[v][sup::kInstrument];
+    };
+    auto diff_accepted = [&](unsigned v) {
+        return accepted_diff(v).record == tracks[v].record && accepted_diff(v).diff == tracks[v].diff;
+    };
+    // RecoveryWait bits; 0 = this one is no reason to wait.
+    auto position_wait = [&](uint64_t now) {
+        uint32_t wait = 0;
+        for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+            if (w.nc->venue_position[v].record.load(std::memory_order_relaxed) == 0) {
+                wait |= sup::kWaitNoFigures;
+            } else if (!position_cut(v, now) || (tracks[v].diff != 0 && !diff_accepted(v))) {
+                wait |= sup::kWaitDiff;
+            }
+        }
+        return wait;
+    };
+    auto orders_wait = [&] {
+        return (eng->live_orders() != 0 ? sup::kWaitOrders : 0U) |
+               (w.nc->venue_live_client_orders[0].load() + w.nc->venue_live_client_orders[1].load() != 0
+                    ? sup::kWaitVenueOrders : 0U);
+    };
+    auto venues_flat = [&](uint64_t now) { return orders_wait() == 0 && position_wait(now) == 0; };
+    auto accept_cmd = [&](unsigned v, int64_t diff, uint64_t record) {
+        auto c = make_cmd(protocol::ControlCmdType::UPDATE_PARAM, core::accepted_diff_target(v, sup::kInstrument),
+                          static_cast<uint8_t>(protocol::ControlScope::GLOBAL), cmd_id++);
+        c.value_ticks = diff;
+        c.param0 = record;
+        return c;
+    };
+    // ctl accept-diff, judged by the numbers of this moment.
+    auto refuse_diff = [&](const protocol::ControlCommand& c, uint64_t now) -> uint32_t {
+        const uint32_t v = (c.target_id >> 8U) & 0xFFU;
+        if (v >= sup::kNumVenues || c.target_id != core::accepted_diff_target(v, sup::kInstrument)) {
+            return sup::kDiffTarget;
+        }
+        if (w.nc->session_active[v].load(std::memory_order_acquire) == 0) {
+            return sup::kDiffSession;
+        }
+        if (!reconciled || decisions->recon[v].active) {
+            return sup::kDiffReconciling;
+        }
+        if (w.nc->venue_position[v].record.load(std::memory_order_relaxed) == 0) {
+            return sup::kDiffNoFigures;
+        }
+        if (eng->unknown_orders() != 0) {
+            return sup::kDiffUnknownOrders;
+        }
+        if (!position_cut(v, now) || !tracks[v].settled()) {
+            return sup::kDiffMoving;
+        }
+        return tracks[v].diff == c.value_ticks ? 0U : sup::kDiffOther;
+    };
+    // Compare, end an acceptance that no longer fits, and publish.
+    auto watch_positions = [&](uint64_t now) {
+        for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+            const bool cut = position_cut(v, now);
+            const sup::PositionTrack& t = tracks[v];
+            if (accepted_diff(v).record != 0 && cut && t.settled() && !diff_accepted(v)) {
+                std::fprintf(stderr, "[core] the accepted position difference %lld of venue %u no longer holds: %s\n",
+                             static_cast<long long>(accepted_diff(v).diff), v,
+                             accepted_diff(v).record != t.record ? "the venue has started over" : "the difference has changed");
+                auto c = accept_cmd(v, 0, 0);
+                set_param(c);
+            }
+            sup::PositionReport& r = w.nc->position_report[v][0];
+            const bool known = w.nc->venue_position[v].record.load(std::memory_order_relaxed) != 0;
+            if (!known) {
+                r.core.store(eng->venue_position(v, sup::kInstrument), std::memory_order_relaxed);
+            }
+            if (cut) {
+                r.core.store(eng->venue_position(v, sup::kInstrument), std::memory_order_relaxed);
+                r.venue.store(eng->venue_position(v, sup::kInstrument) - t.diff, std::memory_order_relaxed);
+                r.diff.store(t.diff, std::memory_order_relaxed);
+                r.record.store(t.record, std::memory_order_relaxed);
+                r.since_ns.store(t.since_ns, std::memory_order_relaxed);
+                r.as_of_ns.store(now, std::memory_order_relaxed);
+            }
+            r.accepted.store(accepted_diff(v).diff, std::memory_order_relaxed);
+            r.accepted_ns.store(accepted_diff(v).ts_ns, std::memory_order_relaxed);
+            if (!known) {
+                r.state.store(static_cast<uint32_t>(sup::PositionState::UNKNOWN), std::memory_order_release);
+            } else if (cut && t.settled()) {
+                r.state.store(static_cast<uint32_t>(t.diff == 0        ? sup::PositionState::EQUAL
+                                                    : diff_accepted(v) ? sup::PositionState::ACCEPTED
+                                                                       : sup::PositionState::OPEN),
+                              std::memory_order_release);
+            }
+        }
     };
     auto sessions_up = [&] {
         return w.nc->session_active[0].load() != 0 && w.nc->session_active[1].load() != 0;
@@ -2253,7 +2418,7 @@ int run_core(WorkerCtx& w) {
                         !w.nc->quiesce.load(std::memory_order_acquire) &&
                         (!pressure ? wal.can_admit()
                                    : w.nc->journal_recovery_ready.load(std::memory_order_acquire) != 0 &&
-                                         c.header.ts_ns > recovery_barrier && wal.healthy(now) && venues_flat() &&
+                                         c.header.ts_ns > recovery_barrier && wal.healthy(now) && venues_flat(now) &&
                                          sessions_up() && w.nc->md_synced.load(std::memory_order_acquire) != 0);
                     const sup::ArmInputs arm_in{
                         .reconciled = reconciled,
@@ -2282,6 +2447,15 @@ int run_core(WorkerCtx& w) {
                     }
                 } else if (t == protocol::ControlCmdType::RECONCILE_REQUEST && c.target_id < sup::kNumVenues) {
                     apply = true;
+                } else if (t == protocol::ControlCmdType::UPDATE_PARAM && cmd_src == sup::CmdSource::CTRL &&
+                           (c.target_id & 0xFFU) == core::kParamAcceptedDiff) {
+                    reject_mask = arm.on_strategy_arm(cmd_src, c);
+                    reject_mask |= reject_mask == 0 ? refuse_diff(c, now) : 0U;
+                    if (reject_mask == 0) {
+                        apply = true;
+                        scrubbed.param0 = tracks[(c.target_id >> 8U) & 0xFFU].record;
+                        scrubbed.header.ts_ns = now;
+                    }
                 } else if (t == protocol::ControlCmdType::CANCEL_ALL) {
                     apply = true;  // Group C decision 8 (S14): operator emergency stop, always applied
                 }
@@ -2414,12 +2588,37 @@ int run_core(WorkerCtx& w) {
                 for (unsigned v = 0; v < sup::kNumVenues; ++v) {
                     start_recon(v, now);
                 }
-            } else if (venues_flat() && wal.healthy(now)) {
+            } else if (venues_flat(now) && wal.healthy(now)) {
                 recovery_barrier = xproc_now_ns();
                 w.nc->core_reconciled.store(1, std::memory_order_release);
                 w.nc->journal_recovery_ready.store(1, std::memory_order_release);
                 mkt.resync(mcur);  // market reads resume at the latest publication after re-ARM
             }
+        }
+
+        if (now >= next_position_check || pressure) {
+            next_position_check = now + 1'000'000;
+            watch_positions(now);
+        }
+        if (LLTS_UNLIKELY(pressure || w.nc->recovery_wait.load(std::memory_order_relaxed) != 0)) {
+            uint32_t wait = 0;
+            if (pressure) {
+                const bool ready = w.nc->journal_recovery_ready.load(std::memory_order_relaxed) != 0;
+                wait = (w.nc->journal_fault.load() != 0 ? sup::kWaitFault : 0U) |
+                       ((ready || wal.idle()) && wal.healthy(now) ? 0U : sup::kWaitJournal) |
+                       (sessions_up() ? 0U : sup::kWaitSession) |
+                       (!reconciled || decisions->reconciling() || (!recovery_started && !ready) ? sup::kWaitRecon : 0U) |
+                       orders_wait() | (w.nc->md_synced.load(std::memory_order_acquire) == 0 ? sup::kWaitMarket : 0U);
+                // What was seen last: right now a reconciliation may be running.
+                for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+                    const auto st = static_cast<sup::PositionState>(w.nc->position_report[v][0].state.load(std::memory_order_relaxed));
+                    wait |= st == sup::PositionState::UNKNOWN ? sup::kWaitNoFigures
+                            : st == sup::PositionState::OPEN  ? sup::kWaitDiff : 0U;
+                }
+                wait = wait == 0 ? sup::kWaitArm : wait;
+            }
+            w.nc->recovery_since_ns.store(pressure ? pressure_ns : 0, std::memory_order_relaxed);
+            w.nc->recovery_wait.store(wait, std::memory_order_release);
         }
 
         // 3. market data -> SOR quotes. All available snapshots are consumed; only the newest
@@ -3775,7 +3974,7 @@ int run_ctrl(WorkerCtx& w) {
     uint64_t id = (static_cast<uint64_t>(w.slot->generation.load()) << 32) | 1U;
     // Group C decision 7: CLI requests newer than the last ack are forwarded. A ctrl crash
     // between push and ack makes its replacement forward that request again under a new
-    // command id; every forwarded type (ARM / DISARM / KILL_SWITCH / CANCEL_ALL / RECONCILE) is
+    // command id; every forwarded type (ARM / DISARM / KILL_SWITCH / CANCEL_ALL / RECONCILE / accept-diff) is
     // idempotent.
     while (!w.stop()) {
         w.heartbeat();
@@ -3801,7 +4000,8 @@ int run_ctrl(WorkerCtx& w) {
             const bool supported =
                 t == protocol::ControlCmdType::ARM_TRADING || t == protocol::ControlCmdType::DISARM_TRADING ||
                 t == protocol::ControlCmdType::KILL_SWITCH || t == protocol::ControlCmdType::CANCEL_ALL ||
-                (t == protocol::ControlCmdType::RECONCILE_REQUEST && scope == protocol::ControlScope::GATEWAY);
+                (t == protocol::ControlCmdType::RECONCILE_REQUEST && scope == protocol::ControlScope::GATEWAY) ||
+                (t == protocol::ControlCmdType::UPDATE_PARAM && (target & 0xFFU) == core::kParamAcceptedDiff);
             sup::CliAck ack = sup::CliAck::REFUSED;
             uint64_t cmd_id = 0;
             if (supported) {
@@ -3921,6 +4121,16 @@ std::string self_exe_path(const char* argv0) {
 
 constexpr const char* kSessionName[sup::kNumVenues] = {"OUCH", "FIX"};
 
+std::string recovery_wait_text(uint32_t wait) {
+    std::string s;
+    for (const auto& t : sup::kRecoveryWaitText) {
+        if ((wait & t.bit) != 0) {
+            s += std::string(" [") + t.text + "]";
+        }
+    }
+    return s;
+}
+
 struct Supervisor {
     std::string exe;
     std::string run_dir;
@@ -3939,6 +4149,16 @@ struct Supervisor {
         uint64_t next_ns{0};
         uint64_t restarts{0};
     } md_log;
+    struct PositionLog {
+        uint32_t state{~0U};  // sup::PositionState as logged last
+        int64_t diff{0};
+    } position_log[sup::kNumVenues];
+    struct RecoveryLog {
+        uint32_t wait{0};  // sup::RecoveryWait as logged last; 0 = nothing logged
+        uint64_t last_ns{0};
+        uint64_t next_ns{0};
+        uint64_t since_ns{0};
+    } recovery_log;
     uint64_t duration_ms{0};
     uint64_t md_rate{0};
     uint64_t quote_interval_us{0};
@@ -4122,6 +4342,58 @@ struct Supervisor {
             md_log.since_ns = md_log.down != 0 ? md_log.since_ns : since;
             md_log.next_ns = now + (md_log.down != 0 ? 30'000'000'000ULL : 5'000'000'000ULL);
             md_log.down = why;
+        }
+    }
+
+    // A position difference to a venue that nobody has accepted, and why the node stays in CANCEL_ONLY.
+    void watch_positions() {
+        if (nc->stage.load() < 5) {
+            return;
+        }
+        const uint64_t now = xproc_now_ns();
+        for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+            const sup::PositionReport& r = nc->position_report[v][0];
+            const uint32_t state = r.state.load(std::memory_order_acquire);
+            const int64_t diff = r.diff.load();
+            PositionLog& l = position_log[v];
+            if (state == l.state && (state != static_cast<uint32_t>(sup::PositionState::OPEN) || diff == l.diff)) {
+                continue;
+            }
+            const bool first = l.state == ~0U;
+            l = {state, diff};
+            const auto n = [](int64_t x) { return static_cast<long long>(x); };
+            switch (static_cast<sup::PositionState>(state)) {
+                case sup::PositionState::UNKNOWN:
+                    log("position %s instrument %u: here %lld, the venue gives no figures: it cannot be compared",
+                        kSessionName[v], sup::kInstrument, n(r.core.load()));
+                    break;
+                case sup::PositionState::EQUAL:
+                    if (!first) {
+                        log("position %s instrument %u: no difference to the venue", kSessionName[v], sup::kInstrument);
+                    }
+                    break;
+                case sup::PositionState::ACCEPTED:
+                    log("position %s instrument %u: difference %+lld accepted by the operator", kSessionName[v],
+                        sup::kInstrument, n(diff));
+                    break;
+                case sup::PositionState::OPEN:
+                    log("POSITION DIFFERENCE %s instrument %u: here %lld, venue %lld, difference %+lld, not accepted. "
+                        "After a journal back-pressure the node stays in CANCEL_ONLY until it is (ctl %s accept-diff %s %lld)",
+                        kSessionName[v], sup::kInstrument, n(r.core.load()), n(r.venue.load()), n(diff), names.n.tag,
+                        kSessionName[v], n(diff));
+                    break;
+            }
+        }
+        const uint32_t wait = nc->recovery_wait.load(std::memory_order_acquire);
+        const uint64_t since = nc->recovery_since_ns.load();
+        if (wait != 0 && since != 0 && now > since + 1'000'000'000ULL &&
+            (now >= recovery_log.next_ns || ((wait & ~recovery_log.wait) != 0 && now >= recovery_log.last_ns + 2'000'000'000ULL))) {
+            log("%sCANCEL_ONLY for %.1f s, waiting for:%s", recovery_log.wait != 0 ? "still in " : "",
+                static_cast<double>(now - since) / 1e9, recovery_wait_text(wait).c_str());
+            recovery_log = {wait, now, now + (recovery_log.wait != 0 ? 30'000'000'000ULL : 5'000'000'000ULL), since};
+        } else if (since == 0 && recovery_log.wait != 0) {
+            log("CANCEL_ONLY is over after %.1f s", static_cast<double>(now - recovery_log.since_ns) / 1e9);
+            recovery_log = {};
         }
     }
 
@@ -4540,6 +4812,7 @@ struct Supervisor {
         watch_backlog();
         watch_sessions();
         watch_market();
+        watch_positions();
         for (unsigned v = 0; v < sup::kNumVenues; ++v) {
             // Also while core is still reconciling (boot, takeover, journal recovery): the gateway that died may
             // have taken core's request with it, and core would wait for that answer forever. Core starts over
@@ -5277,6 +5550,30 @@ int ctl_status(const NodeControl& nc) {
                 static_cast<unsigned long long>(nc.core_unknown_orders.load()), nc.core_reconciled.load(),
                 nc.hw_device_ready.load(), static_cast<unsigned long long>(nc.hw_fired.load()),
                 static_cast<long long>(nc.hw_reserved.load()));
+    const uint64_t now_ns = xproc_now_ns();
+    const auto ago = [now_ns](uint64_t t) { return now_ns > t ? static_cast<double>(now_ns - t) / 1e9 : 0.0; };
+    if (const uint64_t since = nc.recovery_since_ns.load(); since != 0) {
+        std::printf("CANCEL_ONLY for %.1f s, waiting for:%s\n", ago(since), recovery_wait_text(nc.recovery_wait.load()).c_str());
+    }
+    for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+        const sup::PositionReport& r = nc.position_report[v][0];
+        const auto state = static_cast<sup::PositionState>(r.state.load(std::memory_order_acquire));
+        const auto n = [](const std::atomic<int64_t>& x) { return static_cast<long long>(x.load()); };
+        std::printf("position %-4s instrument=%u  here=%lld ", kSessionName[v], sup::kInstrument, n(r.core));
+        if (state == sup::PositionState::UNKNOWN) {
+            std::printf(nc.venue_position[v].record.load() == 0 ? " the venue gives no figures: CANNOT BE COMPARED" : " not compared yet");
+        } else {
+            std::printf("venue=%lld  difference=%+lld %s  compared %.1f s ago", n(r.venue), n(r.diff),
+                        state == sup::PositionState::EQUAL      ? "ok"
+                        : state == sup::PositionState::ACCEPTED ? "accepted"
+                                                                : "NOT ACCEPTED",
+                        ago(r.as_of_ns.load()));
+        }
+        if (const uint64_t t = r.accepted_ns.load(); t != 0) {
+            std::printf("  accepted: %+lld %.0f s ago", n(r.accepted), ago(t));
+        }
+        std::printf("\n");
+    }
     if (nc.hw_rule.enabled != 0) {
         const uint32_t stop = nc.hw_stop.load();
         std::printf("hardware rule: %s", stop == 0 ? "allowed" : "STOPPED by");
@@ -5397,8 +5694,9 @@ int ctl_stats(const NodeControl& nc, uint64_t timeout_ms) {
 
 // Submit one command through the mailbox; returns 0 applied, 4 refused / rejected / ignored,
 // 5 timeout.
+// refused_by: gets the reasons of a refusal instead of having them printed.
 int ctl_submit(NodeControl& nc, protocol::ControlCmdType t, protocol::ControlScope scope, uint32_t target,
-               int64_t value, uint64_t op, uint64_t timeout_ms) {
+               int64_t value, uint64_t op, uint64_t timeout_ms, uint32_t* refused_by = nullptr) {
     const auto me = static_cast<int32_t>(::getpid());
     const bool owned = cli_wait(timeout_ms, [&] {
         int32_t cur = 0;
@@ -5446,6 +5744,10 @@ int ctl_submit(NodeControl& nc, protocol::ControlCmdType t, protocol::ControlSco
     const bool mine = nc.ctrl_result_command_id.load(std::memory_order_acquire) == id;
     const auto r = static_cast<sup::CtrlResult>(nc.ctrl_result.load(std::memory_order_relaxed));
     const uint32_t mask = nc.ctrl_result_mask.load(std::memory_order_relaxed);
+    if (refused_by != nullptr && mine && r == sup::CtrlResult::REJECTED) {
+        *refused_by = mask;
+        return 4;
+    }
     const char* rs = !mine                           ? "answered (later command already decided)"
                      : r == sup::CtrlResult::APPLIED  ? "APPLIED"
                      : r == sup::CtrlResult::REJECTED ? "REJECTED"
@@ -5456,10 +5758,43 @@ int ctl_submit(NodeControl& nc, protocol::ControlCmdType t, protocol::ControlSco
     return !mine || r == sup::CtrlResult::APPLIED ? 0 : 4;
 }
 
+// ctl accept-diff: the core compares with its own numbers of that moment. Fills on their way settle
+// within a moment, so "still changing" is asked again until the timeout.
+int ctl_accept_diff(NodeControl& nc, uint32_t venue, uint32_t instrument, int64_t diff, uint64_t op, uint64_t timeout_ms) {
+    const uint64_t deadline = xproc_now_ns() + timeout_ms * 1'000'000ULL;
+    uint32_t why = 0;
+    for (;;) {
+        why = 0;
+        const int rc = ctl_submit(nc, protocol::ControlCmdType::UPDATE_PARAM, protocol::ControlScope::GLOBAL,
+                                  core::accepted_diff_target(venue, instrument), diff, op, timeout_ms, &why);
+        if (why == 0) {
+            return rc;
+        }
+        if (why != sup::kDiffMoving || xproc_now_ns() > deadline) {
+            break;
+        }
+        sleep_us(20'000);
+    }
+    std::fprintf(stderr, "ctl: difference %+lld NOT accepted:", static_cast<long long>(diff));
+    for (const auto& t : sup::kDiffRefusedText) {
+        if ((why & t.bit) != 0) {
+            std::fprintf(stderr, " %s", t.text);
+        }
+    }
+    if ((why & sup::kDiffOther) != 0) {
+        const sup::PositionReport& r = nc.position_report[venue][0];
+        std::fprintf(stderr, " (here %lld, venue %lld, difference %+lld)", static_cast<long long>(r.core.load()),
+                     static_cast<long long>(r.venue.load()), static_cast<long long>(r.diff.load()));
+    }
+    std::fprintf(stderr, (why & 0xFFFFU) != 0 ? " (reject_mask=0x%x)\n" : "\n", why);
+    return 4;
+}
+
 int ctl_main(int argc, char** argv) {
     if (argc < 4) {
         std::fprintf(stderr,
                      "usage: %s ctl <tag> status|stats|arm|disarm|kill|restore|reconcile VENUE|estop|oob-kill|oob-reset\n"
+                     "       accept-diff OUCH|FIX DIFFERENCE   (position here minus venue, see status)\n"
                      "       [--strategy N | --instrument N] [--operator N] [--timeout-ms N]\n",
                      argv[0]);
         return 1;
@@ -5480,6 +5815,23 @@ int ctl_main(int argc, char** argv) {
         scope = protocol::ControlScope::GATEWAY;
         target = static_cast<uint32_t>(std::strtoul(argv[4], nullptr, 10));
         i = 5;
+    }
+    uint32_t diff_venue = 0;
+    int64_t diff = 0;
+    if (verb == "accept-diff") {
+        const std::string venue = argc > 4 ? argv[4] : "";
+        char* end = nullptr;
+        errno = 0;
+        diff = argc > 5 ? std::strtoll(argv[5], &end, 10) : 0;
+        while (diff_venue < sup::kNumVenues && venue != kSessionName[diff_venue]) {
+            ++diff_venue;
+        }
+        if (diff_venue == sup::kNumVenues || end == nullptr || end == argv[5] || *end != '\0' || errno != 0) {
+            std::fprintf(stderr, "ctl: accept-diff needs a venue (OUCH or FIX) and the difference shown by status, "
+                                 "e.g. accept-diff OUCH 17\n");
+            return 1;
+        }
+        i = 6;
     }
     for (; i < argc; i += 2) {
         const std::string a = argv[i];
@@ -5528,6 +5880,10 @@ int ctl_main(int argc, char** argv) {
     }
     if (verb == "kill" || verb == "restore") {
         return ctl_submit(nc, T::KILL_SWITCH, scope, target, verb == "restore" ? 1 : 0, op, timeout_ms);
+    }
+    if (verb == "accept-diff") {
+        return ctl_accept_diff(nc, diff_venue, scope == protocol::ControlScope::INSTRUMENT ? target : sup::kInstrument, diff,
+                               op, timeout_ms);
     }
     if (verb == "reconcile") {
         return ctl_submit(nc, T::RECONCILE_REQUEST, scope, target, 0, op, timeout_ms);

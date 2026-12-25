@@ -18,6 +18,7 @@
 #include "llts/ha/ha_fencing.hpp"
 #include "llts/protocol/canonical_events.hpp"
 #include "llts/risk/rate_window.hpp"
+#include "llts/supervisor/position_check.hpp"
 
 namespace llts::sup {
 
@@ -755,6 +756,8 @@ struct NodeControl {
     std::atomic<uint32_t> journal_cancel_only{0};
     std::atomic<uint32_t> journal_fault{0};
     std::atomic<uint32_t> journal_recovery_ready{0};
+    std::atomic<uint32_t> recovery_wait{0};       // core, in CANCEL_ONLY: RecoveryWait bits
+    std::atomic<uint64_t> recovery_since_ns{0};   // ... since then; 0 = not in CANCEL_ONLY
     std::atomic<uint32_t> core_done{0};
     alignas(kCacheLineSize) std::atomic<uint64_t> journal_appended{0};
     std::atomic<uint64_t> journal_durable{0};
@@ -795,6 +798,13 @@ struct NodeControl {
     // Exchange-side truth published by exchange-sim
     std::atomic<int64_t> venue_net_fill[kNumVenues]{};       // since exchange-sim (re)started: a restart loses its trades
     std::atomic<int64_t> venue_net_fill_ever[kNumVenues]{};  // over all restarts (tests)
+    VenueFillInHand venue_fill_in_hand[kNumVenues]{};
+    VenuePosition venue_position[kNumVenues]{};
+    PositionReport position_report[kNumVenues][kNodeInstruments]{};  // written by core
+    // Fault injection: the venues give no position; a venue trades N (signed) and nobody is told.
+    std::atomic<uint32_t> fault_sim_no_positions{0};
+    std::atomic<int32_t> fault_sim_untold_fill[kNumVenues]{};
+    std::atomic<uint32_t> fault_sim_die_in_fill{0};  // 1-4: killed at that point of the next fill it books
     std::atomic<uint64_t> venue_last_order[kNumVenues][kCoreStrategySlots]{};  // highest sequence accepted per strategy
     exec::fix::FixSeqPersist sim_fix_seq{};                  // exchange-sim's side of the FIX session
     std::atomic<uint64_t> venue_acks[kNumVenues]{};

@@ -321,7 +321,7 @@ session 斷線、對帳中或 ord-gw 重啟時沒有人讀訂單環，環裡的�
 **交易所遺失成交記錄時。** 對帳只比對場上委託，不比對成交，所以不會報錯，部位以 core 的帳本為準。模擬交易所重啟後，`venue_net_fill` 從 0 開始，和 core 的部位差了重啟前的成交，這會造成兩個結果：
 
 - 節點結束時的 `summary: core_pos=… venue_net=…` 兩個數字不同。
-- [WAL 反壓](/specs/journal-backpressure)恢復時要求兩者相等，因此交易所重啟後若再發生反壓，節點會停在 `CANCEL_ONLY`，不會自動恢復。狀態只顯示 `cancel_only=1`，沒有寫出原因；需要核對部位後重新啟動節點。
+- supervisor 記錄 `POSITION DIFFERENCE`，狀態顯示 `NOT ACCEPTED`。交易照常，但之後若發生 [WAL 反壓](/specs/journal-backpressure#position-diff)，節點會停在 `CANCEL_ONLY`，直到操作人員核對部位並以 `ctl <tag> accept-diff` 確認。可以提前確認。
 
 **行情。** 行情序號同樣會從頭開始，處理方式見[行情重新開始](#feed-restart)。
 

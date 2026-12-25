@@ -159,7 +159,8 @@ struct Node {
     }
     // llts_node ctl <tag> <command>: its exit code.
     int command(const std::string& command) const {
-        return std::system((std::string(LLTS_NODE_PATH) + " ctl " + tag + " " + command + " > /dev/null 2>&1").c_str());
+        const int rc = std::system((std::string(LLTS_NODE_PATH) + " ctl " + tag + " " + command + " > /dev/null 2>&1").c_str());
+        return WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
     }
     std::string status() const {
         const std::string out = run_dir + ".status";
