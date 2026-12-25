@@ -197,6 +197,18 @@ inline constexpr uint32_t kParamAccountRate = 4;
 inline constexpr uint32_t kParamVenueRate = 5;
 // --refused-cancel-wait-ms: TradingCoreConfig::refused_cancel_wait_ns (value_ticks = ns; 0 = off)
 inline constexpr uint32_t kParamRefusedCancelWait = 6;
+// ctl accept-diff: the operator has checked that the position here and the net fills of a venue differ
+// by value_ticks (here minus venue). param0 = the venue's trade record it was compared with, 0 = the
+// acceptance ends; param1 = operator. Venue and instrument are part of the target.
+inline constexpr uint32_t kParamAcceptedDiff = 7;
+[[nodiscard]] inline constexpr uint32_t accepted_diff_target(uint32_t venue, uint32_t instrument) noexcept {
+    return (instrument << 16U) | ((venue & 0xFFU) << 8U) | kParamAcceptedDiff;
+}
+struct AcceptedDiff {
+    int64_t diff;
+    uint64_t record;  // 0: none
+    uint64_t ts_ns;
+};
 
 template <typename Traits>
 class TradingCore {
@@ -245,6 +257,8 @@ public:
     static constexpr uint64_t kRefusedCancelGapNs = 1'000'000'000ULL;
     std::array<uint64_t, Traits::kVenues> last_recon_ns{};
     uint64_t doubted_cancels{0};
+    // Position differences the operator has accepted, by venue and instrument.
+    std::array<std::array<AcceptedDiff, Traits::kInstruments>, Traits::kVenues> accepted_diff{};
     // HAL-01 (Group C decision 6): credit handed to the hardware fast path.
     HwCreditLedger hw{};
     // Message limits of the account and of each connection. Every message the core causes counts, its
@@ -395,6 +409,7 @@ public:
         last_ack_timeout_venues = 0;
         last_recon_ns = {};
         doubted_cancels = 0;
+        accepted_diff = {};
         hw = HwCreditLedger{};
         account_rate = {};
         venue_rate = {};
@@ -641,10 +656,10 @@ public:
         const bool terminal = o && is_terminal(o->state);
         const uint8_t venue = o ? o->venue : 0;
         const auto et0 = static_cast<protocol::ExecType>(r.exec_type);
-        // A fill id applied before (gateway redelivery, or the drop copy got there first) is never
-        // passed to the strategy a second time.
+        // A fill applied before (gateway redelivery, or the drop copy got there first) is never passed to
+        // the strategy a second time, nor one that is not counted because its ExecID was used for another.
         const bool dup_fill = (et0 == protocol::ExecType::FILL || et0 == protocol::ExecType::PARTIAL_FILL) &&
-                              eng.seen_exec(r.exec_id);
+                              !fresh(eng.match_exec(r));
         // CANCEL_REJECTED answers a cancel or a replace; the wire often does not say which. Only the
         // core knows (one change per order in flight), and the strategy side cannot guess: the
         // core also cancels on its own. So a refused replace leaves here naming its successor in
@@ -722,6 +737,11 @@ public:
         return true;
     }
 
+    // Is this fill to be counted: a new ExecID, or one that was used for another order before?
+    [[nodiscard]] static bool fresh(typename Engine::ExecMatch m) noexcept {
+        return m == Engine::ExecMatch::NEW || m == Engine::ExecMatch::OTHER_ORDER;
+    }
+
     // GW-01: one fill from venue v's drop copy (exchange truth, independent of the gateway). It is
     // applied exactly like a gateway report when the order is a live order of that venue and the
     // fill id is new; the gateway's copy then de-duplicates. That includes a replace successor
@@ -737,11 +757,16 @@ public:
         if (et != protocol::ExecType::FILL && et != protocol::ExecType::PARTIAL_FILL) {
             return false;
         }
-        if (eng.seen_exec(r.exec_id)) {
+        const CoreOrder* o = eng.order(r.client_order_id);
+        const auto match = eng.match_exec(r);
+        if (LLTS_UNLIKELY(match == Engine::ExecMatch::CONFLICT && (o != nullptr || !is_hw_clord(r.client_order_id)))) {
+            eng.note_conflict(r);  // (a hardware order may not be on record yet: the gateway's copy decides)
+            return false;
+        }
+        if (match == Engine::ExecMatch::REPEATED) {
             ++dropcopy_seen;
             return false;
         }
-        const CoreOrder* o = eng.order(r.client_order_id);
         const bool unproven = o != nullptr && o->state == CoreOrderState::PENDING_SUCCESSOR && r.last_qty <= 0;
         const bool closed = o != nullptr && is_terminal(o->state) &&
                             (r.exec_id == 0 || r.last_qty <= 0 || eng.closed_leaves(r.client_order_id) <= 0);
@@ -900,7 +925,13 @@ public:
                 break;
             case protocol::ControlCmdType::UPDATE_PARAM:
                 // Recorded parameters (replay and snapshots see the same value as the live core).
-                if (c.target_id == kParamRejectBreaker && c.value_ticks >= 0) {
+                if ((c.target_id & 0xFFU) == kParamAcceptedDiff) {
+                    const uint32_t v = (c.target_id >> 8U) & 0xFFU, inst = c.target_id >> 16U;
+                    if (v < kVenues && inst < Traits::kInstruments) {
+                        accepted_diff[v][inst] =
+                            c.param0 == 0 ? AcceptedDiff{} : AcceptedDiff{c.value_ticks, c.param0, c.header.ts_ns};
+                    }
+                } else if (c.target_id == kParamRejectBreaker && c.value_ticks >= 0) {
                     cfg_.max_consecutive_rejects = static_cast<uint32_t>(c.value_ticks);
                 } else if (c.target_id == kParamRefusedCancelWait && c.value_ticks >= 0) {
                     cfg_.refused_cancel_wait_ns = static_cast<uint64_t>(c.value_ticks);
@@ -1070,7 +1101,7 @@ public:
             oi.side = r.side;
             oi.action = static_cast<uint8_t>(protocol::OrderAction::NEW);
             oi.strategy_id = exec::OrderIdCodec::strategy_id(clord);
-            if (eng.restore_order(oi)) {
+            if (eng.adopt_order(oi)) {
                 ++orphans;
                 ++sor.venue(v).outstanding;
                 s.record(Kind::ADOPT_ORDER, oi);
@@ -1155,7 +1186,7 @@ public:
         Engine::put_all(w, sor, local_seq, ghosts, orphans, dropcopy_applied, consec_rejects, reject_breaker_trips,
                         dropcopy_seen, dropcopy_deferred, late_fills, taken_back, taken_back_unseen,
                         recon_leaves_breaks, foreign_intents, last_quote_mid, last_quote_ns, prev_venue_healthy,
-                        next_ack_scan_ns, last_ack_timeout_venues, last_recon_ns, doubted_cancels, cfg_, epoch_, hw, account_rate, venue_rate, limited_,
+                        next_ack_scan_ns, last_ack_timeout_venues, last_recon_ns, doubted_cancels, accepted_diff, cfg_, epoch_, hw, account_rate, venue_rate, limited_,
                         clock_ns_);
         return true;
     }
@@ -1169,7 +1200,7 @@ public:
                Engine::get_all(r, sor, local_seq, ghosts, orphans, dropcopy_applied, consec_rejects, reject_breaker_trips,
                                dropcopy_seen, dropcopy_deferred, late_fills, taken_back, taken_back_unseen,
                                recon_leaves_breaks, foreign_intents, last_quote_mid, last_quote_ns, prev_venue_healthy,
-                               next_ack_scan_ns, last_ack_timeout_venues, last_recon_ns, doubted_cancels, cfg_, epoch_, hw, account_rate, venue_rate,
+                               next_ack_scan_ns, last_ack_timeout_venues, last_recon_ns, doubted_cancels, accepted_diff, cfg_, epoch_, hw, account_rate, venue_rate,
                                limited_, clock_ns_);
     }
 
@@ -1224,7 +1255,7 @@ public:
                     return true;
                 }
                 if (o.action == static_cast<uint8_t>(protocol::OrderAction::NEW)) {
-                    if (!eng.restore_order(o)) {
+                    if (!(k == Kind::ADOPT_ORDER ? eng.adopt_order(o) : eng.restore_order(o))) {
                         return false;
                     }
                     ++sor.venue(o.header.src_id).outstanding;
@@ -1401,6 +1432,17 @@ public:
         mix(dropcopy_deferred);
         mix(recon_leaves_breaks);
         mix(late_fills);
+        mix(eng.exec_reuse().counted);
+        mix(eng.exec_reuse().conflicts);
+        mix(eng.exec_reuse().evicted);
+        for (const auto& v : accepted_diff) {
+            for (const AcceptedDiff& d : v) {
+                if (d.record != 0) {
+                    mix(d.diff);
+                    mix(d.record);
+                }
+            }
+        }
         mix(taken_back);
         mix(taken_back_unseen);
         if (rate_limited()) {

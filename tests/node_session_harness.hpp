@@ -6,6 +6,7 @@
 #include "tests/test_framework.hpp"
 
 #include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -159,25 +160,32 @@ struct Node {
     }
     // llts_node ctl <tag> <command>: its exit code.
     int command(const std::string& command) const {
-        return std::system((std::string(LLTS_NODE_PATH) + " ctl " + tag + " " + command + " > /dev/null 2>&1").c_str());
+        const int rc = std::system((std::string(LLTS_NODE_PATH) + " ctl " + tag + " " + command + " > /dev/null 2>&1").c_str());
+        return WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
     }
-    std::string status() const {
-        const std::string out = run_dir + ".status";
-        (void)std::system((std::string(LLTS_NODE_PATH) + " ctl " + tag + " status > " + out + " 2>&1").c_str());
+    // The same with what it prints.
+    std::string output(const std::string& command, int* code = nullptr) const {
+        const std::string out = run_dir + ".ctl";
+        const int rc = std::system((std::string(LLTS_NODE_PATH) + " ctl " + tag + " " + command + " > " + out + " 2>&1").c_str());
+        if (code != nullptr) {
+            *code = WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
+        }
         std::string s = slurp(out);
         (void)std::system(("rm -f " + out).c_str());
         return s;
     }
+    std::string status() const { return output("status"); }
     // Everything canceled; core, venue and positions agree; nothing was sent twice or before its time.
-    void finish() {
+    // off: by how much the test has made the position here differ from what was traded.
+    void finish(int64_t off = 0) {
         nc->trading_state.store(static_cast<uint32_t>(sup::TradingState::LOCKED));
         nc->quiesce.store(1);
         LLTS_EXPECT_TRUE(wait_for(60'000, [&] {
             return nc->procs[sup::kSlotCore].stat[sup::stat::kCoreLiveOrders].load() == 0 &&
                    nc->venue_live_client_orders[0].load() + nc->venue_live_client_orders[1].load() == 0 &&
-                   nc->core_position.load() == traded();
+                   nc->core_position.load() == traded() + off;
         }));
-        if (nc->core_position.load() != traded()) {
+        if (nc->core_position.load() != traded() + off) {
             std::printf("  core position %lld, traded %lld\n", static_cast<long long>(nc->core_position.load()),
                         static_cast<long long>(traded()));
         }
