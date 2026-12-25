@@ -303,4 +303,58 @@ LLTS_TEST(venue_killed_while_it_books_a_fill) {
     }
 }
 
+// The venue starts over and uses its ExecIDs from 1 on again. The bug: every such fill was dropped as a
+// repeated one, without a word (position 265 here, 287 traded).
+LLTS_TEST(venue_uses_its_exec_ids_again) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0x8));
+    n.nc->fault_sim_reuse_exec_ids.store(1);
+    LLTS_REQUIRE(wait_for(60'000, [&] { return n.nc->core_dropcopy_applied.load() + n.nc->core_dropcopy_seen.load() > 40; }));
+    LLTS_REQUIRE(n.restart_venue(SimFixRestart::RESET));
+    LLTS_REQUIRE(n.trades());
+    LLTS_EXPECT_TRUE(wait_for(60'000, [&] { return n.nc->exec_reuse.counted.load() >= 10; }));
+    LLTS_REQUIRE(n.kill_core());  // the other core remembers both fills of an id, too
+    LLTS_REQUIRE(n.trades());
+    LLTS_REQUIRE(n.restart_venue(SimFixRestart::RESET));
+    LLTS_REQUIRE(n.trades());
+    const uint64_t counted = n.nc->exec_reuse.counted.load();
+    LLTS_EXPECT_TRUE(wait_for(60'000, [&] { return n.nc->exec_reuse.counted.load() > counted + 5; }));
+    LLTS_EXPECT_EQ(n.nc->exec_reuse.conflicts.load(), 0ULL);
+    LLTS_EXPECT_TRUE(has(n.status(), "ExecIDs used again for other orders"));
+    n.finish();
+}
+
+// Gateway and drop copy disagree about a fill. One of them counts, the other is reported; the position
+// difference shows it, also if another one was accepted before.
+LLTS_TEST(conflicting_drop_copy_is_reported_and_shows_in_the_difference) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0x9));
+    n.nc->fault_sim_untold_fill[kOuch].store(5);
+    LLTS_REQUIRE(open_to(n, kOuch, -5));
+    LLTS_REQUIRE(accept(n, kOuch, -5) == 0);
+    LLTS_REQUIRE(wait_for(5'000, [&] { return state(n, kOuch) == PositionState::ACCEPTED; }));
+    // (a wrong copy of the last fill of an order changes nothing: there was no more left to count)
+    LLTS_REQUIRE(wait_for(60'000, [&] {
+        if (n.nc->fault_sim_wrong_drop_copy[kOuch].load() == 0 && report(n, kOuch).diff.load() == -5) {
+            n.nc->fault_sim_wrong_drop_copy[kOuch].store(1);
+        }
+        return state(n, kOuch) == PositionState::OPEN && report(n, kOuch).diff.load() != -5;
+    }));
+    n.nc->fault_sim_wrong_drop_copy[kOuch].store(0);
+    LLTS_EXPECT_TRUE(wait_for(5'000, [&] { return report(n, kOuch).accepted_ns.load() == 0; }));
+    sleep_ms(500);
+    const uint64_t conflicts = n.nc->exec_reuse.conflicts.load();
+    LLTS_EXPECT_GE(conflicts, 1ULL);
+    LLTS_EXPECT_TRUE(has(n.status(), "EXEC ID CONFLICT") && has(n.status(), "same order, other content"));
+    LLTS_EXPECT_TRUE(wait_for(5'000, [&] { return has(slurp(n.log_path), "EXEC ID CONFLICT"); }));
+    const uint64_t id = n.nc->exec_reuse.exec_id.load();
+    LLTS_REQUIRE(n.kill_core());
+    LLTS_REQUIRE(n.trades());
+    LLTS_EXPECT_EQ(n.nc->exec_reuse.conflicts.load(), conflicts);
+    LLTS_EXPECT_EQ(n.nc->exec_reuse.exec_id.load(), id);
+    LLTS_EXPECT_TRUE(has(n.status(), "EXEC ID CONFLICT"));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return state(n, kOuch) == PositionState::OPEN && report(n, kOuch).as_of_ns.load() + 1'000'000'000 > sup::xproc_now_ns(); }));
+    n.finish(report(n, kOuch).diff.load() + 5);
+}
+
 LLTS_TEST_MAIN()

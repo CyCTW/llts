@@ -470,8 +470,9 @@ int run_exchange_sim(WorkerCtx& w) {
     auto v1 = std::make_unique<sim::FixVenueSimulator>(sup::kInstrument);
     // A restarted venue has lost its orders and trades, but it does not use an ExecID twice.
     const uint64_t incarnation = w.slot->generation.load();
-    v0->set_first_exec_id((incarnation - 1) << 40U | 1U);
-    v1->engine().set_first_exec_id((incarnation - 1) << 40U | 1U);
+    const uint64_t first_exec_id = w.nc->fault_sim_reuse_exec_ids.load() != 0 ? 1U : (incarnation - 1) << 40U | 1U;
+    v0->set_first_exec_id(first_exec_id);
+    v1->engine().set_first_exec_id(first_exec_id);
     sim::FastPrng rng_a(0xA11CE ^ w.nc->boot_epoch);
     sim::FastPrng rng_b(0xB0B ^ (w.nc->boot_epoch << 8));
     uint64_t md_packets = 0, drop_a = 0, drop_b = 0, drop_both = 0, snaps = 0;
@@ -645,6 +646,11 @@ int run_exchange_sim(WorkerCtx& w) {
                                                 r.price_ticks, static_cast<int32_t>(r.exec_qty),
                                                 static_cast<int32_t>(r.leaves_qty), r.instrument_id,
                                                 static_cast<uint8_t>(r.side), r.ts_ns, static_cast<uint16_t>(v));
+                const bool wrong = w.nc->fault_sim_wrong_drop_copy[v].load(std::memory_order_relaxed) != 0;
+                if (LLTS_UNLIKELY(wrong)) {
+                    w.nc->fault_sim_wrong_drop_copy[v].fetch_sub(1);
+                    ++x.last_qty;
+                }
                 sup::VenueFillInHand& f = w.nc->venue_fill_in_hand[v];
                 f.report = x;
                 f.total = w.nc->venue_net_fill_ever[v].load(std::memory_order_relaxed) +
@@ -652,6 +658,9 @@ int run_exchange_sim(WorkerCtx& w) {
                 f.step.store(sup::VenueFillInHand::TELL, std::memory_order_release);
                 book_fill(v);
                 pos.end();
+                if (LLTS_UNLIKELY(wrong)) {
+                    sleep_us(20'000);  // it is there before the report to the gateway
+                }
                 break;
             }
             case protocol::ExecType::CANCELED:
@@ -2166,7 +2175,7 @@ int run_core(WorkerCtx& w) {
     }
     bool faulted_pending[sup::kNumStrategies]{};
     bool quiesced = false;
-    uint64_t next_clock_check = 0, next_position_check = 0;
+    uint64_t next_clock_check = 0, next_position_check = 0, exec_reuse_seen = 0;
     // Back-pressure state machine (journal_cancel_only latched by Producer::check / faults):
     //   pressure      : CANCEL_ALL recorded + applied, market reads frozen, NEW rejected
     //   drained       : lag 0 -> fresh reconciliation with both venues
@@ -2749,6 +2758,27 @@ int run_core(WorkerCtx& w) {
             w.nc->core_late_fills.store(decisions->late_fills, std::memory_order_relaxed);
             w.nc->core_recon_taken_back.store(decisions->taken_back, std::memory_order_relaxed);
             w.nc->core_recon_unseen_qty.store(decisions->taken_back_unseen, std::memory_order_relaxed);
+            if (const core::ExecReuse& u = eng->exec_reuse();
+                u.counted + u.conflicts + u.evicted != exec_reuse_seen || last_pass) {
+                exec_reuse_seen = u.counted + u.conflicts + u.evicted;
+                sup::ExecReuseReport& x = w.nc->exec_reuse;
+                const auto put = [](sup::ExecReuseReport::Fill& to, const core::FillContent& f) {
+                    to.clord.store(f.clord, std::memory_order_relaxed);
+                    to.price.store(f.price, std::memory_order_relaxed);
+                    to.qty.store(f.qty, std::memory_order_relaxed);
+                    to.leaves.store(f.leaves, std::memory_order_relaxed);
+                    to.side.store(f.side, std::memory_order_relaxed);
+                    to.refused.store(f.refused, std::memory_order_relaxed);
+                };
+                x.counted.store(u.counted, std::memory_order_relaxed);
+                x.evicted.store(u.evicted, std::memory_order_relaxed);
+                x.exec_id.store(u.exec_id, std::memory_order_relaxed);
+                x.ts_ns.store(u.ts_ns, std::memory_order_relaxed);
+                x.reason.store(static_cast<uint32_t>(u.reason), std::memory_order_relaxed);
+                put(x.first, u.first);
+                put(x.second, u.second);
+                x.conflicts.store(u.conflicts, std::memory_order_release);
+            }
             for (; taken_back_logged < decisions->taken_back; ++taken_back_logged) {
                 const auto& b = decisions->last_taken_back[taken_back_logged % decisions->last_taken_back.size()];
                 std::fprintf(stderr, "[core] order %llu is closed here but open at the venue: taken back and canceled "
@@ -4121,6 +4151,26 @@ std::string self_exe_path(const char* argv0) {
 
 constexpr const char* kSessionName[sup::kNumVenues] = {"OUCH", "FIX"};
 
+// The last fill that was not counted because its ExecID had been used for something else.
+std::string exec_conflict_line(const sup::ExecReuseReport& x) {
+    const auto fill = [](const sup::ExecReuseReport::Fill& f) {
+        char b[160];
+        const uint32_t side = f.side.load();
+        std::snprintf(b, sizeof(b), "order %llu %s %d at %lld, %d left%s", static_cast<unsigned long long>(f.clord.load()),
+                      side == static_cast<uint32_t>(protocol::Side::BUY) ? "BUY"
+                      : side == static_cast<uint32_t>(protocol::Side::SELL) ? "SELL" : "side unknown",
+                      f.qty.load(), static_cast<long long>(f.price.load()), f.leaves.load(),
+                      f.refused.load() != 0 ? " (not counted)" : "");
+        return std::string(b);
+    };
+    const uint64_t id = x.exec_id.load();
+    char head[160];
+    std::snprintf(head, sizeof(head), "%s ExecID %llu, %s: before ", (id >> 56U) < sup::kNumVenues ? kSessionName[id >> 56U] : "?",
+                  static_cast<unsigned long long>(id & 0x00FF'FFFF'FFFF'FFFFULL),
+                  core::exec_conflict_text(static_cast<core::ExecConflict>(x.reason.load())));
+    return head + fill(x.first) + "; now " + fill(x.second);
+}
+
 std::string recovery_wait_text(uint32_t wait) {
     std::string s;
     for (const auto& t : sup::kRecoveryWaitText) {
@@ -4153,6 +4203,10 @@ struct Supervisor {
         uint32_t state{~0U};  // sup::PositionState as logged last
         int64_t diff{0};
     } position_log[sup::kNumVenues];
+    struct ExecLog {
+        uint64_t conflicts{0}, counted{0};
+        uint64_t next_ns{0};
+    } exec_log;
     struct RecoveryLog {
         uint32_t wait{0};  // sup::RecoveryWait as logged last; 0 = nothing logged
         uint64_t last_ns{0};
@@ -4383,6 +4437,18 @@ struct Supervisor {
                         kSessionName[v], n(diff));
                     break;
             }
+        }
+        const sup::ExecReuseReport& x = nc->exec_reuse;
+        if (const uint64_t c = x.conflicts.load(std::memory_order_acquire); c != exec_log.conflicts && now >= exec_log.next_ns) {
+            log("EXEC ID CONFLICT: %llu fill(s) NOT counted, the position may be wrong by them. Last: %s",
+                static_cast<unsigned long long>(c), exec_conflict_line(x).c_str());
+            exec_log.conflicts = c;
+            exec_log.next_ns = now + 1'000'000'000ULL;
+        }
+        if (const uint64_t c = x.counted.load(); c != 0 && exec_log.counted == 0) {
+            exec_log.counted = c;
+            log("a venue uses ExecIDs again for other orders: such fills are counted (%llu so far)",
+                static_cast<unsigned long long>(c));
         }
         const uint32_t wait = nc->recovery_wait.load(std::memory_order_acquire);
         const uint64_t since = nc->recovery_since_ns.load();
@@ -5573,6 +5639,15 @@ int ctl_status(const NodeControl& nc) {
             std::printf("  accepted: %+lld %.0f s ago", n(r.accepted), ago(t));
         }
         std::printf("\n");
+    }
+    if (const uint64_t c = nc.exec_reuse.conflicts.load(std::memory_order_acquire); c != 0) {
+        std::printf("EXEC ID CONFLICT: %llu fill(s) NOT counted, the position may be wrong by them. Last %.0f s ago: %s\n",
+                    static_cast<unsigned long long>(c), ago(nc.exec_reuse.ts_ns.load()), exec_conflict_line(nc.exec_reuse).c_str());
+    }
+    if (nc.exec_reuse.counted.load() + nc.exec_reuse.evicted.load() != 0) {
+        std::printf("ExecIDs used again for other orders: %llu fill(s), counted  ids no longer remembered: %llu\n",
+                    static_cast<unsigned long long>(nc.exec_reuse.counted.load()),
+                    static_cast<unsigned long long>(nc.exec_reuse.evicted.load()));
     }
     if (nc.hw_rule.enabled != 0) {
         const uint32_t stop = nc.hw_stop.load();

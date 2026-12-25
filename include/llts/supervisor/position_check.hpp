@@ -59,6 +59,23 @@ struct PositionReport {
     std::atomic<uint64_t> accepted_ns{0};  // 0: nothing accepted
 };
 
+// Fills with an ExecID that was used before (core::ExecReuse), for ctl status and the supervisor.
+struct ExecReuseReport {
+    struct Fill {
+        std::atomic<uint64_t> clord{0};
+        std::atomic<int64_t> price{0};
+        std::atomic<int32_t> qty{0}, leaves{0};
+        std::atomic<uint32_t> side{0};
+        std::atomic<uint32_t> refused{0};
+    };
+    std::atomic<uint64_t> counted{0};    // of another order: part of the position
+    std::atomic<uint64_t> conflicts{0};  // not counted; written last
+    std::atomic<uint64_t> evicted{0};
+    std::atomic<uint64_t> exec_id{0}, ts_ns{0};
+    std::atomic<uint32_t> reason{0};  // core::ExecConflict
+    Fill first{}, second{};
+};
+
 struct PositionTrack {
     static constexpr uint64_t kSettleNs = 200'000'000;
 

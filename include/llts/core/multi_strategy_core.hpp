@@ -98,6 +98,7 @@ struct CoreOrder {
     int64_t repl_qty{0};    // new TOTAL quantity (OUCH / FIX semantics: includes what already traded)
     int64_t repl_extra{0};  // additional exposure reserved while the replace is pending
     uint64_t pred_clord{0}; // PENDING_SUCCESSOR / successor: the order it replaces
+    uint64_t root_clord{0}; // ... and the first order of the whole chain; 0: this one
     bool cancel_after_change{false};  // cancel requested while a replace was in flight
     // Core restart: a cancel was decided before the restart, but nobody knows whether it reached the
     // venue. Sent (again) once reconciliation finds the order live there.
@@ -136,6 +137,48 @@ struct StrategyStats {
 // the venue. The cancel itself follows once the replace is answered.
 inline constexpr uint16_t kFlagRecallReplace = 0x0100;
 
+// A fill as it was reported, to compare another one with the same ExecID.
+struct FillContent {
+    uint64_t clord{0};
+    int64_t price{0};
+    int32_t qty{0};
+    int32_t leaves{0};
+    uint8_t side{0};
+    uint8_t refused{0};  // 1: this content was not counted
+    uint8_t pad[6]{};
+    uint64_t root{0};  // the first order of the replace chain
+};
+static_assert(sizeof(FillContent) == 40);
+
+// Why a fill with an ExecID that was used before is neither the same fill nor counted.
+enum class ExecConflict : uint32_t {
+    NONE = 0,
+    CONTENT = 1,     // same order, but another quantity, price, side or remaining quantity
+    ORDER_GONE = 2,  // the record of its order was recycled: whether it is the same order cannot be told
+    VENUE = 3,       // its order is at another venue
+    TOO_MUCH = 4,    // its order had less left than that
+};
+[[nodiscard]] inline constexpr const char* exec_conflict_text(ExecConflict c) noexcept {
+    switch (c) {
+        case ExecConflict::NONE: return "none";
+        case ExecConflict::CONTENT: return "same order, other content";
+        case ExecConflict::ORDER_GONE: return "its order is no longer on record";
+        case ExecConflict::VENUE: return "its order is at another venue";
+        case ExecConflict::TOO_MUCH: return "more than its order had left";
+    }
+    return "?";
+}
+// Fills whose ExecID had been used before; part of the state, so it survives a takeover.
+struct ExecReuse {
+    uint64_t counted{0};    // fills of another order: counted
+    uint64_t conflicts{0};  // not counted: the position may be wrong by them
+    uint64_t evicted{0};    // ids that fell out of the full table: their fills would no longer be recognized
+    uint64_t exec_id{0};    // the last conflict: its id, time, reason and both contents
+    uint64_t ts_ns{0};
+    uint64_t reason{0};     // ExecConflict
+    FillContent first{}, second{};
+};
+
 // Output actions produced by the core for the order gateways.
 struct CoreAction {
     enum class Kind : uint8_t { SEND_NEW = 1, SEND_CANCEL = 2, SEND_REPLACE = 3 };
@@ -151,6 +194,8 @@ class MultiStrategyCore {
 public:
     static constexpr std::size_t kHashCap = MaxOrders * 2U;
     static constexpr std::size_t kDedupCap = 65536;
+    static constexpr std::size_t kDedupProbe = 64;
+    static constexpr uint64_t kRootUnknown = ~0ULL;  // CoreOrder::root_clord of an adopted order
     static constexpr unsigned kVenueMask = 3;  // up to 4 venues
 
     using Tier1Risk = risk::InlinePreTradeRisk<MaxInstruments, 1, MaxStrategies>;
@@ -161,7 +206,8 @@ public:
           cancel_ns_(std::make_unique<uint64_t[]>(MaxOrders)),
           index_(std::make_unique<int32_t[]>(kHashCap)),
           index_keys_(std::make_unique<uint64_t[]>(kHashCap)),
-          dedup_(std::make_unique<uint64_t[]>(kDedupCap)) {
+          dedup_(std::make_unique<uint64_t[]>(kDedupCap)),
+          fills_(std::make_unique<FillContent[]>(kDedupCap)) {
         reset();
     }
 
@@ -176,7 +222,9 @@ public:
         }
         for (std::size_t i = 0; i < kDedupCap; ++i) {
             dedup_[i] = 0;
+            fills_[i] = FillContent{};
         }
+        reuse_ = {};
         free_top_ = 0;
         for (std::size_t i = 0; i < MaxOrders; ++i) {
             free_list_[i] = static_cast<int32_t>(MaxOrders - 1U - i);
@@ -669,6 +717,7 @@ public:
         succ.tif = in.tif;
         succ.state = CoreOrderState::PENDING_SUCCESSOR;
         succ.pred_clord = o.clord;
+        succ.root_clord = o.root_clord != 0 ? o.root_clord : o.clord;
         insert_index(succ.clord, sidx);
         // o may have moved? No: orders_ is a fixed array, references stay valid.
         o.state = CoreOrderState::PENDING_REPLACE;
@@ -904,11 +953,10 @@ public:
     template <typename Emit>
     bool on_exec(const protocol::ExecutionReport& r, Emit&& emit) noexcept {
         const auto et = static_cast<protocol::ExecType>(r.exec_type);
-        if (et != protocol::ExecType::REPLACED && r.exec_id != 0 && !dedup_insert(r.exec_id)) {
-            ++duplicate_execs_;
+        const int32_t idx = find(r.client_order_id);
+        if (et != protocol::ExecType::REPLACED && r.exec_id != 0 && !admit_exec(r, idx)) {
             return false;
         }
-        const int32_t idx = find(r.client_order_id);
         if (idx < 0) {
             ++unknown_reports_;
             return false;
@@ -1108,6 +1156,15 @@ public:
 
     // ---------------- recovery (journal replay / reconciliation) ----------------
 
+    // An order of the venue that is not on record here. It may be the successor of one that once was.
+    bool adopt_order(const protocol::OrderIntent& in) noexcept {
+        if (!restore_order(in)) {
+            return false;
+        }
+        orders_[static_cast<std::size_t>(find(in.client_order_id))].root_clord = kRootUnknown;
+        return true;
+    }
+
     // Re-register an order exactly as journaled (no risk checks: it was already sent).
     bool restore_order(const protocol::OrderIntent& in) noexcept {
         if (in.strategy_id >= MaxStrategies || in.instrument_id >= MaxInstruments || find(in.client_order_id) >= 0) {
@@ -1187,6 +1244,7 @@ public:
         succ.tif = in.tif;
         succ.state = CoreOrderState::PENDING_SUCCESSOR;
         succ.pred_clord = o.clord;
+        succ.root_clord = o.root_clord != 0 ? o.root_clord : o.clord;
         insert_index(succ.clord, sidx);
         if (o.state == CoreOrderState::UNKNOWN) {
             o.prev_state = CoreOrderState::PENDING_REPLACE;
@@ -1255,7 +1313,22 @@ public:
     [[nodiscard]] const StrategyStats& stats(uint16_t sid) const noexcept { return strat_[sid].stats; }
     [[nodiscard]] uint64_t duplicate_execs() const noexcept { return duplicate_execs_; }
     // GW-01: a fill id already applied (from the gateway or from the venue drop copy).
-    [[nodiscard]] bool seen_exec(uint64_t exec_id) const noexcept { return exec_id != 0 && dedup_contains(exec_id); }
+    enum class ExecMatch : uint8_t {
+        NEW,          // an id not seen before
+        REPEATED,     // a report seen before
+        OTHER_ORDER,  // the id was used before, for another order: a fill of its own
+        CONFLICT,     // the id was used before and this is something else, but it cannot be counted safely
+    };
+    // What on_exec() will make of this report.
+    [[nodiscard]] ExecMatch match_exec(const protocol::ExecutionReport& r) const noexcept {
+        if (r.exec_id == 0 || LLTS_LIKELY(!dedup_contains(r.exec_id))) {
+            return ExecMatch::NEW;
+        }
+        return match_used(r, find(r.client_order_id)).match;
+    }
+    // A fill from the drop copy that conflicts goes no further: count it here.
+    void note_conflict(const protocol::ExecutionReport& r) noexcept { (void)admit_used(r, find(r.client_order_id)); }
+    [[nodiscard]] const ExecReuse& exec_reuse() const noexcept { return reuse_; }
 
     // ---- SUP-04 / Group C decision 5: core state snapshot ------------------------------------
     // Every member is a trivially copyable value or a fixed-size array, written field by field
@@ -1273,6 +1346,8 @@ public:
         w.put(index_.get(), sizeof(int32_t) * kHashCap);
         w.put(index_keys_.get(), sizeof(uint64_t) * kHashCap);
         w.put(dedup_.get(), sizeof(uint64_t) * kDedupCap);
+        w.put(fills_.get(), sizeof(FillContent) * kDedupCap);
+        w.put(&reuse_, sizeof(reuse_));
         put_all(w, free_list_, free_top_, retired_, retired_head_, retired_tail_, strat_, acct_, venue_pos_, book_heads_, acct_limits_,
                 ref_px_, mark_px_, stp_policy_, atomic_replace_, armed_, duplicate_execs_, unknown_reports_,
                 live_orders_, unknown_orders_, recall_replaces_);
@@ -1283,6 +1358,7 @@ public:
                r.get(orders_.get(), sizeof(CoreOrder) * MaxOrders) &&
                r.get(cancel_ns_.get(), sizeof(uint64_t) * MaxOrders) && r.get(index_.get(), sizeof(int32_t) * kHashCap) &&
                r.get(index_keys_.get(), sizeof(uint64_t) * kHashCap) && r.get(dedup_.get(), sizeof(uint64_t) * kDedupCap) &&
+               r.get(fills_.get(), sizeof(FillContent) * kDedupCap) && r.get(&reuse_, sizeof(reuse_)) &&
                get_all(r, free_list_, free_top_, retired_, retired_head_, retired_tail_, strat_, acct_, venue_pos_, book_heads_,
                        acct_limits_, ref_px_, mark_px_, stp_policy_, atomic_replace_, armed_, duplicate_execs_,
                        unknown_reports_, live_orders_, unknown_orders_, recall_replaces_);
@@ -1813,7 +1889,7 @@ private:
 
     [[nodiscard]] bool dedup_contains(uint64_t exec_id) const noexcept {
         std::size_t h = hash(exec_id) & (kDedupCap - 1U);
-        for (std::size_t n = 0; n < 64; ++n) {
+        for (std::size_t n = 0; n < kDedupProbe; ++n) {
             if (dedup_[h] == exec_id) {
                 return true;
             }
@@ -1822,23 +1898,142 @@ private:
             }
             h = (h + 1U) & (kDedupCap - 1U);
         }
-        return dedup_[hash(exec_id) & (kDedupCap - 1U)] == exec_id;
+        return false;
     }
 
-    bool dedup_insert(uint64_t exec_id) noexcept {
-        std::size_t h = hash(exec_id) & (kDedupCap - 1U);
-        for (std::size_t n = 0; n < 64; ++n) {
-            if (dedup_[h] == exec_id) {
-                return false;
+    // May the report be applied? Remembers it. The contents are looked at only if the id is known.
+    bool admit_exec(const protocol::ExecutionReport& r, int32_t idx) noexcept {
+        std::size_t h = hash(r.exec_id) & (kDedupCap - 1U);
+        for (std::size_t n = 0; n < kDedupProbe; ++n) {
+            if (LLTS_UNLIKELY(dedup_[h] == r.exec_id)) {
+                return admit_used(r, idx);
             }
             if (dedup_[h] == 0) {
-                dedup_[h] = exec_id;
+                dedup_[h] = r.exec_id;
+                fills_[h] = content(r, idx);
                 return true;
             }
             h = (h + 1U) & (kDedupCap - 1U);
         }
-        dedup_[hash(exec_id) & (kDedupCap - 1U)] = exec_id;  // bounded window: overwrite
+        evict_for(r, idx);
         return true;
+    }
+
+    [[nodiscard]] FillContent content(const protocol::ExecutionReport& r, int32_t idx) const noexcept {
+        FillContent f{};
+        f.clord = r.client_order_id;
+        f.price = r.last_price_ticks;
+        f.qty = r.last_qty;
+        f.leaves = r.leaves_qty;
+        f.side = r.side;
+        f.root = r.client_order_id;
+        if (idx >= 0) {
+            const CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
+            f.side = r.side != 0 ? r.side : o.side;
+            f.root = o.root_clord != 0 && o.root_clord != kRootUnknown ? o.root_clord : o.clord;
+        }
+        return f;
+    }
+
+    // The gateway and the drop copy report the same fill, but not every field: OUCH has no side, and a price
+    // or what is left may be missing. A missing field is no difference.
+    [[nodiscard]] static bool same_content(const FillContent& a, const FillContent& b) noexcept {
+        const auto differ = [](auto x, auto y) { return x > 0 && y > 0 && x != y; };
+        return a.qty == b.qty && !differ(a.price, b.price) && !differ(a.leaves, b.leaves) && !differ(a.side, b.side);
+    }
+
+    struct Used {
+        ExecMatch match;
+        ExecConflict why;
+        std::size_t with;  // slot of the content it was compared with
+    };
+    LLTS_COLD_NOINLINE Used match_used(const protocol::ExecutionReport& r, int32_t idx) const noexcept {
+        const auto et = static_cast<protocol::ExecType>(r.exec_type);
+        const FillContent now = content(r, idx);
+        constexpr std::size_t kNone = kDedupCap;
+        std::size_t other = kNone, same_order = kNone;
+        std::size_t h = hash(r.exec_id) & (kDedupCap - 1U);
+        for (std::size_t n = 0; n < kDedupProbe && dedup_[h] != 0; ++n, h = (h + 1U) & (kDedupCap - 1U)) {
+            if (dedup_[h] != r.exec_id) {
+                continue;
+            }
+            const FillContent& f = fills_[h];
+            if (f.clord == now.clord || f.root == now.root) {
+                if (same_content(f, now)) {
+                    return {ExecMatch::REPEATED, ExecConflict::NONE, h};
+                }
+                same_order = h;
+            } else {
+                other = h;
+            }
+        }
+        if (et != protocol::ExecType::FILL && et != protocol::ExecType::PARTIAL_FILL) {
+            return {ExecMatch::REPEATED, ExecConflict::NONE, 0};  // only fills are told apart
+        }
+        if (same_order != kNone) {
+            return {ExecMatch::CONFLICT, ExecConflict::CONTENT, same_order};
+        }
+        if (idx < 0 || orders_[static_cast<std::size_t>(idx)].root_clord == kRootUnknown) {
+            return {ExecMatch::CONFLICT, ExecConflict::ORDER_GONE, other};
+        }
+        const CoreOrder& o = orders_[static_cast<std::size_t>(idx)];
+        if (static_cast<uint8_t>(r.exec_id >> 56U) != o.venue) {
+            return {ExecMatch::CONFLICT, ExecConflict::VENUE, other};
+        }
+        if (r.last_qty <= 0 || r.last_qty > can_trade(o)) {
+            return {ExecMatch::CONFLICT, ExecConflict::TOO_MUCH, other};
+        }
+        return {ExecMatch::OTHER_ORDER, ExecConflict::NONE, other};
+    }
+
+    // What the venue may still trade of an order, also if it is closed here.
+    [[nodiscard]] int64_t can_trade(const CoreOrder& o) const noexcept {
+        if (o.state == CoreOrderState::PENDING_SUCCESSOR) {
+            const int32_t p = find(o.pred_clord);
+            return p < 0 ? 0 : orders_[static_cast<std::size_t>(p)].repl_qty - orders_[static_cast<std::size_t>(p)].cum;
+        }
+        return is_terminal(o.state) ? o.qty - traded(o) : o.leaves;
+    }
+
+    LLTS_COLD_NOINLINE bool admit_used(const protocol::ExecutionReport& r, int32_t idx) noexcept {
+        const Used u = match_used(r, idx);
+        if (u.match == ExecMatch::REPEATED) {
+            ++duplicate_execs_;
+            return false;
+        }
+        // Remember this content under the same id as well: it may be repeated, too.
+        FillContent now = content(r, idx);
+        const bool counted = u.match == ExecMatch::OTHER_ORDER;
+        now.refused = counted ? 0 : 1;
+        if (counted) {
+            ++reuse_.counted;
+        } else {
+            ++reuse_.conflicts;
+            reuse_.exec_id = r.exec_id;
+            reuse_.ts_ns = r.header.ts_ns;
+            reuse_.reason = static_cast<uint64_t>(u.why);
+            reuse_.first = fills_[u.with];
+            reuse_.second = now;
+        }
+        std::size_t h = hash(r.exec_id) & (kDedupCap - 1U);
+        for (std::size_t n = 0; n < kDedupProbe; ++n, h = (h + 1U) & (kDedupCap - 1U)) {
+            if (dedup_[h] == 0) {
+                dedup_[h] = r.exec_id;
+                fills_[h] = now;
+                return counted;
+            }
+        }
+        evict_for(r, idx);
+        fills_[hash(r.exec_id) & (kDedupCap - 1U)] = now;
+        return counted;
+    }
+
+    // No room near its place: the id that is there is forgotten.
+    LLTS_COLD_NOINLINE void evict_for(const protocol::ExecutionReport& r, int32_t idx) noexcept {
+        const std::size_t h = hash(r.exec_id) & (kDedupCap - 1U);
+        ++reuse_.evicted;
+        dedup_[h] = r.exec_id;
+        fills_[h] = content(r, idx);
     }
 
     std::unique_ptr<Tier1Risk> tier1_;
@@ -1850,6 +2045,8 @@ private:
     std::unique_ptr<int32_t[]> index_;
     std::unique_ptr<uint64_t[]> index_keys_;
     std::unique_ptr<uint64_t[]> dedup_;
+    std::unique_ptr<FillContent[]> fills_;  // same slot: what the id was used for
+    ExecReuse reuse_{};
     std::array<int32_t, MaxOrders> free_list_{};
     std::size_t free_top_{0};
     std::array<int32_t, MaxOrders> retired_{};

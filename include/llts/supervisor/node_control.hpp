@@ -801,8 +801,13 @@ struct NodeControl {
     VenueFillInHand venue_fill_in_hand[kNumVenues]{};
     VenuePosition venue_position[kNumVenues]{};
     PositionReport position_report[kNumVenues][kNodeInstruments]{};  // written by core
+    ExecReuseReport exec_reuse{};                                    // written by core
     // Fault injection: the venues give no position; a venue trades N (signed) and nobody is told.
     std::atomic<uint32_t> fault_sim_no_positions{0};
+    // The venues use the ExecIDs from 1 on again after a restart; the next N drop copies of a venue say
+    // one more than was traded.
+    std::atomic<uint32_t> fault_sim_reuse_exec_ids{0};
+    std::atomic<uint32_t> fault_sim_wrong_drop_copy[kNumVenues]{};
     std::atomic<int32_t> fault_sim_untold_fill[kNumVenues]{};
     std::atomic<uint32_t> fault_sim_die_in_fill{0};  // 1-4: killed at that point of the next fill it books
     std::atomic<uint64_t> venue_last_order[kNumVenues][kCoreStrategySlots]{};  // highest sequence accepted per strategy

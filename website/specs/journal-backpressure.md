@@ -188,7 +188,7 @@ position FIX  instrument=1  here=-4 venue=-4  difference=+0 ok  compared 0.0 s a
 | 9 | 紀錄配置與版本 8 相同；`RECON_ROW` 的 `exec_id` 是它所回覆的對帳請求編號；`ADOPT_ORDER` 的訂單若是 core 已結案的單，代表重新納管；已結案的單收到成交時仍計入部位；交給策略的回報帶有買賣方向 | 版本 8 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`。每次冷啟動都建立新 capture，升級不需轉檔 |
 | 10 | 紀錄配置與版本 9 相同；撤單被以 `UNKNOWN_ORDER` 拒絕而 core 仍認為單子在場時，不當作撤單結束，等待後要求對帳；`UPDATE_PARAM` 新增 target 6（等待時間，ns） | 版本 9 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`。每次冷啟動都建立新 capture，升級不需轉檔 |
 | 11 | 行情[重新開始](/specs/core-modules#feed-restart)時丟棄舊簿並重建：`MD_REQUEST` 帶請求編號（8 B，之前沒有內容），`MD_SNAPSHOT_HEADER` 增加請求編號與 MoldUDP64 session（64 B，之前 40 B）；新增 `MD_STALLED`、`MD_SILENT`，表示因為沒有新行情而不再同步。core 的紀錄與決策不變 | 版本 10 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`。每次冷啟動都建立新 capture，升級不需轉檔 |
-| 12 | 操作人員[確認的部位差額](#position-diff)記為 `UPDATE_PARAM`，並成為 core 狀態與快照的一部分；快照另外保存每個交易所的部位 | 版本 11 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION` |
+| 12 | 操作人員[確認的部位差額](#position-diff)記為 `UPDATE_PARAM`，並成為 core 狀態與快照的一部分；快照另外保存每個交易所的部位。`exec_id` 相同但屬於另一張單的成交[會計入](/specs/core-modules#exec-reuse)，之前會丟掉 | 版本 11 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION` |
 
 每次 supervisor 冷啟動（`boot_epoch` 遞增）建立一個**不可重用**的 capture 目錄：
 

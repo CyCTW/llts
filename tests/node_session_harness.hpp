@@ -170,15 +170,16 @@ struct Node {
         return s;
     }
     // Everything canceled; core, venue and positions agree; nothing was sent twice or before its time.
-    void finish() {
+    // off: by how much the test has made the position here differ from what was traded.
+    void finish(int64_t off = 0) {
         nc->trading_state.store(static_cast<uint32_t>(sup::TradingState::LOCKED));
         nc->quiesce.store(1);
         LLTS_EXPECT_TRUE(wait_for(60'000, [&] {
             return nc->procs[sup::kSlotCore].stat[sup::stat::kCoreLiveOrders].load() == 0 &&
                    nc->venue_live_client_orders[0].load() + nc->venue_live_client_orders[1].load() == 0 &&
-                   nc->core_position.load() == traded();
+                   nc->core_position.load() == traded() + off;
         }));
-        if (nc->core_position.load() != traded()) {
+        if (nc->core_position.load() != traded() + off) {
             std::printf("  core position %lld, traded %lld\n", static_cast<long long>(nc->core_position.load()),
                         static_cast<long long>(traded()));
         }
