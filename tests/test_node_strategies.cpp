@@ -546,6 +546,11 @@ void gateway_reads_an_intent_again(protocol::OrderAction action, unsigned venue,
         const auto u = [](const std::atomic<uint64_t>& a) { return static_cast<unsigned long long>(a.load()); };
         const auto& core = nc->procs[sup::kSlotCore].stat;
         const auto& duplicates = nc->procs[sup::kSlotOrdGw0 + venue].stat[sup::stat::kGwDupRejected];
+        if (action == protocol::OrderAction::NEW) {
+            // The gateway publishes this every 10 ms. Then a few times more: a second one must show as well.
+            LLTS_EXPECT_TRUE(wait_until([&] { return duplicates.load() >= 1; }));
+            std::this_thread::sleep_for(50ms);
+        }
         std::printf("  venue %u: position %lld, at the venues %lld, ghosts %llu, taken back %llu, late fills %llu, "
                     "read again: NEW %llu, REPLACE %llu\n",
                     venue, static_cast<long long>(nc->core_position.load()),

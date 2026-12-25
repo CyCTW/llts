@@ -74,6 +74,32 @@ void accept_all(Node& n) {
         }
     }
 }
+// Stops the venue (whoever calls this kills it then) between two fills, with orders live, and waits until the core has
+// taken in all it had sent: nothing changed for 300 ms.
+bool venue_stands_still(const Node& n) {
+    const pid_t venue = n.nc->procs[sup::kSlotExchangeSim].pid.load();
+    return venue > 0 && wait_for(30'000, [&] {
+        if (::kill(venue, SIGSTOP) != 0) {
+            return false;
+        }
+        const auto seen = [&] {
+            return n.nc->exec_reuse.counted.load() + n.nc->core_dropcopy_applied.load() + n.nc->core_dropcopy_seen.load();
+        };
+        uint64_t before = 0;
+        do {
+            before = seen();
+            sleep_ms(300);
+        } while (seen() != before);
+        if (n.nc->venue_fill_in_hand[kOuch].step.load() == sup::VenueFillInHand::NONE &&
+            n.nc->venue_fill_in_hand[kFix].step.load() == sup::VenueFillInHand::NONE &&
+            n.nc->venue_live_client_orders[kOuch].load() + n.nc->venue_live_client_orders[kFix].load() > 0) {
+            return true;
+        }
+        (void)::kill(venue, SIGCONT);
+        sleep_ms(20);
+        return false;
+    });
+}
 bool held(const Node& n, uint32_t reason) {  // in CANCEL_ONLY, and that is why
     return wait_for(20'000, [&] { return n.nc->recovery_wait.load() == reason; });
 }
@@ -340,9 +366,12 @@ LLTS_TEST(venue_uses_its_exec_ids_again) {
     LLTS_EXPECT_TRUE(wait_for(60'000, [&] { return n.nc->exec_reuse.counted.load() >= 10; }));
     LLTS_REQUIRE(n.kill_core());  // the other core remembers both fills of an id, too
     LLTS_REQUIRE(n.trades());
+    // Only what the second restart causes may count: from before it, but with nothing of the first one left to
+    // come. (Afterwards is too late: most ids that can come again may have done so before trading is up.)
+    LLTS_REQUIRE(venue_stands_still(n));
+    const uint64_t counted = n.nc->exec_reuse.counted.load();
     LLTS_REQUIRE(n.restart_venue(SimFixRestart::RESET));
     LLTS_REQUIRE(n.trades());
-    const uint64_t counted = n.nc->exec_reuse.counted.load();
     LLTS_EXPECT_TRUE(wait_for(60'000, [&] { return n.nc->exec_reuse.counted.load() > counted + 5; }));
     LLTS_EXPECT_EQ(n.nc->exec_reuse.conflicts.load(), 0ULL);
     LLTS_EXPECT_TRUE(has(n.status(), "ExecIDs used again for other orders"));
