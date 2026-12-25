@@ -123,6 +123,19 @@ public:
     }
 
     template <IntentSink Sink>
+    std::size_t on_stale(const protocol::MarketBook5Snapshot& snap, bool trading, Sink& sink) noexcept {
+        std::size_t n = 0;
+        for_each_member([&]<std::size_t I>(auto& h) noexcept {
+            if (stats_[I].faulted) {
+                h.observe(snap);
+                return;
+            }
+            n += timed<I>(sink, snap.header.ts_ns, [&]() noexcept { return h.on_stale(snap, trading, sink); });
+        });
+        return n;
+    }
+
+    template <IntentSink Sink>
     std::size_t on_timer(uint64_t now_ns, Sink& sink) noexcept {
         std::size_t n = 0;
         for_each_member([&]<std::size_t I>(auto& h) noexcept {

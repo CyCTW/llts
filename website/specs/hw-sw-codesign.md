@@ -52,12 +52,43 @@ flowchart LR
 ::: info 節點整合現況（HAL-01，組 C 決策 6 已拍板並實作）
 硬體快路徑已組入多程序節點 `llts_node`：
 - **`hw-sim` 成為 supervisor 受管槽位 11**（`Role::HW_SIM`），於 Stage 1 啟動並受心跳看門狗監控；裝置本體為 `hal::HalDeviceModel`（Phase 5 已證明與 Verilator RTL 逐位元相同）。**RTL 為選配**：`llts_node` 不連結 Verilator，RTL 仍由 Phase 5 聯合模擬測試獨立驗證。
-- **`llts-core` 管理硬體額度與心跳**：`TradingCore` 內建 `HwCreditLedger`，以 `set_hw_reserved` 將額度硬分割給硬體；透過 `hwc` SHM 管線寫 MMIO（規則發布到非作用中 bank、`BANK_COMMIT`、看門狗逾時、UDP 埠、TX 模板、心跳餵狗、緊急 Kill）。Kill 跟隨節點出口閘門（`exit_gate_open && !pressure && !quiesced && !reconciling`）。
+- **`llts-core` 管理硬體額度與心跳**：`TradingCore` 內建 `HwCreditLedger`，以 `set_hw_reserved` 將額度硬分割給硬體；透過 `hwc` SHM 管線寫 MMIO（規則發布到非作用中 bank、`BANK_COMMIT`、看門狗逾時、UDP 埠、TX 模板、心跳餵狗、緊急 Kill）。Kill 跟隨下表的停止原因，任何一個成立就撤下規則。
 - **稽核 Ring 入帳並落 WAL**：裝置先阻塞式推入 `hwa` 稽核事件、才寫出對應 TX 框；core 將 `RULE_FIRED` 的訂單以 `restore_order` 收編（venue 0、`kHwGatewayId = 62` clord），額度由 reserved 轉 pending、一次性規則剩餘額度釋回；`BANK_COMMIT` 收回已凍結版本的實例。發布與稽核分別以 `HW_PUBLISH` / `HW_AUDIT` 記錄寫入 journald，重播時重新套用。
 - **行情與下單接線**：`exchange-sim` 將 MoldUDP64 行情鏡射到 `hwm`（`hw-sim` 拆成單訊息 ingress 框），硬體 TX 框經 `hwt` 回送 `exchange-sim` 的 venue 0 OUCH 會話。
 - **重新同步**：core 新化身（含熱備接管）或新裝置世代時，先 arm=0 + Kill、等待 `hwc` 清空與 3 ms，再於非作用中 bank 發布空規則庫並重設看門狗與心跳。看門狗觸發後撤下規則並以 0→1 重新武裝（最快每 50 ms 一次）。
 - **限制**：僅支援一次性（one-shot）規則、單一規則（`--hw-rule SIDE:le|ge:TRIGGER:QUOTA:QTY[:OFFSET]`）、同時最多一個存活實例、重新發布至少間隔 200 ms 且需 `hw_headroom >= quota`；行情 tap 為逐訊息拆分前端；硬體單與軟體單共用模擬 venue 0 的 OUCH 會話。
 :::
+
+#### 什麼時候撤下硬體規則 {#hw-stop}
+
+裝置直接聽行情，不經過 `md-gw`，所以 `md-gw` 沒有可用的簿時，裝置仍會觸發。core 因此對硬體規則使用和軟體新單相同的條件。以下原因各自獨立，全部解除後才會重新布署；行情恢復只會解除 `market data` 這一項：
+
+| 原因（狀態顯示的文字） | 條件 |
+| :--- | :--- |
+| `market data` | `md_synced` 為 0，或 core 還沒讀到重建後的簿 |
+| `trading locked` | `TRADING` 不是 `ARMED` |
+| `oob kill` | 操作人員的 OOB kill |
+| `cancel only` | WAL 反壓或故障 |
+| `killed` | 規則所屬策略被急停（虧損上限、連續拒單、操作人員），或帳戶、商品被急停 |
+| `reconciling` | 正在對帳 |
+| `shutdown` | 節點關閉中 |
+
+撤下時 core 對裝置拉起 kill 並發布空的規則庫，額度等 `BANK_COMMIT` 才釋放。重新布署是一個新版本的規則，額度依當時的部位重新計算。觸發價與價格偏移是 `--hw-rule` 設定的固定值，不含任何由訂單簿推算的數字，所以行情重新開始後仍是同一個觸發價；市場已經大幅移動時，要由操作人員調整設定。
+
+**撤下之前仍可能送出的單。** 這段時間分成兩部分：
+
+1. 從行情中斷到 `md_synced` 變 0：漏封包約 1 ms，[行情重新開始](/specs/core-modules#feed-restart)約 5 ms，停滯 250 ms，完全靜默 2 秒。
+2. 從 `md_synced` 變 0 到裝置收到 kill：實測中位數 0.1 ms，九成在 0.4 ms 以內，最長 4.8 ms（171 次，預設模式）。機器嚴重過載時量到過 124 ms。
+
+同一時間裝置上最多只有一條一次性規則，重新布署至少間隔 200 ms，所以第 2 部分每次最多再送出一筆（`QTY`）。送出的單照常以稽核紀錄入帳，計入部位與曝險。
+
+裝置只聽它第一個聽到的 MoldUDP64 session。行情換了 session 時，core 會重新設定裝置，否則它會忽略之後所有行情。
+
+`llts_node ctl <tag> status` 在有設定規則時多一行：
+
+```text
+hardware rule: STOPPED by [market data]  stops: market data=3 trading locked=1  market data lost -> device off: last 0.120 ms, longest 0.350 ms, orders sent meanwhile=0
+```
 
 ### 通道 1：`HalControlRegisters`（128 Bytes MMIO BAR0 控制與狀態暫存器，HAL-02）
 

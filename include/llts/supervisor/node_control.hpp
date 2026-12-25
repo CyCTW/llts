@@ -503,6 +503,42 @@ struct GwSession {
     std::atomic<uint64_t> last_rx_ns{0};    // last message from the venue
 };
 
+// The market data feed as md-gw sees it, for `ctl <tag> status` and the supervisor's log.
+struct MdFeed {
+    std::atomic<uint32_t> down{1};           // capture::MarketDown, 0 while the book is valid
+    std::atomic<uint64_t> since_ns{0};       // valid / not valid since
+    std::atomic<uint64_t> last_new_ns{0};    // last new message, or heartbeat that says nothing is missing
+    std::atomic<uint64_t> last_rx_ns[2]{};   // last packet per line, also a repeated one
+    std::atomic<uint32_t> line_other[2]{};   // 1: the line sends another session or numbering, not used
+    std::atomic<uint64_t> other_packets{0};  // dropped for that reason
+    std::atomic<uint64_t> restarts{0};       // times the feed started over, since the node started
+    std::atomic<uint32_t> restart_reason{0};  // md::FeedRestart
+    std::atomic<uint64_t> restart_ns{0};
+    std::atomic<uint64_t> session{0};        // hash of the MoldUDP64 session, set before md_synced
+    std::atomic<uint64_t> unsynced_ns{0};    // when md_synced became 0
+};
+
+// Why the core keeps the hardware rule off the device (bits). Any one is enough.
+enum HwStop : uint32_t {
+    kHwStopMarketData = 1U << 0,   // the book is not valid: as for a new order of a strategy
+    kHwStopLocked = 1U << 1,       // TRADING is not ARMED
+    kHwStopOobKill = 1U << 2,
+    kHwStopCancelOnly = 1U << 3,   // journal back-pressure or fault
+    kHwStopKilled = 1U << 4,       // the rule's strategy (loss limit, rejects, operator), its account or instrument
+    kHwStopReconciling = 1U << 5,
+    kHwStopShutdown = 1U << 6,
+};
+inline constexpr unsigned kHwStops = 7;
+inline constexpr const char* kHwStopText[kHwStops] = {"market data", "trading locked", "oob kill", "cancel only",
+                                                      "killed",      "reconciling",    "shutdown"};
+
+// How exchange-sim's market data starts over after a restart (bits).
+enum SimMdRestart : uint32_t {
+    kSimMdNewSession = 1U,  // another MoldUDP64 session; else the same one from sequence 1
+    kSimMdLineBLate = 2U,   // line B says nothing for its first second
+    kSimMdLineBOld = 4U,    // line B goes on with the heartbeats of the old feed and nothing else
+};
+
 // What exchange-sim still knows of its FIX session after a restart (its orders and trades are gone).
 enum class SimFixRestart : uint32_t {
     LOST = 0,      // nothing, and it does not say so: MsgSeqNum 1 again
@@ -586,6 +622,11 @@ struct NodeControl {
     std::atomic<int64_t> hw_reserved{0};             // core: quota currently reserved for hardware
     std::atomic<uint64_t> hw_orders_adopted{0};      // core: RULE_FIRED orders now in the OMS
     std::atomic<uint32_t> hw_kill{1};                // core's last kill write (exit gate closed)
+    std::atomic<uint32_t> hw_stop{0};                // core: HwStop bits
+    std::atomic<uint64_t> hw_stops[kHwStops]{};      // times each of them began
+    std::atomic<uint64_t> hw_md_stop_ns{0};          // md_synced = 0 -> the device is killed: last and longest time
+    std::atomic<uint64_t> hw_md_stop_max_ns{0};
+    std::atomic<uint64_t> hw_fired_unsynced{0};      // orders the device sent while md_synced was 0
     std::atomic<uint32_t> fault_hw_skip_heartbeat{0};  // fault injection: core stops heartbeats
 
     // ---- Group C decision 7: local operator CLI (llts_node ctl) -> llts-ctrl -> cc -> core ----
@@ -791,6 +832,14 @@ struct NodeControl {
     std::atomic<uint64_t> md_snap_skipped_msgs{0};
     std::atomic<uint64_t> md_dup_msgs{0};
     std::atomic<uint64_t> md_stale_published{0};  // RSK-02: FLAG_STALE snapshots published by md-gw
+    MdFeed md_feed;
+    std::atomic<uint32_t> sim_md_restart{0};   // SimMdRestart bits, read when exchange-sim starts
+    std::atomic<uint64_t> sim_md_next_seq{1};  // of the last packet exchange-sim put on the lines
+    std::atomic<uint32_t> sim_md_session{1};   // number in exchange-sim's MoldUDP64 session
+    // md-gw falls behind as on a busy machine: it stands still for N ms (but for its heartbeat), and then
+    // works off what has piled up at 1.5 times the rate of the feed, slowly getting faster. 0 again when it has caught up.
+    std::atomic<uint32_t> fault_md_gw_lag_ms{0};
+    std::atomic<uint32_t> fault_sim_md_silent_ms{0};  // fault injection: no market data for N ms, not even heartbeats
     // Orders the L3 book had no room for: orders left out, valid books that became incomplete by it,
     // and recovery snapshots that did not fit either (the book stays stale and is asked for again).
     std::atomic<uint64_t> md_orders_left_out{0};

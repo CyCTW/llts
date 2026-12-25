@@ -66,6 +66,18 @@ public:
         book_incomplete_ = false;
     }
 
+    // The feed started over (another session or numbering): nothing received so far belongs to it.
+    // Not valid until a snapshot of the new one is in; the caller clears the book.
+    template <std::size_t RI, std::size_t RA, std::size_t RS, std::size_t RStp>
+    void restart(risk::InlinePreTradeRisk<RI, RA, RS, RStp>& risk_eng) noexcept {
+        state_ = BookSyncState::RECOVERING;
+        expected_seq_ = 1;
+        buf_count_ = 0;
+        buf_head_ = 0;
+        book_incomplete_ = false;
+        risk_eng.set_md_health(instrument_id_, risk::MdHealthState::RECOVERING);
+    }
+
     // Apply one decoded ITCH message to an L3OrderBook.
     template <std::size_t MaxOrders, std::size_t HashCap>
     static void apply_itch_msg(L3OrderBook<MaxOrders, HashCap>& book,

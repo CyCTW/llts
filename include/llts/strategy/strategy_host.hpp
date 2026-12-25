@@ -62,6 +62,17 @@ concept HasTimerHook = requires(S& strat, const md::TopOfBook& tob, int64_t net_
     { strat.on_timer(tob, net_pos, now_ns, out) } noexcept -> std::same_as<void>;
 };
 
+// Optional hook. A strategy that defines
+//     void on_market_down(uint64_t now_ns, DecisionBatch& out) noexcept;
+// is told once when its book stops being valid (messages missing, feed started over or silent), before
+// it could act on it again. No book update follows until the book is rebuilt; meanwhile the core
+// refuses new orders and replaces, cancels go through. After a feed that started over, on_timer gets
+// an empty book.
+template <typename S>
+concept HasMarketDownHook = requires(S& strat, uint64_t now_ns, DecisionBatch& out) {
+    { strat.on_market_down(now_ns, out) } noexcept -> std::same_as<void>;
+};
+
 // Where intents go: the strategy's SPSC intent ring in the node, a queue in the lockstep harness.
 template <typename T>
 concept IntentSink = requires(T& sink, const protocol::OrderIntent& in) {
@@ -176,6 +187,36 @@ public:
         depth_ = book_depth_from_snapshot(snap);
         trigger_ = snap.header;
         have_book_ = true;
+        if ((snap.header.flags & protocol::FLAG_STALE) == 0) {
+            market_down_ = book_gone_ = false;
+        }
+    }
+
+    // A FLAG_STALE snapshot: the book is not valid. Without any level the feed has started over, so
+    // what still waits was decided on a book that is gone. `trading`: may the strategy act?
+    template <IntentSink Sink>
+    std::size_t on_stale(const protocol::MarketBook5Snapshot& snap, bool trading, Sink& sink) noexcept {
+        observe(snap);
+        if (snap.bid_levels == 0 && snap.ask_levels == 0 && !book_gone_) {
+            book_gone_ = true;
+            purge_queue(OrderCause::MARKET_RESTARTED, snap.header.ts_ns);
+        }
+        if (market_down_) {
+            return 0;
+        }
+        if constexpr (HasMarketDownHook<S>) {
+            if (!trading) {
+                return 0;
+            }
+            market_down_ = true;
+            DecisionBatch batch{};
+            strat_.on_market_down(snap.header.ts_ns, batch);
+            return dispatch(batch, snap.header, sink);
+        } else {
+            (void)trading;
+            (void)sink;
+            return 0;
+        }
     }
 
     // HasTimerHook strategies only; a no-op (0) otherwise.
@@ -1450,6 +1491,8 @@ private:
     md::BookDepth<5> depth_{};
     protocol::EventHeader trigger_{};
     bool have_book_{false};
+    bool market_down_{false};  // the strategy knows
+    bool book_gone_{false};
     bool muted_{false};
     int64_t position_{0};
     std::array<Slot, MaxOrders> slots_{};

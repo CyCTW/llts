@@ -215,6 +215,7 @@ public:
     explicit ExchangeSimulator(uint32_t instrument_id = 1)
         : instrument_id_(instrument_id) {
         std::memcpy(session_.data(), "LLTSSIM001", 10);
+        md_session_ = session_;
     }
 
     void set_first_exec_id(uint64_t id) noexcept { next_exec_id_ = id; }
@@ -451,10 +452,14 @@ public:
         process_inbound_ouch(d, now_ns, is_client);
     }
 
+    // MoldUDP64 session of the market data (10 characters).
+    void set_md_session(const char* s) noexcept { std::memcpy(md_session_.data(), s, md_session_.size()); }
+    [[nodiscard]] const std::array<char, 10>& md_session() const noexcept { return md_session_; }
+
     // Emit a MoldUDP64 heartbeat datagram.
     void emit_md_heartbeat() {
         uint8_t pkt[md::kMoldUdp64HeaderSize];
-        md::MoldUdp64PacketBuilder b(pkt, sizeof(pkt), session_.data(), next_itch_seq_);
+        md::MoldUdp64PacketBuilder b(pkt, sizeof(pkt), md_session_.data(), next_itch_seq_);
         const std::size_t n = b.finalize();
         emit_md_wire(pkt, n);
     }
@@ -1165,7 +1170,7 @@ private:
         uint8_t pkt[md::kMoldUdp64MaxDatagramSize];
         std::size_t idx = 0;
         while (idx < pending_itch_.size()) {
-            md::MoldUdp64PacketBuilder builder(pkt, sizeof(pkt), session_.data(), next_itch_seq_);
+            md::MoldUdp64PacketBuilder builder(pkt, sizeof(pkt), md_session_.data(), next_itch_seq_);
             while (idx < pending_itch_.size()) {
                 const auto& m = pending_itch_[idx];
                 if (!builder.append_message(m.data(), static_cast<uint16_t>(m.size()))) {
@@ -1433,7 +1438,8 @@ private:
     }
 
     uint32_t instrument_id_{1};
-    std::array<char, 10> session_{};
+    std::array<char, 10> session_{};     // SoupBinTCP
+    std::array<char, 10> md_session_{};  // MoldUDP64
     std::map<int64_t, SimLevel, std::greater<int64_t>> bids_;
     std::map<int64_t, SimLevel> asks_;
     std::unordered_map<uint64_t, OrderRefLocator> by_exchange_ref_;

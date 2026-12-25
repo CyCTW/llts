@@ -76,6 +76,7 @@ static_assert(llts::strategy::HasOrderStateHook<MyStrategy>);  // 簽名寫錯�
 | `NEW_ORDER` | 產生 ClOrdID → 送入 core → `on_order_submitted` | core 風控拒絕會以 `REJECTED 'O'` 回報**非同步**送回（與節點相同）；只有宿主本地拒絕才走 `on_decision_rejected` |
 | `REPLACE_ORDER` | 原生改單：產生新 ClOrdID，`qty` 為新總量；**不呼叫** `on_order_submitted` | 新 ID 只能從 `REPLACED` 回報得知（`OwnOrderBook` 會處理）；core 預設非原子預扣（最壞同時計入舊單與新單剩餘量，`PipelineConfig::atomic_replace = true` 改為只計差額） |
 | `on_order_state`（選用） | 策略實作 `on_order_state(const strategy::OrderStateEvent&)`（滿足 `HasOrderStateHook`，`strategy/order_state.hpp`）時，宿主每送出一個 `NEW`／`REPLACE`／`CANCEL` 就通知一次（`phase = SENT`），`NEW` 的通知緊接在 `on_order_submitted` 之後。[宿主排隊](#order-queue)時另有 `QUEUED`、`SUPERSEDED`、`DROPPED` | 改單的後繼 ID、目標價與目標總量、市價單轉換後的實際限價，只有這裡拿得到。被拒絕的決策，以及 core 自己發的撤單（批撤、急停）不會通知；`SENT` 只代表已交給 core，仍可能收到 `REJECTED`。轉發回呼的包裝策略要一併轉發，並以 `requires HasOrderStateHook<Inner>` 限制（包裝器自己不用這個回呼時），否則內層收不到或白付成本 |
+| `on_market_down`（選用） | 策略實作 `on_market_down(now_ns, out)`（滿足 `HasMarketDownHook`）時，簿一失效就通知一次：漏封包、[行情重新開始](/specs/core-modules#feed-restart)、停滯或中斷 | 簿重建完成前不會有 `on_book_update`。這時可以撤單；新單與改單會被 core 拒絕。行情重新開始後，`on_timer` 收到的是空簿。只在節點中呼叫 |
 | 在途異動 | 每張單同時只允許一個 CANCEL 或 REPLACE 在途；第二個回傳 `THROTTLED`，不送封包。想改成先等待再送出，見[宿主排隊](#order-queue) | 送之前先看 `OwnOrderView::changing()`；`OwnOrderBook` 由 `on_order_state` 與回報得知在途狀態，不必自己標記或清除 |
 | `EXECUTED` 回報 | 只有 ClOrdID、量、價、剩餘量，**沒有買賣方向** | 方向要用自己的委託表查（`OwnOrderBook::on_exec_report` 回傳 `OwnFill.side`） |
 | `REJECTED` 回報 | `orig_msg_type` 是 `'O'`（新單）、`'X'`（撤單）、`'U'`（改單） | 新單被拒才代表委託結束；改撤單被拒時原委託仍在 |
@@ -168,7 +169,7 @@ void on_order_state(const llts::strategy::OrderStateEvent& e) noexcept { orders_
 
 **風控在送出時才做**，等待中的動作不預扣曝險，所以策略計算部位上限時要把等待中的量算進去（`leg::kAll`，而不是 `kMayTrade`）。
 
-**等待中的動作可能被放棄。** 策略會收到 `DROPPED` 與原因：等太久（`EXPIRED`）、價格偏離（`PRICE_DRIFT`）、委託已結束（`ORDER_DONE`）、交易停止（`TRADING_LOCKED`、`KILLED`）、交易所斷線或 gateway 崩潰（`SESSION_DROPPED`）、core 重啟或接手（`CORE_CHANGED`）。
+**等待中的動作可能被放棄。** 策略會收到 `DROPPED` 與原因：等太久（`EXPIRED`）、價格偏離（`PRICE_DRIFT`）、委託已結束（`ORDER_DONE`）、交易停止（`TRADING_LOCKED`、`KILLED`）、交易所斷線或 gateway 崩潰（`SESSION_DROPPED`）、core 重啟或接手（`CORE_CHANGED`）、行情重新開始（`MARKET_RESTARTED`）。
 
 - 新單被放棄時，另外收到 `REJECTED 'O'`，這張單就此結束。
 - 改單被放棄時，另外收到 `REJECTED 'U'`，原單照舊。例外：前一筆改單還在途時只有 `DROPPED`，因為回報只帶原單 ID，會和前一筆的結果混淆。

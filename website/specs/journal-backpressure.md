@@ -3,7 +3,7 @@
 本章規定 `llts_node` 多程序節點的**持久化與重播契約**：core 的單一寫入者 WAL 如何在 journald 變慢、停止或被殺時維持「不丟失、不覆寫、可驗證」，行情如何由 md-gw 獨立記錄，以及離線重播到底驗證了什麼、沒驗證什麼。
 
 ::: info 適用範圍與版本
-本章描述的是**目前已實作**的行為（`include/llts/persistence/node_wal.hpp`、`node_market.hpp`、`node_decisions.hpp`、`node_replay.hpp`、`apps/llts_node.cpp`），capture 格式版本 `kVersion = 10`（較舊版本的 capture 以 `VERSION` 拒絕重播，見[版本與相容性](#capture-version)）、分段格式 `kSegFormatVersion = 2`。標示「規劃」的段落尚未實作。
+本章描述的是**目前已實作**的行為（`include/llts/persistence/node_wal.hpp`、`node_market.hpp`、`node_decisions.hpp`、`node_replay.hpp`、`apps/llts_node.cpp`），capture 格式版本 `kVersion = 11`（較舊版本的 capture 以 `VERSION` 拒絕重播，見[版本與相容性](#capture-version)）、分段格式 `kSegFormatVersion = 2`。標示「規劃」的段落尚未實作。
 :::
 
 ---
@@ -152,11 +152,12 @@ supervisor 看到 `journal_recovery_ready` 後每 100 ms 最多請求一次 ARM�
 | 8 | 紀錄配置與版本 7 相同；`STRATEGY_INPUT` 的來源 ring 為 `0xFFFF` 時只帶時間與 venue 健康，沒有意圖（策略沉默時推進 ack 逾時）；改單的 `REPLACED` 遺失而交易所只剩後繼單時，對帳由後繼單接手並補一筆 `REPLACED` 的 `STRATEGY_OUTPUT`；`DUPLICATE_ORDER` 不再關閉持有該 ID 的原單 | 版本 7 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`。每次冷啟動都建立新 capture，升級不需轉檔 |
 | 9 | 紀錄配置與版本 8 相同；`RECON_ROW` 的 `exec_id` 是它所回覆的對帳請求編號；`ADOPT_ORDER` 的訂單若是 core 已結案的單，代表重新納管；已結案的單收到成交時仍計入部位；交給策略的回報帶有買賣方向 | 版本 8 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`。每次冷啟動都建立新 capture，升級不需轉檔 |
 | 10 | 紀錄配置與版本 9 相同；撤單被以 `UNKNOWN_ORDER` 拒絕而 core 仍認為單子在場時，不當作撤單結束，等待後要求對帳；`UPDATE_PARAM` 新增 target 6（等待時間，ns） | 版本 9 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`。每次冷啟動都建立新 capture，升級不需轉檔 |
+| 11 | 行情[重新開始](/specs/core-modules#feed-restart)時丟棄舊簿並重建：`MD_REQUEST` 帶請求編號（8 B，之前沒有內容），`MD_SNAPSHOT_HEADER` 增加請求編號與 MoldUDP64 session（64 B，之前 40 B）；新增 `MD_STALLED`、`MD_SILENT`，表示因為沒有新行情而不再同步。core 的紀錄與決策不變 | 版本 10 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`。每次冷啟動都建立新 capture，升級不需轉檔 |
 
 每次 supervisor 冷啟動（`boot_epoch` 遞增）建立一個**不可重用**的 capture 目錄：
 
 ```text
-<run-dir>/capture-<boot_epoch>/manifest   llts-capture version=7 capture_id=… boot_epoch=… ring_frames=…
+<run-dir>/capture-<boot_epoch>/manifest   llts-capture version=11 capture_id=… boot_epoch=… ring_frames=…
 <run-dir>/capture-<boot_epoch>/journal/   core WAL（journald 寫）
 <run-dir>/capture-<boot_epoch>/market/    md-gw 原始輸入（md-gw 自己寫）
 <run-dir>/journal、<run-dir>/market        相容用 symlink，指向目前的 capture
@@ -176,7 +177,7 @@ supervisor 看到 `journal_recovery_ready` 後每 100 ms 最多請求一次 ARM�
 | `ORDER_INTENT_WAL`、`STRATEGY_OUTPUT`、`RECONCILE_CORRECTION`、`ADOPT_ORDER` | core | 輸出 | replay 重新產生並逐位元組比對 |
 | `GAP` | core | first / count / kinds | 明確缺口 |
 | `CORE_STATE` | core（正常關機） | 部位、在途、動作數、重複 / 未知回報數、整體 OMS + SOR 狀態 CRC | replay 終點比對 |
-| `MD_START` / `MD_A` / `MD_B` / `MD_POLL` / `MD_REQUEST` / `MD_SNAPSHOT_*` / `MD_END` | md-gw | 原始封包與接收時間、仲裁 poll 時間、snapshot 補包片段 | 以相同程式碼（`capture::Market`）重建每一筆發布 |
+| `MD_START` / `MD_A` / `MD_B` / `MD_POLL` / `MD_REQUEST` / `MD_SNAPSHOT_*` / `MD_STALLED` / `MD_SILENT` / `MD_END` | md-gw | 原始封包與接收時間、仲裁 poll 時間、snapshot 補包片段、判定行情停滯或中斷的時間 | 以相同程式碼（`capture::Market`）重建每一筆發布 |
 
 時間：所有決策用的 `now` 都是該筆輸入紀錄的時間戳；`capture::Decisions` 內**不呼叫時鐘、不讀 SHM、不用亂數**。
 

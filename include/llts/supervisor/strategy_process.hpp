@@ -167,7 +167,9 @@ int run_host_loop(StrategyProcessIo& io, HostT& host, Inherit&& inherit, Strateg
                 ++ready_snaps;
                 const bool stale = (snap.header.flags & protocol::FLAG_STALE) != 0;
                 stale_feed = stale;
-                if (trading && !stale) {
+                if (stale) {
+                    (void)host.on_stale(snap, trading, sink);
+                } else if (trading) {
                     (void)host.on_snapshot(snap, sink);
                 } else {
                     host.observe(snap);

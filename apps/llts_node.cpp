@@ -458,6 +458,24 @@ int run_exchange_sim(WorkerCtx& w) {
     sim::FastPrng rng_b(0xB0B ^ (w.nc->boot_epoch << 8));
     uint64_t md_packets = 0, drop_a = 0, drop_b = 0, drop_both = 0, snaps = 0;
 
+    // Market data after a restart: from sequence 1, in a new session or in the same one.
+    const uint32_t md_restart = incarnation > 1 ? w.nc->sim_md_restart.load() : 0U;
+    const auto md_session_name = [](uint32_t n) {
+        std::array<char, 16> s{};
+        std::snprintf(s.data(), s.size(), "LLTSSIM%03u", n % 1000U);
+        return s;
+    };
+    const auto old_md_session = md_session_name(w.nc->sim_md_session.load());
+    const uint64_t old_md_next = w.nc->sim_md_next_seq.load();
+    if ((md_restart & sup::kSimMdNewSession) != 0) {
+        w.nc->sim_md_session.fetch_add(1);
+    }
+    v0->set_md_session(md_session_name(w.nc->sim_md_session.load()).data());
+    const uint64_t line_b_from = (md_restart & sup::kSimMdLineBOld) != 0    ? ~0ULL
+                                 : (md_restart & sup::kSimMdLineBLate) != 0 ? xproc_now_ns() + 1'000'000'000ULL
+                                                                            : 0ULL;
+    uint64_t md_silent_until = 0, last_md_ns = 0;
+
     uint64_t sim_msgs = 0, lost_both_msgs = 0, pipe_full = 0;
     uint64_t now = xproc_now_ns();
     uint64_t silent_until[2]{};  // fault injection: the venue neither reads nor writes
@@ -473,8 +491,10 @@ int run_exchange_sim(WorkerCtx& w) {
             const uint16_t cnt = n >= 20 ? common::load_be16(d + 18) : 0;
             const uint64_t msgs = (cnt == 0xFFFFU) ? 0U : cnt;
             sim_msgs += msgs;
-            const bool da = rng_a.uniform(1'000'000) < kMdDropPpm;
-            const bool db = rng_b.uniform(1'000'000) < kMdDropPpm;
+            last_md_ns = xproc_now_ns();
+            const bool silent = last_md_ns < md_silent_until;
+            const bool da = rng_a.uniform(1'000'000) < kMdDropPpm || silent;
+            const bool db = rng_b.uniform(1'000'000) < kMdDropPpm || silent || last_md_ns < line_b_from;
             drop_a += da ? 1U : 0U;
             drop_b += db ? 1U : 0U;
             drop_both += (da && db) ? 1U : 0U;
@@ -486,6 +506,9 @@ int run_exchange_sim(WorkerCtx& w) {
             if (!db) {
                 got_b = md_b.write(d, n);
                 pipe_full += got_b ? 0U : 1U;
+            }
+            if (msgs != 0) {
+                w.nc->sim_md_next_seq.store(common::load_be64(d + 10) + msgs, std::memory_order_relaxed);
             }
             if (!got_a && !got_b) {
                 lost_both_msgs += msgs;  // neither line carries it: only snapshot recovery helps
@@ -617,7 +640,7 @@ int run_exchange_sim(WorkerCtx& w) {
                                                             .start_ns = xproc_now_ns()});
     uint64_t next_sched = sched.next();
     uint64_t max_lag = 0, late_steps = 0;
-    uint64_t next_idle_hb = 0;
+    uint64_t next_idle_hb = 0, next_old_hb = 0;
     uint64_t reject_until = 0, cod_seen = 0, lost_in_flight = 0;  // Group C decision 8 chaos faults
     uint64_t fix_logons = 0, fix_orders_at_logon = 0;
     bool fix_unreconciled = false;
@@ -749,6 +772,18 @@ int run_exchange_sim(WorkerCtx& w) {
                                                   std::memory_order_relaxed);
             w.nc->venue_lost_in_flight[0].store(lost_in_flight, std::memory_order_relaxed);
             work = true;
+        }
+        if (const uint32_t ms = w.nc->fault_sim_md_silent_ms.exchange(0); ms != 0) {
+            md_silent_until = now + ms * 1'000'000ULL;
+        }
+        if (line_b_from == ~0ULL && now >= next_old_hb) {
+            uint8_t pkt[md::kMoldUdp64HeaderSize];
+            md::MoldUdp64PacketBuilder b(pkt, sizeof(pkt), old_md_session.data(), old_md_next);
+            (void)md_b.write(pkt, b.finalize());
+            next_old_hb = now + 1'000'000;
+        }
+        if (now >= last_md_ns + 100'000'000ULL) {
+            v0->emit_md_heartbeat();  // a quiet market is not a dead line
         }
         if (frozen && now >= next_idle_hb) {
             // Drain: MoldUDP64 idle heartbeat (next sequence number) on both lines, so md-gw can
@@ -898,11 +933,16 @@ int run_exchange_sim(WorkerCtx& w) {
             }
             work = true;
         }
-        if (const uint8_t* p = snq.peek(len, tag); p != nullptr) {
+        uint64_t snap_request = 0;  // the newest one: md-gw gave up on those before
+        for (const uint8_t* p = snq.peek(len, tag); p != nullptr; p = snq.peek(len, tag)) {
+            std::memcpy(&snap_request, p, std::min(len, sizeof(snap_request)));
             snq.consume(len);
+        }
+        if (snap_request != 0) {
             const auto snap = v0->capture_l3_snapshot();
-            SnapHdrWire h{snap.as_of_seq, snap.last_trade_price_ticks, snap.last_trade_qty, snap.total_volume,
-                          snap.instrument_id, static_cast<uint32_t>(snap.orders.size())};
+            SnapHdrWire h{snap_request, snap.as_of_seq, snap.last_trade_price_ticks, snap.last_trade_qty, snap.total_volume,
+                          snap.instrument_id, static_cast<uint32_t>(snap.orders.size()), {}, {}};
+            std::memcpy(h.session, v0->md_session().data(), sizeof(h.session));
             pipe_write_blocking(sns, &h, sizeof(h), 1);
             std::array<SnapOrderWire, 128> chunk{};
             std::size_t c = 0;
@@ -1023,11 +1063,15 @@ int run_md_gw(WorkerCtx& w) {
             if (lat < (1ULL << 40)) md_lat->record(lat);
         }
     };
-    uint64_t snap_req_ns = 0;
+    uint64_t snap_req_ns = 0, snap_requests = 0, restarts = 0;
     bool snap_inflight = false;
+    sup::MdFeed& feed = w.nc->md_feed;
+    uint64_t line_packets[2]{};
     uint64_t next_pub = 0, md_pub_ticks = 0;
     uint64_t last_stale_pub_ns = 0, stale_published = 0;
     bool ready = false, was_valid = false;  // also covers a restarted md-gw before its first snapshot
+    uint64_t lag_since = 0, lag_sent = 0, lag_packets = 0;  // fault_md_gw_lag_ms
+    double lag_rate = 0;                                    // of the feed, packets per ns on both lines
     HotAllocGuard alloc_guard;
     while (!w.stop()) {
         alloc_guard.arm_if_node_armed(w);
@@ -1037,7 +1081,33 @@ int run_md_gw(WorkerCtx& w) {
         mkt.heartbeat(now);
         std::size_t len = 0;
         uint32_t tag = 0;
-        for (int k = 0; k < 32; ++k) {
+        const uint32_t lag_ms = w.nc->fault_md_gw_lag_ms.load(std::memory_order_relaxed);
+        uint64_t budget = UINT64_MAX;
+        if (LLTS_UNLIKELY(lag_ms != 0)) {
+            const uint64_t lag = lag_ms * 1'000'000ULL;
+            if (lag_since == 0) {
+                lag_since = now;
+                lag_sent = w.nc->sim_packets.load(std::memory_order_relaxed);
+                lag_rate = 0;
+            }
+            ::usleep(100);
+            if (now < lag_since + lag) {
+                continue;
+            }
+            if (lag_rate == 0) {
+                const uint64_t sent = w.nc->sim_packets.load(std::memory_order_relaxed);  // from 0 if the venue restarted
+                lag_packets = arb.packets();
+                lag_rate = 2.0 * static_cast<double>(1 + sent - (sent < lag_sent ? 0 : lag_sent)) / static_cast<double>(lag);
+            }
+            if (md_a.peek(len, tag) == nullptr && md_b.peek(len, tag) == nullptr) {
+                lag_since = 0;
+                w.nc->fault_md_gw_lag_ms.store(0, std::memory_order_release);
+            } else {
+                const auto t = static_cast<double>(now - lag_since - lag);
+                budget = lag_packets + static_cast<uint64_t>(lag_rate * t * (1.5 + t / static_cast<double>(lag)));
+            }
+        }
+        for (int k = 0; k < 32 && LLTS_LIKELY(arb.packets() < budget); ++k) {
             bool any = false;
             if (const uint8_t* p = md_a.peek(len, tag); p != nullptr) {
                 packet(Kind::MD_A, p, len);
@@ -1058,16 +1128,25 @@ int run_md_gw(WorkerCtx& w) {
         // Polling with the earlier time would underflow the unsigned elapsed time.
         if (arb.gap_open()) input(Kind::MD_POLL, xproc_now_ns());
 
-        // Snapshot recovery (both lines missed the same range, or fresh start mid-stream, or the book
-        // had no room for an order). In the last case the snapshot may not fit either: no faster than
-        // every 200 ms, each one is the venue's whole book.
-        if (gap.needs_snapshot() &&
-            ((!snap_inflight && !gap.book_incomplete()) || now - snap_req_ns > 200'000'000ULL)) {
-            const uint8_t req = 1;
-            if (snq.write(&req, 1, 0)) {
+        // A valid book that gets nothing new is not trusted any longer.
+        if (const auto why = market->check(now); why != capture::MarketDown::NONE) {
+            input(why == capture::MarketDown::STALLED ? Kind::MD_STALLED : Kind::MD_SILENT, now);
+        }
+        // Snapshot recovery (both lines missed the same range, fresh start mid-stream, the feed started
+        // over, or the book had no room for an order).
+        if (arb.stats().restarts != restarts) {
+            restarts = arb.stats().restarts;
+            snap_inflight = false;  // what was asked for before is about the old feed
+            feed.restart_reason.store(static_cast<uint32_t>(arb.last_restart()), std::memory_order_relaxed);
+            feed.restart_ns.store(market->restarted_ns(), std::memory_order_relaxed);
+            feed.restarts.fetch_add(1, std::memory_order_release);
+        }
+        if (market->wants_snapshot(now, snap_req_ns, snap_inflight)) {
+            const uint64_t req = (generation << 32U) | ++snap_requests;
+            if (snq.write(&req, sizeof(req), 0)) {
                 snap_inflight = true;
                 snap_req_ns = now;
-                input(Kind::MD_REQUEST, now);
+                input(Kind::MD_REQUEST, now, reinterpret_cast<const uint8_t*>(&req), sizeof(req));
             }
         }
         while (const uint8_t* p = sns.peek(len, tag)) {
@@ -1078,7 +1157,12 @@ int run_md_gw(WorkerCtx& w) {
             work = true;
         }
         const bool valid = gap.is_book_valid();
-        w.nc->md_synced.store(valid ? 1U : 0U, std::memory_order_relaxed);
+        if (valid && !was_valid) {
+            feed.session.store(md::session_hash(arb.session()), std::memory_order_relaxed);
+        } else if (!valid && was_valid) {
+            feed.unsynced_ns.store(xproc_now_ns(), std::memory_order_relaxed);
+        }
+        w.nc->md_synced.store(valid ? 1U : 0U, std::memory_order_release);
         // RSK-02: while the book is not valid (gap declared, waiting for a snapshot) publish a
         // FLAG_STALE snapshot on the transition and then every 50 ms, so core blocks new
         // opening orders and strategies stop quoting on that instrument.
@@ -1096,6 +1180,17 @@ int run_md_gw(WorkerCtx& w) {
         if (now >= next_pub) {
             w.nc->raw_durable.store(raw.durable_seq(), std::memory_order_relaxed);
             const auto& st = arb.stats();
+            feed.since_ns.store(market->changed_ns(), std::memory_order_relaxed);
+            feed.last_new_ns.store(arb.progress_ns(), std::memory_order_relaxed);
+            for (unsigned l = 0; l < 2; ++l) {
+                if (st.line[l].packets != line_packets[l]) {
+                    line_packets[l] = st.line[l].packets;
+                    feed.last_rx_ns[l].store(now, std::memory_order_relaxed);
+                }
+                feed.line_other[l].store(arb.line_followed(static_cast<md::FeedLine>(l)) ? 0U : 1U, std::memory_order_relaxed);
+            }
+            feed.other_packets.store(st.line[0].other_feed_packets + st.line[1].other_feed_packets, std::memory_order_relaxed);
+            feed.down.store(static_cast<uint32_t>(market->down()), std::memory_order_release);
             w.stat(sup::stat::kMdForwarded, st.msgs_forwarded);
             w.stat(sup::stat::kMdGapsFilled, st.single_line_gaps_filled);
             w.stat(sup::stat::kMdGapsDeclared, st.gaps_declared);
@@ -1690,6 +1785,8 @@ int run_core(WorkerCtx& w) {
     HwSync hw_sync = HwSync::IDLE;
     uint64_t hw_gen = 0, hw_quiesce_ns = 0, hw_next_hb = 0, hw_hb_seq = 0, hw_next_publish = 0, hw_next_rearm = 0;
     int hw_kill_written = -1;
+    uint32_t hw_stop = 0;
+    uint64_t hw_session = 0;  // md_feed.session when the device was programmed
     uint32_t hw_held = w.nc->account_permits.on() || w.nc->venue_permits[0].on() ? ~0U : 0U;  // permits; ~0: not known yet
     auto hw_mmio = [&](uint32_t addr, uint64_t v) {
         const hal::ShmMmioRecord m{addr, 0, v};
@@ -1748,15 +1845,29 @@ int run_core(WorkerCtx& w) {
     auto hw_write_arm_kill = [&](bool arm, bool kill) {
         hw_mmio(hal::kHalAddrArmKill, (static_cast<uint64_t>(kill ? 1U : 0U) << 32) | (arm ? 1U : 0U));
     };
-    // Called every loop once reconciled. `gate`: the exit gate is open and the core trades.
-    auto hw_step = [&](uint64_t now, bool gate) {
+    // Called every loop once reconciled. `stop`: HwStop bits, 0: the rule may be on the device.
+    auto hw_step = [&](uint64_t now, uint32_t stop) {
+        const bool gate = stop == 0;
+        if (stop != hw_stop) {
+            for (unsigned i = 0; i < sup::kHwStops; ++i) {
+                if ((stop & ~hw_stop & (1U << i)) != 0) {
+                    w.nc->hw_stops[i].fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            hw_stop = stop;
+            w.nc->hw_stop.store(stop, std::memory_order_relaxed);
+        }
         hw_drain(now);
         const uint64_t gen = w.nc->hw_device_gen.load(std::memory_order_acquire);
         if (w.nc->hw_device_ready.load(std::memory_order_acquire) == 0) {
             hw_sync = HwSync::IDLE;
             return;
         }
-        if (gen != hw_gen || hw_sync == HwSync::IDLE) {
+        // The device listens to the first MoldUDP64 session it hears after the port was written. When
+        // the feed came back with another one, it is programmed from the start.
+        const uint64_t session = w.nc->md_feed.session.load(std::memory_order_acquire);
+        const bool deaf = hw_sync == HwSync::PROGRAMMED && (stop & sup::kHwStopMarketData) == 0 && session != hw_session;
+        if (gen != hw_gen || hw_sync == HwSync::IDLE || deaf) {
             // New core incarnation or new device: disarm + kill, let every posted write (ours and a
             // dead predecessor's) reach the device, then publish an empty bank on its inactive
             // bank. That flip's BANK_COMMIT reclaims every instance the ledger still holds.
@@ -1784,6 +1895,7 @@ int run_core(WorkerCtx& w) {
                 hw_mmio(hal::template_addr(0, q), hal::qword_of(t, q));
             }
             hw_mmio(hal::kHalAddrHeartbeat, ++hw_hb_seq);
+            hw_session = session;
             hw_sync = HwSync::PROGRAMMED;
             hw_next_hb = now;
             return;
@@ -1991,6 +2103,25 @@ int run_core(WorkerCtx& w) {
     uint64_t recovery_barrier = 0, recovery_started_ns = 0, pressure_ns = 0;
     bool flat_seen = false;
     bool md_ring_stale = false;
+    // The same test for a strategy's new orders and for the hardware rule. After an outage it holds until
+    // the core itself has read the rebuilt book.
+    auto md_stale = [&] { return md_ring_stale || w.nc->md_synced.load(std::memory_order_acquire) == 0; };
+    // Everything that keeps the rule off the device, each on its own: the market data coming back ends
+    // only the stop it caused.
+    auto hw_stops = [&] {
+        const uint16_t sid = w.nc->hw_rule.strategy_id;
+        const bool killed = eng->strategy_killed(sid) ||
+                            eng->inline_risk().effective_gate(0, sid, sup::kInstrument) != risk::TradingGateState::ACTIVE;
+        return (md_stale() ? sup::kHwStopMarketData : 0U) |
+               (w.nc->trading_state.load(std::memory_order_acquire) != static_cast<uint32_t>(sup::TradingState::ARMED)
+                    ? sup::kHwStopLocked : 0U) |
+               (w.nc->oob_kill.load(std::memory_order_acquire) != 0 ? sup::kHwStopOobKill : 0U) |
+               (pressure || w.nc->journal_cancel_only.load(std::memory_order_acquire) != 0 ||
+                        w.nc->journal_fault.load(std::memory_order_acquire) != 0
+                    ? sup::kHwStopCancelOnly : 0U) |
+               (killed ? sup::kHwStopKilled : 0U) | (decisions->reconciling() ? sup::kHwStopReconciling : 0U) |
+               (quiesced ? sup::kHwStopShutdown : 0U);
+    };
     auto venues_flat = [&] {
         return eng->live_orders() == 0 && w.nc->venue_live_client_orders[0].load() == 0 &&
                w.nc->venue_live_client_orders[1].load() == 0 &&
@@ -2242,7 +2373,7 @@ int run_core(WorkerCtx& w) {
             }
         }
         if (reconciled) {
-            hw_step(now, sup::exit_gate_open(*w.nc) && !pressure && !quiesced && !decisions->reconciling());
+            hw_step(now, hw_stops());
         }
         w.nc->core_unknown_orders.store(eng->unknown_orders(), std::memory_order_relaxed);
         if (!reconciled && !decisions->reconciling()) {
@@ -2316,10 +2447,9 @@ int run_core(WorkerCtx& w) {
         // 4. strategy intents, deficit round robin. The intent, its source ring, the clock
         //    sample, the venue health and the admission decision are recorded as one input.
         if (reconciled) {
-            const bool md_stale = md_ring_stale || w.nc->md_synced.load(std::memory_order_acquire) == 0;
             const uint32_t health = (w.nc->session_active[0].load(std::memory_order_relaxed) != 0 ? 1U : 0U) |
                                     (w.nc->session_active[1].load(std::memory_order_relaxed) != 0 ? 2U : 0U) |
-                                    (md_stale ? capture::kHealthMdStale : 0U) |
+                                    (md_stale() ? capture::kHealthMdStale : 0U) |
                                     core::health_wait(0, w.nc->gw_cancels_since_ns[0].load(std::memory_order_relaxed), now) |
                                     core::health_wait(1, w.nc->gw_cancels_since_ns[1].load(std::memory_order_relaxed), now);
             uint16_t source = 0;
@@ -3309,6 +3439,8 @@ int run_hw_sim(WorkerCtx& w) {
     out.audits.reserve(64);
     dev->set_sink(&out);
     uint64_t rx_frames = 0, tx_frames = 0;
+    bool killed = true;  // the core's last kill bit
+    uint64_t unkilled_ns = 0;
     auto flush = [&] {
         for (const auto& e : out.audits) {
             while (!audit.try_push(e)) {
@@ -3363,6 +3495,18 @@ int run_hw_sim(WorkerCtx& w) {
                 hal::ShmMmioRecord m{};
                 std::memcpy(&m, p, sizeof(m));
                 dev->mmio_write(m.addr, m.value);
+                if (m.addr == hal::kHalAddrArmKill) {
+                    const bool kill = (m.value >> 32U) != 0;
+                    const uint64_t since = w.nc->md_feed.unsynced_ns.load(std::memory_order_acquire);
+                    if (kill && !killed && since > unkilled_ns && w.nc->md_synced.load(std::memory_order_acquire) == 0) {
+                        const uint64_t took = xproc_now_ns() - since;
+                        w.nc->hw_md_stop_ns.store(took, std::memory_order_relaxed);
+                        w.nc->hw_md_stop_max_ns.store(std::max(took, w.nc->hw_md_stop_max_ns.load(std::memory_order_relaxed)),
+                                                      std::memory_order_relaxed);
+                    }
+                    unkilled_ns = !kill && killed ? xproc_now_ns() : unkilled_ns;
+                    killed = kill;
+                }
             }
             cmd.consume(len);
             flush();
@@ -3391,6 +3535,9 @@ int run_hw_sim(WorkerCtx& w) {
                     if (fl != 0) {
                         dev->rx_frame(frame.data(), fl);
                         ++rx_frames;
+                        if (!out.frames.empty() && w.nc->md_synced.load(std::memory_order_acquire) == 0) {
+                            w.nc->hw_fired_unsynced.fetch_add(out.frames.size(), std::memory_order_relaxed);
+                        }
                         flush();
                     }
                     off += 2U + ml;
@@ -3768,6 +3915,12 @@ struct Supervisor {
         uint64_t since_ns{0};
         uint64_t next_ns{0};
     } session_log[sup::kNumVenues];
+    struct MarketLog {
+        uint32_t down{0};  // capture::MarketDown as logged last
+        uint64_t since_ns{0};
+        uint64_t next_ns{0};
+        uint64_t restarts{0};
+    } md_log;
     uint64_t duration_ms{0};
     uint64_t md_rate{0};
     uint64_t quote_interval_us{0};
@@ -3921,6 +4074,33 @@ struct Supervisor {
         } else if (backlog_seen && n == 0) {
             log("cancels waiting for the message limit: none left");
             backlog_seen = false;
+        }
+    }
+
+    // The market data: that the feed started over, and why the book cannot be used if that lasts. A gap
+    // that a snapshot closes within a moment is no news.
+    void watch_market() {
+        const uint64_t now = xproc_now_ns();
+        const sup::MdFeed& f = nc->md_feed;
+        if (nc->stage.load() < 3) {
+            return;
+        }
+        if (const uint64_t n = f.restarts.load(std::memory_order_acquire); n != md_log.restarts) {
+            md_log.restarts = n;
+            log("market data: the feed started over (%s), the book is dropped and built again",
+                md::feed_restart_text(static_cast<md::FeedRestart>(f.restart_reason.load())));
+        }
+        const uint32_t why = f.down.load(std::memory_order_acquire);
+        const uint64_t since = f.since_ns.load();
+        if (why == 0 && md_log.down != 0) {
+            md_log.down = 0;
+            log("market data usable again after %.0f ms", static_cast<double>(now - md_log.since_ns) / 1e6);
+        } else if (why != 0 && now > since + 1'000'000'000ULL && now >= md_log.next_ns) {
+            log("market data %sDOWN for %.1f s: %s", md_log.down != 0 ? "still " : "", static_cast<double>(now - since) / 1e9,
+                capture::market_down_text(static_cast<capture::MarketDown>(why)));
+            md_log.since_ns = md_log.down != 0 ? md_log.since_ns : since;
+            md_log.next_ns = now + (md_log.down != 0 ? 30'000'000'000ULL : 5'000'000'000ULL);
+            md_log.down = why;
         }
     }
 
@@ -4234,6 +4414,9 @@ struct Supervisor {
                 break;
             }
             case Role::MD_GW:
+                if (nc->md_synced.load() != 0) {
+                    nc->md_feed.unsynced_ns.store(xproc_now_ns());
+                }
                 nc->md_synced.store(0);
                 (void)mkt.recover_after_producer_crash();
                 log("  market ring producer_epoch bumped; strategies resync on restart");
@@ -4350,6 +4533,7 @@ struct Supervisor {
         watch_journal();
         watch_backlog();
         watch_sessions();
+        watch_market();
         for (unsigned v = 0; v < sup::kNumVenues; ++v) {
             // Also while core is still reconciling (boot, takeover, journal recovery): the gateway that died may
             // have taken core's request with it, and core would wait for that answer forever. Core starts over
@@ -5069,6 +5253,24 @@ int ctl_status(const NodeControl& nc) {
                 static_cast<unsigned long long>(nc.core_unknown_orders.load()), nc.core_reconciled.load(),
                 nc.hw_device_ready.load(), static_cast<unsigned long long>(nc.hw_fired.load()),
                 static_cast<long long>(nc.hw_reserved.load()));
+    if (nc.hw_rule.enabled != 0) {
+        const uint32_t stop = nc.hw_stop.load();
+        std::printf("hardware rule: %s", stop == 0 ? "allowed" : "STOPPED by");
+        for (unsigned i = 0; i < sup::kHwStops; ++i) {
+            if ((stop & (1U << i)) != 0) {
+                std::printf(" [%s]", sup::kHwStopText[i]);
+            }
+        }
+        std::printf("  stops:");
+        for (unsigned i = 0; i < sup::kHwStops; ++i) {
+            if (const uint64_t n = nc.hw_stops[i].load(); n != 0) {
+                std::printf(" %s=%llu", sup::kHwStopText[i], static_cast<unsigned long long>(n));
+            }
+        }
+        std::printf("  market data lost -> device off: last %.3f ms, longest %.3f ms, orders sent meanwhile=%llu\n",
+                    static_cast<double>(nc.hw_md_stop_ns.load()) / 1e6, static_cast<double>(nc.hw_md_stop_max_ns.load()) / 1e6,
+                    static_cast<unsigned long long>(nc.hw_fired_unsynced.load()));
+    }
     if (nc.account_permits.on() || nc.venue_permits[0].on()) {
         const uint64_t waiting = nc.gw_cancels_waiting[0].load() + nc.gw_cancels_waiting[1].load();
         std::printf("limits: account=%u/s connection=%u/s  cancels unsent=%llu (OUCH=%llu FIX=%llu) all_sent_in_ms=%.0f  "
@@ -5081,6 +5283,21 @@ int ctl_status(const NodeControl& nc) {
     }
     const uint64_t now = xproc_now_ns();
     const auto ago_s = [&](uint64_t t) { return t != 0 && now > t ? static_cast<double>(now - t) / 1e9 : 0.0; };
+    {
+        const sup::MdFeed& f = nc.md_feed;
+        const uint32_t why = f.down.load(std::memory_order_acquire);
+        std::printf("market data  %s for %.1f s  synced=%u  last new %.1f s ago", why == 0 ? "UP" : "DOWN", ago_s(f.since_ns.load()),
+                    nc.md_synced.load(), ago_s(f.last_new_ns.load()));
+        for (unsigned l = 0; l < 2; ++l) {
+            std::printf("  line %c %.1f s ago%s", "AB"[l], ago_s(f.last_rx_ns[l].load()),
+                        f.line_other[l].load() != 0 ? " (other session or numbering, not used)" : "");
+        }
+        if (const uint64_t n = f.restarts.load(); n != 0) {
+            std::printf("  started over=%llu (last %.1f s ago: %s)", static_cast<unsigned long long>(n), ago_s(f.restart_ns.load()),
+                        md::feed_restart_text(static_cast<md::FeedRestart>(f.restart_reason.load())));
+        }
+        std::printf("  %s%s\n", why == 0 ? "" : "reason: ", capture::market_down_text(static_cast<capture::MarketDown>(why)));
+    }
     for (unsigned v = 0; v < sup::kNumVenues; ++v) {
         const sup::GwSession& s = nc.gw_session[v];
         const auto why = static_cast<exec::SessionDown>(s.down_reason.load(std::memory_order_acquire));

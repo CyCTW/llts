@@ -68,6 +68,41 @@ sequenceDiagram
     Note over GW: "1. 清空舊委託簿並載入 Snapshot<br/>2. 丟棄緩衝中 seq <= 102 的增量<br/>3. 依序套用 seq = 103, 104...<br/>4. 驗證無缺口後切換至 BOOK_SYNCED"
 ```
 
+### 行情重新開始 {#feed-restart}
+
+交易所重啟後，行情序號會從 1 重新開始。只比序號的話，新訊息全部會被當成重複而丟掉，直到新序號追過舊的，之後又套用在舊的簿上。`md-gw` 因此分辨「晚到或重複的封包」與「重新開始」：
+
+| 現象 | 判定 |
+| :--- | :--- |
+| 同一條線連續 2 個封包帶著新的 MoldUDP64 session | 重新開始（`new session`）。離開的 session 會記住，晚到的舊封包不會讓它回來 |
+| session 相同，某條線的序號比**它自己**送過的低，而且 2 個封包的內容與之前同序號的不同 | 重新開始（`sequence numbers started over`） |
+| 同上，但舊序號已超出比對範圍（最近 8,192 則），或只有心跳 | 連續 3 個封包、持續 5 ms，期間兩條線都沒有舊序號的新訊息，才算重新開始 |
+| 內容與之前同序號的相同 | 重複或晚到，不算 |
+| 一條線落後另一條 | 不算：它的序號相對自己沒有倒退 |
+| 被跟隨的線都不再送新訊息 | 停滯（見下），由新的快照決定跟哪一個行情（`found by a snapshot`） |
+
+判定後立刻清空舊簿，`md_synced` 變成 0，並發布沒有任何檔位的 `FLAG_STALE` 快照，直到用新行情的快照重建完成。不同步期間 core 不接受新單與改單，撤單照常，[硬體規則](/specs/hw-sw-codesign#hw-stop)也會撤下。判定之前要求的快照一律不用，快照的 session 與序號也必須和跟隨的行情一致。
+
+快照可能比線路更早反映重啟：`md-gw` 落後時，佇列裡還有舊行情。線路仍持續送來新訊息（20 ms 內有過）時，先不採用矛盾的快照，等線路自己走到新行情；最多比平常多等 2 秒，之後以快照為準。
+
+**兩條線不同步切換。** 先切換的線決定新行情，另一條先不採用，等它也送出新行情的內容才恢復雙線仲裁。session 相同、而舊序號仍在另一條線上持續送出新訊息時，維持跟隨舊的，直到它停止。
+
+**沒有新行情。** 簿有效但一直沒有新訊息時，也不再視為同步：
+
+- `STALLED`：持續 250 ms 有封包（至少 8 個），但沒有一個是新的。快照比佇列中的行情新時，線路正在追上的封包不算停滯。
+- `SILENT`：2 秒完全沒有封包，連心跳都沒有。這和 core 拒絕依舊價格下單的時限（`max_md_age_ns`）相同。
+
+這兩種情況下，單靠快照不會恢復同步，線路必須先送來新訊息，或「沒有遺漏」的心跳。行情清淡但仍有心跳時不受影響。
+
+**看狀態。** `llts_node ctl <tag> status` 有一行行情狀態；supervisor 會記錄每次重新開始，以及超過 1 秒的不同步。
+
+```text
+market data  UP for 12.4 s  synced=1  last new 0.0 s ago  line A 0.0 s ago  line B 0.0 s ago (other session or numbering, not used)  started over=1 (last 12.5 s ago: new session)  ok
+market data  DOWN for 3.1 s  synced=0  last new 5.1 s ago  line A 5.1 s ago  line B 5.1 s ago  reason: no packets on either line
+```
+
+**限制。** session 相同、兩條線都中斷很久，新序號又已超過舊的時，看起來和漏封包一樣：同樣會以快照重建，但不會計為重新開始。快照服務必須回覆自己的 session。
+
 ### 委託簿放不下時（不完整的簿）{#incomplete-book}
 
 `L3OrderBook` 的儲存空間固定：每側最多 256 個價位在 4,096 tick 價格視窗之外，總共 65,536 筆委託。放不下的委託不會進簿，之後的最佳價就可能是錯的，而且單靠增量行情無法補回。因此：
@@ -287,6 +322,8 @@ session 斷線、對帳中或 ord-gw 重啟時沒有人讀訂單環，環裡的�
 
 - 節點結束時的 `summary: core_pos=… venue_net=…` 兩個數字不同。
 - [WAL 反壓](/specs/journal-backpressure)恢復時要求兩者相等，因此交易所重啟後若再發生反壓，節點會停在 `CANCEL_ONLY`，不會自動恢復。狀態只顯示 `cancel_only=1`，沒有寫出原因；需要核對部位後重新啟動節點。
+
+**行情。** 行情序號同樣會從頭開始，處理方式見[行情重新開始](#feed-restart)。
 
 **看哪一條連線斷了。** `llts_node ctl <tag> status` 每條連線一行：
 
