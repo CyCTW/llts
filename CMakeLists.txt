@@ -57,6 +57,7 @@ llts_add_test(test_crash_recovery_reconcile tests/test_crash_recovery_reconcile.
 
 # Phase 3 Tests
 llts_add_test(test_ab_arbiter tests/test_ab_arbiter.cpp)
+llts_add_test(test_md_restart tests/test_md_restart.cpp)
 llts_add_test(test_shm_ipc tests/test_shm_ipc.cpp)
 llts_add_test(test_fix_protocol tests/test_fix_protocol.cpp)
 llts_add_test(test_session_relogin tests/test_session_relogin.cpp)
@@ -126,6 +127,10 @@ llts_add_test(test_node_venue_restart tests/test_node_venue_restart.cpp)
 target_compile_definitions(test_node_venue_restart PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
 add_dependencies(test_node_venue_restart llts_node)
 set_tests_properties(test_node_venue_restart PROPERTIES TIMEOUT 600 RESOURCE_LOCK llts_node_cluster)
+llts_add_test(test_node_md_restart tests/test_node_md_restart.cpp)
+target_compile_definitions(test_node_md_restart PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
+add_dependencies(test_node_md_restart llts_node)
+set_tests_properties(test_node_md_restart PROPERTIES TIMEOUT 600 RESOURCE_LOCK llts_node_cluster)
 llts_add_test(test_node_hw tests/test_node_hw.cpp)
 target_compile_definitions(test_node_hw PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
 add_dependencies(test_node_hw llts_node)

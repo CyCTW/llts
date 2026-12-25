@@ -503,6 +503,26 @@ struct GwSession {
     std::atomic<uint64_t> last_rx_ns{0};    // last message from the venue
 };
 
+// The market data feed as md-gw sees it, for `ctl <tag> status` and the supervisor's log.
+struct MdFeed {
+    std::atomic<uint32_t> down{1};           // capture::MarketDown, 0 while the book is valid
+    std::atomic<uint64_t> since_ns{0};       // valid / not valid since
+    std::atomic<uint64_t> last_new_ns{0};    // last new message, or heartbeat that says nothing is missing
+    std::atomic<uint64_t> last_rx_ns[2]{};   // last packet per line, also a repeated one
+    std::atomic<uint32_t> line_other[2]{};   // 1: the line sends another session or numbering, not used
+    std::atomic<uint64_t> other_packets{0};  // dropped for that reason
+    std::atomic<uint64_t> restarts{0};       // times the feed started over, since the node started
+    std::atomic<uint32_t> restart_reason{0};  // md::FeedRestart
+    std::atomic<uint64_t> restart_ns{0};
+};
+
+// How exchange-sim's market data starts over after a restart (bits).
+enum SimMdRestart : uint32_t {
+    kSimMdNewSession = 1U,  // another MoldUDP64 session; else the same one from sequence 1
+    kSimMdLineBLate = 2U,   // line B says nothing for its first second
+    kSimMdLineBOld = 4U,    // line B goes on with the heartbeats of the old feed and nothing else
+};
+
 // What exchange-sim still knows of its FIX session after a restart (its orders and trades are gone).
 enum class SimFixRestart : uint32_t {
     LOST = 0,      // nothing, and it does not say so: MsgSeqNum 1 again
@@ -791,6 +811,14 @@ struct NodeControl {
     std::atomic<uint64_t> md_snap_skipped_msgs{0};
     std::atomic<uint64_t> md_dup_msgs{0};
     std::atomic<uint64_t> md_stale_published{0};  // RSK-02: FLAG_STALE snapshots published by md-gw
+    MdFeed md_feed;
+    std::atomic<uint32_t> sim_md_restart{0};   // SimMdRestart bits, read when exchange-sim starts
+    std::atomic<uint64_t> sim_md_next_seq{1};  // of the last packet exchange-sim put on the lines
+    std::atomic<uint32_t> sim_md_session{1};   // number in exchange-sim's MoldUDP64 session
+    // md-gw falls behind as on a busy machine: it stands still for N ms (but for its heartbeat), and then
+    // works off what has piled up at 1.5 times the rate of the feed, slowly getting faster. 0 again when it has caught up.
+    std::atomic<uint32_t> fault_md_gw_lag_ms{0};
+    std::atomic<uint32_t> fault_sim_md_silent_ms{0};  // fault injection: no market data for N ms, not even heartbeats
     // Orders the L3 book had no room for: orders left out, valid books that became incomplete by it,
     // and recovery snapshots that did not fit either (the book stays stale and is asked for again).
     std::atomic<uint64_t> md_orders_left_out{0};

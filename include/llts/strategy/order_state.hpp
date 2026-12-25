@@ -44,6 +44,7 @@ enum class OrderCause : uint8_t {
     KILLED = 12,
     SESSION_DROPPED = 13,
     CORE_CHANGED = 14,  // also QUEUED: a cancel sent again to the new core
+    MARKET_RESTARTED = 16,  // decided on a book that is gone: the market data feed started over
 };
 
 struct OrderStateEvent {

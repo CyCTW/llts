@@ -138,6 +138,9 @@ enum class SegmentedRecordKind : uint16_t {
     // (core::HwPublish) and a device audit event the core consumed (protocol::HwAuditEvent).
     HW_PUBLISH,
     HW_AUDIT,
+    // md-gw found that a valid book gets nothing new: packets arrive but none is / nothing arrives.
+    MD_STALLED,
+    MD_SILENT,
 };
 
 struct alignas(64) SegmentFileHeader {
