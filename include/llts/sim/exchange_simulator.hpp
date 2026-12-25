@@ -217,6 +217,8 @@ public:
         std::memcpy(session_.data(), "LLTSSIM001", 10);
     }
 
+    void set_first_exec_id(uint64_t id) noexcept { next_exec_id_ = id; }
+
     void reset(uint32_t instrument_id = 1) {
         instrument_id_ = instrument_id;
         bids_.clear();

@@ -109,7 +109,7 @@ zombie:   仍持有舊 epoch 的 handle 在 claim 時被拒（fenced_writes++）
 ### 3.4 FIX 4.4
 
 - 價格一律用 4 位隱含小數的 `int64`（`100.2500` ↔ `1002500`），解析拒絕超過 4 位小數與溢位。
-- Session：收到序號跳號就丟棄該訊息並送 `ResendRequest(next_in, 0)`；對方的 ResendRequest 用儲存區重送（`PossDupFlag=Y` + `OrigSendingTime`），已被覆蓋的或管理訊息改送 `SequenceReset-GapFill`。
+- Session：收到序號跳號就丟棄該訊息並送 `ResendRequest(next_in, 0)`；對方的 ResendRequest 用儲存區重送（`PossDupFlag=Y` + `OrigSendingTime`），已被覆蓋的或管理訊息改送 `SequenceReset-GapFill`。**委託連線後來改為一律不重送訂單**，見[委託連線斷線與自動重新登入](/specs/core-modules#session-relogin)。
 - **新增重送逾時**：ResendRequest 本身或重送內容也可能遺失；`resend_timeout_ns` 內 `next_in` 沒前進就重新請求。
 - **先交付、再推進序號**：應用訊息先交給上層（推進 core 的回報 ring），之後才 `++next_in` 並寫回 SHM。中間被殺 → 重啟後序號仍停在該訊息 → 對方重送 → core 用 `exec_id` 去重。
 - FIX ord-gw 讀取 venue 位元組流時「先消費、再處理」：唯一的持久游標是 Session 的 `next_in`，在途中遺失的訊息一律靠 FIX 重送補回。

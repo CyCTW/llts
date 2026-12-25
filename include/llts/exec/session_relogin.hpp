@@ -12,7 +12,7 @@ enum class SessionDown : uint32_t {
     PEER_SILENT = 2,  // FIX: neither heartbeats nor an answer to our TestRequest
     PEER_LOGOUT = 3,  // the venue ended the session
     REJECTED = 4,     // the venue refused the login
-    SEQ_TOO_LOW = 5,  // FIX: the venue continues with a MsgSeqNum we have already seen
+    SEQ_TOO_LOW = 5,  // FIX: the venue continues with a MsgSeqNum we have already seen, without a reset
 };
 
 [[nodiscard]] constexpr const char* session_down_text(SessionDown d) noexcept {

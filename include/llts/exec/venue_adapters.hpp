@@ -193,6 +193,7 @@ public:
     [[nodiscard]] bool logged_in() const noexcept { return logged_in_; }
     [[nodiscard]] SessionDown down_reason() const noexcept { return down_; }
     [[nodiscard]] bool gap_open() const noexcept { return false; }
+    [[nodiscard]] uint64_t breaks() const noexcept { return 0; }  // nothing is ever resent, either way
     [[nodiscard]] uint64_t decode_errors() const noexcept { return decode_errors_; }
 
     [[nodiscard]] bool translate(const OuchOutboundDecoded& d, uint64_t now_ns,
@@ -355,8 +356,12 @@ namespace fixmap {
 
 class FixVenueAdapter {
 public:
+    // Whatever the venue asks for again, an order, replace or cancel that was sent is never sent a second
+    // time: the venue may have lost what it did with the first one (it restarted), and by now the price is
+    // old. The numbers are closed with GapFill, and breaks() asks for a reconciliation, which finds what
+    // is really there.
     explicit FixVenueAdapter(uint8_t venue_id = 1, fix::FixSessionConfig cfg = {})
-        : venue_id_(venue_id), session_(cfg) {}
+        : venue_id_(venue_id), session_(orders_only_once(cfg)) {}
 
     void set_transport(void* ctx, WireSendFn fn) noexcept { session_.set_transport(ctx, fn); }
     void set_persist(fix::FixSeqPersist* p) noexcept { session_.set_persist(p); }
@@ -368,6 +373,7 @@ public:
     [[nodiscard]] SessionDown down_reason() const noexcept { return session_.down_reason(); }
     // Messages of the venue are missing and have been asked for again.
     [[nodiscard]] bool gap_open() const noexcept { return session_.resend_pending(); }
+    [[nodiscard]] uint64_t breaks() const noexcept { return session_.breaks(); }
 
     bool send_new(const protocol::OrderIntent& in, uint64_t now_ns) noexcept {
         return session_.send_app(fix::msg_type::NewOrderSingle, now_ns, [&](fix::FixWriter& w) noexcept {
@@ -516,6 +522,11 @@ public:
     }
 
 private:
+    [[nodiscard]] static fix::FixSessionConfig orders_only_once(fix::FixSessionConfig cfg) noexcept {
+        cfg.resend_app = false;
+        return cfg;
+    }
+
     uint8_t venue_id_{1};
     fix::FixSession<> session_;
     uint64_t decode_errors_{0};
