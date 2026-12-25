@@ -13,6 +13,11 @@ enum class SessionDown : uint32_t {
     PEER_LOGOUT = 3,  // the venue ended the session
     REJECTED = 4,     // the venue refused the login
     SEQ_TOO_LOW = 5,  // FIX: the venue continues with a MsgSeqNum we have already seen, without a reset
+    // FIX: an operator has asked for a login with ResetSeqNumFlag=Y (ctl reset-seq)
+    RESETTING = 6,        // sent, not answered yet
+    RESET_REFUSED = 7,    // the venue answered with a Logout or a Reject
+    RESET_NO_ANSWER = 8,
+    RESET_NO_FLAG = 9,    // the venue logged us on without ResetSeqNumFlag=Y: nobody knows its numbers
 };
 
 [[nodiscard]] constexpr const char* session_down_text(SessionDown d) noexcept {
@@ -23,13 +28,18 @@ enum class SessionDown : uint32_t {
         case SessionDown::PEER_LOGOUT: return "venue ended the session";
         case SessionDown::REJECTED: return "venue refused the login";
         case SessionDown::SEQ_TOO_LOW: return "venue sequence number too low, needs an operator";
+        case SessionDown::RESETTING: return "sequence reset sent, not answered yet";
+        case SessionDown::RESET_REFUSED: return "venue refused the sequence reset, needs an operator";
+        case SessionDown::RESET_NO_ANSWER: return "venue did not answer the sequence reset, needs an operator";
+        case SessionDown::RESET_NO_FLAG: return "venue did not confirm the sequence reset (no ResetSeqNumFlag=Y), needs an operator";
     }
     return "?";
 }
 
 // Every login attempt uses up a sequence number of the venue. Repeating it would sooner or later reach
-// the number we expect and hide the messages in between, so FIX leaves this case to people.
-[[nodiscard]] constexpr bool may_relogin(SessionDown d) noexcept { return d != SessionDown::SEQ_TOO_LOW; }
+// the number we expect and hide the messages in between, so FIX leaves this case to people. The same goes
+// for a sequence reset that did not work out.
+[[nodiscard]] constexpr bool may_relogin(SessionDown d) noexcept { return d < SessionDown::SEQ_TOO_LOW; }
 
 // When to log on (again). The first attempt follows kFirstNs after a loss; an attempt that is not answered
 // is repeated after 1, 2, 4, then every 5 seconds. A session that is lost again before it was up for

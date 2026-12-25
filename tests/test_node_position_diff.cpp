@@ -285,6 +285,31 @@ LLTS_TEST(gateways_restart_during_cancel_only_and_after_the_acceptance) {
     n.finish();
 }
 
+// Everything at once: the venue lost its trades and its FIX numbers, and the journal falls behind while FIX is
+// down. The operator resets the numbers, and only then can the difference be accepted.
+LLTS_TEST(sequence_reset_during_cancel_only) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0xB));
+    LLTS_REQUIRE(wait_for(60'000, [&] { return n.nc->venue_net_fill[0].load() != 0 && n.nc->venue_net_fill[1].load() != 0; }));
+    LLTS_REQUIRE(n.kill_venue(SimFixRestart::LOST));
+    LLTS_REQUIRE(wait_for(20'000, [&] {
+        return n.nc->gw_session[kFix].down_reason.load() == static_cast<uint32_t>(exec::SessionDown::SEQ_TOO_LOW);
+    }));
+    const uint64_t before = n.nc->journal_recoveries.load();
+    LLTS_REQUIRE(back_pressure(n));
+    sleep_ms(2'000);
+    LLTS_EXPECT_TRUE(cancel_only(n));
+    LLTS_EXPECT_TRUE((n.nc->recovery_wait.load() & ~sup::kWaitDiff) != 0);  // not only the difference
+    LLTS_EXPECT_EQ(accept(n, kFix, report(n, kFix).diff.load()), 4);        // no figures to rely on while FIX is down
+    LLTS_EXPECT_EQ(n.command("reset-seq FIX"), 0);
+    LLTS_REQUIRE(held(n, sup::kWaitDiff));
+    LLTS_EXPECT_TRUE(cancel_only(n));
+    LLTS_EXPECT_EQ(n.nc->journal_recoveries.load(), before);
+    accept_all(n);
+    LLTS_EXPECT_TRUE(recovers(n, before));
+    n.finish();
+}
+
 // For the test itself: `traded()` must be right although the venue is killed at any point of booking a fill
 // (before and after it tells the drop copy, before and after the total). Told twice, it counts once.
 LLTS_TEST(venue_killed_while_it_books_a_fill) {

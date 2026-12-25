@@ -6,6 +6,7 @@
 #include "tests/test_framework.hpp"
 
 #include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -162,13 +163,18 @@ struct Node {
         const int rc = std::system((std::string(LLTS_NODE_PATH) + " ctl " + tag + " " + command + " > /dev/null 2>&1").c_str());
         return WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
     }
-    std::string status() const {
-        const std::string out = run_dir + ".status";
-        (void)std::system((std::string(LLTS_NODE_PATH) + " ctl " + tag + " status > " + out + " 2>&1").c_str());
+    // The same with what it prints.
+    std::string output(const std::string& command, int* code = nullptr) const {
+        const std::string out = run_dir + ".ctl";
+        const int rc = std::system((std::string(LLTS_NODE_PATH) + " ctl " + tag + " " + command + " > " + out + " 2>&1").c_str());
+        if (code != nullptr) {
+            *code = WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
+        }
         std::string s = slurp(out);
         (void)std::system(("rm -f " + out).c_str());
         return s;
     }
+    std::string status() const { return output("status"); }
     // Everything canceled; core, venue and positions agree; nothing was sent twice or before its time.
     // off: by how much the test has made the position here differ from what was traded.
     void finish(int64_t off = 0) {

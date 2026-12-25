@@ -78,6 +78,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <functional>
 #include <memory>
 #include <random>
@@ -747,6 +748,18 @@ int run_exchange_sim(WorkerCtx& w) {
             fix_orders_at_logon = 0;
             fix_unreconciled = true;
             return;
+        }
+        if (const uint32_t how = w.nc->fault_sim_reset_answer.load(std::memory_order_relaxed); LLTS_UNLIKELY(how != 0)) {
+            const std::string_view s(reinterpret_cast<const char*>(p), n);
+            if (s.find("\00135=A\001") != std::string_view::npos && s.find("\001141=Y\001") != std::string_view::npos) {
+                if (how == 1) {
+                    v1->session().logout(now);
+                } else if (how == 3) {
+                    v1->session().restore_seqs(1, 2);
+                    v1->session().logon(now);
+                }
+                return;
+            }
         }
         v1->on_client_bytes(p, n, now);
         if (const uint64_t l = v1->session().stats().logons_received; l != fix_logons) {
@@ -3119,6 +3132,55 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
         session.since_ns.store(t, std::memory_order_relaxed);
         set_reason(why);
     };
+    // ctl reset-seq (FIX only).
+    sup::SeqReset& reset = session.reset;
+    const auto finish_reset = [&](sup::SeqResetResult result, exec::SessionDown why) {
+        reset.reason.store(static_cast<uint32_t>(why), std::memory_order_relaxed);
+        reset.outcome.store(static_cast<uint32_t>(result), std::memory_order_release);
+        reset.finished.fetch_add(1, std::memory_order_release);
+    };
+    const auto poll_reset = [&](uint64_t t) {
+        if constexpr (requires { ad.session().next_out_seq(); }) {
+            const bool sent = reset.outcome.load(std::memory_order_relaxed) == static_cast<uint32_t>(sup::SeqResetResult::SENT);
+            if (const uint64_t n = reset.request.load(std::memory_order_acquire);
+                n != reset.taken.load(std::memory_order_relaxed)) {
+                const auto decide = [&](sup::SeqResetResult r) {
+                    reset.result.store(static_cast<uint32_t>(r), std::memory_order_relaxed);
+                    reset.taken.store(n, std::memory_order_release);
+                };
+                const uint64_t asked = reset.asked_ns.load(std::memory_order_relaxed);
+                if (t > asked && t - asked > sup::SeqReset::kMaxAgeNs) {
+                    return decide(sup::SeqResetResult::EXPIRED);  // nobody waits for it any more
+                }
+                if (sent) {
+                    return decide(sup::SeqResetResult::BUSY);
+                }
+                if (ad.logged_in() && reset.force.load(std::memory_order_relaxed) == 0) {
+                    return decide(sup::SeqResetResult::SESSION_UP);
+                }
+                reset.by.store(reset.operator_id.load(std::memory_order_relaxed), std::memory_order_relaxed);
+                reset.at_utc.store(static_cast<uint64_t>(::time(nullptr)), std::memory_order_relaxed);
+                reset.old_out.store(ad.session().next_out_seq(), std::memory_order_relaxed);
+                reset.old_in.store(ad.session().next_in_seq(), std::memory_order_relaxed);
+                reset.new_out.store(0, std::memory_order_relaxed);
+                reset.new_in.store(0, std::memory_order_relaxed);
+                ad.on_connect();
+                ad.logon(t, true);
+                session.logons.fetch_add(1, std::memory_order_relaxed);
+                w.slot->stat[sup::stat::kGwLogons].fetch_add(1, std::memory_order_relaxed);
+                reset.outcome.store(static_cast<uint32_t>(sup::SeqResetResult::SENT), std::memory_order_relaxed);
+                decide(sup::SeqResetResult::SENT);
+            } else if (LLTS_UNLIKELY(sent && ad.down_reason() != exec::SessionDown::RESETTING)) {
+                reset.new_out.store(ad.session().next_out_seq(), std::memory_order_relaxed);
+                reset.new_in.store(ad.session().next_in_seq(), std::memory_order_relaxed);
+                const bool done = ad.down_reason() == exec::SessionDown::NONE;
+                finish_reset(done ? sup::SeqResetResult::DONE : sup::SeqResetResult::FAILED, ad.down_reason());
+            }
+        }
+    };
+    if (reset.outcome.load() == static_cast<uint32_t>(sup::SeqResetResult::SENT)) {
+        finish_reset(sup::SeqResetResult::FAILED, exec::SessionDown::STARTING);  // the process died meanwhile
+    }
     if (session.down_reason.load() == 0) {  // else: the previous process ended because the session was lost
         set_down(exec::SessionDown::STARTING, xproc_now_ns());
     }
@@ -3445,6 +3507,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
             last_rx = now;
             work = true;
         }
+        poll_reset(now);
         if (rx && ready && !ad.logged_in() && exec::may_relogin(ad.down_reason())) {
             rx->callback().on_disconnect();  // (else: a new process would log on again)
         }
@@ -4171,6 +4234,35 @@ std::string exec_conflict_line(const sup::ExecReuseReport& x) {
     return head + fill(x.first) + "; now " + fill(x.second);
 }
 
+// The last ctl reset-seq that was sent to the venue.
+std::string seq_reset_line(unsigned v, const sup::SeqReset& r) {
+    char when[32] = "?";
+    const auto t = static_cast<std::time_t>(r.at_utc.load());
+    std::tm tm{};
+    if (::gmtime_r(&t, &tm) != nullptr) {
+        (void)std::strftime(when, sizeof(when), "%Y-%m-%dT%H:%M:%SZ", &tm);
+    }
+    const auto n = [](const std::atomic<uint64_t>& x) { return static_cast<unsigned long long>(x.load()); };
+    const auto result = static_cast<sup::SeqResetResult>(r.outcome.load());
+    char b[400];
+    int at = std::snprintf(b, sizeof(b), "session %s sequence reset by operator %llu at %s: ", kSessionName[v], n(r.by), when);
+    char* const p = b + at;
+    const std::size_t left = sizeof(b) - static_cast<std::size_t>(at);
+    if (result == sup::SeqResetResult::FAILED && r.reason.load() == static_cast<uint32_t>(exec::SessionDown::STARTING)) {
+        std::snprintf(p, left, "FAILED, the gateway restarted before the venue answered; it logs on with the old numbers "
+                      "out=%llu in=%llu", n(r.old_out), n(r.old_in));
+    } else if (result == sup::SeqResetResult::FAILED) {
+        std::snprintf(p, left, "FAILED, %s; next numbers stay out=%llu in=%llu, no further login",
+                      exec::session_down_text(static_cast<exec::SessionDown>(r.reason.load())), n(r.old_out), n(r.old_in));
+    } else if (result != sup::SeqResetResult::DONE) {
+        std::snprintf(p, left, "sent, not answered yet; next numbers were out=%llu in=%llu", n(r.old_out), n(r.old_in));
+    } else {
+        std::snprintf(p, left, "done; next numbers out=%llu in=%llu -> out=%llu in=%llu", n(r.old_out), n(r.old_in),
+                      n(r.new_out), n(r.new_in));
+    }
+    return b;
+}
+
 std::string recovery_wait_text(uint32_t wait) {
     std::string s;
     for (const auto& t : sup::kRecoveryWaitText) {
@@ -4192,6 +4284,7 @@ struct Supervisor {
         uint32_t down{0};  // exec::SessionDown as logged last
         uint64_t since_ns{0};
         uint64_t next_ns{0};
+        uint64_t resets{0};  // SeqReset::finished
     } session_log[sup::kNumVenues];
     struct MarketLog {
         uint32_t down{0};  // capture::MarketDown as logged last
@@ -4487,6 +4580,11 @@ struct Supervisor {
                     l.next_ns = now + 30'000'000'000ULL;
                 }
                 l.down = why;
+            }
+            const sup::SeqReset& r = s.reset;
+            if (const uint64_t n = r.finished.load(std::memory_order_acquire); n != l.resets) {
+                l.resets = n;
+                log("%s", seq_reset_line(v, r).c_str());
             }
         }
     }
@@ -5706,6 +5804,9 @@ int ctl_status(const NodeControl& nc) {
         } else {
             std::printf("%s\n", s.unreconciled.load() != 0 ? "reconciling, new orders wait" : "ok");
         }
+        if (s.reset.outcome.load() != 0) {
+            std::printf("  %s\n", seq_reset_line(v, s.reset).c_str());
+        }
     }
     for (std::size_t s = 0; s < sup::kNumSlots; ++s) {
         const ProcSlot& p = nc.procs[s];
@@ -5767,11 +5868,8 @@ int ctl_stats(const NodeControl& nc, uint64_t timeout_ms) {
     return 0;
 }
 
-// Submit one command through the mailbox; returns 0 applied, 4 refused / rejected / ignored,
-// 5 timeout.
-// refused_by: gets the reasons of a refusal instead of having them printed.
-int ctl_submit(NodeControl& nc, protocol::ControlCmdType t, protocol::ControlScope scope, uint32_t target,
-               int64_t value, uint64_t op, uint64_t timeout_ms, uint32_t* refused_by = nullptr) {
+// One CLI at a time.
+bool own_mailbox(NodeControl& nc, uint64_t timeout_ms) {
     const auto me = static_cast<int32_t>(::getpid());
     const bool owned = cli_wait(timeout_ms, [&] {
         int32_t cur = 0;
@@ -5784,6 +5882,64 @@ int ctl_submit(NodeControl& nc, protocol::ControlCmdType t, protocol::ControlSco
     });
     if (!owned) {
         std::fprintf(stderr, "ctl: mailbox busy\n");
+    }
+    return owned;
+}
+
+// ctl reset-seq FIX: asks the gateway for a login with ResetSeqNumFlag=Y and waits for the outcome.
+// Returns 0 done, 4 refused or failed, 5 no answer from the gateway.
+int ctl_reset_seq(NodeControl& nc, unsigned v, bool force, uint64_t op, uint64_t timeout_ms) {
+    if (!own_mailbox(nc, timeout_ms)) {
+        return 5;
+    }
+    sup::SeqReset& r = nc.gw_session[v].reset;
+    const uint64_t n = r.request.load() + 1, finished = r.finished.load();
+    r.asked_ns.store(xproc_now_ns(), std::memory_order_relaxed);
+    r.operator_id.store(op, std::memory_order_relaxed);
+    r.force.store(force ? 1U : 0U, std::memory_order_relaxed);
+    r.request.store(n, std::memory_order_release);
+    const bool taken = cli_wait(sup::SeqReset::kMaxAgeNs / 1'000'000U + 500U,
+                                [&] { return r.taken.load(std::memory_order_acquire) == n; });
+    const auto result = static_cast<sup::SeqResetResult>(r.result.load(std::memory_order_relaxed));
+    nc.cli_owner.store(0, std::memory_order_release);  // an estop must not wait for the venue's answer
+    if (taken && result == sup::SeqResetResult::SENT) {
+        std::printf("Sequence reset sent to %s.\n"
+                    "  Reports the venue has sent but this node has not received will NOT be sent again after a reset.\n"
+                    "  The reconciliation that follows restores: which orders are still open at the venue. New orders wait for it,\n"
+                    "  and the exposure of every open order stays reserved until then.\n"
+                    "  It does NOT restore: fills that neither the gateway nor the drop copy has delivered. Compare the position\n"
+                    "  lines of `status`, and the position itself, with the venue.\n", kSessionName[v]);
+        const auto over = [&] { return r.finished.load(std::memory_order_acquire) != finished; };
+        (void)cli_wait(exec::fix::FixSession<>::kResetAnswerNs / 1'000'000U + 2'000U, over);
+        std::printf("%s\n", seq_reset_line(v, r).c_str());
+    }
+    if (!taken) {
+        std::fprintf(stderr, "ctl: the gateway of %s is not answering (is its process running? see status). Nothing was sent.\n",
+                     kSessionName[v]);
+        return 5;
+    }
+    switch (result) {
+        case sup::SeqResetResult::SENT:
+            return r.outcome.load() == static_cast<uint32_t>(sup::SeqResetResult::DONE) ? 0 : 4;
+        case sup::SeqResetResult::SESSION_UP:
+            std::fprintf(stderr, "ctl: refused, session %s is up and works. A reset would give up reports that are still on "
+                         "their way. If that is really meant: --force\n", kSessionName[v]);
+            return 4;
+        case sup::SeqResetResult::BUSY:
+            std::fprintf(stderr, "ctl: refused, the venue has not answered the last reset of %s yet\n", kSessionName[v]);
+            return 4;
+        default:
+            std::fprintf(stderr, "ctl: the gateway of %s took the request too late. Nothing was sent.\n", kSessionName[v]);
+            return 5;
+    }
+}
+
+// Submit one command through the mailbox; returns 0 applied, 4 refused / rejected / ignored,
+// 5 timeout.
+// refused_by: gets the reasons of a refusal instead of having them printed.
+int ctl_submit(NodeControl& nc, protocol::ControlCmdType t, protocol::ControlScope scope, uint32_t target,
+               int64_t value, uint64_t op, uint64_t timeout_ms, uint32_t* refused_by = nullptr) {
+    if (!own_mailbox(nc, timeout_ms)) {
         return 5;
     }
     const auto release = [&] { nc.cli_owner.store(0, std::memory_order_release); };
@@ -5870,6 +6026,7 @@ int ctl_main(int argc, char** argv) {
         std::fprintf(stderr,
                      "usage: %s ctl <tag> status|stats|arm|disarm|kill|restore|reconcile VENUE|estop|oob-kill|oob-reset\n"
                      "       accept-diff OUCH|FIX DIFFERENCE   (position here minus venue, see status)\n"
+                     "       reset-seq FIX [--force]           (login with ResetSeqNumFlag=Y, see the manual)\n"
                      "       [--strategy N | --instrument N] [--operator N] [--timeout-ms N]\n",
                      argv[0]);
         return 1;
@@ -5908,8 +6065,27 @@ int ctl_main(int argc, char** argv) {
         }
         i = 6;
     }
+    unsigned reset_venue = 0;
+    bool force = false;
+    if (verb == "reset-seq") {
+        const std::string venue = argc > 4 ? argv[4] : "";
+        while (reset_venue < sup::kNumVenues && venue != kSessionName[reset_venue]) {
+            ++reset_venue;
+        }
+        if (reset_venue != 1) {
+            std::fprintf(stderr, reset_venue == 0 ? "ctl: session OUCH has no sequence numbers of its own to reset\n"
+                                                  : "ctl: reset-seq needs the session: FIX\n");
+            return 1;
+        }
+        i = 5;
+    }
     for (; i < argc; i += 2) {
         const std::string a = argv[i];
+        if (a == "--force" && verb == "reset-seq") {
+            force = true;
+            --i;
+            continue;
+        }
         const char* v = i + 1 < argc ? argv[i + 1] : nullptr;
         if (v == nullptr) {
             std::fprintf(stderr, "ctl: %s needs a value\n", a.c_str());
@@ -5955,6 +6131,13 @@ int ctl_main(int argc, char** argv) {
     }
     if (verb == "kill" || verb == "restore") {
         return ctl_submit(nc, T::KILL_SWITCH, scope, target, verb == "restore" ? 1 : 0, op, timeout_ms);
+    }
+    if (verb == "reset-seq") {
+        if (scope != protocol::ControlScope::GLOBAL) {
+            std::fprintf(stderr, "ctl: reset-seq takes no --strategy or --instrument\n");
+            return 1;
+        }
+        return ctl_reset_seq(nc, reset_venue, force, op, timeout_ms);
     }
     if (verb == "accept-diff") {
         return ctl_accept_diff(nc, diff_venue, scope == protocol::ControlScope::INSTRUMENT ? target : sup::kInstrument, diff,

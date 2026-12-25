@@ -313,8 +313,9 @@ session 斷線、對帳中或 ord-gw 重啟時沒有人讀訂單環，環裡的�
 **需要人工時的步驟。**
 
 1. `ctl <tag> status` 顯示 `reason: venue sequence number too low, needs an operator`。節點輸出另有一行，寫出收到與預期的序號。
-2. 請對方恢復原本的序號，或在登入回覆帶 `ResetSeqNumFlag=Y`。
-3. 結束該閘道程序（`kill` 狀態中 `ord-gw` 的 pid），supervisor 會重新啟動它並登入一次。
+2. 聯絡交易所，確認它的序號為什麼重新開始，再選一種做法：
+   - **對方能恢復原本的序號，或會在登入回覆帶 `ResetSeqNumFlag=Y`**：請對方處理後，結束該閘道程序（`kill` 狀態中 `ord-gw` 的 pid），supervisor 會重新啟動它並登入一次。漏掉的回報有機會補送，優先採用。
+   - **對方請我方重置**：執行 [`ctl <tag> reset-seq FIX`](#reset-seq)，不必結束程序。
 
 這段期間另一條連線照常交易；FIX 上未確認的單維持 `UNKNOWN`，持續占用風控額度。如果 core 剛好在這時接手，`TRADING` 會維持 `LOCKED`，直到兩條連線都恢復。
 
@@ -324,6 +325,65 @@ session 斷線、對帳中或 ord-gw 重啟時沒有人讀訂單環，環裡的�
 - supervisor 記錄 `POSITION DIFFERENCE`，狀態顯示 `NOT ACCEPTED`。交易照常，但之後若發生 [WAL 反壓](/specs/journal-backpressure#position-diff)，節點會停在 `CANCEL_ONLY`，直到操作人員核對部位並以 `ctl <tag> accept-diff` 確認。可以提前確認。
 
 **行情。** 行情序號同樣會從頭開始，處理方式見[行情重新開始](#feed-restart)。
+
+**看哪一條連線斷了。** `llts_node ctl <tag> status` 每條連線一行：
+
+```text
+session OUCH UP for 48.2 s  last message 0.0 s ago  lost=0  ok
+session FIX  DOWN for 3.3 s  last message 5.5 s ago  lost=1  login attempts=2  reason: venue stopped answering
+```
+
+supervisor 也會在斷線、斷線超過 5 秒（之後每 30 秒）與恢復時各記錄一次。任何一條連線斷線時，熱備接手的 core 會等它恢復並對帳，這段期間 `TRADING` 維持 `LOCKED`。
+
+#### OUCH 對方沒有回應 {#ouch-silence}
+
+OUCH 走 SoupBinTCP，沒有 `TestRequest`。協定的做法是雙方閒置 1 秒就送一次心跳，太久沒收到任何訊息就當作斷線。閘道照這個規則：連續 **15 秒**沒收到任何訊息（心跳也算訊息），就判定斷線，原因顯示 `venue stopped answering`，接著重新登入、對帳。對方停頓不到 15 秒時，連線不會中斷，恢復後繼續使用。
+
+- **為什麼是 15 秒。** 這是 SoupBinTCP 規格建議的值，等於連續漏掉約 15 次心跳，機器短暫忙碌不會誤判。誤判的代價是多一次登入與對帳，那段時間這條連線不能送新單。
+- **等待期間的風險。** 判定斷線之前，新單仍會送往這條連線。沒有回應的委託在 5 秒後轉為 `UNKNOWN`，持續占用風控額度。
+- **調整。** `llts_node supervisor --ouch-silence-ms N`，最小 2000，更小的值會拒絕啟動，因為對方每秒才送一次心跳。
+- **只計算閘道自己有在執行的時間。** 閘道每 100 ms 檢查一次，每次最多累計 200 ms。閘道被暫停或排不到 CPU 時，對方送來的訊息可能還沒讀，這段時間不算對方沒有回應。
+
+#### 由我方重置 FIX 序號 {#reset-seq}
+
+`ctl <tag> reset-seq FIX [--force] [--operator N]` 讓閘道以 `ResetSeqNumFlag=Y`、序號 1 重新登入，不需要結束程序。系統不會自己這樣做。
+
+::: warning 重置前先想清楚
+交易所已送出、我方還沒收到的回報，重置後**無法再補送**。
+:::
+
+| 重置後的對帳 | 內容 |
+| :--- | :--- |
+| 補得回來 | 哪些委託還在場上。已不在場上的單結案並釋放曝險，還需要的撤單重送 |
+| 補不回來 | 閘道與 drop copy 都沒收到的成交。對帳不比對成交，部位會少算 |
+
+**步驟。**
+
+1. 和交易所確認雙方都同意重置。
+2. 執行 `ctl <tag> reset-seq FIX`。指令會先列出上面的後果，再等待結果，最多約 7 秒。
+3. 結果是 `done` 時，閘道先對帳，完成後才送新單。送過的委託一律不補送；對帳完成前，未確認的單持續占用風控額度。
+4. 用 `ctl <tag> status` 查看部位差額，並和交易所核對部位。
+
+**連線正常時會拒絕**，因為重置會放棄還在路上的回報。確定要做才加 `--force`；連線會中斷一次，之後照常對帳。
+
+| 結果 | 閘道的狀態 | 結束碼 |
+| :--- | :--- | :--- |
+| `done` | 對帳後恢復交易 | 0 |
+| `FAILED, venue refused the sequence reset`：對方回 `Logout` 或 `Reject` | 停止，不再登入 | 4 |
+| `FAILED, venue did not answer the sequence reset`：5 秒內沒有回應 | 停止，不再登入 | 4 |
+| `FAILED, venue did not confirm the sequence reset`：登入回覆不帶 `ResetSeqNumFlag=Y`，無法確定對方的序號 | 送出 `Logout` 後停止，不再登入 | 4 |
+| `FAILED, the gateway restarted before the venue answered` | 新程序以舊序號登入一次 | 4 |
+| `refused`：連線正常，或上一次重置還沒有結果 | 不變 | 4 |
+| 閘道沒有回應，沒有送出任何訊息 | 不變 | 5 |
+| 目標或參數錯誤；`OUCH` 沒有自己的序號可重置 | 不變 | 1 |
+
+失敗時保留重置前的序號，問題排除後可以再執行一次。停止期間另一條連線照常交易；但 FIX 上結果不明的單仍算場上掛單，市價越過它的價位時，另一條連線的反向新單會因自成交防護被拒絕。
+
+操作人員編號、時間（UTC）、重置前後的下一個序號與結果都會寫進 supervisor 記錄；`ctl <tag> status` 顯示最近一次：
+
+```
+session FIX sequence reset by operator 7 at 2026-12-25T06:40:12Z: done; next numbers out=812 in=1450 -> out=2 in=2
+```
 
 #### ExecID 重複使用 {#exec-reuse}
 
@@ -349,24 +409,6 @@ EXEC ID CONFLICT: 1 fill(s) NOT counted, the position may be wrong by them. Last
 請向交易所核對這筆成交。漏計的部分也會出現在[部位差額](/specs/journal-backpressure#position-diff)，而且先前的確認會失效。
 
 **容量。** core 記住 65,536 個編號。附近沒有空位時，最早占用該位置的編號會被淘汰，狀態的 `ids no longer remembered` 會增加。被淘汰的成交若之後再送來，會被當成新成交：該單已沒有剩餘數量時不會多計，還有剩餘時會重複計入，並出現在部位差額。單日成交接近這個數量時應加大 `kDedupCap`。
-
-**看哪一條連線斷了。** `llts_node ctl <tag> status` 每條連線一行：
-
-```text
-session OUCH UP for 48.2 s  last message 0.0 s ago  lost=0  ok
-session FIX  DOWN for 3.3 s  last message 5.5 s ago  lost=1  login attempts=2  reason: venue stopped answering
-```
-
-supervisor 也會在斷線、斷線超過 5 秒（之後每 30 秒）與恢復時各記錄一次。任何一條連線斷線時，熱備接手的 core 會等它恢復並對帳，這段期間 `TRADING` 維持 `LOCKED`。
-
-#### OUCH 對方沒有回應 {#ouch-silence}
-
-OUCH 走 SoupBinTCP，沒有 `TestRequest`。協定的做法是雙方閒置 1 秒就送一次心跳，太久沒收到任何訊息就當作斷線。閘道照這個規則：連續 **15 秒**沒收到任何訊息（心跳也算訊息），就判定斷線，原因顯示 `venue stopped answering`，接著重新登入、對帳。對方停頓不到 15 秒時，連線不會中斷，恢復後繼續使用。
-
-- **為什麼是 15 秒。** 這是 SoupBinTCP 規格建議的值，等於連續漏掉約 15 次心跳，機器短暫忙碌不會誤判。誤判的代價是多一次登入與對帳，那段時間這條連線不能送新單。
-- **等待期間的風險。** 判定斷線之前，新單仍會送往這條連線。沒有回應的委託在 5 秒後轉為 `UNKNOWN`，持續占用風控額度。
-- **調整。** `llts_node supervisor --ouch-silence-ms N`，最小 2000，更小的值會拒絕啟動，因為對方每秒才送一次心跳。
-- **只計算閘道自己有在執行的時間。** 閘道每 100 ms 檢查一次，每次最多累計 200 ms。閘道被暫停或排不到 CPU 時，對方送來的訊息可能還沒讀，這段時間不算對方沒有回應。
 
 ### 帳戶與連線的訊息上限 {#message-limits}
 交易所限制每個帳戶、每條連線每秒可以送多少筆訊息，超過就拒收。節點可以分別設定兩個上限，新單、改單、撤單都計入。**預設不限**，此時決策和沒有這個功能時完全相同，延遲的 P50、P99、P99.9 也不變（單程序平均約多 0–4 ns，視編譯器排列程式碼的位置而定）。

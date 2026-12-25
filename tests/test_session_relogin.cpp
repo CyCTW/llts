@@ -281,6 +281,108 @@ LLTS_TEST(fix_sequence_too_low_stops_with_the_reason_and_is_not_retried) {
     LLTS_EXPECT_EQ(l.venue->next_out_seq(), venue_seq);  // no endless exchange of Logouts
 }
 
+// ---- ctl reset-seq: an operator starts both directions over -------------------------------------------
+namespace {
+
+// The venue has started over at 1 without a word, so the session is stopped.
+void stopped(FixLink& l, fix::FixSeqPersist& p) {
+    l.gw->set_persist(&p);
+    LLTS_REQUIRE(l.run_until(kSec, [&] { return l.gw_up; }));
+    l.order(1);
+    l.order(2);
+    l.run(20 * kSec);
+    l.venue = std::make_unique<fix::FixSession<>>(l.venue_cfg);
+    l.venue->restore_seqs(1, l.gw->session().next_out_seq());
+    l.venue->set_transport(&l.down, &Pipe::send);
+    l.connected = false;
+    LLTS_REQUIRE(l.run_until(20 * kSec, [&] { return l.gw->down_reason() == SessionDown::SEQ_TOO_LOW; }));
+    l.run(5 * kSec);
+    l.venue_orders.clear();
+}
+void reset(FixLink& l) {
+    l.up.q.clear();
+    l.down.q.clear();
+    l.gw->on_connect();
+    l.gw->logon(l.now, true);
+}
+void answer(FixLink& l, char type, std::string_view more, uint64_t seq = 1) {
+    fix::FixWriter w;
+    w.begin(type, "VENUE", "LLTS", seq, l.now);
+    if (type == fix::msg_type::Logon) {
+        w.add_u64(fix::tag::EncryptMethod, 0);
+        w.add_u64(fix::tag::HeartBtInt, 1);
+        if (!more.empty()) {
+            w.add_char(fix::tag::ResetSeqNumFlag, more[0]);
+        }
+    }
+    const std::string f(w.finish());
+    l.gw->on_bytes(reinterpret_cast<const uint8_t*>(f.data()), f.size(), l.now, [](const protocol::ExecutionReport&) {});
+}
+
+}  // namespace
+
+LLTS_TEST(fix_operator_reset_starts_both_directions_over) {
+    FixLink l;
+    fix::FixSeqPersist p{};
+    stopped(l, p);
+    const uint64_t out = l.gw->session().next_out_seq(), in = l.gw->session().next_in_seq();
+    LLTS_REQUIRE(out > 5 && in > 5);
+    reset(l);
+    LLTS_REQUIRE(l.up.q.size() == 1);
+    LLTS_EXPECT_TRUE(l.up.q.front().find("\001141=Y\001") != std::string::npos &&
+                     l.up.q.front().find("\00134=1\001") != std::string::npos);
+    LLTS_EXPECT_TRUE(l.gw->down_reason() == SessionDown::RESETTING);
+    LLTS_EXPECT_FALSE(may_relogin(SessionDown::RESETTING));
+    LLTS_EXPECT_EQ(p.next_out_seq.load(), out);  // a gateway that dies now still knows the old numbers
+    LLTS_EXPECT_EQ(p.next_in_seq.load(), in);
+    LLTS_REQUIRE(l.run_until(kSec, [&] { return l.gw_up; }));
+    LLTS_EXPECT_EQ(l.gw->session().next_out_seq(), 2ULL);
+    LLTS_EXPECT_EQ(l.gw->session().next_in_seq(), 2ULL);
+    LLTS_EXPECT_EQ(p.next_out_seq.load(), 2ULL);
+    LLTS_EXPECT_EQ(p.next_in_seq.load(), 2ULL);
+    l.order(3);
+    l.run(30 * kSec);
+    LLTS_EXPECT_TRUE(l.run_until(kSec, [&] { return l.gw->logged_in() && l.in_step(); }));
+    LLTS_EXPECT_EQ(l.ups, 2ULL);
+    LLTS_EXPECT_TRUE(l.venue_orders == std::vector<uint64_t>{3});  // nothing from before
+}
+
+LLTS_TEST(fix_operator_reset_that_is_not_confirmed_stops_with_the_reason) {
+    const auto check = [](SessionDown why, auto&& venue_says) {
+        FixLink l;
+        fix::FixSeqPersist p{};
+        stopped(l, p);
+        const uint64_t out = l.gw->session().next_out_seq(), in = l.gw->session().next_in_seq();
+        reset(l);
+        venue_says(l);
+        LLTS_EXPECT_TRUE(l.gw->down_reason() == why);
+        LLTS_EXPECT_FALSE(l.gw->logged_in());
+        LLTS_EXPECT_FALSE(may_relogin(why));
+        LLTS_EXPECT_EQ(l.gw->session().next_out_seq(), out);
+        LLTS_EXPECT_EQ(l.gw->session().next_in_seq(), in);
+        LLTS_EXPECT_EQ(p.next_out_seq.load(), out);
+        LLTS_EXPECT_EQ(p.next_in_seq.load(), in);
+        answer(l, fix::msg_type::Logon, "Y");  // too late: a Logon now opens nothing
+        LLTS_EXPECT_TRUE(l.gw->down_reason() == why && !l.gw->logged_in());
+        reset(l);  // the operator tries again
+        LLTS_EXPECT_TRUE(l.gw->down_reason() == SessionDown::RESETTING);
+        answer(l, fix::msg_type::Logon, "Y");
+        LLTS_EXPECT_TRUE(l.gw->logged_in());
+        LLTS_EXPECT_EQ(p.next_out_seq.load(), 2ULL);
+    };
+    check(SessionDown::RESET_REFUSED, [](FixLink& l) { answer(l, fix::msg_type::Logout, "", 77); });
+    check(SessionDown::RESET_REFUSED, [](FixLink& l) { answer(l, fix::msg_type::Reject, ""); });
+    check(SessionDown::RESET_NO_FLAG, [](FixLink& l) { answer(l, fix::msg_type::Logon, ""); });
+    check(SessionDown::RESET_NO_FLAG, [](FixLink& l) { answer(l, fix::msg_type::Logon, "N", 900); });
+    check(SessionDown::RESET_NO_ANSWER, [](FixLink& l) {
+        answer(l, fix::msg_type::Heartbeat, "", 900);  // what was on its way is no answer
+        l.gw->heartbeat(l.now + fix::FixSession<>::kResetAnswerNs - 1);
+        LLTS_EXPECT_TRUE(l.gw->down_reason() == SessionDown::RESETTING);
+        LLTS_EXPECT_TRUE(l.up.q.size() == 1);  // no ResendRequest for it either
+        l.gw->heartbeat(l.now + fix::FixSession<>::kResetAnswerNs);
+    });
+}
+
 // The other way round: the venue refuses a Logon whose number it has seen. It does not answer with a Logon
 // first, so the session never looks up, and the attempts stay spaced out.
 LLTS_TEST(fix_logon_with_a_used_sequence_number_is_refused) {

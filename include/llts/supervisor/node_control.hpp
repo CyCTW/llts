@@ -494,6 +494,36 @@ void gw_apply_report(GwOrderView& view, const protocol::ExecutionReport& r, OnTe
 
 inline constexpr uint64_t kNodeMagic = 0x4C4C54534E4F4445ULL;  // "LLTSNODE"
 
+// ctl reset-seq: an operator starts the sequence numbers of a FIX session over. ctl writes the request
+// (holding cli_owner), the gateway answers; it never does this by itself.
+enum class SeqResetResult : uint32_t {
+    NONE = 0,
+    SENT = 1,        // the Logon is out; the session is down until it is answered
+    DONE = 2,
+    FAILED = 3,      // SeqReset::reason tells why; the session stays down
+    SESSION_UP = 4,  // refused: the session works (unless forced)
+    BUSY = 5,        // refused: another reset is not answered yet
+    EXPIRED = 6,     // the gateway was not running when it was asked for
+};
+struct SeqReset {
+    static constexpr uint64_t kMaxAgeNs = 2'000'000'000ULL;
+    std::atomic<uint64_t> request{0};
+    std::atomic<uint64_t> asked_ns{0};
+    std::atomic<uint64_t> operator_id{0};
+    std::atomic<uint32_t> force{0};
+    // The gateway:
+    std::atomic<uint64_t> taken{0};   // the request it has decided on
+    std::atomic<uint32_t> result{0};  // SeqResetResult: SENT or why not
+    // The last one that was sent: SENT, DONE or FAILED (exec::SessionDown), operator, time (UTC, s), numbers.
+    std::atomic<uint32_t> outcome{0};
+    std::atomic<uint32_t> reason{0};
+    std::atomic<uint64_t> by{0};
+    std::atomic<uint64_t> at_utc{0};
+    std::atomic<uint64_t> old_out{0}, old_in{0};
+    std::atomic<uint64_t> new_out{0}, new_in{0};
+    std::atomic<uint64_t> finished{0};  // DONE or FAILED so far
+};
+
 // One order session as its ord-gw sees it, for `ctl <tag> status` and the supervisor's log.
 struct GwSession {
     std::atomic<uint32_t> down_reason{0};   // exec::SessionDown, 0 while the session is up
@@ -502,6 +532,7 @@ struct GwSession {
     std::atomic<uint64_t> logons{0};        // logins sent since the node started
     std::atomic<uint64_t> logons_at_loss{0};
     std::atomic<uint64_t> last_rx_ns{0};    // last message from the venue
+    SeqReset reset{};
 };
 
 // The market data feed as md-gw sees it, for `ctl <tag> status` and the supervisor's log.
@@ -804,6 +835,9 @@ struct NodeControl {
     ExecReuseReport exec_reuse{};                                    // written by core
     // Fault injection: the venues give no position; a venue trades N (signed) and nobody is told.
     std::atomic<uint32_t> fault_sim_no_positions{0};
+    // How the FIX venue answers a Logon with ResetSeqNumFlag=Y: 0 as it should, 1 Logout, 2 not at all,
+    // 3 with a Logon without the flag.
+    std::atomic<uint32_t> fault_sim_reset_answer{0};
     // The venues use the ExecIDs from 1 on again after a restart; the next N drop copies of a venue say
     // one more than was traded.
     std::atomic<uint32_t> fault_sim_reuse_exec_ids{0};
