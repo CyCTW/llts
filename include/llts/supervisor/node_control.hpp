@@ -724,7 +724,10 @@ struct NodeControl {
     // path (never by core or a strategy). Sticky: core cannot clear it and refuses ARM while it
     // is set; only an explicit operator reset (supervisor) clears it.
     std::atomic<uint32_t> oob_kill{0};
+    // The node is asked to stop. Only the supervisor acts on it: it sends the waiting cancels, freezes the
+    // market data, compares the counters, and then tells the workers to leave (workers_stop).
     std::atomic<uint32_t> shutdown{0};
+    std::atomic<uint32_t> workers_stop{0};  // written by the supervisor only
     std::atomic<uint32_t> quiesce{0};
     std::atomic<uint32_t> arm_request{0};
     std::atomic<uint64_t> arm_count{0};

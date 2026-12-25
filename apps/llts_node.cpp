@@ -220,7 +220,7 @@ struct WorkerCtx {
         if (sup_lost) {
             return orphan_may_exit();
         }
-        if (nc->shutdown.load(std::memory_order_acquire) != 0) {
+        if (nc->workers_stop.load(std::memory_order_acquire) != 0) {
             return true;
         }
         const uint64_t hb = nc->supervisor_heartbeat_ns.load(std::memory_order_relaxed);
@@ -4157,7 +4157,7 @@ struct Supervisor {
     // longer than --cancel-drain-ms.
     void send_waiting_cancels() {
         const auto pending = [&] { return cancels_waiting() + orq[0].used_slots() + orq[1].used_slots(); };
-        if (!rate_limited() || owner_gone || nc->shutdown.load() != 0 || nc->stage.load() < 3 || pending() == 0) {
+        if (!rate_limited() || owner_gone || nc->stage.load() < 3 || pending() == 0) {
             return;
         }
         log("shutdown: %llu cancel(s) wait for the message limit, sending them first (at most %llu ms)",
@@ -4379,9 +4379,6 @@ struct Supervisor {
         ps.restarts.fetch_add(1, std::memory_order_relaxed);
         log("CRASH %s#%u (slot %zu, %s %d) -> applying isolation policy", sup::role_name(spec.role), spec.instance, slot,
             WIFSIGNALED(status) ? "signal" : "exit", WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
-        if (nc->shutdown.load() != 0) {
-            return;
-        }
         switch (spec.role) {
             case Role::STRATEGY: {
                 strategy_cancel_baseline[spec.instance] = nc->strategy_cancel_done[spec.instance].load(std::memory_order_acquire);
@@ -4915,8 +4912,9 @@ struct Supervisor {
     }
 
     int shutdown_all(int rc) {
-        send_waiting_cancels();
         nc->shutdown.store(1, std::memory_order_release);
+        send_waiting_cancels();
+        nc->workers_stop.store(1, std::memory_order_release);
         const uint64_t deadline = xproc_now_ns() + 3'000'000'000ULL;
         for (;;) {
             bool any = false;

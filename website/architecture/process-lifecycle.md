@@ -123,6 +123,10 @@ flowchart TB
 SHM `heartbeat_ns` 看門狗可抓到行程未退出卻卡死（如 `SIGSTOP` 或無窮迴圈）的異常。因 macOS 排程抖動可達毫秒級，預設逾時設為**策略 250 ms（可由 `--strategy-leash-ms` 調整）、其他程序 2 s**，而非規格最初示例的 5 ms，以避免誤判；處置方式採 `SIGKILL` + `SIGCONT`（而非 `SIGABRT`），以確保 `waitpid` 收屍與 `producer_epoch` Ring 恢復的時序確定性。看門狗目前跑在 `supervisor` 主迴圈的 `reap_and_watch()`，已可避免額外執行緒同步複雜度。
 :::
 
+### 停止節點
+
+`NodeControl::shutdown` 是對 supervisor 的停止要求，子程序不看它。supervisor 收到後依序：送完還在等訊息額度的撤單、凍結行情來源、等 md-gw 讀完並比對筆數（`md drain`，只在有 `--md-rate` 時），最後才設 `workers_stop` 讓子程序離開。比對不符時結束碼為 1。
+
 ---
 
 ## 三、Stage 0 → Stage 5 六階段啟動順序與就緒閘門
