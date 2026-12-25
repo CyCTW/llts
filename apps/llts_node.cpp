@@ -4345,7 +4345,10 @@ struct Supervisor {
         watch_backlog();
         watch_sessions();
         for (unsigned v = 0; v < sup::kNumVenues; ++v) {
-            if (pending_gw_recon[v] && nc->session_active[v].load() != 0 && nc->core_reconciled.load() != 0) {
+            // Also while core is still reconciling (boot, takeover, journal recovery): the gateway that died may
+            // have taken core's request with it, and core would wait for that answer forever. Core starts over
+            // under a new request id, so rows of the old answer do not count.
+            if (pending_gw_recon[v] && nc->session_active[v].load() != 0) {
                 pending_gw_recon[v] = false;
                 send_core_cmd(protocol::ControlCmdType::RECONCILE_REQUEST, v, protocol::ControlScope::GATEWAY);
                 log("ord-gw %u session re-established -> core reconciles venue %u", v, v);

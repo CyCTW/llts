@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -60,7 +61,8 @@ struct Node {
     std::string tag, run_dir, log_path;
     uint64_t repeated_before{0};  // counted by venue processes that are gone
 
-    bool boot(unsigned family, const std::vector<std::string>& extra = {}) {
+    // `during`: called once the control segment is there, long before the node trades.
+    bool boot(unsigned family, const std::vector<std::string>& extra = {}, const std::function<void()>& during = {}) {
         char hex[16];
         std::snprintf(hex, sizeof(hex), "%06x", (family << 20U) | (static_cast<unsigned>(::getpid()) & 0xFFFFFU));
         tag = hex;
@@ -83,6 +85,9 @@ struct Node {
             return false;
         }
         nc = reinterpret_cast<NodeControl*>(ctl.header());
+        if (during) {
+            during();
+        }
         return wait_for(90'000, [&] { return nc->stage.load() == 5 && armed(); });
     }
     [[nodiscard]] bool armed() const {

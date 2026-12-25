@@ -208,4 +208,82 @@ LLTS_TEST(lost_session_with_orders_timed_out_is_reconciled_once) {
     n.finish();
 }
 
+// ---- ord-gw dies in the middle of a reconciliation ---------------------------------------------------
+// It has taken the request of the core out of the ring, the venue has not answered yet: nobody but the core
+// knows that an answer is owed.
+namespace {
+
+// Kills the gateway of venue v while it waits for the venue's list. The venue holds it back for 700 ms.
+bool kill_gateway_in_reconciliation(Node& n, unsigned v, uint64_t queries_before) {
+    if (!wait_for(30'000, [&] { return n.nc->gw_recon_queries[v].load() > queries_before; })) {
+        return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    return n.kill_slot(v == kOuch ? sup::kSlotOrdGw0 : sup::kSlotOrdGw1);
+}
+
+}  // namespace
+
+LLTS_TEST(gateway_dies_in_the_reconciliation_of_the_boot) {
+    for (const unsigned v : {kOuch, kFix}) {
+        Node n;
+        const auto during = [&] {
+            n.nc->fault_sim_mute_queries_ms[v].store(700);
+            LLTS_EXPECT_TRUE(kill_gateway_in_reconciliation(n, v, 0));
+        };
+        LLTS_REQUIRE(n.boot(v == kOuch ? 0xBU : 0xCU, {}, during));
+        LLTS_EXPECT_EQ(n.nc->crashes_handled.load(), 1ULL);
+        LLTS_REQUIRE(n.trades());
+        n.finish();
+    }
+}
+
+LLTS_TEST(gateway_dies_in_the_reconciliation_of_a_takeover) {
+    for (const unsigned v : {kOuch, kFix}) {
+        Node n;
+        LLTS_REQUIRE(n.boot(v == kOuch ? 0xDU : 0xEU));
+        LLTS_REQUIRE(n.trades());
+        const uint64_t queries = n.nc->gw_recon_queries[v].load();
+        n.nc->fault_sim_mute_queries_ms[v].store(700);
+        LLTS_REQUIRE(n.kill_core());
+        LLTS_REQUIRE(kill_gateway_in_reconciliation(n, v, queries));
+        LLTS_REQUIRE(n.trades());
+        n.finish();
+    }
+}
+
+// The disk stalls, core cancels everything and reconciles before it may trade again.
+LLTS_TEST(gateway_dies_in_the_reconciliation_after_a_journal_stall) {
+    for (const unsigned v : {kOuch, kFix}) {
+        Node n;
+        LLTS_REQUIRE(n.boot(v == kOuch ? 0x6U : 0x7U));
+        LLTS_REQUIRE(n.trades());
+        const uint64_t recoveries = n.nc->journal_recoveries.load();
+        const int32_t journald = n.nc->procs[sup::kSlotJournald].pid.load();
+        LLTS_REQUIRE(journald > 0 && ::kill(journald, SIGSTOP) == 0);
+        const bool locked = wait_for(5'000, [&] { return n.nc->journal_cancel_only.load() != 0; });
+        const uint64_t queries = n.nc->gw_recon_queries[v].load();
+        n.nc->fault_sim_mute_queries_ms[v].store(700);
+        LLTS_REQUIRE(::kill(journald, SIGCONT) == 0 && locked);
+        LLTS_REQUIRE(kill_gateway_in_reconciliation(n, v, queries));
+        LLTS_REQUIRE(n.trades());
+        LLTS_EXPECT_GT(n.nc->journal_recoveries.load(), recoveries);
+        n.finish();
+    }
+}
+
+LLTS_TEST(gateway_dies_in_a_reconciliation_while_trading) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0xFU));
+    for (const unsigned v : {kOuch, kFix}) {
+        LLTS_REQUIRE(n.trades());
+        const uint64_t queries = n.nc->gw_recon_queries[v].load();
+        n.nc->fault_sim_mute_queries_ms[v].store(700);
+        (void)std::system((std::string(LLTS_NODE_PATH) + " ctl " + n.tag + " reconcile " + std::to_string(v) + " > /dev/null 2>&1").c_str());
+        LLTS_REQUIRE(kill_gateway_in_reconciliation(n, v, queries));
+    }
+    LLTS_REQUIRE(n.trades());
+    n.finish();
+}
+
 LLTS_TEST_MAIN()

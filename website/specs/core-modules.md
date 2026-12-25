@@ -398,6 +398,7 @@ limits: account=100/s connection=100/s  cancels unsent=422 (OUCH=422 FIX=0) all_
        - 剩餘量同樣取帳本與交易所較大的一個。帳本較多的部分，是交易所已成交而 core 還沒看到的數量，計入 `core_recon_unseen_qty`，並在 core 的 stderr 印出單號與兩邊的剩餘量。
        - 有在途改單的單不算已結案，只適用上面的後繼單規則，兩條規則不會同時處理同一張單。
   4. 查詢 1 秒未回應就重送（fail closed：core 維持對帳中，不會上膛）。
+  5. ord-gw 在對帳途中崩潰時，core 的請求可能已被它取走。supervisor 等新的 ord-gw 登入後，一律再要求 core 對帳一次，啟動、熱備接手與反壓恢復期間也一樣。core 以新的請求編號重新開始，舊答案的列與結束標記編號不符，不會採用。
 - **Drop Copy 進 core**：exchange-sim 把每筆客戶成交以 canonical `ExecutionReport` 寫入每個 venue 一條的 `dc<v>` ring（與閘道回報同一個 venue 命名空間的 `exec_id`）。core 寫入 WAL（`DROP_COPY`），再依同一套規則套用：訂單是該 venue 的活單、且 `exec_id` 尚未出現過時，直接套用並通知策略；之後閘道送來同一筆時以 `exec_id` 去重，**不會第二次通知策略**。改單的後繼單還沒收到 `REPLACED` 時也會套用：後繼單有成交就證明改單已完成，所以先完成改單再記成交，晚到的 `REPLACED` 會被忽略；即使 `REPLACED` 與成交回報都隨連線遺失，對帳後的部位仍然正確。只有成交能這樣證明改單，後繼單被拒時原單維持有效。未知 / 其他 venue 的單則交給閘道路徑與對帳處理。
 - **已結案的單後來才成交**：不論 core 以什麼方式結案（ghost、撤單、改單被拒的後繼單），閘道或 drop copy 送來的成交都計入帳戶與策略部位，以 `exec_id` 去重，且不超過該單未成交的數量；單子本身維持結案。計入 `core_late_fills`。
 - 重播（`llts_node replay`）與 core 崩潰恢復都會重新套用 `DROP_COPY` 紀錄。
