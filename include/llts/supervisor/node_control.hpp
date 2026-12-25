@@ -566,6 +566,7 @@ struct MdFeed {
     std::atomic<uint32_t> restart_reason{0};  // md::FeedRestart
     std::atomic<uint64_t> restart_ns{0};
     std::atomic<uint64_t> session{0};        // hash of the MoldUDP64 session, set before md_synced
+    std::atomic<uint64_t> numbering{0};      // `restarts` the valid book belongs to, set with `session`
     std::atomic<uint64_t> unsynced_ns{0};    // when md_synced became 0
 };
 
@@ -697,6 +698,7 @@ struct NodeControl {
     std::atomic<uint64_t> hw_md_stop_ns{0};          // md_synced = 0 -> the device is killed: last and longest time
     std::atomic<uint64_t> hw_md_stop_max_ns{0};
     std::atomic<uint64_t> hw_fired_unsynced{0};      // orders the device sent while md_synced was 0
+    std::atomic<uint64_t> hw_commit_seq{0};          // highest feed sequence the device named at its last bank commit
     std::atomic<uint64_t> hw_killed_at_ns{0};        // hw-sim: when it last got a kill
     std::atomic<uint64_t> hw_down_stop_ns{0};        // strategy_down_ns -> the device is killed: last and longest time
     std::atomic<uint64_t> hw_down_stop_max_ns{0};

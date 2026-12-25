@@ -1292,6 +1292,7 @@ int run_md_gw(WorkerCtx& w) {
         const bool valid = gap.is_book_valid();
         if (valid && !was_valid) {
             feed.session.store(md::session_hash(arb.session()), std::memory_order_relaxed);
+            feed.numbering.store(feed.restarts.load(std::memory_order_relaxed), std::memory_order_relaxed);
         } else if (!valid && was_valid) {
             feed.unsynced_ns.store(xproc_now_ns(), std::memory_order_relaxed);
         }
@@ -1935,7 +1936,7 @@ int run_core(WorkerCtx& w) {
     uint64_t hw_gen = 0, hw_quiesce_ns = 0, hw_next_hb = 0, hw_hb_seq = 0, hw_next_publish = 0, hw_next_rearm = 0;
     int hw_kill_written = -1;
     uint32_t hw_stop = 0;
-    uint64_t hw_session = 0;  // md_feed.session when the device was programmed
+    uint64_t hw_session = 0, hw_numbering = 0;  // md_feed.session and .numbering when the device was programmed
     uint32_t hw_held = w.nc->account_permits.on() || w.nc->venue_permits[0].on() ? ~0U : 0U;  // permits; ~0: not known yet
     auto hw_mmio = [&](uint32_t addr, uint64_t v) {
         const hal::ShmMmioRecord m{addr, 0, v};
@@ -1953,6 +1954,9 @@ int run_core(WorkerCtx& w) {
         while (hwa.try_pop(e)) {
             (void)wal.put(Kind::HW_AUDIT, e, now);
             decisions->hw_audit(e);
+            if (e.audit_code == static_cast<uint8_t>(protocol::HwAuditCode::BANK_COMMIT)) {
+                w.nc->hw_commit_seq.store(e.client_order_id, std::memory_order_relaxed);
+            }
             w.nc->hw_audits_journaled.fetch_add(1, std::memory_order_relaxed);
         }
     };
@@ -2013,9 +2017,12 @@ int run_core(WorkerCtx& w) {
             return;
         }
         // The device listens to the first MoldUDP64 session it hears after the port was written. When
-        // the feed came back with another one, it is programmed from the start.
+        // the feed came back with another one, it is programmed from the start. So it is when the same session
+        // counts from 1 again: the sequence numbers the device reports are about what it has heard before.
         const uint64_t session = w.nc->md_feed.session.load(std::memory_order_acquire);
-        const bool deaf = hw_sync == HwSync::PROGRAMMED && (stop & sup::kHwStopMarketData) == 0 && session != hw_session;
+        const uint64_t numbering = w.nc->md_feed.numbering.load(std::memory_order_acquire);
+        const bool deaf = hw_sync == HwSync::PROGRAMMED && (stop & sup::kHwStopMarketData) == 0 &&
+                          (session != hw_session || numbering != hw_numbering);
         if (gen != hw_gen || hw_sync == HwSync::IDLE || deaf) {
             // New core incarnation or new device: disarm + kill, let every posted write (ours and a
             // dead predecessor's) reach the device, then publish an empty bank on its inactive
@@ -2045,6 +2052,7 @@ int run_core(WorkerCtx& w) {
             }
             hw_mmio(hal::kHalAddrHeartbeat, ++hw_hb_seq);
             hw_session = session;
+            hw_numbering = numbering;
             hw_sync = HwSync::PROGRAMMED;
             hw_next_hb = now;
             return;
