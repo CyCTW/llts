@@ -325,6 +325,14 @@ LLTS_TEST(group_host_routes_reports_and_watchdog_faults_one_member) {
     (void)host.on_snapshot(snap(3), sink);
     LLTS_EXPECT_EQ(g.member<1>().calls, calls1);
     LLTS_EXPECT_EQ(g.member<0>().calls, calls0 + 1);
+    // the venue refuses the cancel: it is sent again, once per call, for this member only
+    const std::size_t before = sink.out.size();
+    LLTS_EXPECT_EQ(host.cancel_faulted(2'000, sink), 0U);  // the first one has no answer yet
+    host.on_report(rep(b, ExecType::CANCEL_REJECTED), sink);
+    LLTS_EXPECT_EQ(host.cancel_faulted(3'000, sink), 1U);
+    LLTS_REQUIRE(sink.out.size() == before + 1U);
+    LLTS_EXPECT_EQ(sink.out.back().client_order_id, b);
+    LLTS_EXPECT_EQ(sink.out.back().action, static_cast<uint8_t>(protocol::OrderAction::CANCEL));
     // its reports are still tracked (the cancel confirm releases the slot) but not delivered
     const std::size_t seen1 = g.member<1>().seen.size();
     host.on_report(rep(b, ExecType::CANCELED, 0, 1, 0), sink);

@@ -64,7 +64,9 @@ using Ring = ipc::ShmSpscRing;
 //   v12: an accepted position difference is a recorded UPDATE_PARAM and part of the core state
 //   v13: same record layouts; new record MD_PAUSED: md-gw stood still, the book is rebuilt from a snapshot asked
 //       for afterwards; the age of the market data counts from when md-gw received it, not from when the core read it
-constexpr uint64_t kVersion = 13;
+//   v14: same record layouts; KILL_SWITCH for one strategy also cancels its orders; whatever a stopped strategy
+//       still has at the venue is canceled (again) with the ack timeouts, also after a refused cancel
+constexpr uint64_t kVersion = 14;
 
 // Back-pressure policy, as fractions of the ring's frame capacity.
 constexpr uint64_t kAlertNum = 1, kAlertDen = 2;      // >= 50 %: alert (counted, logged)

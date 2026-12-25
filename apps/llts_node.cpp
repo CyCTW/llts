@@ -2105,7 +2105,11 @@ int run_core(WorkerCtx& w) {
         } else if ((!gate || tripped) && led.any_live()) {
             hw_publish(false, static_cast<uint8_t>(led.active_bank ^ 1U), now);
         }
-        w.nc->hw_reserved.store(led.reserved_buy + led.reserved_sell, std::memory_order_relaxed);
+        if (const int64_t left = led.reserved_buy + led.reserved_sell; left != w.nc->hw_reserved.load(std::memory_order_relaxed)) {
+            // The credit may have become an order: that one shows first.
+            w.nc->core_strategy_live[rc.strategy_id].store(eng->open_orders(rc.strategy_id), std::memory_order_relaxed);
+            w.nc->hw_reserved.store(left, std::memory_order_release);
+        }
         w.nc->hw_orders_adopted.store(led.fired_orders, std::memory_order_relaxed);
         w.nc->hw_rules_reclaimed.store(led.reclaims, std::memory_order_relaxed);
         w.nc->hw_wd_trips.store(led.watchdog_trips, std::memory_order_relaxed);
@@ -2303,6 +2307,16 @@ int run_core(WorkerCtx& w) {
         const uint64_t hb = p.heartbeat_ns.load(std::memory_order_relaxed);
         hw_strategy_silent = (hb != 0 && hw_strategy.expired(hb, now, w.nc->strategy_leash_ns)) ||
                              ((p.members_muted.load(std::memory_order_relaxed) >> (sid / sup::kNumStrategies)) & 1U) != 0;
+    };
+    // Why strategy `s` is stopped, and how many orders it still has. `ctl kill` reads both right after the answer.
+    auto publish_strategy = [&](uint16_t s) {
+        const bool halted = eng->inline_risk().strategy_gate(s) == risk::TradingGateState::HALTED;
+        w.nc->core_strategy_live[s].store(eng->open_orders(s), std::memory_order_relaxed);
+        w.nc->core_strategy_stop[s].store((eng->strategy_state(s) == core::StrategyState::FAULTED ? sup::kStrategyDown : 0U) |
+                                              (eng->strategy_killed(s) ? sup::kStrategyLimit : 0U) |
+                                              (halted ? sup::kStrategyHalted : 0U),
+                                          std::memory_order_release);
+        return eng->strategy_killed(s) || halted;
     };
     // Everything that keeps the rule off the device, each on its own: the market data coming back ends
     // only the stop it caused.
@@ -2568,10 +2582,11 @@ int run_core(WorkerCtx& w) {
                     // RSK-01: multi-layer kill gates inside Tier 1. value_ticks 0 = halt (always
                     // applied), 1 = restore (authorized + versioned like ARM).
                     const bool restore = c.value_ticks == 1;
-                    const uint32_t m = restore ? arm.on_strategy_arm(cmd_src, c) : 0U;
+                    const bool known = !strategy || c.target_id < sup::kCoreStrategySlots;
+                    const uint32_t m = restore && known ? arm.on_strategy_arm(cmd_src, c) : 0U;
                     if (m != 0) {
                         arm_rejected(reject_mask = m);
-                    } else {
+                    } else if (known) {
                         apply = true;
                     }
                 } else if (t == protocol::ControlCmdType::RECONCILE_REQUEST && c.target_id < sup::kNumVenues) {
@@ -2626,6 +2641,9 @@ int run_core(WorkerCtx& w) {
                     w.nc->trading_state.store(static_cast<uint32_t>(pressure ? sup::TradingState::CANCEL_ONLY
                                                                               : sup::TradingState::LOCKED),
                                               std::memory_order_release);
+                }
+                if (t == protocol::ControlCmdType::KILL_SWITCH && strategy) {
+                    (void)publish_strategy(static_cast<uint16_t>(c.target_id));
                 }
                 answer_ctrl(sup::CtrlResult::APPLIED);  // after trading_state reflects it
             }
@@ -2876,10 +2894,9 @@ int run_core(WorkerCtx& w) {
                 stp += st.rejected_stp;
                 mc += st.mass_canceled;
                 w.nc->core_strategy_position[s].store(eng->strategy_position(s, sup::kInstrument), std::memory_order_relaxed);
-                w.nc->core_strategy_live[s].store(eng->open_orders(s), std::memory_order_relaxed);
                 w.nc->core_strategy_accepted[s].store(st.accepted, std::memory_order_relaxed);
                 loss_kills += st.loss_kills;
-                killed |= eng->strategy_killed(static_cast<uint16_t>(s)) ? (1U << s) : 0U;
+                killed |= publish_strategy(s) ? (1U << s) : 0U;
             }
             w.nc->core_strategy_killed_mask.store(killed, std::memory_order_relaxed);
             w.nc->core_loss_kills.store(loss_kills, std::memory_order_relaxed);
@@ -4419,6 +4436,26 @@ std::string recovery_wait_text(uint32_t wait) {
     return s;
 }
 
+std::string strategy_stop_text(uint32_t why) {
+    std::string s;
+    for (unsigned i = 0; i < sup::kStrategyStops; ++i) {
+        if ((why & (1U << i)) != 0) {
+            s += std::string(" [") + sup::kStrategyStopText[i] + "]";
+        }
+    }
+    return s;
+}
+
+// Strategy process p trades as p, and as a group also as p + kNumStrategies and so on.
+bool strategy_exists(const NodeControl& nc, std::size_t sid) {
+    if (sid >= sup::kCoreStrategySlots) {
+        return false;
+    }
+    const std::string_view name(nc.strategy_name[sid % sup::kNumStrategies]);
+    const sup::StrategyRegistration* e = sup::find_strategy(node_registry::kNodeStrategies, name.empty() ? "demo" : name);
+    return sid / sup::kNumStrategies < (e != nullptr ? e->members : 1U);
+}
+
 struct Supervisor {
     std::string exe;
     std::string run_dir;
@@ -4432,6 +4469,11 @@ struct Supervisor {
         uint64_t next_ns{0};
         uint64_t resets{0};  // SeqReset::finished
     } session_log[sup::kNumVenues];
+    struct StrategyLog {
+        uint32_t why{0};  // sup::StrategyStop bits as logged last
+        bool open{false};
+        uint64_t next_ns{0};
+    } strategy_log[sup::kCoreStrategySlots];
     struct MarketLog {
         uint32_t down{0};  // capture::MarketDown as logged last
         uint64_t since_ns{0};
@@ -4712,6 +4754,33 @@ struct Supervisor {
     }
 
     // Which order session is down, why, and that it came back.
+    // A strategy that is stopped, until its orders are gone.
+    void watch_strategies() {
+        const uint64_t now = xproc_now_ns();
+        for (std::size_t s = 0; s < sup::kCoreStrategySlots && nc->stage.load() >= 5; ++s) {
+            if (!strategy_exists(*nc, s)) {
+                continue;
+            }
+            StrategyLog& l = strategy_log[s];
+            const uint32_t why = nc->core_strategy_stop[s].load(std::memory_order_acquire);
+            const auto open = static_cast<unsigned long long>(nc->core_strategy_live[s].load());
+            if (why != l.why) {
+                if (why == 0) {
+                    log("strategy %zu may trade again", s);
+                } else {
+                    log("strategy %zu stopped by%s, open orders: %llu", s, strategy_stop_text(why).c_str(), open);
+                }
+                l = {why, open != 0, now + 5'000'000'000ULL};
+            } else if (l.open && open == 0) {
+                l.open = false;
+                log("strategy %zu has no open orders any more", s);
+            } else if (l.open && now >= l.next_ns) {
+                l.next_ns = now + 30'000'000'000ULL;
+                log("strategy %zu is stopped and STILL has %llu open order(s), being canceled", s, open);
+            }
+        }
+    }
+
     void watch_sessions() {
         const uint64_t now = xproc_now_ns();
         for (unsigned v = 0; v < sup::kNumVenues && nc->stage.load() >= 3; ++v) {
@@ -5145,6 +5214,7 @@ struct Supervisor {
         watch_journal();
         watch_backlog();
         watch_sessions();
+        watch_strategies();
         watch_market();
         watch_positions();
         for (unsigned v = 0; v < sup::kNumVenues; ++v) {
@@ -5957,6 +6027,13 @@ int ctl_status(const NodeControl& nc) {
                         static_cast<unsigned long long>(nc.hw_fired_strategy_down.load()));
         }
     }
+    for (std::size_t s = 0; s < sup::kCoreStrategySlots; ++s) {
+        if (const uint32_t why = nc.core_strategy_stop[s].load(std::memory_order_acquire); why != 0 && strategy_exists(nc, s)) {
+            const auto open = static_cast<unsigned long long>(nc.core_strategy_live[s].load());
+            std::printf("strategy %zu: STOPPED by%s  open orders=%llu%s\n", s, strategy_stop_text(why).c_str(), open,
+                        open != 0 ? " (being canceled)" : "");
+        }
+    }
     if (nc.account_permits.on() || nc.venue_permits[0].on()) {
         const uint64_t waiting = nc.gw_cancels_waiting[0].load() + nc.gw_cancels_waiting[1].load();
         std::printf("limits: account=%u/s connection=%u/s  cancels unsent=%llu (OUCH=%llu FIX=%llu) all_sent_in_ms=%.0f  "
@@ -6146,6 +6223,8 @@ int ctl_reset_seq(NodeControl& nc, unsigned v, bool force, uint64_t op, uint64_t
 // Submit one command through the mailbox; returns 0 applied, 4 refused / rejected / ignored,
 // 5 timeout.
 // refused_by: gets the reasons of a refusal instead of having them printed.
+constexpr int kCtlNotDone = 6;  // applied, but orders are still open when the time is up
+
 int ctl_submit(NodeControl& nc, protocol::ControlCmdType t, protocol::ControlScope scope, uint32_t target,
                int64_t value, uint64_t op, uint64_t timeout_ms, uint32_t* refused_by = nullptr) {
     if (!own_mailbox(nc, timeout_ms)) {
@@ -6198,6 +6277,38 @@ int ctl_submit(NodeControl& nc, protocol::ControlCmdType t, protocol::ControlSco
     return !mine || r == sup::CtrlResult::APPLIED ? 0 : 4;
 }
 
+// What strategy `s` still has out: orders, and credit the hardware may turn into one. In this order: core
+// shows an order of the hardware before it takes back its credit.
+struct StrategyLeft {
+    int64_t credit;
+    uint64_t orders;
+};
+StrategyLeft strategy_left(const NodeControl& nc, uint32_t s) {
+    const bool rule = nc.hw_rule.enabled != 0 && nc.hw_rule.strategy_id == s;
+    const int64_t credit = rule ? nc.hw_reserved.load(std::memory_order_acquire) : 0;
+    return {credit, nc.core_strategy_live[s].load(std::memory_order_acquire)};
+}
+
+// ctl kill --strategy: APPLIED means that nothing new goes out. Done is when nothing is left at the venue.
+int ctl_kill_strategy(NodeControl& nc, uint32_t s, uint64_t op, uint64_t timeout_ms) {
+    if (!strategy_exists(nc, s)) {
+        std::fprintf(stderr, "ctl: there is no strategy %u in this node\n", s);
+        return 1;
+    }
+    const int rc = ctl_submit(nc, protocol::ControlCmdType::KILL_SWITCH, protocol::ControlScope::STRATEGY, s, 0, op, timeout_ms);
+    if (rc != 0) {
+        return rc;
+    }
+    if (cli_wait(timeout_ms, [&] { const StrategyLeft l = strategy_left(nc, s); return l.credit == 0 && l.orders == 0; })) {
+        std::printf("strategy %u is stopped, no open orders\n", s);
+        return 0;
+    }
+    const StrategyLeft l = strategy_left(nc, s);
+    std::printf("strategy %u sends no new orders, but it is NOT DONE: %llu order(s) still open, hardware credit %lld. The node "
+                "keeps canceling, see status\n", s, static_cast<unsigned long long>(l.orders), static_cast<long long>(l.credit));
+    return kCtlNotDone;
+}
+
 // ctl accept-diff: the core compares with its own numbers of that moment. Fills on their way settle
 // within a moment, so "still changing" is asked again until the timeout.
 int ctl_accept_diff(NodeControl& nc, uint32_t venue, uint32_t instrument, int64_t diff, uint64_t op, uint64_t timeout_ms) {
@@ -6236,7 +6347,10 @@ int ctl_main(int argc, char** argv) {
                      "usage: %s ctl <tag> status|stats|arm|disarm|kill|restore|reconcile VENUE|estop|oob-kill|oob-reset\n"
                      "       accept-diff OUCH|FIX DIFFERENCE   (position here minus venue, see status)\n"
                      "       reset-seq FIX [--force]           (login with ResetSeqNumFlag=Y, see the manual)\n"
-                     "       [--strategy N | --instrument N] [--operator N] [--timeout-ms N]\n",
+                     "       [--strategy N | --instrument N] [--operator N] [--timeout-ms N]\n"
+                     "       kill: no new orders. With --strategy N also cancels the orders of that strategy and waits until\n"
+                     "       they are gone (exit code 6: some are still open). Without it, or with --instrument N, open\n"
+                     "       orders STAY at the venues: use estop to cancel all of them\n",
                      argv[0]);
         return 1;
     }
@@ -6338,8 +6452,16 @@ int ctl_main(int argc, char** argv) {
     if (verb == "disarm") {
         return ctl_submit(nc, T::DISARM_TRADING, protocol::ControlScope::GLOBAL, 0, 0, op, timeout_ms);
     }
+    if (verb == "kill" && scope == protocol::ControlScope::STRATEGY) {
+        return ctl_kill_strategy(nc, target, op, timeout_ms);
+    }
     if (verb == "kill" || verb == "restore") {
-        return ctl_submit(nc, T::KILL_SWITCH, scope, target, verb == "restore" ? 1 : 0, op, timeout_ms);
+        const int rc = ctl_submit(nc, T::KILL_SWITCH, scope, target, verb == "restore" ? 1 : 0, op, timeout_ms);
+        if (verb == "kill" && rc == 0) {
+            std::printf("no new orders%s. Orders already at the venues STAY OPEN and may still trade; `estop` cancels all of "
+                        "them\n", scope == protocol::ControlScope::INSTRUMENT ? " for this instrument" : "");
+        }
+        return rc;
     }
     if (verb == "reset-seq") {
         if (scope != protocol::ControlScope::GLOBAL) {

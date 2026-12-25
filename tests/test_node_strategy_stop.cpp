@@ -165,8 +165,13 @@ LLTS_TEST(hw_rule_is_gone_soon_after_a_crash_or_a_hang) {
             LLTS_REQUIRE(pid > 0);
             const uint64_t t0 = sup::xproc_now_ns();
             LLTS_REQUIRE(::kill(pid, hang ? SIGSTOP : SIGKILL) == 0);
-            LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->hw_killed_at_ns.load() > t0; }));
-            const double ms = static_cast<double>(n.nc->hw_killed_at_ns.load() - t0) / 1e6;
+            // A moment without market data turns the device off as well: only this reason counts.
+            while (!rule_stopped(n) && sup::xproc_now_ns() - t0 < 20'000'000'000ULL) {
+            }
+            const uint64_t stopped = sup::xproc_now_ns();
+            LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->hw_reserved.load() == 0 && device_killed(n); }));
+            const uint64_t off = n.nc->hw_killed_at_ns.load();
+            const double ms = static_cast<double>((off > t0 && off < stopped ? stopped : off) - t0) / 1e6;
             longest = std::max(longest, ms);
             sum += ms;
             LLTS_REQUIRE(wait_for(30'000, [&] { return slot.pid.load() != pid && n.nc->strategy_down_ns[0].load() == 0; }));
@@ -179,6 +184,107 @@ LLTS_TEST(hw_rule_is_gone_soon_after_a_crash_or_a_hang) {
                 static_cast<unsigned long long>(n.nc->hw_fired_strategy_down.load()));
     LLTS_EXPECT_TRUE(rule_is_back(n));
     finish_hw(n);
+}
+
+// ---- ctl kill --strategy: the orders go too -------------------------------------------------------
+namespace {
+
+const std::vector<std::string> kQuoting{"--strategy", "0=join_touch_mm"};  // it leaves its orders where they are
+uint64_t open_orders(const Node& n, unsigned sid) { return n.nc->core_strategy_live[sid].load(); }
+uint64_t accepted(const Node& n, unsigned sid) { return n.nc->core_strategy_accepted[sid].load(); }
+bool goes_on(const Node& n, unsigned sid) {
+    const uint64_t a = accepted(n, sid);
+    return wait_for(20'000, [&] { return accepted(n, sid) > a + 5; });
+}
+
+}  // namespace
+
+LLTS_TEST(killed_strategy_leaves_no_orders) {
+    Node n;
+    auto args = kQuoting;
+    args.insert(args.end(), kHw.begin(), kHw.end());
+    LLTS_REQUIRE(n.boot(0x5U, args));
+    int code = -1;
+    for (int i = 0; i < 5; ++i) {
+        LLTS_REQUIRE(wait_for(20'000, [&] { return open_orders(n, 0) >= 1 && n.nc->hw_reserved.load() != 0; }));
+        const std::string out = n.output("kill --strategy 0 --timeout-ms 20000", &code);
+        LLTS_EXPECT_EQ(open_orders(n, 0), 0ULL);
+        LLTS_EXPECT_EQ(n.nc->hw_reserved.load(), 0);
+        LLTS_EXPECT_EQ(code, 0);
+        LLTS_EXPECT_TRUE(has(out, "strategy 0 is stopped, no open orders"));
+        LLTS_EXPECT_TRUE(has(n.status(), "strategy 0: STOPPED by [operator]  open orders=0"));
+        const uint64_t a = accepted(n, 0), f = fired(n);
+        LLTS_EXPECT_TRUE(goes_on(n, 1));  // the other strategy notices nothing
+        LLTS_EXPECT_EQ(accepted(n, 0), a);
+        LLTS_EXPECT_EQ(fired(n), f);
+        LLTS_EXPECT_EQ(n.command("restore --strategy 0"), 0);
+        LLTS_EXPECT_TRUE(goes_on(n, 0));
+    }
+    LLTS_EXPECT_FALSE(has(n.status(), "STOPPED by [operator]"));
+    for (const char* bad : {"kill --strategy 2", "kill --strategy 7"}) {  // nothing trades under these
+        LLTS_EXPECT_EQ(n.command(bad), 1);
+    }
+    LLTS_EXPECT_TRUE(goes_on(n, 0));
+    finish_hw(n);
+}
+
+// Two strategies in one process: the other one keeps trading.
+LLTS_TEST(killed_member_of_a_group_goes_alone) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0x6U, {"--strategy", "0=momentum_pair"}));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return accepted(n, 0) > 0 && accepted(n, 2) > 0; }));
+    LLTS_EXPECT_EQ(n.command("kill --strategy 2 --timeout-ms 20000"), 0);
+    LLTS_EXPECT_EQ(open_orders(n, 2), 0ULL);
+    const uint64_t a = accepted(n, 2), other = accepted(n, 0);
+    pause_ms(500);
+    // How often member 0 trades is up to the market: either it does, or the order it waits for is still open.
+    LLTS_EXPECT_TRUE(wait_for(20'000, [&] { return accepted(n, 0) > other || open_orders(n, 0) != 0; }));
+    LLTS_EXPECT_EQ(n.nc->core_strategy_stop[0].load(), 0U);
+    LLTS_EXPECT_TRUE(goes_on(n, 1));
+    LLTS_EXPECT_EQ(accepted(n, 2), a);
+    const std::string s = n.status();
+    LLTS_EXPECT_TRUE(has(s, "strategy 2: STOPPED"));
+    LLTS_EXPECT_FALSE(has(s, "strategy 0: STOPPED"));
+    n.finish();
+}
+
+// The venues do not answer, or the sessions are gone: not done is what the command says, and the node
+// goes on until it is.
+LLTS_TEST(kill_is_not_done_while_orders_are_open) {
+    Node n;
+    auto args = kQuoting;
+    args.insert(args.end(), {"--max-order-age-us", "0"});  // a busy machine must not keep the orders from the venues
+    LLTS_REQUIRE(n.boot(0x7U, args));
+    for (const bool drop : {false, true}) {
+        LLTS_REQUIRE(goes_on(n, 0));
+        LLTS_REQUIRE(wait_for(20'000, [&] { return open_orders(n, 0) >= 1; }));
+        for (unsigned v : {kOuch, kFix}) {
+            (drop ? n.nc->fault_session_drop_ms : n.nc->fault_sim_silent_ms)[v].store(kStallMs);
+        }
+        if (drop) {
+            LLTS_REQUIRE(wait_for(10'000, [&] { return n.nc->core_unknown_orders.load() != 0 && open_orders(n, 0) != 0; }));
+        } else {
+            // Every answer from before arrives first: what is open then stays open.
+            LLTS_REQUIRE(wait_for(10'000, [&] { return n.nc->fault_sim_silent_ms[kOuch].load() + n.nc->fault_sim_silent_ms[kFix].load() == 0; }));
+            LLTS_REQUIRE(passes(n, sup::kSlotOrdGw0) && passes(n, sup::kSlotOrdGw1) && passes(n, sup::kSlotCore));
+            n.nc->core_strategy_live[0].store(0);  // (core writes it again within 1 ms)
+            LLTS_REQUIRE(wait_for(kStallMs / 2, [&] { return open_orders(n, 0) != 0; }));
+        }
+        int code = -1;
+        const std::string out = n.output("kill --strategy 0 --timeout-ms 200", &code);
+        const std::string s = n.status();
+        LLTS_EXPECT_EQ(code, 6);
+        LLTS_EXPECT_TRUE(has(out, "NOT DONE"));
+        LLTS_EXPECT_TRUE(has(s, "strategy 0: STOPPED by [operator]") && has(s, "(being canceled)"));
+        std::printf("  %s: %s", drop ? "sessions lost" : "venues silent", out.substr(out.find("strategy 0")).c_str());
+        LLTS_EXPECT_TRUE(wait_for(30'000, [&] { return open_orders(n, 0) == 0; }));
+        LLTS_EXPECT_EQ(n.command("kill --strategy 0"), 0);
+        LLTS_EXPECT_TRUE(wait_for(5'000, [&] { return has(slurp(n.log_path), "strategy 0 has no open orders any more"); }));
+        LLTS_EXPECT_TRUE(n.trades());  // strategy 1 does
+        LLTS_EXPECT_EQ(n.command("restore --strategy 0"), 0);
+    }
+    LLTS_EXPECT_TRUE(goes_on(n, 0));
+    n.finish();
 }
 
 LLTS_TEST_MAIN()

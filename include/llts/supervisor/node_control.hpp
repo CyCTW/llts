@@ -569,6 +569,15 @@ struct MdFeed {
     std::atomic<uint64_t> unsynced_ns{0};    // when md_synced became 0
 };
 
+// Why a strategy id does not trade (NodeControl::core_strategy_stop). Its orders are canceled whatever the reason.
+enum StrategyStop : uint32_t {
+    kStrategyDown = 1U << 0,    // its process crashed or hung and is not back yet
+    kStrategyLimit = 1U << 1,   // the loss limit or the reject breaker killed it: until `ctl arm --strategy`
+    kStrategyHalted = 1U << 2,  // `ctl kill --strategy`: until `ctl restore --strategy`
+};
+inline constexpr unsigned kStrategyStops = 3;
+inline constexpr const char* kStrategyStopText[kStrategyStops] = {"process down", "limit", "operator"};
+
 // Why the core keeps the hardware rule off the device (bits). Any one is enough.
 enum HwStop : uint32_t {
     kHwStopMarketData = 1U << 0,   // the book is not valid: as for a new order of a strategy
@@ -750,7 +759,7 @@ struct NodeControl {
     std::atomic<uint64_t> venue_msgs[kNumVenues]{};
     int64_t max_loss_ticks{0};          // --max-loss-ticks, set in Stage 0 (recorded UPDATE_PARAM); 0 = off
     std::atomic<uint64_t> core_loss_kills{0};              // strategies killed by it
-    std::atomic<uint32_t> core_strategy_killed_mask{0};    // bit s: core strategy slot s killed
+    std::atomic<uint32_t> core_strategy_killed_mask{0};    // bit s: core strategy slot s killed or halted
     std::atomic<uint32_t> fault_sim_reject_ms[kNumVenues]{};  // S05: venue rejects every NEW for N ms
     std::atomic<uint64_t> sim_rejects_injected[kNumVenues]{};
     // Venue 0: enter N resting bids far below the market, each on a price of its own, spread wider
@@ -851,6 +860,7 @@ struct NodeControl {
     std::atomic<int64_t> core_strategy_position[kCoreStrategySlots]{};
     std::atomic<uint64_t> core_strategy_live[kCoreStrategySlots]{};
     std::atomic<uint64_t> core_strategy_accepted[kCoreStrategySlots]{};
+    std::atomic<uint32_t> core_strategy_stop[kCoreStrategySlots]{};  // StrategyStop bits, 0 = may trade
     // Incremented by core when a FAULTED strategy has 0 live orders left (mass cancel done).
     std::atomic<uint64_t> strategy_cancel_done[kNumStrategies]{};
     std::atomic<uint64_t> strategy_cancel_done_ns[kNumStrategies]{};

@@ -204,6 +204,19 @@ public:
         });
     }
 
+    // A faulted member decides nothing any more, so a cancel of it that was refused, or did not fit into
+    // the ring, is sent again here. Call it now and then. Returns intents pushed.
+    template <IntentSink Sink>
+    std::size_t cancel_faulted(uint64_t now_ns, Sink& sink) noexcept {
+        std::size_t n = 0;
+        for_each_member([&]<std::size_t I>(auto& h) noexcept {
+            if (stats_[I].faulted && h.live_orders() != 0) {
+                n += h.cancel_all(now_ns, sink);
+            }
+        });
+        return n;
+    }
+
     void set_position(std::size_t i, int64_t pos) noexcept {
         for_each_member([&]<std::size_t I>(auto& h) noexcept {
             if (I == i) {

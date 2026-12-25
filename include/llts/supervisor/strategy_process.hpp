@@ -140,6 +140,7 @@ int run_host_loop(StrategyProcessIo& io, HostT& host, Inherit&& inherit, Strateg
     }
     constexpr bool kGroup = requires { host.faulted_mask(); };
     [[maybe_unused]] uint32_t muted = 0;
+    [[maybe_unused]] uint64_t next_fault_cancel = 0;
     if constexpr (kGroup) {
         if (io.members_muted != nullptr) {
             io.members_muted(io.node, 0);  // (the same: not what the process before this one left)
@@ -244,6 +245,10 @@ int run_host_loop(StrategyProcessIo& io, HostT& host, Inherit&& inherit, Strateg
             if (const uint32_t m = host.faulted_mask(); m != muted && io.members_muted != nullptr) {
                 muted = m;
                 io.members_muted(io.node, m);
+            }
+            if (muted != 0 && now >= next_fault_cancel) {
+                next_fault_cancel = now + 1'000'000'000;
+                work = host.cancel_faulted(now, sink) > 0 || work;
             }
         }
         if (now >= next_pub) {

@@ -93,17 +93,19 @@ flowchart TB
 
 | 指令 | 路徑 | 說明 |
 | :--- | :--- | :--- |
-| `status` | 唯讀 | 階段、`TRADING`、`oob_kill`、`operator_hold`、ARM 次數／拒絕遮罩、journal、core 部位、硬體快路徑與各槽位 pid／狀態／重啟次數；有設[訊息上限](/specs/core-modules#message-limits)時，另有一行顯示未送出的撤單數與預計送完的時間 |
+| `status` | 唯讀 | 階段、`TRADING`、`oob_kill`、`operator_hold`、ARM 次數／拒絕遮罩、journal、core 部位、硬體快路徑與各槽位 pid／狀態／重啟次數；有設[訊息上限](/specs/core-modules#message-limits)時，另有一行顯示未送出的撤單數與預計送完的時間；被停用的策略各有一行，列出原因與剩餘掛單數 |
 | `stats` | 唯讀 | telemetryd 遙測快照：行情延遲、各 venue T2T、下單／行情速率、journal lag 與快照年齡 |
 | `arm` / `disarm` | CLI 信箱 → ctrl → `cc` → core | 全域 ARM 經 `CoreArmAuthority` 完整檢核；`arm --strategy N` 為策略層 ARM，也是解除該策略急停（虧損上限、連續拒單熔斷）的唯一方法 |
-| `kill` / `restore` | 同上 | `KILL_SWITCH`，`--strategy N` / `--instrument N` / 預設全域；`restore` 需授權 |
+| `kill --strategy N` | 同上 | 停用一個策略：不再送新單，並[撤掉它的所有掛單](/specs/core-modules#strategy-stop)。指令等到掛單歸零（它有硬體規則時也等額度收回）才以 0 結束；時間到了還沒清完就顯示 `NOT DONE` 與剩餘數量，以 6 結束，節點會繼續撤。同一程序的其他成員不受影響 |
+| `kill` / `kill --instrument N` | 同上 | 全域或單一商品停止送新單。**已掛出的單仍在場上，仍可能成交**；要撤掉全部掛單請用 `estop` |
+| `restore` | 同上 | 解除上面三種 `kill`（範圍參數相同），需授權 |
 | `reconcile VENUE` | 同上 | 對該 venue 發起三方對帳 |
 | `estop` | `oob_kill` + CLI 信箱 → ctrl → core | 急停（組 C 決策 8，混沌 S14N）：先立 OOB kill 關閉所有出口閘門，再經 ctrl 送 `CANCEL_ALL`，core 解除武裝並撤銷所有在場單；恢復需 `oob-reset` 再 `arm` |
 | `accept-diff OUCH\|FIX N` | CLI 信箱 → ctrl → core | 確認部位差額（`UPDATE_PARAM`），見[部位差額與人工確認](/specs/journal-backpressure#position-diff) |
 | `reset-seq FIX [--force]` | CLI 信箱鎖 → `NodeControl` → ord-gw 1 | 以 `ResetSeqNumFlag=Y` 重新登入，後果與步驟見[由我方重置 FIX 序號](/specs/core-modules#reset-seq) |
 | `oob-kill` / `oob-reset` | 直接寫 `oob_kill` | 帶外急停不經 ctrl 與 core；重設僅在 core 不是 `ARMED` 時允許 |
 
-信箱一次只服務一個 CLI（`cli_owner` 為其 pid，持有者已死時可接手）。ctrl 回覆 `SUBMITTED`／`REFUSED` 與 `command_id`；core 對每個 ctrl 來源指令寫回 `APPLIED`、`IGNORED` 或 `REJECTED`（含 ARM 拒絕遮罩），CLI 以結束碼回報：0 已套用、4 拒絕／忽略、5 逾時。ctrl 在 push 與回覆之間崩潰時，重啟的 ctrl 會以新的 `command_id` 再送一次；所有可轉送的指令皆為冪等。
+信箱一次只服務一個 CLI（`cli_owner` 為其 pid，持有者已死時可接手）。ctrl 回覆 `SUBMITTED`／`REFUSED` 與 `command_id`；core 對每個 ctrl 來源指令寫回 `APPLIED`、`IGNORED` 或 `REJECTED`（含 ARM 拒絕遮罩），CLI 以結束碼回報：0 已套用、1 用法錯誤、2 找不到節點、4 拒絕／忽略、5 逾時、6 已套用但仍有掛單（只有 `kill --strategy`）。ctrl 在 push 與回覆之間崩潰時，重啟的 ctrl 會以新的 `command_id` 再送一次；所有可轉送的指令皆為冪等。
 
 操作員 `disarm`、`estop` 或全域 `kill` 會設 `operator_hold`：之後 core 接管或 journal 恢復觸發的自動 `arm_request` 由 ctrl 丟棄並計入 `ctrl_auto_arm_suppressed`，直到操作員再下 `arm`。恢復流程不會推翻操作員的決定。
 
