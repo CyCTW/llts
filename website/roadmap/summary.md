@@ -71,7 +71,7 @@ flowchart LR
 | Phase 5 | 1M 封包 golden = SwMock = Shm = **Verilator RTL**；首 byte 進 → 首 byte 出 **18 cycles**（@322.26 MHz 假設 55.9 ns）；10 萬步交叉壓測 0 超額 0 雙花；看門狗恰於 5 ms 鎖門 | [Phase 5](/roadmap/phase-5) |
 | Phase 6 | 零延遲全可見回測 = Phase 1 閉環（SHA 相同）；佇列回測 **6.12 M events/s**；markout 58 ns/fill；延遲 ≥ 100 µs 使做市 markout 轉負；21 個混沌情境 21/21（Release 2.6 s） | [Phase 6](/roadmap/phase-6) |
 
-**測試規模**：38 個 CTest 目標（含 RTL 共模擬與 lint、跨執行緒閘道回報測試、核心 WAL 反壓與混合重播測試、多程序安全測試 `test_node_safety`、schema codegen 檢查 `test_schema_codegen_check` 與混沌套件；未裝 Verilator 時為 36 個），Debug(ASan+UBSan)、TSan（`halt_on_error=1`）、Release 三種建置全綠，乾淨建置 0 warning；一鍵回歸：`scripts/regression.sh`；GitHub Actions CI（`.github/workflows/ci.yml`）於每次 push/PR 自動執行 schema 檢查、文件建置與 macOS 三組 CTest（不含 Verilator）。
+**測試規模**：71 個 CTest 目標（含 RTL 共模擬與 lint、跨執行緒閘道回報測試、核心 WAL 反壓與混合重播測試、多程序安全測試 `test_node_safety`、schema codegen 檢查 `test_schema_codegen_check` 與混沌套件；未裝 Verilator 時為 69 個），Debug(ASan+UBSan)、TSan（`halt_on_error=1`）、Release 三種建置全綠，乾淨建置 0 warning；一鍵回歸：`scripts/regression.sh`；GitHub Actions CI（`.github/workflows/ci.yml`）於每次 push/PR 自動執行 schema 檢查與文件建置；macOS 三組 CTest（不含 Verilator）改為手動觸發。
 
 ---
 

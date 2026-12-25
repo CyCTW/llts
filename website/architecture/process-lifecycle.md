@@ -12,8 +12,8 @@ flowchart TB
 
     subgraph INFRA["基礎設施與控制平面程序"]
         JRN["llts-journald<br/>(core WAL 落盤者)"]
-        TEL["llts-telemetryd<br/>(T0–T5 HDR / PnL / 告警)"]
-        CTRL["llts-ctrl<br/>(gRPC/CLI / 鑑權 / RCU / Kill Switch)"]
+        TEL["llts-telemetryd<br/>(延遲與速率統計快照)"]
+        CTRL["llts-ctrl<br/>(本地 CLI / ARM 授權 / Kill Switch)"]
     end
 
     subgraph DATA["交易核心與閘道程序"]
@@ -232,7 +232,7 @@ stateDiagram-v2
 | **Stage 2**<br>核心重播恢復 | `llts-core` | `LOCKED` | 每次冷啟動建立新 capture；`core` 崩潰後的替換實例以「已持久化的 WAL 前綴 + `jtp` ring 中尚未持久化的 frame」還原委託、回報、對帳修正與策略狀態（不重送 `NEW` / `REPLACE`；已決定的撤單在對帳後補送），前綴不完整或含 `GAP` 則以空狀態啟動並鎖存 `journal_fault`（熱備 core 另以快照 + 磁碟 WAL + journald 複寫預先套用，接手時只需補 `jtp` 尾端；跨 boot 承接仍屬規劃）。凡還原後未達終態之在途單一律標記為 **`UNKNOWN`**（保留曝險不釋放）。 | 前綴序號連續且每筆可解碼，設定 `core_replayed = 1` 並回報真實 `core_unknown_orders`；若 `journald` 停擺則由反壓鎖在 `CANCEL_ONLY` 不得上膛。 |
 | **Stage 3**<br>閘道上線與建簿 | `llts-md-gw`<br>`llts-ord-gw ×2` | `LOCKED` *(出口為 cancel-only)* | `md-gw` 完成 A/B 仲裁與 Snapshot + Incremental 補包（無效簿期間發出 `FLAG_STALE`）；`ord-gw` 建立 OUCH/FIX Session（FIX 序號持久化於 SHM）。 | `md_synced == 1` 且兩場 `session_active == 1`；出口閘門（`ARMED && !oob_kill && !journal_cancel_only && !journal_fault`）維持鎖定（僅放行撤單）。 |
 | **Stage 4**<br>三方對帳清零 | `llts-core` + `ord-gw` + `exchange-sim` | `LOCKED` *(僅允許對帳撤單)* | `core` 向各 `ord-gw` 送出 `RECONCILE_REQUEST`。`ord-gw` 向交易所查詢 Open Orders（帶出站串流位置 `out_pos`），處理回報到 `out_pos` 後進行三方比對：交易所列送給 core；只在視圖的活單以 `REJECTED` 結案；只在交易所的單加入視圖。core 據此解除 `UNKNOWN`、以 `REJECTED` 結案 ghost 單、收養並撤掉 orphan 單。交易所 drop copy 另經 `dc<v>` ring 直接進 core（GW-01，組 C 決議 3，見[核心子系統規格](/specs/core-modules)）。 | `core_reconciled == 1` 且真實 **`core_unknown_orders == 0`**。 |
-| **Stage 5**<br>策略就緒與授權解鎖 | `llts-strategy ×2`<br>`llts-ctrl` | `LOCKED` → **`ARMED`** | 啟動策略程序並等待收滿預熱快照；`ctrl` 送出帶 per-boot 授權 token、操作員 ID 與單調遞增 `command_id` 的 `ARM_TRADING`。`core` 經 `CoreArmAuthority`（`MultiLayerKillSwitch::try_unlock`）確認 token、非重放、已對帳、`unknown == 0`、`md_synced`、WAL 健康且無 fault、**`oob_kill == 0`** 後才寫入 `ARMED`，各熱路徑隨即開啟 `AllocationGuard`。**supervisor 在這一步完成前不會從其他路徑請求解鎖**：啟動期間 WAL 反壓解除或 core 重啟對帳完成，都等這一步統一送出（`tests/test_boot_arm_gate.cpp`）。 | 所有策略與熱備 core 皆 `STATE_READY`，且授權 `ARM_TRADING` 通過全數閘門並寫入 `CONTROL_APPLIED`；HAL 硬體看門狗尚未接入節點（待組 C 拍板）。 |
+| **Stage 5**<br>策略就緒與授權解鎖 | `llts-strategy ×2`<br>`llts-ctrl` | `LOCKED` → **`ARMED`** | 啟動策略程序並等待收滿預熱快照；`ctrl` 送出帶 per-boot 授權 token、操作員 ID 與單調遞增 `command_id` 的 `ARM_TRADING`。`core` 經 `CoreArmAuthority`（`MultiLayerKillSwitch::try_unlock`）確認 token、非重放、已對帳、`unknown == 0`、`md_synced`、WAL 健康且無 fault、**`oob_kill == 0`** 後才寫入 `ARMED`，各熱路徑隨即開啟 `AllocationGuard`。**supervisor 在這一步完成前不會從其他路徑請求解鎖**：啟動期間 WAL 反壓解除或 core 重啟對帳完成，都等這一步統一送出（`tests/test_boot_arm_gate.cpp`）。 | 所有策略與熱備 core 皆 `STATE_READY`，且授權 `ARM_TRADING` 通過全數閘門並寫入 `CONTROL_APPLIED`；有設 `--hw-rule` 時，core 在 `ARMED` 之後才對 `hw-sim` 送心跳並發布規則；心跳中斷超過 `--hw-wd-us`（預設 5 ms）時，裝置自行鎖住出口。 |
 
 ---
 
