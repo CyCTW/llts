@@ -6,6 +6,7 @@
 #include <cstdint>
 
 #include "llts/common/platform.hpp"
+#include "llts/common/time_near.hpp"
 #include "llts/risk/inline_pretrade_risk.hpp"
 #include "llts/risk/intraday_monitor.hpp"
 
@@ -253,7 +254,7 @@ public:
         if (watchdog_timeout_ns_ == 0 || last_heartbeat_ns_ == 0) {
             return true;
         }
-        if (now_ns > last_heartbeat_ns_ && (now_ns - last_heartbeat_ns_) > watchdog_timeout_ns_) {
+        if (!common::time_near(last_heartbeat_ns_, now_ns, watchdog_timeout_ns_)) {
             watchdog_tripped_ = true;
             trigger_level3_oob_disconnect(now_ns, on_cod);
             return false;

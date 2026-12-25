@@ -12,6 +12,7 @@
 
 #include "llts/common/clock.hpp"
 #include "llts/common/platform.hpp"
+#include "llts/common/time_near.hpp"
 #include "llts/exec/fix_session.hpp"
 #include "llts/exec/session_relogin.hpp"
 #include "llts/ipc/shm_region.hpp"
@@ -349,9 +350,10 @@ enum class GwAdmit : uint8_t {
 // header.ts_ns is the event the strategy decided on (md-gw receive time, or the timer).
 // A NEW / REPLACE older than `max_age_ns` is not sent: the ring is not read while the session is
 // down or reconciling, or while no ord-gw runs, and the price belongs to a market that is gone.
-// No timestamp counts as too old. 0 = check off. Cancels are never subject to it.
+// No timestamp counts as too old, and so does one further ahead than that: strategies write it themselves.
+// 0 = check off. Cancels are never subject to it.
 [[nodiscard]] constexpr bool gw_fresh(uint64_t ts_ns, uint64_t now_ns, uint64_t max_age_ns) noexcept {
-    return max_age_ns == 0 || now_ns <= ts_ns || now_ns - ts_ns <= max_age_ns;
+    return max_age_ns == 0 || common::time_near(ts_ns, now_ns, max_age_ns);
 }
 
 // Default for the check above: shorter than the shortest disconnect drill (30 ms), so whatever a

@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "llts/persistence/node_replay.hpp"
+#include "llts/supervisor/node_order_ids.hpp"
 #include "tests/node_session_harness.hpp"
 
 using namespace llts;
@@ -417,5 +418,125 @@ void sequence_reset_during_a_pause(unsigned pause_ms) {
 }
 LLTS_TEST(sequence_reset_during_a_short_pause) { sequence_reset_during_a_pause(1'000); }
 LLTS_TEST(sequence_reset_during_a_long_pause) { sequence_reset_during_a_pause(7'000); }
+
+// ---- a time that is still to come ----------------------------------------------------------------------
+namespace {
+
+constexpr uint64_t kHour = 3'600'000 * kMs;
+
+template <typename Ring>
+bool attach(Ring& r, const Node& n, const char* what, int index = -1) {
+    sup::ShmNames names{};
+    names.set(static_cast<uint32_t>(std::strtoul(n.tag.c_str(), nullptr, 16)));
+    char name[32];
+    if (index < 0) {
+        names.make(name, sizeof(name), what);
+    } else {
+        names.make_idx(name, sizeof(name), what, static_cast<unsigned>(index));
+    }
+    return r.attach(name) == ipc::AttachStatus::OK;
+}
+
+}  // namespace
+
+// A strategy writes the time of its orders itself. One from the future is no newer than one without a time.
+LLTS_TEST(order_with_a_time_ahead_is_not_sent) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0x6U, with({})));
+    LLTS_REQUIRE(n.trades());
+    ipc::ShmSpscRing intents;
+    LLTS_REQUIRE(attach(intents, n, sup::kShmIntent, 0));
+    const std::size_t slot = sup::kSlotStrategy0;
+    LLTS_REQUIRE(::kill(pid_of(n, slot), SIGSTOP) == 0);  // this test writes to its ring now
+    sleep_ms(5);
+    const uint64_t taken = n.nc->core_strategy_accepted[0].load();
+    LLTS_REQUIRE(intents.producer_bind(static_cast<int32_t>(::getpid())));
+    // (not the numbers of the process started after this one)
+    auto ids = sup::strategy_order_ids(n.nc->boot_epoch, n.nc->procs[slot].generation.load() + 50U, 0);
+    const auto send = [&](uint64_t ahead_ns) {
+        protocol::OrderIntent o{};
+        o.header.ts_ns = sup::xproc_now_ns() + ahead_ns;
+        o.header.type = static_cast<uint16_t>(protocol::EventType::ORDER_INTENT);
+        o.header.schema_ver = protocol::kSchemaVersion;
+        o.header.slot_count = protocol::OrderIntent::kSlotCount;
+        o.client_order_id = ids.next();
+        o.price_ticks = 99'950;  // rests
+        o.qty = 1;
+        o.instrument_id = sup::kInstrument;
+        o.side = static_cast<uint8_t>(protocol::Side::BUY);
+        o.action = static_cast<uint8_t>(protocol::OrderAction::NEW);
+        o.tif = static_cast<uint8_t>(protocol::TimeInForce::DAY);
+        o.strategy_id = 0;
+        LLTS_EXPECT_TRUE(intents.try_push(o));
+        return o.client_order_id;
+    };
+    const uint64_t good = send(0);
+    LLTS_EXPECT_TRUE(wait_for(5'000, [&] { return n.nc->core_strategy_accepted[0].load() > taken; }));
+    const uint64_t old0 = n.nc->old_intents.load();
+    const uint64_t ahead = send(kHour);
+    LLTS_EXPECT_TRUE(wait_for(5'000, [&] { return n.nc->old_intents.load() > old0; }));
+    LLTS_REQUIRE(::kill(pid_of(n, slot), SIGKILL) == 0);
+    LLTS_REQUIRE(n.trades());
+    n.finish();
+    bool good_sent = false, ahead_sent = false;
+    (void)capture::Journal::scan_directory(
+        n.run_dir + "/capture-1/journal", [&](uint64_t, uint64_t, Kind k, const uint8_t* p, uint16_t len) {
+            if (k == Kind::ORDER_INTENT_WAL && len >= sizeof(protocol::OrderIntent)) {
+                protocol::OrderIntent o{};
+                std::memcpy(&o, p, sizeof(o));
+                good_sent = good_sent || o.client_order_id == good;
+                ahead_sent = ahead_sent || o.client_order_id == ahead;
+            }
+        });
+    LLTS_EXPECT_TRUE(good_sent);
+    LLTS_EXPECT_FALSE(ahead_sent);
+}
+
+// If the counter went back, what md-gw wrote before that is ahead of it. The core was paused and waits for a newer
+// book: that is none.
+LLTS_TEST(market_data_with_a_time_ahead_does_not_end_the_wait) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0x6U, with({})));
+    LLTS_REQUIRE(n.trades());
+    ipc::ShmSpmcRing market;
+    LLTS_REQUIRE(attach(market, n, sup::kShmMarket));
+    const std::vector<pid_t> cores{pid_of(n, sup::kSlotCore), pid_of(n, sup::kSlotCoreStandby)};
+    const pid_t md_gw = pid_of(n, sup::kSlotMdGw);
+    // Not the supervisor either, or it would replace md-gw.
+    LLTS_REQUIRE(::kill(n.sup, SIGSTOP) == 0 && ::kill(md_gw, SIGSTOP) == 0);
+    signal_all(cores, SIGSTOP);
+    sleep_ms(300);
+    LLTS_REQUIRE(market.producer_bind(static_cast<int32_t>(::getpid())));
+    protocol::MarketBook5Snapshot book{};
+    book.header.ts_ns = sup::xproc_now_ns() + kHour;
+    book.header.type = static_cast<uint16_t>(protocol::EventType::MARKET_BOOK5_SNAPSHOT);
+    book.header.flags = protocol::FLAG_END_OF_PACKET;
+    book.header.schema_ver = protocol::kSchemaVersion;
+    book.header.slot_count = protocol::MarketBook5Snapshot::kSlotCount;
+    book.instrument_id = sup::kInstrument;
+    book.bid_levels = book.ask_levels = 1;
+    book.bids[0].price_ticks = 99'999;
+    book.asks[0].price_ticks = 100'001;
+    book.bids[0].qty = book.asks[0].qty = 10;
+    (void)market.publish(book);
+    const uint64_t from = sup::xproc_now_ns();
+    signal_all(cores, SIGCONT);
+    LLTS_EXPECT_TRUE(wait_for(2'000, [&] { return n.nc->md_wait.load() == static_cast<uint32_t>(sup::MdWait::CORE_PAUSED); }));
+    sleep_ms(100);
+    (void)::kill(md_gw, SIGKILL);
+    (void)::kill(n.sup, SIGCONT);
+    LLTS_REQUIRE(n.trades());
+    n.finish();
+    unsigned read = 0;
+    (void)capture::Journal::scan_directory(
+        n.run_dir + "/capture-1/journal", [&](uint64_t, uint64_t ts, Kind k, const uint8_t* p, uint16_t len) {
+            if (k == Kind::MARKET_READ && len >= sizeof(capture::Read) && ts >= from) {
+                capture::Read r{};
+                std::memcpy(&r, p, sizeof(r));
+                read += r.receive_ns > ts + kHour / 2 ? 1U : 0U;
+            }
+        });
+    LLTS_EXPECT_EQ(read, 0U);
+}
 
 LLTS_TEST_MAIN()

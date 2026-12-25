@@ -1470,10 +1470,11 @@ int run_strategy(WorkerCtx& w, unsigned sid) {
         }
         std::size_t bytes = 0;
         bool have = false;
+        const uint64_t md_until = w.nc->pause_limit_ns != 0 ? now + w.nc->pause_limit_ns : UINT64_MAX;
         for (int k = 0; k < 256; ++k) {
             const Status st = mkt.try_read(cur, &snap, sizeof(snap), bytes);
             if (st == Status::OK) {
-                have = bytes == sizeof(snap) && snap.header.ts_ns > md_from;
+                have = bytes == sizeof(snap) && snap.header.ts_ns > md_from && snap.header.ts_ns <= md_until;
                 continue;
             }
             if (st == Status::OVERRUN || st == Status::EPOCH_CHANGED) {
@@ -2730,6 +2731,7 @@ int run_core(WorkerCtx& w) {
         //    handled in between), so exactly that one is recorded (publication id + CRC +
         //    number consumed) and applied. Frozen under back-pressure to keep the reserve for
         //    cancels, reports and controls.
+        const uint64_t ahead_until = pause_limit_ns != 0 ? now + pause_limit_ns : UINT64_MAX;
         if (!pressure && !quiesced && wal.can_admit()) {
             alignas(64) protocol::MarketBook5Snapshot ms{};
             alignas(64) protocol::MarketBook5Snapshot use{};
@@ -2743,8 +2745,8 @@ int run_core(WorkerCtx& w) {
                         wait_for_md(sup::MdWait::BOOK);
                         continue;
                     }
-                    if (LLTS_UNLIKELY(ms.header.ts_ns <= md_after)) {
-                        continue;  // md-gw had it before the pause
+                    if (LLTS_UNLIKELY(ms.header.ts_ns <= md_after || ms.header.ts_ns > ahead_until)) {
+                        continue;  // md-gw had it before the pause, or it cannot be told
                     }
                     ++consumed;
                     if (ms.bid_levels > 0 && ms.ask_levels > 0) {
@@ -2794,7 +2796,8 @@ int run_core(WorkerCtx& w) {
                                              static_cast<uint32_t>(sup::TradingState::ARMED);
                     // Stopped since this pass began: what waits here now is from meanwhile, and `now` is old too.
                     const bool stopped = pause_limit_ns != 0 && xproc_now_ns() - now >= pause_limit_ns;
-                    const bool old = stopped || oi.header.ts_ns < decided_from;
+                    // A time ahead says as little about when it was decided as none. (`now` is not old here.)
+                    const bool old = stopped || oi.header.ts_ns < decided_from || oi.header.ts_ns > ahead_until;
                     if (LLTS_UNLIKELY(old) && oi.action != static_cast<uint8_t>(protocol::OrderAction::CANCEL)) {
                         w.nc->old_intents.fetch_add(1, std::memory_order_relaxed);
                     }

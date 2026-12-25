@@ -1148,6 +1148,9 @@ LLTS_TEST(GwRefusesOrdersThatAreTooOld) {
     LLTS_EXPECT_TRUE(sup::gw_fresh(1'000, 1'000 + kMax, kMax));
     LLTS_EXPECT_FALSE(sup::gw_fresh(1'000, 1'001 + kMax, kMax));
     LLTS_EXPECT_TRUE(sup::gw_fresh(2'000, 1'000, kMax));     // decided after the clock was read
+    LLTS_EXPECT_TRUE(sup::gw_fresh(1'000 + kMax, 1'000, kMax));
+    LLTS_EXPECT_FALSE(sup::gw_fresh(1'001 + kMax, 1'000, kMax));  // the clock went back, or a wrong time: age unknown
+    LLTS_EXPECT_FALSE(sup::gw_fresh(~0ULL, 1'000, kMax));
     LLTS_EXPECT_FALSE(sup::gw_fresh(0, 10 * kMax, kMax));    // no timestamp: cannot be shown fresh
     LLTS_EXPECT_TRUE(sup::gw_fresh(0, 10 * kMax, 0));        // check off
 

@@ -179,6 +179,12 @@ LLTS_TEST(InlinePreTradeRisk_All7ChecksAndReduceOnly) {
     stale_age.now_ns = 12'000'000'000ULL;  // > 1s after last_md_ts_ns
     LLTS_EXPECT_NE(risk->evaluate(stale_age) & kRiskRejectStaleMd, 0U);
 
+    // The clock went back: how old the market data is cannot be told any more.
+    risk->on_market_data(inst, 100'000, req.now_ns + 1'000'000'000ULL, MdHealthState::VALID);
+    LLTS_EXPECT_EQ(risk->evaluate(req) & kRiskRejectStaleMd, 0U);
+    risk->on_market_data(inst, 100'000, req.now_ns + 1'000'000'001ULL, MdHealthState::VALID);
+    LLTS_EXPECT_NE(risk->evaluate(req) & kRiskRejectStaleMd, 0U);
+
     risk->set_md_health(inst, MdHealthState::RECOVERING);
     LLTS_EXPECT_NE(risk->evaluate(req) & kRiskRejectStaleMd, 0U);
 }
@@ -513,6 +519,12 @@ LLTS_TEST(IntradayMonitor_And_MultiLayerKillSwitch_WithExchangeCod) {
     LLTS_EXPECT_TRUE(ks.is_exec_ingress_open());
     LLTS_EXPECT_TRUE(ks.pop_mass_cancel(dir));
     LLTS_EXPECT_EQ(dir.scope, MassCancelScope::GLOBAL);
+
+    // A last heartbeat ahead of the clock is no sign of life either, except for a moment.
+    MultiLayerKillSwitch back(0xDEADBEEF1234ULL, 50'000'000ULL);
+    back.heartbeat(100'000'000'000ULL);
+    LLTS_EXPECT_TRUE(back.check_watchdog(100'000'000'000ULL - 1, [](uint64_t) {}));
+    LLTS_EXPECT_FALSE(back.check_watchdog(1, [](uint64_t) {}));
 
     // Seed resting client orders in ExchangeSimulator & trigger Dead-Man Watchdog timeout -> COD!
     sim::ExchangeSimulator ex(1);

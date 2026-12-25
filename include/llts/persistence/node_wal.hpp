@@ -23,6 +23,7 @@
 #include <cstring>
 #include <string>
 
+#include "llts/common/time_near.hpp"
 #include "llts/ipc/shm_ring.hpp"
 #include "llts/persistence/mmap_segmented_journal.hpp"
 #include "llts/supervisor/node_control.hpp"
@@ -207,8 +208,7 @@ public:
         } else if (lag * kAlertDen * 2 < capacity_ * kAlertNum) {
             alerted_ = false;  // hysteresis: re-alert only after draining below 25 %
         }
-        const uint64_t hb = nc_.procs[sup::kSlotJournald].heartbeat_ns.load(std::memory_order_relaxed);
-        const bool stale = lag > 0 && now > hb && now - hb >= kStaleNs;
+        const bool stale = lag > 0 && !journald_alive(now);
         if (lag * kLockDen >= capacity_ * kLockNum || stale || nc_.journal_fault.load(std::memory_order_relaxed)) {
             if (!nc_.journal_cancel_only.load(std::memory_order_relaxed) ||
                 nc_.journal_recovery_ready.load(std::memory_order_relaxed)) {
@@ -230,12 +230,19 @@ public:
     [[nodiscard]] bool idle() const { return tail(ring_) == synced(ring_); }
     // Re-arm condition: lag back under 25 % and journald alive.
     [[nodiscard]] bool healthy(uint64_t now) const {
-        const uint64_t hb = nc_.procs[sup::kSlotJournald].heartbeat_ns.load(std::memory_order_relaxed);
-        return (tail(ring_) - synced(ring_)) * 4 < capacity_ && (now <= hb || now - hb < kStaleNs);
+        return (tail(ring_) - synced(ring_)) * 4 < capacity_ && journald_alive(now);
     }
     [[nodiscard]] bool gap() const { return gap_first_ != 0; }
 
 private:
+    [[nodiscard]] bool journald_alive(uint64_t now) const {
+        const uint64_t hb = nc_.procs[sup::kSlotJournald].heartbeat_ns.load(std::memory_order_relaxed);
+        if (LLTS_UNLIKELY(hb > now && hb - now >= kStaleNs)) {
+            now = sup::xproc_now_ns();  // this core stood still since it read `now`? That is not journald's fault
+        }
+        return common::time_near(hb, now, kStaleNs - 1U);
+    }
+
     template <class T>
     bool push(uint64_t seq, Kind kind, const T& payload, uint64_t now) {
         Frame f{};
