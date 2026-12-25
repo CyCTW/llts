@@ -116,7 +116,8 @@ market data  DOWN for 3.1 s  synced=0  last new 5.1 s ago  line A 5.1 s ago  lin
 另外：
 
 - core 發現 `md-gw` 的心跳停了 `--pause-limit-ms` 以上時，同樣停止開倉。剛接手的 core 也是從等待新行情開始。
-- 每筆新單與改單都帶著它所依據的行情或計時器時間。早於上述時間點，或已經超過 `--pause-limit-ms` 的，core 一律以行情過期拒絕（`old_intents` 計數）。
+- 每筆新單與改單都帶著它所依據的行情或計時器時間。早於上述時間點，或已經超過 `--pause-limit-ms` 的，core 一律以行情過期拒絕（`old_intents` 計數）。帶的時間比現在晚超過 `--pause-limit-ms` 也一樣：策略自己填這個時間，在未來的時間無法說明它是何時決定的。
+- core 與策略也不使用收到時間比現在晚超過 `--pause-limit-ms` 的行情。
 - core 計算行情年齡時，從 `md-gw` 收到的時間起算，不是從 core 讀到的時間。
 - 撤單在這些情況下都照常送出。
 - 拒絕的理由隨 `STRATEGY_INPUT` 記錄，`MD_PAUSED` 由 `md-gw` 記錄，所以離線重播的結果相同。
@@ -314,6 +315,7 @@ session 斷線、對帳中或 ord-gw 重啟時沒有人讀訂單環，環裡的�
 - 超過上限就不送。`NEW` 回 `REJECTED`，`REPLACE` 回原單的 `CANCEL_REJECTED`，原因都是 `RISK_LIMIT`（與 core 的行情過期檢查相同）；原單維持在場，策略依最新行情重新決定。
 - `CANCEL` 不受限，永遠送出。
 - 沒有時間戳（`ts_ns = 0`）視為過期。
+- 時間比現在**晚**超過上限也視為過期：計數器倒退過，或策略填錯時間，都無法知道訂單真正的年齡。稍微晚一點是正常的。
 - 重新登入（或 ord-gw 重啟）後，對帳完成之前讀到的 `NEW` 與 `REPLACE` 一律視為過期，與年齡和上限設定無關，見[委託連線斷線與自動重新登入](#session-relogin)。
 - 上限由 `llts_node supervisor --max-order-age-us N` 設定，0 為關閉。預設 **20,000 µs（20 ms）**：比最短的斷線演練（30 ms）短，斷線前留下的訂單一定過期；又高於正常交易的訂單年齡。實測 8 核 Mac、關閉上限跑 12 秒：預設模式約 57,000 筆最大 0.9 ms；`--spin`（忙等程序多於核心）約 60,000 筆最大 20.4 ms，也就是只有極端排程延遲才會拒單，而那時的價格也確實過時了。機器很忙時可調高。
 - 計數：`NodeControl::gw_too_old_rejects`（拒送筆數）與 `gw_sent_age_max_ns`（實際送出的最大年齡），節點結束時的 `summary: order age` 會印出。
@@ -411,7 +413,7 @@ OUCH 走 SoupBinTCP，沒有 `TestRequest`。協定的做法是雙方閒置 1 �
 | :--- | :--- | :--- |
 | `done` | 對帳後恢復交易 | 0 |
 | `FAILED, venue refused the sequence reset`：對方回 `Logout` 或 `Reject` | 停止，不再登入 | 4 |
-| `FAILED, venue did not answer the sequence reset`：5 秒內沒有回應 | 停止，不再登入 | 4 |
+| `FAILED, venue did not answer the sequence reset`：5 秒內沒有回應（閘道自己被暫停的時間最多算 1.25 秒） | 停止，不再登入 | 4 |
 | `FAILED, venue did not confirm the sequence reset`：登入回覆不帶 `ResetSeqNumFlag=Y`，無法確定對方的序號 | 送出 `Logout` 後停止，不再登入 | 4 |
 | `FAILED, the gateway restarted before the venue answered` | 新程序以舊序號登入一次 | 4 |
 | `refused`：連線正常，或上一次重置還沒有結果 | 不變 | 4 |
@@ -620,7 +622,7 @@ limits: account=100/s connection=100/s  cancels unsent=422 (OUCH=422 FIX=0) all_
 - **閘道端 fencing**：`ord-gw` 在每筆 `ORDER_INTENT` 送上線前用 `ha::FencingGate` 檢查 `fence_epoch_of(header.seq)`。舊 epoch 的 NEW 回 `REJECTED`，CANCEL/REPLACE 回 `CANCEL_REJECTED`，計入 `gw_stale_epoch_rejects[v]`。`ord-gw` 先讀取目前 epoch、再確認 `orq` 已清空，才公布 `gw_fenced_epoch[v]`。
 - **舊主自我隔離**：主 core 每圈都檢查 `HaNode::still_primary()`。epoch 已被取走時立即退出，不再寫任何 ring。
 - **崩潰處理**：supervisor 只把「已綁定的主 core」（`ha_primary_pid`）或「尚未綁定的 epoch 持有者」的死亡當成主 core 崩潰並 fence ring。熱備崩潰只會重啟，交易不受影響；重啟後的熱備會從快照開始。
-- **觀測**：`ha.fencing_epoch`、`ha_primary_slot / ha_primary_pid / ha_fenced_pid`、`ha_takeovers`、`ha_last_takeover_gap_ns`（最後一次主心跳到新主綁定的時間）、`ha_last_catchup_records`、`ha_standby_applied / ha_standby_warm / ha_standby_disk_catchups`、`ha_repl_published / ha_repl_dropped`、`snapshots_written / snapshot_last_seq / snapshot_loaded_seq`、`gw_fenced_epoch[v] / gw_stale_epoch_rejects[v]`。core 的統計固定發布在 slot 7 的頁面，與哪一台是主 core 無關。
+- **觀測**：`ha.fencing_epoch`、`ha_primary_slot / ha_primary_pid / ha_fenced_pid`、`ha_takeovers`、`ha_last_takeover_gap_ns`（最後一次主心跳到新主綁定的時間）、`ha_last_catchup_records`、`ha_standby_applied / ha_standby_warm / ha_standby_disk_catchups`（`ha_standby_warm` = 1 表示現在有一台狀態完整的熱備；接手或熱備崩潰後是 0，直到下一台熱備就緒）、`ha_repl_published / ha_repl_dropped`、`snapshots_written / snapshot_last_seq / snapshot_loaded_seq`、`gw_fenced_epoch[v] / gw_stale_epoch_rejects[v]`。core 的統計固定發布在 slot 7 的頁面，與哪一台是主 core 無關。
 - **測試**：
   - `test_group_c_core`：快照 + 後續紀錄 = 完整歷史（狀態位元組相同），以及快照檔的輪替與毀損回退。
   - `test_node_safety`：`NodeHotStandbyTakesOverWithANewFencingEpoch` 驗證熱備崩潰不影響交易且重啟後從快照開始，以及兩次主 core `SIGKILL` 的接手（epoch 1→2→3）與重播一致。`NodeStandbyFencesAndKillsAStalledPrimary` 驗證 `SIGSTOP` 卡死的主 core 在 2 s 看門狗之前就被熱備 STONITH。
