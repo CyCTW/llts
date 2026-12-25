@@ -204,7 +204,7 @@ struct Node {
         char hex[16];
         std::snprintf(hex, sizeof(hex), "%06x", id);
         tag = hex;
-        run_dir = std::string("/tmp/llts-queued-") + hex;
+        run_dir = test::run_dir(std::string("node-") + hex);
         std::filesystem::remove_all(run_dir);
         // A long leash: on a busy sanitizer runner the default 250 ms makes the watchdog kill the
         // strategies over and over; this test injects its own faults, and stops the strategies for them.

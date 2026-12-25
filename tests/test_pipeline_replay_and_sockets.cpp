@@ -253,7 +253,8 @@ LLTS_TEST(InMemoryClosedLoopZeroAllocHotPath) {
 }
 
 LLTS_TEST(BinaryEventJournalFileAndCorruptionDetection) {
-    const char* path = "/tmp/llts_phase1_journal_test.bin";
+    const std::string file = llts::test::run_dir("journal.bin");
+    const char* path = file.c_str();
     {
         BinaryEventJournalWriter w;
         LLTS_REQUIRE(w.open_file(path, 123456ULL));

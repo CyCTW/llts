@@ -65,7 +65,7 @@ struct Node {
         char hex[16];
         std::snprintf(hex, sizeof(hex), "%06x", (family << 20U) | (static_cast<unsigned>(::getpid()) & 0xFFFFFU));
         tag = hex;
-        run_dir = "/tmp/llts-limits-" + tag;
+        run_dir = test::run_dir("node-" + tag);
         log_path = run_dir + ".out";
         (void)std::system(("rm -rf " + run_dir).c_str());
         // A long leash and a long order age: on a busy sanitizer runner the defaults kill strategies and
@@ -449,7 +449,7 @@ LLTS_TEST(orders_held_back_too_long_are_refused_without_tripping_the_breaker) {
 
 LLTS_TEST(start_is_refused_when_the_shares_do_not_fit) {
     const auto start = [](const std::vector<std::string>& extra) {
-        std::vector<std::string> args{"supervisor", "--duration-ms", "1"};
+        std::vector<std::string> args{"supervisor", "--duration-ms", "1", "--run-dir", test::run_dir("start")};
         args.insert(args.end(), extra.begin(), extra.end());
         const pid_t p = test::spawn_exe(LLTS_NODE_PATH, args);
         return p > 0 ? test::wait_exit(p) : -1;

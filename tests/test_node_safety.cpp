@@ -36,6 +36,7 @@
 #include "llts/ipc/shm_ring.hpp"
 #include "llts/supervisor/arm_authority.hpp"
 #include "llts/supervisor/node_control.hpp"
+#include "llts/supervisor/node_shm.hpp"
 #include "tests/proc_util.hpp"
 #include "tests/test_framework.hpp"
 
@@ -95,7 +96,7 @@ struct Node {
         char hex[16];
         std::snprintf(hex, sizeof(hex), "%06x", tag);
         tag_hex = hex;
-        run_dir = std::string("/tmp/llts-safety-") + tag_hex;
+        run_dir = test::run_dir(std::string("node-") + tag_hex);
         (void)std::system(("rm -rf " + run_dir).c_str());
         std::vector<std::string> args{"supervisor", "--tag", tag_hex, "--run-dir", run_dir};
         if (!default_order_age) {
@@ -161,21 +162,7 @@ void cleanup_shm(unsigned family, const std::string& run_dir) {
     sup::ShmNames sn{};
     const unsigned tag = (family << 20U) | (static_cast<unsigned>(::getpid()) & 0xFFFFFU);
     std::snprintf(sn.tag, sizeof(sn.tag), "%06x", tag);
-    char buf[48]{};
-    const char* fixed[] = {sup::kShmControl, sup::kShmMdLineA, sup::kShmMdLineB, sup::kShmSnapReq, sup::kShmSnapResp,
-                           sup::kShmMarket, sup::kShmJournalTap, sup::kShmSupCmd, sup::kShmCtrlCmd};
-    for (const char* s : fixed) {
-        sn.make(buf, sizeof(buf), s);
-        ipc::ShmRegion::unlink(buf);
-    }
-    for (unsigned i = 0; i < 2; ++i) {
-        for (const char* s : {sup::kShmVenueIn, sup::kShmVenueOut, sup::kShmOrder, sup::kShmExec, sup::kShmIntent,
-                              sup::kShmFill, sup::kShmVenueQuery, sup::kShmVenueQueryResp, sup::kShmDropCopy,
-                              sup::kShmReplica}) {
-            sn.make_idx(buf, sizeof(buf), s, i);
-            ipc::ShmRegion::unlink(buf);
-        }
-    }
+    sup::unlink_node_shm(sn);
     (void)std::system(("rm -rf " + run_dir).c_str());
 }
 
@@ -560,7 +547,7 @@ LLTS_TEST(GwViewFullRejectsInsteadOfSendingUntracked) {
 // ---------------------------------------------------------------------------------------------
 LLTS_TEST(NodeHotRolesZeroAllocAfterArm) {
     Node n;
-    n.log_path = "/tmp/llts-safety-alloc-" + std::to_string(::getpid()) + ".log";
+    n.log_path = test::run_dir("alloc.out");
     LLTS_REQUIRE(n.boot(0xBU));
     // Wait until every hot role has armed its AllocationGuard and processed some live flow.
     const std::size_t hot_slots[] = {sup::kSlotMdGw, sup::kSlotOrdGw0, sup::kSlotOrdGw1,

@@ -35,6 +35,7 @@
 #include "llts/net/zero_copy_transport.hpp"
 #include "llts/perf/false_sharing.hpp"
 #include "llts/telemetry/latency_histogram.hpp"
+#include "tests/leftovers.hpp"
 
 using namespace llts;
 using telemetry::LatencyHistogram;
@@ -577,7 +578,9 @@ void section_ab(const loadgen::RecordedWorkload& w, int trials) {
 void run_node(const std::string& args, const char* title) {
     std::printf("\n    $ llts_node supervisor %s   # %s\n", args.c_str(), title);
     std::fflush(stdout);
-    const std::string cmd = std::string(LLTS_NODE_PATH) + " supervisor " + args + " 2>&1";
+    static int n = 0;
+    const std::string cmd = std::string(LLTS_NODE_PATH) + " supervisor " + args + " --run-dir " +
+                            test::run_dir("node-" + std::to_string(n++)) + " 2>&1";
     FILE* p = ::popen(cmd.c_str(), "r");
     if (p == nullptr) {
         std::printf("    popen failed\n");
@@ -607,6 +610,9 @@ void section_node(uint64_t soak_ms, uint64_t md_rate, uint64_t kill_n) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // A soak may be long and write a lot.
+    ::setenv("LLTS_TEST_MAX_SECONDS", "0", 0);
+    ::setenv("LLTS_TEST_MAX_MB", "0", 0);
     std::string sections = "12345";
     int trials = 9;
     uint64_t soak_ms = 30'000;
@@ -655,5 +661,6 @@ int main(int argc, char** argv) {
         section_node(soak_ms, md_rate, kill_n);
     }
     std::printf("\n(sink %llu)\n", static_cast<unsigned long long>(g_sink));
+    test::Leftovers::get().finish(true);
     return 0;
 }

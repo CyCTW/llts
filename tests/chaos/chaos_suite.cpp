@@ -259,16 +259,14 @@ void s07(Result& r) {
 
 void s10(Result& r) {
     auto c = base_cfg(110);
-    char dir[64];
-    std::snprintf(dir, sizeof(dir), "/tmp/llts-chaos-wal-%d", static_cast<int>(::getpid()));
-    (void)std::system((std::string("rm -rf ") + dir).c_str());
-    ::mkdir(dir, 0755);
+    const std::string dir = test::run_dir("wal");
+    ::mkdir(dir.c_str(), 0755);
     c.journal_dir = dir;
     c.steps = 12'000;
     c.f.journal = true;
     c.f.journal_fail_at_ns = at_ms(c, 60);
     const auto n = run_node(c);
-    (void)std::system((std::string("rm -rf ") + dir).c_str());
+    (void)std::system(("rm -rf " + dir).c_str());
     common_node_invariants(r, n);
     check(r, "segment allocation failed (disk full) and was detected", n.journal_failures >= 1,
           fmt("%llu", static_cast<U>(n.journal_failures)));
@@ -773,7 +771,7 @@ struct NodeFixture {
         char tag_hex[16];
         std::snprintf(tag_hex, sizeof(tag_hex), "%06x", t);
         tag = tag_hex;
-        run_dir = std::string("/tmp/llts-chaos-node-") + tag_hex;
+        run_dir = test::run_dir(std::string("node-") + tag_hex);
         (void)std::system(("rm -rf " + run_dir).c_str());
         // Under a sanitizer on a loaded runner most orders are older than the default order-age limit
         // when ord-gw reads them, and the scenarios would starve. The limit has its own tests, with
@@ -1301,5 +1299,7 @@ int main(int argc, char** argv) {
             std::fclose(f);
         }
     }
-    return passed == results.size() && !results.empty() ? 0 : 1;
+    const bool ok = passed == results.size() && !results.empty();
+    test::Leftovers::get().finish(ok);
+    return ok ? 0 : 1;
 }

@@ -45,6 +45,10 @@
 //                          until `llts_node ctl arm --strategy SID`.
 //   --replay               replay this boot's capture offline after shutdown and print the verdict.
 //
+// Environment (for tests):
+//   LLTS_NODE_EXIT_WITH=PID[:START]  shut the node down when that process is gone, however it ended. Not set
+//                          (the default): the node runs until it is told to stop. START: process_identity.hpp.
+//
 // The supervisor creates every SHM segment (Stage 0), starts the workers in Stage 1..5 order,
 // runs the zero-syscall heartbeat watchdog, and applies the per-role crash policy:
 //   strategy  -> core mass-cancels that strategy, ring epoch bump, restart, re-arm
@@ -87,6 +91,7 @@
 #include <mach-o/dyld.h>
 #endif
 
+#include "llts/common/process_identity.hpp"
 #include "llts/hal/shm_device.hpp"
 #include "llts/core/multi_strategy_core.hpp"
 #include "llts/exec/gateway_inbox.hpp"
@@ -113,6 +118,7 @@
 #include "llts/supervisor/gw_send_gate.hpp"
 #include "llts/supervisor/node_control.hpp"
 #include "llts/supervisor/node_order_ids.hpp"
+#include "llts/supervisor/node_shm.hpp"
 #include "llts/supervisor/strategy_process.hpp"
 #include "llts/telemetry/latency_histogram.hpp"
 
@@ -214,7 +220,7 @@ struct WorkerCtx {
         if (sup_lost) {
             return orphan_may_exit();
         }
-        if (nc->shutdown.load(std::memory_order_acquire) != 0) {
+        if (nc->workers_stop.load(std::memory_order_acquire) != 0) {
             return true;
         }
         const uint64_t hb = nc->supervisor_heartbeat_ns.load(std::memory_order_relaxed);
@@ -380,6 +386,18 @@ protocol::ControlCommand make_cmd(protocol::ControlCmdType t, uint32_t target, u
 // RSK-06: the ARM auth token travels in the environment of core and ctrl only (never in SHM,
 // never in a strategy's environment). Operator id 1 = supervisor auto-arm, 2 = ctrl.
 constexpr const char* kArmTokenEnv = "LLTS_ARM_TOKEN";
+
+constexpr const char* kExitWithEnv = "LLTS_NODE_EXIT_WITH";
+constexpr uint64_t kExitWithPollNs = 100'000'000ULL;
+// False: it names no running process, do not start. `out.pid` stays 0 when it is not set.
+bool exit_with(common::ProcessIdentity& out) {
+    const char* v = std::getenv(kExitWithEnv);
+    if (v == nullptr || (common::ProcessIdentity::parse(v, out) && out.running())) {
+        return true;
+    }
+    std::fprintf(stderr, "refusing to start: %s=%s is not a running process\n", kExitWithEnv, v);
+    return false;
+}
 
 protocol::ControlCommand make_authorized_cmd(protocol::ControlCmdType t, uint32_t target, uint8_t scope, uint64_t id,
                                              uint64_t token, uint64_t operator_id) {
@@ -3979,6 +3997,9 @@ struct Supervisor {
     bool pending_strategy_rearm[sup::kNumStrategies]{};
     uint64_t strategy_cancel_baseline[sup::kNumStrategies]{};
     bool pending_gw_recon[sup::kNumVenues]{};
+    common::ProcessIdentity owner{};  // LLTS_NODE_EXIT_WITH; pid 0 = none
+    bool owner_gone{false};
+    uint64_t next_owner_check_ns{0};
 
     void log(const char* fmt, ...) __attribute__((format(printf, 2, 3))) {
         va_list ap;
@@ -4136,7 +4157,7 @@ struct Supervisor {
     // longer than --cancel-drain-ms.
     void send_waiting_cancels() {
         const auto pending = [&] { return cancels_waiting() + orq[0].used_slots() + orq[1].used_slots(); };
-        if (!rate_limited() || nc->shutdown.load() != 0 || nc->stage.load() < 3 || pending() == 0) {
+        if (!rate_limited() || owner_gone || nc->stage.load() < 3 || pending() == 0) {
             return;
         }
         log("shutdown: %llu cancel(s) wait for the message limit, sending them first (at most %llu ms)",
@@ -4266,22 +4287,6 @@ struct Supervisor {
         return true;
     }
 
-    void unlink_all() {
-        const char* fixed[] = {sup::kShmControl, sup::kShmMdLineA, sup::kShmMdLineB, sup::kShmSnapReq, sup::kShmSnapResp,
-                               sup::kShmMarket, sup::kShmJournalTap, sup::kShmSupCmd, sup::kShmCtrlCmd,
-                               sup::kShmHwCmd, sup::kShmHwMd, sup::kShmHwTx, sup::kShmHwAudit};
-        for (const char* s : fixed) {
-            ipc::ShmRegion::unlink(names.get(s));
-        }
-        for (unsigned i = 0; i < 2; ++i) {
-            for (const char* s : {sup::kShmVenueIn, sup::kShmVenueOut, sup::kShmOrder, sup::kShmExec, sup::kShmIntent,
-                                  sup::kShmFill, sup::kShmVenueQuery, sup::kShmVenueQueryResp, sup::kShmDropCopy,
-                                  sup::kShmReplica}) {
-                ipc::ShmRegion::unlink(names.get(s, i));
-            }
-        }
-    }
-
     void mark_stage(uint32_t s) {
         nc->stage.store(s, std::memory_order_release);
         nc->stage_ts_ns[s].store(xproc_now_ns(), std::memory_order_relaxed);
@@ -4329,6 +4334,9 @@ struct Supervisor {
             if (pred()) {
                 return true;
             }
+            if (owner_gone) {
+                return false;
+            }
             reap_and_watch();
             sleep_us(200);
         }
@@ -4371,9 +4379,6 @@ struct Supervisor {
         ps.restarts.fetch_add(1, std::memory_order_relaxed);
         log("CRASH %s#%u (slot %zu, %s %d) -> applying isolation policy", sup::role_name(spec.role), spec.instance, slot,
             WIFSIGNALED(status) ? "signal" : "exit", WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
-        if (nc->shutdown.load() != 0) {
-            return;
-        }
         switch (spec.role) {
             case Role::STRATEGY: {
                 strategy_cancel_baseline[spec.instance] = nc->strategy_cancel_done[spec.instance].load(std::memory_order_acquire);
@@ -4449,6 +4454,7 @@ struct Supervisor {
 
     void reap_and_watch() {
         nc->supervisor_heartbeat_ns.store(xproc_now_ns(), std::memory_order_relaxed);
+        watch_owner();
         int status = 0;
         for (;;) {
             const pid_t p = ::waitpid(-1, &status, WNOHANG);
@@ -4546,6 +4552,17 @@ struct Supervisor {
         }
     }
 
+    void watch_owner() {
+        if (owner.pid == 0 || owner_gone || xproc_now_ns() < next_owner_check_ns) {
+            return;
+        }
+        next_owner_check_ns = xproc_now_ns() + kExitWithPollNs;
+        if (!owner.running()) {
+            owner_gone = true;
+            log("process %d (%s) is gone -> shutting down", owner.pid, kExitWithEnv);
+        }
+    }
+
     // Journal back-pressure: surface alerts, and once the core reports a clean recovery
     // (lag drained, fresh reconciliation, flat) request a new ARM. The core only accepts an
     // ARM issued after its recovery barrier; a latched journal fault never re-arms. During the boot
@@ -4577,9 +4594,9 @@ struct Supervisor {
         if (!plan_rates()) {
             return 1;
         }
-        unlink_all();
+        sup::unlink_node_shm(names.n);
         if (!stage0()) {
-            unlink_all();
+            sup::unlink_node_shm(names.n);
             return 1;
         }
         // Stage 1: infrastructure (+ the simulated exchange, which is "outside" the node)
@@ -4673,7 +4690,7 @@ struct Supervisor {
         int32_t stall_pid = 0;
         const std::size_t chaos_plan[] = {sup::kSlotStrategy0, sup::kSlotCore, sup::kSlotMdGw, sup::kSlotOrdGw1,
                                           sup::kSlotJournald};
-        while (nc->shutdown.load() == 0) {
+        while (nc->shutdown.load() == 0 && !owner_gone) {
             reap_and_watch();
             const uint64_t now = xproc_now_ns();
             if (duration_ms != 0 && now - start > duration_ms * 1'000'000ULL) {
@@ -4717,6 +4734,9 @@ struct Supervisor {
         if (stall_state == 1) {
             ::kill(stall_pid, SIGCONT);
             log("FAULT: SIGCONT journald (pid %d) at end of run", stall_pid);
+        }
+        if (owner_gone) {
+            return shutdown_all(1);
         }
         if (md_rate > 0) {
             if (!wait_until(30'000, [&] {
@@ -4777,7 +4797,7 @@ struct Supervisor {
             log("kill drill: exit gates never observed ARMED");
             return;
         }
-        for (uint64_t i = 0; i < count && nc->shutdown.load() == 0; ++i) {
+        for (uint64_t i = 0; i < count && nc->shutdown.load() == 0 && !owner_gone; ++i) {
             const bool oob = (i & 1U) != 0;
             const uint64_t ts0 = xproc_now_ns();
             if (oob) {
@@ -4846,7 +4866,7 @@ struct Supervisor {
         nc->fault_window.store(0);
         run_for_ms(2'000);
         uint64_t window_ns = 0;
-        for (uint64_t i = 0; i < kills && nc->shutdown.load() == 0; ++i) {
+        for (uint64_t i = 0; i < kills && nc->shutdown.load() == 0 && !owner_gone; ++i) {
             const int32_t pid = nc->procs[sup::kSlotStrategy0].pid.load();
             if (pid <= 0) {
                 run_for_ms(500);
@@ -4892,8 +4912,9 @@ struct Supervisor {
     }
 
     int shutdown_all(int rc) {
-        send_waiting_cancels();
         nc->shutdown.store(1, std::memory_order_release);
+        send_waiting_cancels();
+        nc->workers_stop.store(1, std::memory_order_release);
         const uint64_t deadline = xproc_now_ns() + 3'000'000'000ULL;
         for (;;) {
             bool any = false;
@@ -4926,8 +4947,8 @@ struct Supervisor {
             sleep_us(1000);
         }
         summary();
-        unlink_all();
-        if (replay_after) {
+        sup::unlink_node_shm(names.n);
+        if (replay_after && !owner_gone) {
             const auto r = capture::replay_capture(capture);
             capture::print(r);
             std::fflush(stdout);
@@ -5057,6 +5078,9 @@ struct Supervisor {
 int supervisor_main(int argc, char** argv) {
     Supervisor s{};
     s.exe = self_exe_path(argv[0]);
+    if (!exit_with(s.owner)) {
+        return 1;
+    }
     uint32_t tag = static_cast<uint32_t>(::getpid()) ^ static_cast<uint32_t>(xproc_now_ns());
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -5544,6 +5568,23 @@ int main(int argc, char** argv) {
         // Phase 5 Stage B: the HAL device fast path in its own process, attached to the SHM
         // segments created by the host-side ShmDevice.
         static llts::hal::ShmDeviceServer server;
+        common::ProcessIdentity owner{};
+        if (!exit_with(owner)) {
+            return 1;
+        }
+        if (owner.pid != 0) {
+            std::thread([owner, prefix = argv[2]] {
+                while (owner.running()) {
+                    sleep_us(static_cast<unsigned>(kExitWithPollNs / 1000U));
+                }
+                llts::hal::ShmDeviceNames n;
+                n.set(prefix);
+                for (const char* name : {n.status, n.cmd, n.tx, n.audit}) {
+                    ipc::ShmRegion::unlink(name);
+                }
+                ::_exit(1);
+            }).detach();
+        }
         return server.run(argv[2]);
     }
     if (argc >= 2 && std::strcmp(argv[1], "supervisor") == 0) {

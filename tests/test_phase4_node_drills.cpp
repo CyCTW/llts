@@ -61,7 +61,8 @@ long long field(const std::string& out, const char* anchor, const char* key) {
 std::string run_drill(const std::string& args, unsigned family) {
     char tag[16];
     std::snprintf(tag, sizeof(tag), "%06x", (family << 20U) | (static_cast<unsigned>(::getpid()) & 0xFFFFFU));
-    const std::string dir = std::string("/tmp/llts-p4test-") + tag;
+    const std::string dir = llts::test::run_dir(std::string("node-") + tag);
+    llts::test::Leftovers::get().node(tag);
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     const auto out = run_node(args + " --tag " + tag + " --run-dir " + dir);

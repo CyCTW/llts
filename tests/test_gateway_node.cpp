@@ -15,18 +15,19 @@
 #include "llts/persistence/mmap_segmented_journal.hpp"
 #include "llts/supervisor/node_control.hpp"
 #include "tests/proc_util.hpp"
+#include "tests/stop_node.hpp"
 
 using namespace llts;
 
 LLTS_TEST(SplitGatewayNodeSequencesBothVenuesThroughOneCoreJournal) {
-    char dir[] = "/tmp/llts-split-gw-XXXXXX";
-    LLTS_REQUIRE(::mkdtemp(dir) != nullptr);
+    const std::string dir = test::run_dir("node");
     sup::ShmNames names;
     names.set(static_cast<uint32_t>(::getpid()) ^ 0xBA0000U);
     const pid_t pid = test::spawn_exe(LLTS_NODE_PATH, {"supervisor", "--run-dir", dir, "--tag", names.tag,
                                                        "--split-gateway-rx", "--duration-ms", "30000",
                                                        "--quote-interval-us", "2000"});
     LLTS_REQUIRE(pid > 0);
+    test::StopNode node(pid, names.tag);
 
     // Wait for actual traffic on both venues instead of assuming a fixed
     // interval is enough on a contended sanitizer runner.
@@ -77,7 +78,7 @@ LLTS_TEST(SplitGatewayNodeSequencesBothVenuesThroughOneCoreJournal) {
         }
         nc->shutdown.store(1);
     }
-    LLTS_EXPECT_EQ(test::wait_exit(pid), 0);
+    LLTS_EXPECT_EQ(node.wait(), 0);
 
     // Every report in the committed prefix must follow its NEW on the same venue.
     std::unordered_map<uint64_t, uint16_t> orders;
@@ -86,7 +87,7 @@ LLTS_TEST(SplitGatewayNodeSequencesBothVenuesThroughOneCoreJournal) {
     unsigned cancels = 0;
     using Kind = persistence::SegmentedRecordKind;
     const auto scan = persistence::MmapSegmentedJournal::scan_directory(
-        std::string(dir) + "/journal", [&](uint64_t seq, uint64_t, Kind kind, const uint8_t* p, uint16_t len) {
+        dir + "/journal", [&](uint64_t seq, uint64_t, Kind kind, const uint8_t* p, uint16_t len) {
             LLTS_EXPECT_EQ(seq, prev + 1);
             prev = seq;
             if (kind == Kind::ORDER_INTENT_WAL) {

@@ -9,6 +9,8 @@
 #include <string_view>
 #include <vector>
 
+#include "tests/leftovers.hpp"
+
 namespace llts::test {
 
 struct TestCase {
@@ -52,6 +54,7 @@ inline int run_all(int argc, char** argv) {
         filter = argv[1];
     }
 
+    Leftovers::nodes_follow_me();
     int passed = 0;
     int failed = 0;
     for (const auto& tc : registry()) {
@@ -74,6 +77,7 @@ inline int run_all(int argc, char** argv) {
 
     std::printf("\nSummary: %d passed, %d failed (%d assertions)\n",
                 passed, failed, assertion_count());
+    Leftovers::get().finish(failed == 0);
     return failed == 0 ? 0 : 1;
 }
 

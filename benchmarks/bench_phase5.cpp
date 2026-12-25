@@ -27,6 +27,7 @@
 #include "llts/hal/hal_device_model.hpp"
 #include "llts/hal/rule_compiler.hpp"
 #include "llts/hal/shm_device.hpp"
+#include "tests/leftovers.hpp"
 #include "tests/phase5_harness.hpp"
 
 using namespace llts;
@@ -277,6 +278,7 @@ void section_compiler() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    test::Leftovers::nodes_follow_me();
     std::string sections = "1234";
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];

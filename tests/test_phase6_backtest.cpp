@@ -187,7 +187,7 @@ LLTS_TEST(phase6_recording_deterministic_and_file_roundtrip) {
     LLTS_EXPECT_TRUE(a.digest() != c.digest());
     LLTS_EXPECT_GT(a.itch_msgs, 20'000ULL);
     LLTS_EXPECT_GE(a.md.size(), 20'000ULL - 4'000ULL);
-    const std::string path = "/tmp/llts_phase6_rec_test.bin";
+    const std::string path = test::run_dir("recording.bin");
     LLTS_REQUIRE(a.save(path));
     MarketRecording l{};
     LLTS_REQUIRE(l.load(path));

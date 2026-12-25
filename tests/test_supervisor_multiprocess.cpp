@@ -23,6 +23,7 @@
 #include "llts/ipc/shm_region.hpp"
 #include "llts/supervisor/node_control.hpp"
 #include "tests/proc_util.hpp"
+#include "tests/stop_node.hpp"
 #include "tests/test_framework.hpp"
 
 #ifndef LLTS_NODE_PATH
@@ -86,10 +87,11 @@ LLTS_TEST(supervisor_staged_boot_kill_each_process_type_and_quiesce) {
     const unsigned tag = 0x100000U | (static_cast<unsigned>(::getpid()) & 0xFFFFFU);
     char tag_hex[16];
     std::snprintf(tag_hex, sizeof(tag_hex), "%06x", tag);
-    const std::string run_dir = std::string("/tmp/llts-suptest-") + tag_hex;
+    const std::string run_dir = test::run_dir(std::string("node-") + tag_hex);
     (void)std::system(("rm -rf " + run_dir).c_str());
     const pid_t sup_pid = test::spawn_exe(LLTS_NODE_PATH, {"supervisor", "--tag", tag_hex, "--run-dir", run_dir});
     LLTS_REQUIRE(sup_pid > 0);
+    test::StopNode node(sup_pid, tag_hex);
 
     char ctl_name[32];
     std::snprintf(ctl_name, sizeof(ctl_name), "/l%s_ctl", tag_hex);
@@ -241,7 +243,7 @@ LLTS_TEST(supervisor_staged_boot_kill_each_process_type_and_quiesce) {
     LLTS_EXPECT_GE(nc->crashes_handled.load(), 8ULL);
 
     nc->shutdown.store(1);
-    LLTS_EXPECT_EQ(test::wait_exit(sup_pid), 0);
+    LLTS_EXPECT_EQ(node.wait(), 0);
     (void)std::system(("rm -rf " + run_dir).c_str());
 }
 

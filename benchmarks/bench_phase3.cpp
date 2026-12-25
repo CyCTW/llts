@@ -346,7 +346,7 @@ void bench_failover(const std::string& self) {
 void bench_node(bool spin) {
     char tag[16];
     std::snprintf(tag, sizeof(tag), "%06x", (static_cast<unsigned>(::getpid()) + (spin ? 1U : 0U)) & 0xFFFFFFU);
-    const std::string run_dir = std::string("/tmp/llts-bench3-") + tag;
+    const std::string run_dir = test::run_dir(std::string("node-") + tag);
     (void)std::system(("rm -rf " + run_dir).c_str());
     std::vector<std::string> args{"supervisor", "--tag", tag, "--run-dir", run_dir};
     if (spin) {
@@ -422,5 +422,6 @@ int main(int argc, char** argv) {
     bench_node(false);
     bench_node(true);
     std::printf("\n(sink %llu)\n", static_cast<unsigned long long>(g_sink));
+    test::Leftovers::get().finish(true);
     return 0;
 }
