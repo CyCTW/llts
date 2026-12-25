@@ -214,8 +214,25 @@ struct alignas(kProcSlotPage) ProcSlot {
     // 1 ms old, 0 when it starts. A dead process's value stays until the next one starts: look at `state`.
     std::atomic<uint64_t> orders_waiting{0};
     std::atomic<uint64_t> orders_waiting_ns{0};  // heartbeat_ns of the pass that counted them: equal = still exact
+    // How often this process (md-gw, core, strategy) stood still for pause_limit_ns or longer, since boot.
+    std::atomic<uint64_t> pauses{0};
+    std::atomic<uint64_t> pause_last_ns{0}, pause_max_ns{0};  // how long
 };
 static_assert(sizeof(ProcSlot) == kProcSlotPage);
+
+// Default of --pause-limit-ms: longer than any pause of these loops on a busy machine (longest measured 182 ms, and
+// 125 ms next to a load like that of the regression), well below the 300 ms that must be caught.
+inline constexpr uint64_t kPauseLimitNs = 200'000'000ULL;
+inline constexpr uint64_t kPauseLimitMinNs = 20'000'000ULL;
+
+// Why the core opens nothing until it has read market data received later on (NodeControl::md_wait).
+enum class MdWait : uint32_t {
+    NONE = 0,
+    BOOK = 1,         // md-gw says its book is not valid (md_feed.down), or this core has just started
+    CORE_PAUSED = 2,  // the core stood still
+    MD_GW_SILENT = 3, // md-gw gives no heartbeat
+};
+inline constexpr const char* kMdWaitText[] = {"no", "for a valid book", "the core was paused", "md-gw does not run"};
 
 enum class GwCancel : uint8_t { NONE = 0, WAITING = 1, SENT = 2 };
 
@@ -557,6 +574,12 @@ struct NodeControl {
     std::atomic<uint64_t> supervisor_heartbeat_ns{0};
     uint64_t supervisor_leash_ns{2'000'000'000ULL};
     std::atomic<uint64_t> supervisor_dead_detected{0};
+    // --pause-limit-ms: a loop of md-gw, core or a strategy that did not run for this long takes the market data
+    // it has for old. 0 = off.
+    uint64_t pause_limit_ns{kPauseLimitNs};
+    std::atomic<uint32_t> md_wait{0};        // MdWait
+    std::atomic<uint64_t> md_waits[4]{};     // times each began, by MdWait
+    std::atomic<uint64_t> old_intents{0};    // openings decided before such a pause, or too long ago: refused
     // Fault injection (make_fault_pause): that process sleeps once, between reading the supervisor's
     // heartbeat and reading the time.
     std::atomic<uint64_t> fault_pause{0};

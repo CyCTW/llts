@@ -4,9 +4,11 @@
 
 #include <cstdint>
 
+#include "llts/common/pause_watch.hpp"
 #include "llts/common/silence.hpp"
 
 using llts::common::HeartbeatWatch;
+using llts::common::PauseWatch;
 using llts::common::Silence;
 
 namespace {
@@ -80,6 +82,47 @@ LLTS_TEST(somebody_new_starts_from_zero) {
     LLTS_EXPECT_FALSE(w.expired(7, 5'000 * kMs, kTimeout));
     LLTS_EXPECT_EQ(w.silent_ns(), 0ULL);
     LLTS_EXPECT_EQ(until_expired(w, 7, 5'000 * kMs, kMs), kTimeout);
+}
+
+// The other way round: did we stand still ourselves? (common::PauseWatch)
+LLTS_TEST(a_loop_that_did_not_run_is_noticed_once) {
+    PauseWatch w(200 * kMs, 1'000 * kMs, 0);
+    uint64_t now = 1'000 * kMs;
+    LLTS_EXPECT_FALSE(w.due(now));
+    LLTS_EXPECT_FALSE(w.due(now + PauseWatch::kLookNs - 1));  // nothing to do on most passes
+    LLTS_EXPECT_TRUE(w.due(now + PauseWatch::kLookNs));
+    for (unsigned i = 0; i < 100; ++i) {
+        now += 199 * kMs;
+        LLTS_EXPECT_FALSE(w.look(now, 0));  // slow, but none of the gaps is long enough; they do not add up
+    }
+    for (const uint64_t pause : {200 * kMs, 1'000 * kMs, 7'000 * kMs}) {
+        now += pause;
+        LLTS_EXPECT_TRUE(w.due(now));
+        LLTS_EXPECT_TRUE(w.look(now, 0));
+        LLTS_EXPECT_EQ(w.gap_ns(), pause);
+        now += kMs;
+        LLTS_EXPECT_FALSE(w.look(now, 0));
+    }
+}
+
+LLTS_TEST(a_machine_asleep_is_noticed_though_the_counter_stood_still) {
+    PauseWatch w(200 * kMs, 1'000 * kMs, 50 * kMs);
+    LLTS_EXPECT_FALSE(w.look(1'001 * kMs, 57 * kMs));  // the two clocks are not read at the same moment
+    LLTS_EXPECT_FALSE(w.look(1'002 * kMs, 50 * kMs));
+    LLTS_EXPECT_TRUE(w.look(1'003 * kMs, 3'600'050 * kMs));
+    LLTS_EXPECT_EQ(w.gap_ns(), 3'600'000 * kMs);
+    LLTS_EXPECT_FALSE(w.look(1'004 * kMs, 3'600'050 * kMs));
+    LLTS_EXPECT_TRUE(w.due(900 * kMs));  // the counter went back: how long it was cannot be said
+    LLTS_EXPECT_TRUE(w.look(900 * kMs, 3'600'050 * kMs));
+    LLTS_EXPECT_FALSE(w.look(901 * kMs, 3'600'050 * kMs));
+    const uint64_t a = llts::common::asleep_ns(), b = llts::common::asleep_ns();
+    LLTS_EXPECT_LT(b > a ? b - a : a - b, 100 * kMs);  // it does not grow while we run
+}
+
+LLTS_TEST(limit_zero_turns_it_off) {
+    PauseWatch w(0, 1'000 * kMs, 0);
+    LLTS_EXPECT_FALSE(w.look(9'000 * kMs, 0));
+    LLTS_EXPECT_FALSE(w.look(1'000 * kMs, 5'000 * kMs));
 }
 
 LLTS_TEST_MAIN()

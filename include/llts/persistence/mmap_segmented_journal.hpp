@@ -141,6 +141,8 @@ enum class SegmentedRecordKind : uint16_t {
     // md-gw found that a valid book gets nothing new: packets arrive but none is / nothing arrives.
     MD_STALLED,
     MD_SILENT,
+    // md-gw itself stood still: what it holds and what waits for it may be old.
+    MD_PAUSED,
 };
 
 struct alignas(64) SegmentFileHeader {

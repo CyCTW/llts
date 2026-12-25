@@ -2221,6 +2221,32 @@ LLTS_TEST(released_loss_limit_kill_stays_released_after_a_restart) {
     LLTS_EXPECT_TRUE(next->core->eng.strategy_killed(0));
 }
 
+// How old a price is counts from when md-gw received it, not from when the core got round to reading it.
+LLTS_TEST(market_data_that_waited_in_the_ring_is_as_old_as_it_is) {
+    constexpr uint64_t kOneSec = 1'000'000'000ULL;
+    auto cfg = Journaled::config();
+    cfg.tier1 = true;  // refuses on prices older than 5 s
+    const auto opens = [&](uint64_t waited_ns, uint64_t later_ns) {
+        auto n = std::make_unique<Journaled>();
+        n->core = std::make_unique<SmallCore>(cfg);
+        n->core->eng.set_trading_armed(true);
+        n->t += 100 * kOneSec;
+        protocol::MarketBook5Snapshot ms{};
+        ms.header = protocol::make_header<protocol::MarketBook5Snapshot>(1, n->t - waited_ns, 0, protocol::FLAG_END_OF_PACKET);
+        ms.instrument_id = 1;
+        ms.bid_levels = ms.ask_levels = 1;
+        ms.bids[0] = {999, 50};
+        ms.asks[0] = {1'001, 50};
+        n->core->quote(ms, n->t, *n);
+        n->t += later_ns;
+        n->intent(OrderAction::NEW, kA, 0, 990, 0);
+        return n->core->eng.order(kA) != nullptr;
+    };
+    LLTS_EXPECT_TRUE(opens(0, 4 * kOneSec));
+    LLTS_EXPECT_TRUE(opens(kOneSec / 2, 4 * kOneSec));
+    LLTS_EXPECT_FALSE(opens(2 * kOneSec, 4 * kOneSec));
+}
+
 // The restored core also needs the marks before the kill: a fill is checked against the last one,
 // and without any the whole purchase looks like a loss. Same state as the live core at every record.
 LLTS_TEST(restored_marks_neither_invent_nor_miss_a_loss_limit_kill) {

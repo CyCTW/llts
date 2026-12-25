@@ -103,6 +103,47 @@ market data  DOWN for 3.1 s  synced=0  last new 5.1 s ago  line A 5.1 s ago  lin
 
 **限制。** session 相同、兩條線都中斷很久，新序號又已超過舊的時，看起來和漏封包一樣：同樣會以快照重建，但不會計為重新開始。快照服務必須回覆自己的 session。
 
+### 自己被暫停之後，不用舊行情下單 {#pause}
+
+程序被暫停（`SIGSTOP`、機器太忙排不到、機器休眠）後恢復時，ring 裡還留著暫停前的行情與委託。`md-gw` 讀到積壓的封包時蓋上的是恢復後的時間，所以看起來像新行情。`md-gw`、core 與策略因此各自檢查自己（`common::PauseWatch`，`include/llts/common/pause_watch.hpp`）：主迴圈相隔 `--pause-limit-ms` 以上沒有執行，就把手上的行情視為無效。
+
+| 誰被暫停 | 做什麼 | 何時恢復 |
+| :--- | :--- | :--- |
+| `md-gw` | 記錄 `MD_PAUSED`，清空簿，`md_synced` 變成 0，發布 `FLAG_STALE`；積壓的封包只用來接上序號 | 用**暫停之後才要求**的快照重建完成 |
+| core | 不接受新單與改單，也撤下[硬體規則](/specs/hw-sw-codesign#hw-stop)；ring 裡在恢復之前收到的行情不讀 | core 讀到 `md-gw` 在恢復之後才收到的雙邊行情 |
+| 策略 | 略過恢復之前收到的行情，並照平常的方式通知策略行情失效（`on_market_down`）；計時器觸發的新單與改單帶著過期的時間，由 core 拒絕 | 策略讀到恢復之後才收到的行情 |
+
+另外：
+
+- core 發現 `md-gw` 的心跳停了 `--pause-limit-ms` 以上時，同樣停止開倉。剛接手的 core 也是從等待新行情開始。
+- 每筆新單與改單都帶著它所依據的行情或計時器時間。早於上述時間點，或已經超過 `--pause-limit-ms` 的，core 一律以行情過期拒絕（`old_intents` 計數）。
+- core 計算行情年齡時，從 `md-gw` 收到的時間起算，不是從 core 讀到的時間。
+- 撤單在這些情況下都照常送出。
+- 拒絕的理由隨 `STRATEGY_INPUT` 記錄，`MD_PAUSED` 由 `md-gw` 記錄，所以離線重播的結果相同。
+- core 處理每一筆委託時再看一次時間：剛好在一圈的中間被暫停時，那一圈剩下的新單與改單也拒絕。最後還有 ord-gw 的[訂單年齡上限](#order-age)。
+
+**時限。** 預設 200 ms，`--pause-limit-ms N` 可調整（0 為關閉，否則至少 20）。在 8 核 Mac 上量主迴圈兩次執行的最長間隔，每種負載 4 次、每次 15 秒：
+
+| 負載 | `md-gw` | core | 策略 |
+| :--- | ---: | ---: | ---: |
+| 只有節點（量測時機器上另有編譯） | 153 ms | 182 ms | 151 ms |
+| 同時跑 3 個單元測試 | 86 ms | 112 ms | 61 ms |
+| 同時跑 8 個單元測試（和完整回歸相近） | 125 ms | 125 ms | 52 ms |
+
+這 180 秒內沒有一次達到 200 ms，達到 100 ms 的共 core 11 次、`md-gw` 7 次、每個策略 1 次。所以 200 ms 在忙碌的機器上很少誤判，又短於必須擋下的 0.3 秒暫停。誤判的影響是暫停開倉，直到新的快照或行情到達；撤單不受影響。訂得更低會較早發現，但 100 ms 在這台機器上每分鐘就可能誤判好幾次。
+
+**機器休眠。** `xproc_now_ns` 使用的硬體計數器在 macOS 休眠時不會一直前進，看不出休眠多久。所以每次檢查也讀 `mach_continuous_time` 與 `mach_absolute_time` 的差（Linux 為 `CLOCK_BOOTTIME` 與 `CLOCK_MONOTONIC` 的差），這個差只在休眠時增加。計數器倒退也視為暫停。這部分只有單元測試，**沒有實際讓機器休眠測試過**；實測的是全部程序一起以 `SIGSTOP` 暫停。
+
+**限制。** 比時限短的暫停不會被發現；期間的行情最多舊這麼多。只有策略被暫停時，core 一直在執行，手上的行情不舊，所以不必等新行情；策略依據新行情送出的單，可能比 core 自己讀到同一筆行情早一點點被處理。程序在 ord-gw 檢查完年齡、還沒寫出去的那一瞬間被暫停時，那一筆仍會在恢復後送出。
+
+`llts_node ctl <tag> status` 會顯示原因與次數：
+
+```text
+new orders wait for new market data: the core was paused  pause limit=200 ms  waits: core paused=1 md-gw silent=0  openings refused as decided before=2
+  md-gw 0 stood still 1 times, last 1003 ms, longest 1003 ms
+  core 0 stood still 1 times, last 1003 ms, longest 1003 ms
+```
+
 ### 委託簿放不下時（不完整的簿）{#incomplete-book}
 
 `L3OrderBook` 的儲存空間固定：每側最多 256 個價位在 4,096 tick 價格視窗之外，總共 65,536 筆委託。放不下的委託不會進簿，之後的最佳價就可能是錯的，而且單靠增量行情無法補回。因此：

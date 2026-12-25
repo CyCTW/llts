@@ -1408,6 +1408,7 @@ struct Node {
     bool armed{true};
     int step{0};
     int snaps{0};
+    int pauses{0};
     uint64_t a{0}, b{0};
     std::vector<protocol::OrderIntent> out;
     std::vector<std::size_t> sent_by_step;
@@ -1446,7 +1447,8 @@ struct Puppet {
     void on_order_state(const OrderStateEvent& e) noexcept { events.push_back(e); }
 };
 
-void run_node(Node& n, void (*script)(Node&)) {
+template <class S = Puppet>
+void run_node(Node& n, void (*script)(Node&), uint64_t pause_limit_ns = 0) {
     static int serial = 0;
     const std::string base = "/llts_oq_" + std::to_string(::getpid()) + "_" + std::to_string(++serial);
     LLTS_REQUIRE(n.market.create((base + "m").c_str(), 1024, 1) && n.intents.create((base + "i").c_str(), 1024, 1) &&
@@ -1488,7 +1490,10 @@ void run_node(Node& n, void (*script)(Node&)) {
         }
         node.sent_by_step.push_back(node.out.size());
     };
-    LLTS_EXPECT_EQ(sup::run_hosted_strategy(io, Puppet{}), 0);
+    io.pause_limit_ns = pause_limit_ns;
+    io.host.timer_interval_ns = 0;  // (only with an on_timer)
+    io.paused = [](void* p, uint64_t) { ++static_cast<Node*>(p)->pauses; };
+    LLTS_EXPECT_EQ(sup::run_hosted_strategy(io, S{}), 0);
     for (const char* k : {"m", "i", "f"}) {
         ipc::ShmRegion::unlink((base + k).c_str());
     }
@@ -1531,6 +1536,79 @@ LLTS_TEST(queue_in_the_node_loop_goes_out_with_the_answer_but_not_on_a_stale_fee
     LLTS_EXPECT_TRUE(n->out[2].orig_client_order_id == n->b && n->out[2].price_ticks == 98);
     LLTS_EXPECT_EQ(n->sent_by_step[30], 2U);  // step 31: held back
     LLTS_EXPECT_EQ(n->sent_by_step[31], 3U);  // step 32: the feed is back
+}
+
+namespace {
+
+struct TimedPuppet : Puppet {
+    static inline DecisionBatch on_time{};
+    static inline int downs{0};
+    void on_timer(const md::TopOfBook&, int64_t, uint64_t, DecisionBatch& out) noexcept {
+        out = on_time;
+        on_time = {};
+    }
+    void on_market_down(uint64_t, DecisionBatch&) noexcept { ++downs; }
+};
+
+constexpr uint64_t kPauseLimit = 100'000'000ULL;
+
+}  // namespace
+
+// The process is stopped with a snapshot in its ring. That one is not used, the strategy is told, and what it
+// opens by its timer meanwhile carries a time the core refuses; a cancel does not. New data ends it.
+LLTS_TEST(node_loop_that_stood_still_waits_for_market_data_received_afterwards) {
+    auto n = std::make_unique<Node>();
+    TimedPuppet::on_time = {};
+    TimedPuppet::downs = 0;
+    static uint64_t resumed;
+    static int downs_before, downs_after;
+    run_node<TimedPuppet>(*n, [](Node& s) {
+        const auto open = [](DecisionBatch& b, int64_t px) {
+            b.push({.action = QuoteActionKind::NEW_ORDER, .side = Side::BUY, .price_ticks = px, .qty = 10});
+        };
+        if (s.step == 22) {
+            open(Puppet::next, 100);
+            s.snap();
+        } else if (s.step == 23) {
+            s.a = Puppet::ids.at(0);
+            s.report(s.a, ExecType::NEW_ACK, 10);
+        } else if (s.step == 25) {
+            downs_before = TimedPuppet::downs;
+            open(Puppet::next, 99);  // on the next snapshot
+            s.snap();
+            std::this_thread::sleep_for(std::chrono::nanoseconds(kPauseLimit * 3 / 2));
+            resumed = sup::xproc_now_ns();
+        } else if (s.step == 28) {
+            downs_after = TimedPuppet::downs;
+            open(TimedPuppet::on_time, 98);
+            TimedPuppet::on_time.push({.action = QuoteActionKind::CANCEL_ORDER, .side = Side::BUY, .orig_clord_id = s.a});
+        } else if (s.step == 32) {
+            s.snap();
+        }
+    }, kPauseLimit);
+    LLTS_EXPECT_EQ(n->pauses, 1);
+    LLTS_EXPECT_EQ(downs_after, downs_before + 1);
+    LLTS_REQUIRE(n->out.size() == 4U);
+    LLTS_EXPECT_EQ(n->sent_by_step[26], 1U);  // step 27: nothing on the snapshot from before
+    std::size_t opened = 0, canceled = 0;
+    for (std::size_t i = 1; i < 3; ++i) {
+        const auto& o = n->out[i];
+        if (o.action == static_cast<uint8_t>(protocol::OrderAction::CANCEL)) {
+            ++canceled;
+            LLTS_EXPECT_GE(o.header.ts_ns, resumed);
+        } else {
+            ++opened;
+            LLTS_EXPECT_EQ(o.price_ticks, 98);
+            LLTS_EXPECT_LT(o.header.ts_ns, sup::xproc_now_ns() - kPauseLimit);
+            LLTS_EXPECT_LT(o.header.ts_ns, resumed);
+        }
+    }
+    LLTS_EXPECT_EQ(opened, 1U);
+    LLTS_EXPECT_EQ(canceled, 1U);
+    LLTS_EXPECT_EQ(n->sent_by_step[30], 3U);
+    LLTS_EXPECT_EQ(n->sent_by_step[31], 4U);  // step 32
+    LLTS_EXPECT_EQ(n->out[3].price_ticks, 99);
+    LLTS_EXPECT_GE(n->out[3].header.ts_ns, resumed);
 }
 
 LLTS_TEST(queue_in_the_node_loop_is_emptied_when_the_conditions_change) {

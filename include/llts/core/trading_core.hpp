@@ -435,16 +435,18 @@ public:
         const bool stale = (ms.header.flags & protocol::FLAG_STALE) != 0;
         const uint32_t inst = cfg_.instrument_id;
         eng.set_now(now);
+        // Its age counts from when md-gw received it: it may have waited in the ring.
+        const uint64_t received = ms.header.ts_ns != 0 ? std::min(ms.header.ts_ns, now) : now;
         if (ms.bid_levels && ms.ask_levels) {
             const int64_t mid = (ms.bids[0].price_ticks + ms.asks[0].price_ticks) / 2;
             if (!stale) {
-                sor.update_quote(0, ms.bids[0].price_ticks, ms.bids[0].qty, ms.asks[0].price_ticks, ms.asks[0].qty, now);
+                sor.update_quote(0, ms.bids[0].price_ticks, ms.bids[0].qty, ms.asks[0].price_ticks, ms.asks[0].qty, received);
                 last_quote_mid = mid;
-                last_quote_ns = now;
+                last_quote_ns = received;
                 eng.set_reference_price(inst, mid);
                 (void)eng.mark_to_market(inst, mark_of(ms), dispatcher(s));
             }
-            eng.on_market_data(inst, mid, now, stale);
+            eng.on_market_data(inst, mid, received, stale);
         } else if (stale) {
             eng.set_md_stale(inst);
         }
