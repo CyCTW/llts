@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstdint>
 
+#include "llts/common/silence.hpp"
+
 namespace llts::exec {
 
 // Why an order session is not up (`ctl <tag> status`, supervisor log).
@@ -75,8 +77,8 @@ private:
 };
 
 // SoupBinTCP has no TestRequest: each side sends a heartbeat after a second without anything else, and a
-// peer that was not heard from for `limit` is gone. Only time in which we looked counts: after a pause of our
-// own (SIGSTOP, a machine too busy to run us) what the venue sent meanwhile may not have been read yet.
+// peer that was not heard from for `limit` is gone. Only time in which we looked counts (common::Silence): after
+// a pause of our own what the venue sent meanwhile may not have been read yet.
 class SilenceTimer {
 public:
     static constexpr uint64_t kVenueHeartbeatNs = 1'000'000'000ULL;
@@ -88,21 +90,12 @@ public:
 
     // To be asked regularly while the session is up. last_rx_ns: when anything arrived last.
     [[nodiscard]] bool expired(uint64_t last_rx_ns, uint64_t now_ns) noexcept {
-        if (last_rx_ns != last_rx_ns_) {
-            last_rx_ns_ = last_rx_ns;
-            silent_ns_ = 0;
-        } else {
-            silent_ns_ += std::min(now_ns - asked_ns_, kMaxStepNs);
-        }
-        asked_ns_ = now_ns;
-        return silent_ns_ >= limit_ns_;
+        return silence_.observe(last_rx_ns, now_ns, kMaxStepNs) >= limit_ns_;
     }
 
 private:
     uint64_t limit_ns_;
-    uint64_t last_rx_ns_{0};
-    uint64_t asked_ns_{0};
-    uint64_t silent_ns_{0};
+    common::Silence silence_{};
 };
 
 }  // namespace llts::exec

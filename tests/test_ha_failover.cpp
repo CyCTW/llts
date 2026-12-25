@@ -27,9 +27,12 @@ LLTS_TEST(ha_election_takeover_demotion_unit) {
     LLTS_EXPECT_FALSE(b.maybe_take_over(1500, 1000));  // heartbeat fresh
     LLTS_EXPECT_FALSE(c.maybe_take_over(1500, 1000));  // second standby watches epoch 1
     LLTS_EXPECT_TRUE(a.tick(1800) == ha::HaRole::PRIMARY);
-    LLTS_EXPECT_FALSE(b.maybe_take_over(2700, 1000));
-    // a pauses; b takes over
-    LLTS_EXPECT_TRUE(b.maybe_take_over(3000, 1000));
+    LLTS_EXPECT_FALSE(b.maybe_take_over(1800, 1000));  // sees that heartbeat
+    // a pauses; b, which looks all the time, takes over one timeout later
+    for (uint64_t t = 1900; t < 2800; t += 100) {
+        LLTS_EXPECT_FALSE(b.maybe_take_over(t, 1000));
+    }
+    LLTS_EXPECT_TRUE(b.maybe_take_over(2800, 1000));
     LLTS_EXPECT_EQ(b.epoch(), 2ULL);
     LLTS_EXPECT_EQ(blk->primary_pid.load(), 101);
     LLTS_EXPECT_EQ(ha::owner_epoch(blk->primary_owner.load()), 2ULL);
@@ -41,7 +44,9 @@ LLTS_TEST(ha_election_takeover_demotion_unit) {
         const uint64_t fresh = blk->primary_hb_ns.load();
         blk->primary_hb_ns.store(1800);
         LLTS_EXPECT_FALSE(c.maybe_take_over(3001, 1000));  // was watching epoch 1; now 2: watch again
-        LLTS_EXPECT_FALSE(c.maybe_take_over(3500, 1000));
+        for (uint64_t t = 3101; t < 4001; t += 100) {
+            LLTS_EXPECT_FALSE(c.maybe_take_over(t, 1000));
+        }
         LLTS_EXPECT_EQ(blk->fencing_epoch.load(), 2ULL);
         blk->primary_hb_ns.store(fresh);
     }
@@ -58,6 +63,28 @@ LLTS_TEST(ha_election_takeover_demotion_unit) {
     LLTS_EXPECT_TRUE(b.gateway_fenced_for_me());
     LLTS_EXPECT_EQ(g.rejected(), 1ULL);
     LLTS_EXPECT_EQ(ha::fence_epoch_of(ha::make_fenced_seq(7, 12345)), 7ULL);
+}
+
+// Primary and standby were stopped together and the standby runs first: the old heartbeat is no reason.
+LLTS_TEST(ha_no_takeover_after_a_pause_of_both) {
+    auto blk = std::make_unique<ha::HaControlBlock>();
+    ha::HaNode a(blk.get(), 0, 100);
+    ha::HaNode b(blk.get(), 1, 101);
+    LLTS_EXPECT_TRUE(a.try_acquire_initial(1000));
+    LLTS_EXPECT_FALSE(b.maybe_take_over(1000, 1000));
+    for (uint64_t t = 101'000; t < 101'700; t += 100) {
+        LLTS_EXPECT_FALSE(b.maybe_take_over(t, 1000));
+    }
+    LLTS_EXPECT_TRUE(a.tick(101'700) == ha::HaRole::PRIMARY);
+    LLTS_EXPECT_FALSE(b.maybe_take_over(101'800, 1000));
+    LLTS_EXPECT_EQ(blk->fencing_epoch.load(), 1ULL);
+    // The primary did not come back: found within one more timeout.
+    uint64_t t = 201'800;
+    while (!b.maybe_take_over(t, 1000) && t < 210'000) {
+        t += 100;
+    }
+    LLTS_EXPECT_LE(t, 202'800ULL);
+    LLTS_EXPECT_EQ(b.epoch(), 2ULL);
 }
 
 LLTS_TEST(ha_multiprocess_chaos_zero_duplicate_orders) {

@@ -65,7 +65,7 @@ flowchart LR
 
 | 原因（狀態顯示的文字） | 條件 |
 | :--- | :--- |
-| `market data` | `md_synced` 為 0，或 core 還沒讀到重建後的簿 |
+| `market data` | `md_synced` 為 0，或 core 還沒讀到重建後的簿；`md-gw` 或 core [自己被暫停過](/specs/core-modules#pause)也算 |
 | `trading locked` | `TRADING` 不是 `ARMED` |
 | `oob kill` | 操作人員的 OOB kill |
 | `cancel only` | WAL 反壓或故障 |

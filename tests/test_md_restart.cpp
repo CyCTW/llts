@@ -913,6 +913,57 @@ LLTS_TEST(silent_lines_are_noticed_and_a_snapshot_alone_does_not_hide_it) {
     }
 }
 
+// md-gw stood still: whatever it reads next may be from before that, and so may an answer to an old question.
+LLTS_TEST(after_a_pause_only_a_snapshot_asked_for_afterwards_counts) {
+    World w;
+    Venue v(kS1, 1, w.now);
+    v.run(1'000, w.now);
+    w.both(v, 0, 900);
+    LLTS_EXPECT_TRUE(w.valid());
+    const std::size_t before = w.published.size();
+    w.now += 1'000 * kMs;
+    w.input(Kind::MD_PAUSED);
+    LLTS_EXPECT_FALSE(w.valid());
+    LLTS_EXPECT_TRUE(w.m->down() == MarketDown::PAUSED);
+    const auto gone = w.m->make_stale_snapshot(w.now);
+    LLTS_EXPECT_EQ(int{gone.bid_levels} + int{gone.ask_levels}, 0);
+    w.both(v, 900, 950);  // what waited on the lines
+    LLTS_EXPECT_EQ(w.published.size(), before);
+    LLTS_EXPECT_TRUE(w.m->wants_snapshot(w.now, 0, false));
+    w.request();
+    const auto old = w.answer(v);
+    w.now += 1'000 * kMs;
+    w.input(Kind::MD_PAUSED);  // again, while it waits
+    w.both(v, 950);
+    w.deliver(old);
+    LLTS_EXPECT_FALSE(w.valid());
+    LLTS_EXPECT_EQ(w.published.size(), before);
+    v.run(100, w.now);
+    w.both(v, 1'000);
+    w.snapshot(v);
+    w.expect_book(v);
+    LLTS_EXPECT_EQ(w.published.size(), before + 1);
+    LLTS_EXPECT_EQ(w.published.back().header.ts_ns, w.now);
+    LLTS_EXPECT_EQ(w.restarts(), 0ULL);
+    v.run(100, w.now);
+    w.both(v, 1'100);
+    w.expect_book(v);
+}
+
+LLTS_TEST(a_pause_while_a_book_is_being_built_keeps_the_reason) {
+    World w;
+    Venue v(kS1, 1, w.now);
+    v.run(1'000, w.now);
+    w.input(Kind::MD_PAUSED);  // before anything has arrived
+    LLTS_EXPECT_TRUE(w.m->down() == MarketDown::STARTING);
+    w.both(v, 0, 500);
+    if (!w.valid()) {
+        w.snapshot(v);
+    }
+    w.both(v, 500);
+    w.expect_book(v);
+}
+
 namespace {
 
 struct Listener {

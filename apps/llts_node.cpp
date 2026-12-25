@@ -33,6 +33,8 @@
 //   --journal-flood N      fault injection: N DISARM commands while journald is stopped (forces a GAP).
 //   --max-order-age-us N   ord-gw refuses a NEW / REPLACE decided more than N us ago (default 20000;
 //                          0 = off). Cancels are always sent.
+//   --pause-limit-ms N     md-gw, core or a strategy whose loop did not run for N ms takes its market data for
+//                          old: no NEW / REPLACE until newer data has arrived (default 200; 0 = off).
 //   --ouch-silence-ms N    ord-gw gives the OUCH session up and logs on again when nothing, not even a
 //                          heartbeat, has arrived for N ms (default 15000, at least 2000).
 //   --snapshot-every N     hot-standby core writes a state snapshot every N WAL records (default 200000).
@@ -93,6 +95,7 @@
 #endif
 
 #include "llts/common/process_identity.hpp"
+#include "llts/common/silence.hpp"
 #include "llts/hal/shm_device.hpp"
 #include "llts/core/multi_strategy_core.hpp"
 #include "llts/exec/gateway_inbox.hpp"
@@ -185,6 +188,9 @@ struct WorkerCtx {
     int32_t sup_pid{0};      // SUP-01(1): supervisor PID captured at worker attach
     mutable bool sup_lost{false};
     mutable uint64_t next_sup_probe_ns{0};
+    mutable common::HeartbeatWatch sup_watch{};
+    mutable uint64_t sup_looked_ns{0};
+    mutable uint64_t fault_pause_done{0};
     uint32_t idle_loops{0};
     uint64_t arm_token{0};  // RSK-06: per-boot ARM auth token (core + ctrl only, via environment)
     // Group C decision 4 (orphan shutdown): once the supervisor is gone a role with a drain
@@ -197,6 +203,13 @@ struct WorkerCtx {
     // blocking pushes), so a busy primary is never mistaken for a dead one.
     ha::HaNode* ha_node{nullptr};
     ProcSlot* stat_page{nullptr};  // core: statistics always on kSlotCore's page
+    // This process stood still for that long: what it knows of the market is old.
+    void paused(uint64_t gap_ns) const noexcept {
+        ProcSlot& s = *(stat_page != nullptr ? stat_page : slot);
+        s.pause_last_ns.store(gap_ns, std::memory_order_relaxed);
+        s.pause_max_ns.store(std::max(gap_ns, s.pause_max_ns.load(std::memory_order_relaxed)), std::memory_order_relaxed);
+        s.pauses.fetch_add(1, std::memory_order_release);
+    }
     void heartbeat() noexcept {
         const uint64_t now = xproc_now_ns();
         slot->heartbeat_ns.store(now, std::memory_order_relaxed);
@@ -224,17 +237,29 @@ struct WorkerCtx {
         if (nc->workers_stop.load(std::memory_order_acquire) != 0) {
             return true;
         }
+        // Called every pass: the heartbeat (another process writes it) is looked at every 0.1 ms only.
+        if (const uint64_t t = xproc_now_ns(); LLTS_LIKELY(t - sup_looked_ns < 100'000ULL)) {
+            return false;
+        } else {
+            sup_looked_ns = t;
+        }
         const uint64_t hb = nc->supervisor_heartbeat_ns.load(std::memory_order_relaxed);
         if (hb == 0) {
             return false;
         }
+        if (const uint64_t p = nc->fault_pause.load(std::memory_order_relaxed); LLTS_UNLIKELY(p != fault_pause_done)) {
+            fault_pause_done = p;
+            if ((p >> 32U & 0xFFFFU) == slot_idx + 1U) {
+                sleep_us(static_cast<unsigned>(p & 0xFFFFFFFFU) * 1000U);
+            }
+        }
+        // Not the age of the heartbeat: that is also old when this process was paused itself.
         const uint64_t now = xproc_now_ns();
-        if (now <= hb) {
+        bool dead = sup_watch.expired(hb, now, nc->supervisor_leash_ns);
+        if (sup_watch.silent_ns() <= 50'000'000ULL) {
             return false;
         }
-        const uint64_t age = now - hb;
-        bool dead = age > nc->supervisor_leash_ns;
-        if (!dead && age > 50'000'000ULL && now >= next_sup_probe_ns) {
+        if (!dead && now >= next_sup_probe_ns) {
             next_sup_probe_ns = now + 50'000'000ULL;
             if (sup_pid > 0 && (::getppid() != sup_pid || (::kill(sup_pid, 0) != 0 && errno == ESRCH))) {
                 dead = true;
@@ -1148,9 +1173,22 @@ int run_md_gw(WorkerCtx& w) {
         }
         (void)market->apply(kind, ts, d, n, publish);
     };
+    // The time for what is received now. If md-gw stood still since it looked last, that first ends what it had.
+    common::PauseWatch pause(w.nc->pause_limit_ns, xproc_now_ns());
+    bool snap_inflight = false;
+    auto receive_time = [&] {
+        const uint64_t t = xproc_now_ns();
+        if (LLTS_UNLIKELY(pause.due(t)) && pause.look(t)) {
+            w.paused(pause.gap_ns());
+            input(Kind::MD_PAUSED, t);
+            snap_inflight = false;  // an answer to a question from before does not count
+        }
+        return t;
+    };
     auto packet = [&](Kind kind, const uint8_t* d, std::size_t n) {
         const auto before = market->published;
-        input(kind, xproc_now_ns(), d, n);
+        const uint64_t received = receive_time();
+        input(kind, received, d, n);
         if (market->published > before && n >= 33 && common::load_be16(d + 18) != 0 &&
             common::load_be16(d + 18) != 0xFFFFU) {
             constexpr uint64_t kMask48 = (1ULL << 48) - 1U;
@@ -1160,7 +1198,6 @@ int run_md_gw(WorkerCtx& w) {
         }
     };
     uint64_t snap_req_ns = 0, snap_requests = 0, restarts = 0;
-    bool snap_inflight = false;
     sup::MdFeed& feed = w.nc->md_feed;
     uint64_t line_packets[2]{};
     uint64_t next_pub = 0, md_pub_ticks = 0;
@@ -1172,7 +1209,7 @@ int run_md_gw(WorkerCtx& w) {
     while (!w.stop()) {
         alloc_guard.arm_if_node_armed(w);
         bool work = false;
-        const uint64_t now = xproc_now_ns();
+        const uint64_t now = receive_time();
         w.heartbeat();
         mkt.heartbeat(now);
         std::size_t len = 0;
@@ -1222,7 +1259,7 @@ int run_md_gw(WorkerCtx& w) {
         }
         // on_packet() above may have opened a gap *after* the start of this batch.
         // Polling with the earlier time would underflow the unsigned elapsed time.
-        if (arb.gap_open()) input(Kind::MD_POLL, xproc_now_ns());
+        if (arb.gap_open()) input(Kind::MD_POLL, receive_time());
 
         // A valid book that gets nothing new is not trusted any longer.
         if (const auto why = market->check(now); why != capture::MarketDown::NONE) {
@@ -1401,6 +1438,8 @@ int run_strategy(WorkerCtx& w, unsigned sid) {
 
     bool ready = false;
     uint64_t next_pub = 0, last_quote_ns = 0;
+    common::PauseWatch pause(w.nc->pause_limit_ns, xproc_now_ns());
+    uint64_t md_from = 0;  // market data received by md-gw until then is not used
     alignas(64) protocol::MarketBook5Snapshot snap{};
     HotAllocGuard alloc_guard;
     while (!w.stop()) {
@@ -1409,6 +1448,10 @@ int run_strategy(WorkerCtx& w, unsigned sid) {
         const uint64_t now = xproc_now_ns();
         w.heartbeat();
         intents.heartbeat(now);
+        if (LLTS_UNLIKELY(pause.due(now)) && pause.look(now)) {
+            w.paused(pause.gap_ns());
+            md_from = now;
+        }
         protocol::ExecutionReport r{};
         while (fills.try_pop(r)) {
             ++reports;
@@ -1430,7 +1473,7 @@ int run_strategy(WorkerCtx& w, unsigned sid) {
         for (int k = 0; k < 256; ++k) {
             const Status st = mkt.try_read(cur, &snap, sizeof(snap), bytes);
             if (st == Status::OK) {
-                have = bytes == sizeof(snap);
+                have = bytes == sizeof(snap) && snap.header.ts_ns > md_from;
                 continue;
             }
             if (st == Status::OVERRUN || st == Status::EPOCH_CHANGED) {
@@ -1591,6 +1634,8 @@ int run_hosted(WorkerCtx& w, unsigned sid, sup::StrategyMain main) {
         s.orders_waiting.store(n, std::memory_order_relaxed);
         s.orders_waiting_ns.store(c.slot->heartbeat_ns.load(std::memory_order_relaxed), std::memory_order_release);
     };
+    io.pause_limit_ns = w.nc->pause_limit_ns;
+    io.paused = [](void* p, uint64_t gap_ns) { static_cast<Node*>(p)->w->paused(gap_ns); };
     io.loop_begin = [](void* p) {
         auto* n = static_cast<Node*>(p);
         n->alloc_guard.arm_if_node_armed(*n->w);
@@ -2203,10 +2248,39 @@ int run_core(WorkerCtx& w) {
     bool pressure = false, recovery_started = false;
     uint64_t recovery_barrier = 0, recovery_started_ns = 0, pressure_ns = 0;
     bool flat_seen = false;
-    bool md_ring_stale = false;
+    // Why nothing is opened until the core has read a book that md-gw received after md_after. A new core
+    // starts that way: it does not know how old the last one is.
+    auto md_wait = sup::MdWait::BOOK;
+    uint64_t md_after = xproc_now_ns();
+    w.nc->md_wait.store(static_cast<uint32_t>(md_wait), std::memory_order_relaxed);
+    auto wait_for_md = [&](sup::MdWait why) {
+        if (md_wait == sup::MdWait::NONE || (md_wait == sup::MdWait::BOOK && why != md_wait)) {
+            md_wait = why;
+            w.nc->md_wait.store(static_cast<uint32_t>(why), std::memory_order_relaxed);
+            w.nc->md_waits[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
+        }
+    };
     // The same test for a strategy's new orders and for the hardware rule. After an outage it holds until
     // the core itself has read the rebuilt book.
-    auto md_stale = [&] { return md_ring_stale || w.nc->md_synced.load(std::memory_order_acquire) == 0; };
+    auto md_stale = [&] {
+        return md_wait != sup::MdWait::NONE || w.nc->md_synced.load(std::memory_order_acquire) == 0;
+    };
+    const uint64_t pause_limit_ns = w.nc->pause_limit_ns;
+    common::PauseWatch pause(pause_limit_ns, md_after);
+    common::HeartbeatWatch md_gw;
+    // Every 0.1 ms: did this core stand still, or does md-gw? Then the prices are old, whatever their flags say.
+    auto look_at_time = [&](uint64_t now) {
+        if (pause.look(now)) {
+            w.paused(pause.gap_ns());
+            md_after = now;
+            wait_for_md(sup::MdWait::CORE_PAUSED);
+        }
+        const uint64_t hb = w.nc->procs[sup::kSlotMdGw].heartbeat_ns.load(std::memory_order_relaxed);
+        if (pause_limit_ns != 0 && hb != 0 && md_gw.expired(hb, now, pause_limit_ns)) {  // 0: not started yet
+            md_after = now;
+            wait_for_md(sup::MdWait::MD_GW_SILENT);
+        }
+    };
     // Everything that keeps the rule off the device, each on its own: the market data coming back ends
     // only the stop it caused.
     auto hw_stops = [&] {
@@ -2386,6 +2460,9 @@ int run_core(WorkerCtx& w) {
         }
         for (auto& r : orq) {
             r.heartbeat(now);
+        }
+        if (LLTS_UNLIKELY(pause.due(now))) {
+            look_at_time(now);
         }
         decisions->advance(now);
 
@@ -2662,12 +2739,18 @@ int run_core(WorkerCtx& w) {
                 const Status st = mkt.try_read(mcur, &ms, sizeof(ms), bytes);
                 if (st == Status::OK) {
                     if ((ms.header.flags & protocol::FLAG_STALE) != 0) {
-                        md_ring_stale = true;
+                        wait_for_md(sup::MdWait::BOOK);
                         continue;
+                    }
+                    if (LLTS_UNLIKELY(ms.header.ts_ns <= md_after)) {
+                        continue;  // md-gw had it before the pause
                     }
                     ++consumed;
                     if (ms.bid_levels > 0 && ms.ask_levels > 0) {
-                        md_ring_stale = false;
+                        if (LLTS_UNLIKELY(md_wait != sup::MdWait::NONE)) {
+                            md_wait = sup::MdWait::NONE;
+                            w.nc->md_wait.store(0, std::memory_order_relaxed);
+                        }
                         use = ms;
                         have = true;
                     }
@@ -2695,6 +2778,9 @@ int run_core(WorkerCtx& w) {
                                     (md_stale() ? capture::kHealthMdStale : 0U) |
                                     core::health_wait(0, w.nc->gw_cancels_since_ns[0].load(std::memory_order_relaxed), now) |
                                     core::health_wait(1, w.nc->gw_cancels_since_ns[1].load(std::memory_order_relaxed), now);
+            // What was decided before a pause, whoever paused, or waited that long opens nothing. Part of the
+            // recorded input like the rest of `health`, so a replay refuses the same ones.
+            const uint64_t decided_from = pause_limit_ns != 0 && now > pause_limit_ns ? std::max(md_after, now - pause_limit_ns) : 0U;
             uint16_t source = 0;
             const uint32_t served = fair.run_round(
                 [&](uint16_t sid, protocol::OrderIntent& out) noexcept {
@@ -2705,7 +2791,14 @@ int run_core(WorkerCtx& w) {
                     const bool enabled = wal.can_admit() && w.nc->quiesce.load(std::memory_order_relaxed) == 0 &&
                                          w.nc->trading_state.load(std::memory_order_acquire) ==
                                              static_cast<uint32_t>(sup::TradingState::ARMED);
-                    const capture::Input input{oi, health, source, static_cast<uint16_t>(enabled ? 1U : 0U)};
+                    // Stopped since this pass began: what waits here now is from meanwhile, and `now` is old too.
+                    const bool stopped = pause_limit_ns != 0 && xproc_now_ns() - now >= pause_limit_ns;
+                    const bool old = stopped || oi.header.ts_ns < decided_from;
+                    if (LLTS_UNLIKELY(old) && oi.action != static_cast<uint8_t>(protocol::OrderAction::CANCEL)) {
+                        w.nc->old_intents.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    const capture::Input input{oi, health | (old ? capture::kHealthMdStale : 0U), source,
+                                               static_cast<uint16_t>(enabled ? 1U : 0U)};
                     (void)wal.put(Kind::STRATEGY_INPUT, input, now);
                     decisions->intent(input, now, sink);
                 });
@@ -4142,6 +4235,7 @@ int worker_main(std::size_t slot_idx, const char* tag, const char* run_dir) {
     w.nc = ctl.get();
     w.writable_nc = !ctl.read_only();
     w.sup_pid = w.nc->supervisor_pid;
+    w.fault_pause_done = w.nc->fault_pause.load(std::memory_order_relaxed);
     if (const char* tok = std::getenv(kArmTokenEnv); tok != nullptr) {
         w.arm_token = std::strtoull(tok, nullptr, 16);
         (void)::unsetenv(kArmTokenEnv);
@@ -4340,6 +4434,7 @@ struct Supervisor {
     uint32_t reject_breaker{0};  // Group C decision 8: --reject-breaker N (0 = off)
     uint64_t refused_cancel_wait_ns{core::TradingCoreConfig{}.refused_cancel_wait_ns};  // --refused-cancel-wait-ms
     uint64_t max_order_age_us{sup::kGwMaxOrderAgeNs / 1000U};  // --max-order-age-us N (0 = off)
+    uint64_t pause_limit_ns{sup::kPauseLimitNs};               // --pause-limit-ms N (0 = off)
     uint64_t ouch_silence_ns{exec::SilenceTimer::kDefaultLimitNs};  // --ouch-silence-ms N
     // --strategy-rate [SID=]N[:BURST]; the core's default for the rest, or an equal share under a limit
     std::array<risk::StrategyRate, sup::kCoreStrategySlots> rates{};
@@ -4368,6 +4463,7 @@ struct Supervisor {
     bool pending_strategy_rearm[sup::kNumStrategies]{};
     uint64_t strategy_cancel_baseline[sup::kNumStrategies]{};
     bool pending_gw_recon[sup::kNumVenues]{};
+    common::HeartbeatWatch watch[sup::kNumSlots]{};
     common::ProcessIdentity owner{};  // LLTS_NODE_EXIT_WITH; pid 0 = none
     bool owner_gone{false};
     uint64_t next_owner_check_ns{0};
@@ -4382,6 +4478,13 @@ struct Supervisor {
         va_end(ap);
     }
 
+    [[nodiscard]] uint64_t strategy_pauses() const {
+        uint64_t n = 0;
+        for (std::size_t i = 0; i < sup::kNumStrategies; ++i) {
+            n += nc->procs[sup::kSlotStrategy0 + i].pauses.load();
+        }
+        return n;
+    }
     [[nodiscard]] bool rate_limited() const { return account_rate != 0 || venue_rate != 0; }
     [[nodiscard]] risk::RateLimit account_limit() const {
         return risk::make_rate_limit(account_rate, cancel_reserve_pct, rate_window_ns);
@@ -4654,6 +4757,7 @@ struct Supervisor {
         nc->core_reject_breaker = reject_breaker;
         nc->core_refused_cancel_wait_ns = refused_cancel_wait_ns;
         nc->gw_max_order_age_ns = max_order_age_us * 1000U;
+        nc->pause_limit_ns = pause_limit_ns;
         nc->gw_ouch_silence_ns = ouch_silence_ns;
         for (std::size_t s = 0; s < sup::kCoreStrategySlots; ++s) {
             nc->strategy_msgs_per_sec[s] = rates[s].per_sec;
@@ -4742,6 +4846,7 @@ struct Supervisor {
         ps.generation.fetch_add(1, std::memory_order_relaxed);
         ps.state.store(static_cast<uint32_t>(ProcState::STARTING), std::memory_order_release);
         ps.heartbeat_ns.store(xproc_now_ns(), std::memory_order_relaxed);
+        watch[slot].reset();
         ps.started_ns.store(xproc_now_ns(), std::memory_order_relaxed);
         ps.alloc_guard_armed.store(0, std::memory_order_relaxed);
         ps.hot_allocs.store(0, std::memory_order_relaxed);
@@ -4914,13 +5019,13 @@ struct Supervisor {
             ProcSlot& ps = nc->procs[s];
             const int32_t pid = ps.pid.load();
             if (pid <= 0 || ps.state.load() != static_cast<uint32_t>(ProcState::READY)) {
+                watch[s].reset();
                 continue;
             }
-            const uint64_t hb = ps.heartbeat_ns.load(std::memory_order_relaxed);
-            if (now > hb && now - hb > heartbeat_timeout_ns(s)) {
+            if (watch[s].expired(ps.heartbeat_ns.load(std::memory_order_relaxed), now, heartbeat_timeout_ns(s))) {
                 nc->hangs_detected.fetch_add(1, std::memory_order_relaxed);
                 log("HUNG %s#%u (no heartbeat for %.1f ms) -> SIGKILL", sup::role_name(sup::kSlotSpecs[s].role),
-                    sup::kSlotSpecs[s].instance, static_cast<double>(now - hb) / 1e6);
+                    sup::kSlotSpecs[s].instance, static_cast<double>(watch[s].silent_ns()) / 1e6);
                 ps.state.store(static_cast<uint32_t>(ProcState::FAULTED));
                 ::kill(pid, SIGKILL);
                 ::kill(pid, SIGCONT);
@@ -5474,6 +5579,15 @@ struct Supervisor {
             static_cast<unsigned long long>(nc->gw_sent_age_max_ns[1].load()),
             static_cast<unsigned long long>(nc->gw_too_old_rejects[0].load()),
             static_cast<unsigned long long>(nc->gw_too_old_rejects[1].load()));
+        log("summary: pause limit=%llu ms | stood still for longer: md-gw=%llu core=%llu strategies=%llu | core waited for new "
+            "market data: own pause=%llu md-gw silent=%llu | openings refused as decided before=%llu",
+            static_cast<unsigned long long>(nc->pause_limit_ns / 1'000'000U),
+            static_cast<unsigned long long>(nc->procs[sup::kSlotMdGw].pauses.load()),
+            static_cast<unsigned long long>(nc->procs[sup::kSlotCore].pauses.load()),
+            static_cast<unsigned long long>(strategy_pauses()),
+            static_cast<unsigned long long>(nc->md_waits[static_cast<std::size_t>(sup::MdWait::CORE_PAUSED)].load()),
+            static_cast<unsigned long long>(nc->md_waits[static_cast<std::size_t>(sup::MdWait::MD_GW_SILENT)].load()),
+            static_cast<unsigned long long>(nc->old_intents.load()));
         if (rate_limited()) {
             const auto both = [](const auto& a) {
                 return static_cast<unsigned long long>(a[0].load() + a[1].load());
@@ -5590,6 +5704,13 @@ int supervisor_main(int argc, char** argv) {
             s.reject_breaker = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (a == "--max-order-age-us" && i + 1 < argc) {
             s.max_order_age_us = std::strtoull(argv[++i], nullptr, 10);
+        } else if (a == "--pause-limit-ms" && i + 1 < argc) {
+            s.pause_limit_ns = std::strtoull(argv[++i], nullptr, 10) * 1'000'000ULL;
+            if (s.pause_limit_ns != 0 && s.pause_limit_ns < sup::kPauseLimitMinNs) {
+                std::fprintf(stderr, "supervisor: --pause-limit-ms must be 0 (off) or at least %llu: a busy machine does that all the time\n",
+                             static_cast<unsigned long long>(sup::kPauseLimitMinNs / 1'000'000ULL));
+                return 1;
+            }
         } else if (a == "--ouch-silence-ms" && i + 1 < argc) {
             s.ouch_silence_ns = std::strtoull(argv[++i], nullptr, 10) * 1'000'000ULL;
             if (s.ouch_silence_ns < exec::SilenceTimer::kMinLimitNs) {
@@ -5795,6 +5916,23 @@ int ctl_status(const NodeControl& nc) {
                         md::feed_restart_text(static_cast<md::FeedRestart>(f.restart_reason.load())));
         }
         std::printf("  %s%s\n", why == 0 ? "" : "reason: ", capture::market_down_text(static_cast<capture::MarketDown>(why)));
+    }
+    {
+        const uint32_t wait = std::min<uint32_t>(nc.md_wait.load(), std::size(sup::kMdWaitText) - 1U);
+        std::printf("new orders wait for new market data: %s  pause limit=%llu ms  waits: core paused=%llu md-gw silent=%llu  "
+                    "openings refused as decided before=%llu\n",
+                    sup::kMdWaitText[wait], static_cast<unsigned long long>(nc.pause_limit_ns / 1'000'000U),
+                    static_cast<unsigned long long>(nc.md_waits[static_cast<std::size_t>(sup::MdWait::CORE_PAUSED)].load()),
+                    static_cast<unsigned long long>(nc.md_waits[static_cast<std::size_t>(sup::MdWait::MD_GW_SILENT)].load()),
+                    static_cast<unsigned long long>(nc.old_intents.load()));
+        for (std::size_t i = 0; i < sup::kNumSlots; ++i) {
+            if (const uint64_t n = nc.procs[i].pauses.load(std::memory_order_acquire); n != 0) {
+                std::printf("  %s %u stood still %llu times, last %.0f ms, longest %.0f ms\n",
+                            sup::role_name(sup::kSlotSpecs[i].role), sup::kSlotSpecs[i].instance,
+                            static_cast<unsigned long long>(n), static_cast<double>(nc.procs[i].pause_last_ns.load()) / 1e6,
+                            static_cast<double>(nc.procs[i].pause_max_ns.load()) / 1e6);
+            }
+        }
     }
     for (unsigned v = 0; v < sup::kNumVenues; ++v) {
         const sup::GwSession& s = nc.gw_session[v];
@@ -6243,7 +6381,7 @@ int main(int argc, char** argv) {
                  "              [--strategy-kill-drill K] [--strategy-leash-ms MS]\n"
                  "              [--jtp-slots N] [--journal-delay-us N] [--journal-stall-ms N]\n"
                  "              [--journal-stall-at-ms T] [--journal-flood N] [--snapshot-every N] [--hw-rule SPEC] [--hw-wd-us N]\n"
-                 "              [--reject-breaker N] [--refused-cancel-wait-ms N] [--max-order-age-us N] [--ouch-silence-ms N] [--strategy-rate [SID=]N[:BURST]]... [--max-loss-ticks N] [--replay]\n"
+                 "              [--reject-breaker N] [--refused-cancel-wait-ms N] [--max-order-age-us N] [--pause-limit-ms N] [--ouch-silence-ms N] [--strategy-rate [SID=]N[:BURST]]... [--max-loss-ticks N] [--replay]\n"
                  "              [--account-rate N] [--venue-rate N] [--cancel-reserve PCT] [--rate-window-us N] [--cancel-drain-ms N]\n"
                  "              [--strategy SID=NAME]...\n"
                  "  %s strategies\n"

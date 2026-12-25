@@ -62,7 +62,9 @@ using Ring = ipc::ShmSpscRing;
 //       MD_SNAPSHOT_HEADER that id and the MoldUDP64 session (64 bytes, was 40); new records MD_STALLED
 //       and MD_SILENT: the book is not valid any more because nothing new arrives
 //   v12: an accepted position difference is a recorded UPDATE_PARAM and part of the core state
-constexpr uint64_t kVersion = 12;
+//   v13: same record layouts; new record MD_PAUSED: md-gw stood still, the book is rebuilt from a snapshot asked
+//       for afterwards; the age of the market data counts from when md-gw received it, not from when the core read it
+constexpr uint64_t kVersion = 13;
 
 // Back-pressure policy, as fractions of the ring's frame capacity.
 constexpr uint64_t kAlertNum = 1, kAlertDen = 2;      // >= 50 %: alert (counted, logged)

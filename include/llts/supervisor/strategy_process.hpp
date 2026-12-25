@@ -27,6 +27,7 @@
 #include <memory>
 #include <string_view>
 
+#include "llts/common/pause_watch.hpp"
 #include "llts/common/platform.hpp"
 #include "llts/exec/order_id_codec.hpp"
 #include "llts/ipc/shm_ring.hpp"
@@ -70,6 +71,9 @@ struct StrategyProcessIo {
     void (*idle)(void* node, bool did_work){nullptr};
     void (*stat)(void* node, std::size_t idx, uint64_t v){nullptr};
     void (*orders_waiting)(void* node, uint64_t n){nullptr};  // only strategies with a queue
+    // The loop did not run for this long: the market data it has, and what waits in the ring, is old. 0 = off.
+    uint64_t pause_limit_ns{0};
+    void (*paused)(void* node, uint64_t gap_ns){nullptr};
     // Optional hot-path allocation guard hooks (ARC-04): armed once the node is ARMED, counts
     // published with the stats, disarmed when the loop ends.
     void (*loop_begin)(void* node){nullptr};
@@ -95,7 +99,17 @@ struct StrategyRegistration {
 namespace detail {
 struct RingSink {
     ipc::ShmSpscRing* ring;
-    bool push(const protocol::OrderIntent& in) noexcept { return ring->try_push(in); }
+    // Not 0: the strategy was paused and has seen no new market data yet. Its openings carry this time, too long
+    // ago for the core, which refuses them; cancels go through.
+    uint64_t opening_ns{0};
+    bool push(const protocol::OrderIntent& in) noexcept {
+        if (LLTS_LIKELY(opening_ns == 0) || in.action == static_cast<uint8_t>(protocol::OrderAction::CANCEL)) {
+            return ring->try_push(in);
+        }
+        protocol::OrderIntent old = in;
+        old.header.ts_ns = opening_ns;
+        return ring->try_push(old);
+    }
 };
 }  // namespace detail
 
@@ -113,6 +127,8 @@ int run_host_loop(StrategyProcessIo& io, HostT& host, Inherit&& inherit, Strateg
     bool ready = false, was_trading = false;
     uint32_t ready_snaps = 0;
     uint64_t next_pub = 0, next_timer = 0;
+    common::PauseWatch pause(io.pause_limit_ns, sup::xproc_now_ns());
+    uint64_t md_from = 0;  // market data received by md-gw until then is not used
     [[maybe_unused]] TradingEra era{};
     [[maybe_unused]] bool stale_feed = false;
     if constexpr (HostT::kQueue) {
@@ -129,6 +145,22 @@ int run_host_loop(StrategyProcessIo& io, HostT& host, Inherit&& inherit, Strateg
         const uint64_t now = sup::xproc_now_ns();
         io.heartbeat(io.node);
         io.intents->heartbeat(now);
+        if (LLTS_UNLIKELY(pause.due(now)) && pause.look(now)) {
+            if (io.paused != nullptr) {
+                io.paused(io.node, pause.gap_ns());
+            }
+            md_from = now;
+            sink.opening_ns = now > io.pause_limit_ns + 1U ? now - io.pause_limit_ns - 1U : 1U;
+            stale_feed = true;
+            if (host.has_book()) {  // the same as if md-gw had said it
+                protocol::MarketBook5Snapshot gone{};
+                gone.header = snap.header;
+                gone.header.ts_ns = now;
+                gone.header.flags = protocol::FLAG_END_OF_PACKET | protocol::FLAG_STALE;
+                gone.instrument_id = snap.instrument_id;
+                (void)host.on_stale(gone, ready && io.may_trade(io.node), sink);
+            }
+        }
         const bool trading = ready && io.may_trade(io.node);
         if (trading && !was_trading && host.live_orders() == 0 && io.core_position != nullptr) {
             inherit();  // restart: inherit the core's ledger
@@ -164,9 +196,15 @@ int run_host_loop(StrategyProcessIo& io, HostT& host, Inherit&& inherit, Strateg
                     continue;
                 }
                 work = true;
+                if (LLTS_UNLIKELY(snap.header.ts_ns <= md_from)) {
+                    continue;  // from before the pause
+                }
                 ++ready_snaps;
                 const bool stale = (snap.header.flags & protocol::FLAG_STALE) != 0;
                 stale_feed = stale;
+                if (!stale) {
+                    sink.opening_ns = 0;
+                }
                 if (stale) {
                     (void)host.on_stale(snap, trading, sink);
                 } else if (trading) {

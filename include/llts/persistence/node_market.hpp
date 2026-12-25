@@ -34,6 +34,7 @@ enum class MarketDown : uint32_t {
     RESTARTED = 3,  // the feed started over (md::FeedRestart says how it showed)
     STALLED = 4,    // packets arrive, but nothing new in them
     SILENT = 5,     // nothing arrives at all
+    PAUSED = 6,     // md-gw stood still, or the whole machine
 };
 
 [[nodiscard]] constexpr const char* market_down_text(MarketDown d) noexcept {
@@ -44,6 +45,7 @@ enum class MarketDown : uint32_t {
         case MarketDown::RESTARTED: return "the feed started over, waiting for a snapshot";
         case MarketDown::STALLED: return "packets arrive but none is new, waiting for a snapshot";
         case MarketDown::SILENT: return "no packets on either line";
+        case MarketDown::PAUSED: return "md-gw was paused, waiting for a snapshot from after it";
     }
     return "?";
 }
@@ -183,6 +185,19 @@ private:
                     first_request_ = 0;
                     want_proof();
                 }
+                return true;
+            case Kind::MD_PAUSED:
+                // What waits on the lines and in the snapshot ring may be from before the pause, whenever it is
+                // read. The answer to a request made from now on is not.
+                if (gap.is_book_valid()) {
+                    book.clear(sup::kInstrument, 1);  // a stale snapshot without levels: what waits is dropped
+                    gap.mark_stale(risk);
+                    went_down(MarketDown::PAUSED, now);
+                    changed_ns_ = now;
+                }
+                first_request_ = 0;
+                have_header = pace_ = false;
+                want_proof();
                 return true;
             case Kind::MD_REQUEST:
                 if (n != sizeof(last_request_)) {
