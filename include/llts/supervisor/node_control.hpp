@@ -1011,6 +1011,13 @@ struct NodeControl {
            nc.trading_state.load(std::memory_order_acquire) == static_cast<uint32_t>(TradingState::ARMED);
 }
 
+// No valid prices, also where nobody is left to publish a stale book: md-gw is gone (the supervisor clears
+// md_synced), or stands still (the core sees that, and opens nothing until it has read a newer book).
+[[nodiscard]] inline bool market_data_down(const NodeControl& nc) noexcept {
+    return nc.md_synced.load(std::memory_order_acquire) == 0 ||
+           nc.md_wait.load(std::memory_order_relaxed) != static_cast<uint32_t>(MdWait::NONE);
+}
+
 // ---------------------------------------------------------------------------------------------
 // ARC-06: role-dependent mapping of the NodeControl segment.
 //   trusted roles (supervisor, core, gateways, journald, telemetryd, ctrl): read-write

@@ -64,6 +64,7 @@ struct StrategyProcessIo {
     void (*heartbeat)(void* node){nullptr};
     void (*set_ready)(void* node){nullptr};
     bool (*may_trade)(void* node){nullptr};          // exit gate open (ARMED) && !quiesce
+    bool (*market_down)(void* node){nullptr};        // no valid book, also when md-gw cannot say so any more
     int64_t (*core_position)(void* node, uint8_t sid){nullptr};  // the core's ledger for one strategy id
     exec::OrderIdGenerator (*ids_for)(void* node, uint8_t sid){nullptr};  // group member id spaces
     MessageRate (*rate_for)(void* node, uint8_t sid){nullptr};             // group member rates
@@ -197,6 +198,8 @@ int run_host_loop(StrategyProcessIo& io, HostT& host, Inherit&& inherit, Strateg
             host.on_report(r, sink);
             work = true;
         }
+        // Before the snapshots are read: when it is over, the new book is among them.
+        const bool market_down = io.market_down != nullptr && io.market_down(io.node);
         for (int k = 0; k < 64; ++k) {
             std::size_t bytes = 0;
             const Status st = io.market->try_read(cur, &snap, sizeof(snap), bytes);
@@ -234,7 +237,7 @@ int run_host_loop(StrategyProcessIo& io, HostT& host, Inherit&& inherit, Strateg
         }
         if (trading && host.has_book() && now >= next_timer) {
             next_timer = now + io.host.timer_interval_ns;
-            work = host.on_timer(now, sink) > 0 || work;  // 0 for strategies without HasTimerHook
+            work = host.on_timer(now, sink, market_down) > 0 || work;  // 0 for strategies without HasTimerHook
         }
         if constexpr (HostT::kQueue) {
             // Last, so the strategy has seen everything new. Do not sleep past the next release.

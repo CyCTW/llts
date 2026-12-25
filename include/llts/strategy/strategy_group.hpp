@@ -136,11 +136,11 @@ public:
     }
 
     template <IntentSink Sink>
-    std::size_t on_timer(uint64_t now_ns, Sink& sink) noexcept {
+    std::size_t on_timer(uint64_t now_ns, Sink& sink, bool market_down = false) noexcept {
         std::size_t n = 0;
         for_each_member([&]<std::size_t I>(auto& h) noexcept {
             if (!stats_[I].faulted) {
-                n += timed<I>(sink, now_ns, [&]() noexcept { return h.on_timer(now_ns, sink); });
+                n += timed<I>(sink, now_ns, [&]() noexcept { return h.on_timer(now_ns, sink, market_down); });
             }
         });
         return n;

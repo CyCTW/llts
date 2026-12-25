@@ -1602,6 +1602,7 @@ int run_hosted(WorkerCtx& w, unsigned sid, sup::StrategyMain main) {
         const NodeControl& nc = *static_cast<Node*>(p)->w->nc;
         return sup::exit_gate_open(nc) && nc.quiesce.load(std::memory_order_relaxed) == 0;
     };
+    io.market_down = [](void* p) { return sup::market_data_down(*static_cast<Node*>(p)->w->nc); };
     io.core_position = [](void* p, uint8_t member_sid) {
         const auto* n = static_cast<Node*>(p);
         return member_sid < sup::kCoreStrategySlots

@@ -55,7 +55,8 @@ namespace llts::strategy {
 // Optional hook. A strategy that defines
 //     void on_timer(const md::TopOfBook& tob, int64_t net_pos, uint64_t now_ns, DecisionBatch& out) noexcept;
 // is called by the node every HostConfig::timer_interval_ns while trading is armed (in a
-// backtest the harness drives it via Backtester::run_until() + submit_decisions()).
+// backtest the harness drives it via Backtester::run_until() + submit_decisions()). While the book is
+// not valid `tob` is empty (has_both() is false): there is no price to act on, only orders to cancel.
 template <typename S>
 concept HasTimerHook = requires(S& strat, const md::TopOfBook& tob, int64_t net_pos, uint64_t now_ns,
                                 DecisionBatch& out) {
@@ -66,8 +67,7 @@ concept HasTimerHook = requires(S& strat, const md::TopOfBook& tob, int64_t net_
 //     void on_market_down(uint64_t now_ns, DecisionBatch& out) noexcept;
 // is told once when its book stops being valid (messages missing, feed started over or silent), before
 // it could act on it again. No book update follows until the book is rebuilt; meanwhile the core
-// refuses new orders and replaces, cancels go through. After a feed that started over, on_timer gets
-// an empty book.
+// refuses new orders and replaces, cancels go through, and on_timer gets an empty book.
 template <typename S>
 concept HasMarketDownHook = requires(S& strat, uint64_t now_ns, DecisionBatch& out) {
     { strat.on_market_down(now_ns, out) } noexcept -> std::same_as<void>;
@@ -219,19 +219,22 @@ public:
         }
     }
 
-    // HasTimerHook strategies only; a no-op (0) otherwise.
+    // HasTimerHook strategies only; a no-op (0) otherwise. While the book is not valid (the last snapshot
+    // says so, or `market_down`: nobody is left to say it) the strategy gets an empty one.
     template <IntentSink Sink>
-    std::size_t on_timer(uint64_t now_ns, Sink& sink) noexcept {
+    std::size_t on_timer(uint64_t now_ns, Sink& sink, bool market_down = false) noexcept {
         if constexpr (HasTimerHook<S>) {
             ++stats_.timer_calls;
             DecisionBatch batch{};
-            strat_.on_timer(depth_.tob, position_, now_ns, batch);
+            const bool outdated = market_down || (trigger_.flags & protocol::FLAG_STALE) != 0;
+            strat_.on_timer(outdated ? md::TopOfBook{} : depth_.tob, position_, now_ns, batch);
             protocol::EventHeader trig = trigger_;
             trig.ts_ns = now_ns;
             return dispatch(batch, trig, sink);
         } else {
             (void)now_ns;
             (void)sink;
+            (void)market_down;
             return 0;
         }
     }
