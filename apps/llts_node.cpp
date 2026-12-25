@@ -647,10 +647,10 @@ int run_exchange_sim(WorkerCtx& w) {
                                                 r.price_ticks, static_cast<int32_t>(r.exec_qty),
                                                 static_cast<int32_t>(r.leaves_qty), r.instrument_id,
                                                 static_cast<uint8_t>(r.side), r.ts_ns, static_cast<uint16_t>(v));
-                const bool wrong = w.nc->fault_sim_wrong_drop_copy[v].load(std::memory_order_relaxed) != 0;
+                const bool wrong = r.exec_qty > 1 && w.nc->fault_sim_wrong_drop_copy[v].load(std::memory_order_relaxed) != 0;
                 if (LLTS_UNLIKELY(wrong)) {
                     w.nc->fault_sim_wrong_drop_copy[v].fetch_sub(1);
-                    ++x.last_qty;
+                    --x.last_qty;  // one too many would be cut to what the order has left
                 }
                 sup::VenueFillInHand& f = w.nc->venue_fill_in_hand[v];
                 f.report = x;

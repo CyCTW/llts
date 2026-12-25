@@ -838,8 +838,8 @@ struct NodeControl {
     // How the FIX venue answers a Logon with ResetSeqNumFlag=Y: 0 as it should, 1 Logout, 2 not at all,
     // 3 with a Logon without the flag.
     std::atomic<uint32_t> fault_sim_reset_answer{0};
-    // The venues use the ExecIDs from 1 on again after a restart; the next N drop copies of a venue say
-    // one more than was traded.
+    // The venues use the ExecIDs from 1 on again after a restart; the next N drop copies of a venue for
+    // fills of two or more say one less than was traded.
     std::atomic<uint32_t> fault_sim_reuse_exec_ids{0};
     std::atomic<uint32_t> fault_sim_wrong_drop_copy[kNumVenues]{};
     std::atomic<int32_t> fault_sim_untold_fill[kNumVenues]{};

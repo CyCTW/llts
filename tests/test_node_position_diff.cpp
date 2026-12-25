@@ -358,14 +358,16 @@ LLTS_TEST(conflicting_drop_copy_is_reported_and_shows_in_the_difference) {
     LLTS_REQUIRE(open_to(n, kOuch, -5));
     LLTS_REQUIRE(accept(n, kOuch, -5) == 0);
     LLTS_REQUIRE(wait_for(5'000, [&] { return state(n, kOuch) == PositionState::ACCEPTED; }));
-    // (a wrong copy of the last fill of an order changes nothing: there was no more left to count)
-    LLTS_REQUIRE(wait_for(60'000, [&] {
-        if (n.nc->fault_sim_wrong_drop_copy[kOuch].load() == 0 && report(n, kOuch).diff.load() == -5) {
-            n.nc->fault_sim_wrong_drop_copy[kOuch].store(1);
-        }
-        return state(n, kOuch) == PositionState::OPEN && report(n, kOuch).diff.load() != -5;
-    }));
-    n.nc->fault_sim_wrong_drop_copy[kOuch].store(0);
+    // One copy that says one less. The difference stays: the right report is not counted after it. If the
+    // gateway was faster all the same, the right one counted and the copy is refused: try again.
+    const auto seen = [&] { return state(n, kOuch) == PositionState::OPEN && report(n, kOuch).diff.load() != -5; };
+    for (int i = 0; i < 10 && !seen(); ++i) {
+        n.nc->fault_sim_wrong_drop_copy[kOuch].store(1);
+        LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->fault_sim_wrong_drop_copy[kOuch].load() == 0; }));
+        (void)wait_for(5'000, seen);
+    }
+    LLTS_REQUIRE(seen());
+    LLTS_EXPECT_EQ(std::abs(report(n, kOuch).diff.load() + 5), 1);
     LLTS_EXPECT_TRUE(wait_for(5'000, [&] { return report(n, kOuch).accepted_ns.load() == 0; }));
     sleep_ms(500);
     const uint64_t conflicts = n.nc->exec_reuse.conflicts.load();
