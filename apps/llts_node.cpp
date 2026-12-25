@@ -4007,6 +4007,7 @@ struct Supervisor {
     bool pending_strategy_rearm[sup::kNumStrategies]{};
     uint64_t strategy_cancel_baseline[sup::kNumStrategies]{};
     bool pending_gw_recon[sup::kNumVenues]{};
+    common::HeartbeatWatch watch[sup::kNumSlots]{};
     common::ProcessIdentity owner{};  // LLTS_NODE_EXIT_WITH; pid 0 = none
     bool owner_gone{false};
     uint64_t next_owner_check_ns{0};
@@ -4312,6 +4313,7 @@ struct Supervisor {
         ps.generation.fetch_add(1, std::memory_order_relaxed);
         ps.state.store(static_cast<uint32_t>(ProcState::STARTING), std::memory_order_release);
         ps.heartbeat_ns.store(xproc_now_ns(), std::memory_order_relaxed);
+        watch[slot].reset();
         ps.started_ns.store(xproc_now_ns(), std::memory_order_relaxed);
         ps.alloc_guard_armed.store(0, std::memory_order_relaxed);
         ps.hot_allocs.store(0, std::memory_order_relaxed);
@@ -4484,13 +4486,13 @@ struct Supervisor {
             ProcSlot& ps = nc->procs[s];
             const int32_t pid = ps.pid.load();
             if (pid <= 0 || ps.state.load() != static_cast<uint32_t>(ProcState::READY)) {
+                watch[s].reset();
                 continue;
             }
-            const uint64_t hb = ps.heartbeat_ns.load(std::memory_order_relaxed);
-            if (now > hb && now - hb > heartbeat_timeout_ns(s)) {
+            if (watch[s].expired(ps.heartbeat_ns.load(std::memory_order_relaxed), now, heartbeat_timeout_ns(s))) {
                 nc->hangs_detected.fetch_add(1, std::memory_order_relaxed);
                 log("HUNG %s#%u (no heartbeat for %.1f ms) -> SIGKILL", sup::role_name(sup::kSlotSpecs[s].role),
-                    sup::kSlotSpecs[s].instance, static_cast<double>(now - hb) / 1e6);
+                    sup::kSlotSpecs[s].instance, static_cast<double>(watch[s].silent_ns()) / 1e6);
                 ps.state.store(static_cast<uint32_t>(ProcState::FAULTED));
                 ::kill(pid, SIGKILL);
                 ::kill(pid, SIGCONT);

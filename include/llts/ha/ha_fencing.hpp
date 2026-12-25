@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include "llts/common/platform.hpp"
+#include "llts/common/silence.hpp"
 
 namespace llts::ha {
 
@@ -69,7 +70,8 @@ public:
         return false;
     }
 
-    // Standby: take over if the primary heartbeat is older than `timeout_ns`.
+    // Standby, to be called every pass: take over if the primary gave no heartbeat for `timeout_ns` while this
+    // standby was looking (common::HeartbeatWatch: a pause of the whole node or machine is no silence).
     // Returns true if this node just became primary.
     bool maybe_take_over(uint64_t now_ns, uint64_t timeout_ns) noexcept {
         if (role_ == HaRole::PRIMARY) {
@@ -81,16 +83,11 @@ public:
         // primary's stale heartbeat and fences the fresh primary as well. Every takeover resets
         // the clock, so a new primary always gets one full timeout to heartbeat.
         uint64_t cur = blk_->fencing_epoch.load(std::memory_order_acquire);
-        if (cur != watched_epoch_ || watched_since_ns_ == 0) {
+        if (cur != watched_epoch_) {
             watched_epoch_ = cur;
-            watched_since_ns_ = now_ns;
-            return false;
+            primary_watch_.reset();
         }
-        if (now_ns < watched_since_ns_ || now_ns - watched_since_ns_ < timeout_ns) {
-            return false;
-        }
-        const uint64_t hb = blk_->primary_hb_ns.load(std::memory_order_acquire);
-        if (now_ns < hb || now_ns - hb < timeout_ns) {
+        if (!primary_watch_.expired(blk_->primary_hb_ns.load(std::memory_order_acquire), now_ns, timeout_ns)) {
             return false;
         }
         if (blk_->fencing_epoch.compare_exchange_strong(cur, cur + 1U, std::memory_order_acq_rel)) {
@@ -150,8 +147,8 @@ private:
     HaRole role_{HaRole::STANDBY};
     uint64_t my_epoch_{0};
     uint64_t demotions_{0};
-    uint64_t watched_epoch_{0};     // standby: epoch value observed since watched_since_ns_
-    uint64_t watched_since_ns_{0};
+    uint64_t watched_epoch_{0};  // standby: the epoch primary_watch_ belongs to
+    common::HeartbeatWatch primary_watch_{};
 };
 
 // Gateway-side fence. admit() is the last check before bytes go on the wire.

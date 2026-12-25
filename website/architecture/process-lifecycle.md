@@ -123,6 +123,19 @@ flowchart TB
 SHM `heartbeat_ns` 看門狗可抓到行程未退出卻卡死（如 `SIGSTOP` 或無窮迴圈）的異常。因 macOS 排程抖動可達毫秒級，預設逾時設為**策略 250 ms（可由 `--strategy-leash-ms` 調整）、其他程序 2 s**，而非規格最初示例的 5 ms，以避免誤判；處置方式採 `SIGKILL` + `SIGCONT`（而非 `SIGABRT`），以確保 `waitpid` 收屍與 `producer_epoch` Ring 恢復的時序確定性。看門狗目前跑在 `supervisor` 主迴圈的 `reap_and_watch()`，已可避免額外執行緒同步複雜度。
 :::
 
+### 怎麼判定一個程序沒有回應
+
+supervisor 看子程序、熱備 core 看主 core、子程序看 supervisor，用的是同一個元件（`common::HeartbeatWatch`，`include/llts/common/silence.hpp`）：
+
+- **只看心跳的數值有沒有改變**，不拿自己的時間減對方寫入的時間。數值一變，累計就歸零；程序重啟或換了主 core 時也歸零。
+- **只累計自己有在看的時間**：兩次檢查之間最多算時限的四分之一。觀察者自己被暫停、機器休眠後恢復，或讀完心跳後才被作業系統擱置，都只算一步，不會把正常的對方當成已死。
+- **時限**：熱備接手 500 ms、策略 250 ms（`--strategy-leash-ms`）、其他程序與 supervisor 2 s。觀察者正常執行時，從最後一次心跳起算剛好是這個時間。
+- **上限**：看到最後一次心跳之後，最多再檢查四次就會判定，不論每次相隔多久。所以判定不會無限期延後；觀察者自己被暫停過時，恢復後最多再等一個完整時限。機器太忙、兩次檢查相隔超過時限的四分之一時，判定會變慢，最慢是相隔時間的四倍。
+- **實測**（8 核 Mac，每項 20 次，同時跑 3 個單元測試，和完整回歸的負載相近）。改用這個方式前後的中位數相同，括號內是最長的一次：策略 250 ms 時限（修正前 364 ms，修正後 323 ms）、閘道 2 s（2,019 ms、2,225 ms）、熱備 core 2 s（2,024 ms、2,222 ms）、熱備接手的新 epoch 500 ms（552 ms、503 ms）、新主 core 可用（617 ms、517 ms）。沒有負載時，修正前量 40 次、修正後量 30 次，中位數同樣相同；熱備接手最長是 510 ms 與 771 ms，後者只有一次，其他都在 540 ms 內，推測是熱備自己停頓了一段時間。
+- **程序已經結束**時不靠心跳：supervisor 由 `waitpid` 得知，子程序在心跳停 50 ms 後檢查 supervisor 是否還在，兩者都立即處理。
+
+core 對 journald 心跳停止 500 ms 就進入 `CANCEL_ONLY` 的條件不用這個方式：它偏安全，而且會自行恢復。
+
 ### 停止節點
 
 `NodeControl::shutdown` 是對 supervisor 的停止要求，子程序不看它。supervisor 收到後依序：送完還在等訊息額度的撤單、凍結行情來源、等 md-gw 讀完並比對筆數（`md drain`，只在有 `--md-rate` 時），最後才設 `workers_stop` 讓子程序離開。比對不符時結束碼為 1。
@@ -177,7 +190,7 @@ stateDiagram-v2
 | **5. `llts-journald` 崩潰 / 停止 / 變慢** | **現況**：core 對 WAL ring 只嘗試一次、絕不自旋；`journal_lag` ≥ 50 % 告警，≥ 75 % 或 journald 心跳停止 ≥ 500 ms（且有待寫紀錄）時由 **core 自己**鎖存 `CANCEL_ONLY`：記錄並執行 `CANCEL_ALL`、停止讀行情、拒絕 NEW，撤單與回報照常；ord-gw 出口閘門同時檢查此鎖存。ring 真的滿了則寫入 `GAP` 並鎖存 fault | 降級期間只有撤單與回報；耗盡時有明確缺口標記，不覆寫、不靜默丟棄 | 心跳停止 2 s 由看門狗 `SIGKILL` 並重啟；新 journald 修補尾端、逐位元組比對「已附加未釋放」的重疊紀錄後續寫。lag 歸零後 core 重新對帳，確認雙方無在途單且部位一致才接受**屏障之後**的授權 `ARM_TRADING`；`GAP` 不在程序內恢復。詳見[核心 WAL 反壓與混合 Journaling](/specs/journal-backpressure) |
 | **6. `llts-telemetryd` 崩潰** | `supervisor` 偵測退出並無狀態重啟；熱路徑僅寫 SHM 計數器，完全不依賴 `telemetryd` 存活 | **對交易快路徑 100% 零影響** | 直接無狀態重啟 `telemetryd` 繼續讀取 `NodeControl` 計數器 |
 | **7. `llts-ctrl` 崩潰** | 既有運行狀態不受影響；`supervisor` 與 OOB 路徑仍可直接寫入獨立 sticky `oob_kill` 鎖死 `ord-gw` 出口閘門 | **對交易快路徑 100% 零影響**；僅暫時無法透過 `ctrl` 下發新的 `ARM_TRADING` | `supervisor` 重設 `cc` Ring `producer_epoch` 並無狀態重啟 `llts-ctrl`（以新 `generation` 確保 `command_id` 單調遞增） |
-| **8. `llts-supervisor` 崩潰 / 卡死** | 各工作程序監看 `supervisor_heartbeat_ns`（正常操作零 syscall；靜默逾 50 ms 才檢查 `getppid()` / `kill(sup_pid, 0)`，或逾 2 秒 leash 判定失聯）。第一個偵測到的可寫程序立即**鎖存 `oob_kill = 1`、`TRADING = LOCKED`、`quiesce = 1` 與 `orphan_shutdown`**（SUP-01(1)），之後**依序安全停機**（組 C 決議 4）：<br>① 策略、md-gw（寫入 `MD_END`）、telemetryd、ctrl 立即退出；<br>② core 因 `quiesce` 記錄並執行 `CANCEL_ALL`，等到沒有活單（最多 2 s），寫入 `CORE_STATE` 後退出（`orphan_core_flat`）；<br>③ ord-gw 持續送出撤單並把回報帶回，直到 core 退出且委託 ring 清空（最多 3 s）；<br>④ journald 持續落盤到 core 的最後一筆紀錄並 `fsync`（`journal_done`）；<br>⑤ exchange-sim（代表外部交易所）在兩個 ord-gw 都退出後才結束（最多 4 s） | 整個節點鎖單、撤光、落盤後停機，絕不在無監管下繼續下單；capture 可完整離線重播 | **不做 Attach 接管**：需由操作員或上層守護重新冷啟動節點（新 capture）。`tests/test_node_safety.cpp` 的 `NodeWorkersSelfLockAndExitWhenSupervisorDies` 驗證：venue 在場單 0、core 部位 = venue 成交淨額、`journal_done = 1`、`llts_node replay` 判定 OK |
+| **8. `llts-supervisor` 崩潰 / 卡死** | 各工作程序監看 `supervisor_heartbeat_ns`（正常操作零 syscall；靜默逾 50 ms 才檢查 `getppid()` / `kill(sup_pid, 0)`，或逾 2 秒 leash 判定失聯；自己被暫停的時間不算，見上文「怎麼判定一個程序沒有回應」）。第一個偵測到的可寫程序立即**鎖存 `oob_kill = 1`、`TRADING = LOCKED`、`quiesce = 1` 與 `orphan_shutdown`**（SUP-01(1)），之後**依序安全停機**（組 C 決議 4）：<br>① 策略、md-gw（寫入 `MD_END`）、telemetryd、ctrl 立即退出；<br>② core 因 `quiesce` 記錄並執行 `CANCEL_ALL`，等到沒有活單（最多 2 s），寫入 `CORE_STATE` 後退出（`orphan_core_flat`）；<br>③ ord-gw 持續送出撤單並把回報帶回，直到 core 退出且委託 ring 清空（最多 3 s）；<br>④ journald 持續落盤到 core 的最後一筆紀錄並 `fsync`（`journal_done`）；<br>⑤ exchange-sim（代表外部交易所）在兩個 ord-gw 都退出後才結束（最多 4 s） | 整個節點鎖單、撤光、落盤後停機，絕不在無監管下繼續下單；capture 可完整離線重播 | **不做 Attach 接管**：需由操作員或上層守護重新冷啟動節點（新 capture）。`tests/test_node_safety.cpp` 的 `NodeWorkersSelfLockAndExitWhenSupervisorDies` 驗證：venue 在場單 0、core 部位 = venue 成交淨額、`journal_done = 1`、`llts_node replay` 判定 OK |
 | **9. `llts-hw-sim` 崩潰** | `supervisor` 清除 `hw_device_ready` 並呼叫 `hwa.recover_after_producer_crash()`；core 不再對該裝置發布新規則，未見 `RULE_FIRED` 的硬體預留額度保持鎖定、不轉給軟體 | 軟體交易路徑不受影響；裝置存活期間已送出的硬體單以 `HW_AUDIT` 入帳，對帳與 drop-copy 以相同規則收編 | supervisor 以新 `hw_device_gen` 重啟裝置；core 偵測到新世代後先 arm=0 + Kill，等待 `hwc` 清空與 3 ms，再於非作用中 bank 發布空規則庫、重設看門狗與心跳，之後才重新武裝規則（core 熱備接管時同樣執行此重新同步） |
 
 ---
