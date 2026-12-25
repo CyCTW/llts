@@ -27,8 +27,7 @@ using namespace llts::protocol;
 namespace {
 
 std::string make_temp_dir(const char* tag) {
-    const std::string p =
-        std::string("/tmp/llts_p2_crash_") + tag + "_" + std::to_string(::getpid());
+    const std::string p = test::run_dir(tag);
     std::error_code ec;
     std::filesystem::remove_all(p, ec);
     std::filesystem::create_directories(p, ec);

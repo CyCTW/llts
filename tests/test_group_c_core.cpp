@@ -660,9 +660,8 @@ LLTS_TEST(core_snapshot_plus_suffix_equals_full_history) {
 }
 
 LLTS_TEST(node_snapshot_files_roundtrip_and_fall_back) {
-    char tmpl[] = "/tmp/llts-snap-XXXXXX";
-    LLTS_REQUIRE(::mkdtemp(tmpl) != nullptr);
-    const std::string cap = tmpl;
+    const std::string cap = test::run_dir("snapshots");
+    LLTS_REQUIRE(::mkdir(cap.c_str(), 0755) == 0);
     constexpr uint64_t kId = 0xC5C5;
     auto d = std::make_unique<capture::Decisions>();
     d->eng.set_trading_armed(true);
@@ -684,9 +683,9 @@ LLTS_TEST(node_snapshot_files_roundtrip_and_fall_back) {
     x = std::make_unique<capture::Decisions>();
     LLTS_EXPECT_EQ(capture::load_latest_snapshot(cap, kId + 1, ~0ULL, x), 0ULL);
     // a damaged newest snapshot falls back to the previous one
-    char path[128];
-    std::snprintf(path, sizeof(path), "%s/core-%020llu.snap", capture::snapshot_dir(cap).c_str(), 300ULL);
-    if (FILE* f = std::fopen(path, "r+b"); f != nullptr) {
+    char file[64];
+    std::snprintf(file, sizeof(file), "/core-%020llu.snap", 300ULL);
+    if (FILE* f = std::fopen((capture::snapshot_dir(cap) + file).c_str(), "r+b"); f != nullptr) {
         std::fseek(f, 4096, SEEK_SET);
         std::fputc(0x5A, f);
         std::fclose(f);

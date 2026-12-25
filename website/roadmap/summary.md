@@ -118,7 +118,7 @@ flowchart LR
 ## 五、一鍵重現
 
 ```bash
-scripts/regression.sh            # Debug(ASan+UBSan) + TSan + Release：建置、0 warning、全部 CTest、重播比對、混沌
+scripts/regression.sh            # Debug(ASan+UBSan) + TSan + Release：建置、0 warning、全部 CTest、重播比對、混沌、殘留檢查
 scripts/chaos/run_chaos.sh       # 只跑 25 個混沌情境並輸出摘要表
 ./build-release/bench_phase6     # 回測吞吐、markout 成本、混沌套件時間
 ./build-release/llts_backtest study --steps 1000000 --out-dir /tmp/p6 \

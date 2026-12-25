@@ -103,7 +103,8 @@ LLTS_TEST(StrategiesNeverShareIdsAndStrategyFieldDecodes) {
 LLTS_TEST(NodeTwoBootsOnOneRunDirJournalHasUniqueClOrdIds) {
     char tag[16];
     std::snprintf(tag, sizeof(tag), "%06x", (0xBU << 20U) | (static_cast<unsigned>(::getpid()) & 0xFFFFFU));
-    const std::string dir = std::string("/tmp/llts-ids-") + tag;
+    const std::string dir = test::run_dir(std::string("node-") + tag);
+    test::Leftovers::get().node(tag);
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     const std::string args = std::string("--duration-ms 1500 --tag ") + tag + " --run-dir " + dir;

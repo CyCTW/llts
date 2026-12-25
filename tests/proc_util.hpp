@@ -17,31 +17,9 @@
 #include <string>
 #include <vector>
 
-#if defined(__APPLE__)
-#include <mach-o/dyld.h>
-#endif
-
-extern char** environ;
+#include "tests/leftovers.hpp"
 
 namespace llts::test {
-
-inline std::string self_path() {
-#if defined(__APPLE__)
-    char buf[4096];
-    uint32_t sz = sizeof(buf);
-    if (_NSGetExecutablePath(buf, &sz) == 0) {
-        return buf;
-    }
-#elif defined(__linux__)
-    char buf[4096];
-    const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-    if (n > 0) {
-        buf[n] = '\0';
-        return buf;
-    }
-#endif
-    return {};
-}
 
 inline pid_t spawn_exe(const std::string& exe, const std::vector<std::string>& args) {
     std::vector<char*> argv;
@@ -50,10 +28,16 @@ inline pid_t spawn_exe(const std::string& exe, const std::vector<std::string>& a
         argv.push_back(const_cast<char*>(a.c_str()));
     }
     argv.push_back(nullptr);
+    for (std::size_t i = 0; i + 1 < args.size(); ++i) {
+        if (args[i] == "--tag") {
+            Leftovers::get().node(args[i + 1]);
+        }
+    }
     pid_t pid = 0;
     if (::posix_spawn(&pid, exe.c_str(), nullptr, nullptr, argv.data(), environ) != 0) {
         return -1;
     }
+    Leftovers::get().process(pid);
     return pid;
 }
 

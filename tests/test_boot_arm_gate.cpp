@@ -52,7 +52,7 @@ struct HeldBoot {
         const unsigned tag = (family << 20U) | (static_cast<unsigned>(::getpid()) & 0xFFFFFU);
         char hex[16];
         std::snprintf(hex, sizeof(hex), "%06x", tag);
-        run_dir = std::string("/tmp/llts-bootarm-") + hex;
+        run_dir = test::run_dir(std::string("node-") + hex);
         (void)std::system(("rm -rf " + run_dir).c_str());
         sup = test::spawn_exe(LLTS_NODE_PATH, {"supervisor", "--tag", hex, "--run-dir", run_dir});
         char ctl_name[32];

@@ -61,7 +61,7 @@ struct Node {
         char tag_hex[16];
         std::snprintf(tag_hex, sizeof(tag_hex), "%06x", t);
         tag = tag_hex;
-        run_dir = std::string("/tmp/llts-ctl-") + tag_hex;
+        run_dir = test::run_dir(std::string("node-") + tag_hex);
         (void)std::system(("rm -rf " + run_dir).c_str());
         sup = test::spawn_exe(LLTS_NODE_PATH, {"supervisor", "--tag", tag, "--run-dir", run_dir});
         if (sup <= 0) {

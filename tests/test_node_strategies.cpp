@@ -27,6 +27,7 @@
 #include "llts/strategy/strategy_host.hpp"
 #include "llts/supervisor/node_control.hpp"
 #include "tests/proc_util.hpp"
+#include "tests/stop_node.hpp"
 #include "tests/test_framework.hpp"
 
 using namespace llts;
@@ -420,14 +421,14 @@ LLTS_TEST(node_registry_is_compile_time_and_lists_examples) {
 
 // Two registry strategies on the real multi-process node, then an offline replay of the capture.
 LLTS_TEST(node_runs_registry_strategies_end_to_end) {
-    char dir[] = "/tmp/llts-node-strat-XXXXXX";
-    LLTS_REQUIRE(::mkdtemp(dir) != nullptr);
+    const std::string dir = test::run_dir("node-strat");
     sup::ShmNames names;
     names.set(static_cast<uint32_t>(::getpid()) ^ 0x5E0000U);
     const pid_t pid =
         test::spawn_exe(LLTS_NODE_PATH, {"supervisor", "--run-dir", dir, "--tag", names.tag, "--duration-ms", "60000",
                                          "--strategy", "0=join_touch_mm", "--strategy", "1=depth_imbalance"});
     LLTS_REQUIRE(pid > 0);
+    test::StopNode node(pid, names.tag);
     using namespace std::chrono_literals;
     auto wait_until = [](auto pred) {
         const auto deadline = std::chrono::steady_clock::now() + 45s;
@@ -475,8 +476,8 @@ LLTS_TEST(node_runs_registry_strategies_end_to_end) {
         }
         nc->shutdown.store(1);
     }
-    LLTS_EXPECT_EQ(test::wait_exit(pid), 0);
-    const pid_t rp = test::spawn_exe(LLTS_NODE_PATH, {"replay", std::string(dir) + "/capture-1"});
+    LLTS_EXPECT_EQ(node.wait(), 0);
+    const pid_t rp = test::spawn_exe(LLTS_NODE_PATH, {"replay", dir + "/capture-1"});
     LLTS_REQUIRE(rp > 0);
     LLTS_EXPECT_EQ(test::wait_exit(rp), 0);
     std::filesystem::remove_all(dir);
@@ -489,8 +490,7 @@ namespace {
 // venue has not answered: the restarted gateway reads the intent again. Nothing may be left working at
 // the venue that the core does not manage.
 void gateway_reads_an_intent_again(protocol::OrderAction action, unsigned venue, bool limited = false) {
-    char dir[] = "/tmp/llts-node-strat-XXXXXX";
-    LLTS_REQUIRE(::mkdtemp(dir) != nullptr);
+    const std::string dir = test::run_dir("node-strat");
     sup::ShmNames names;
     names.set(static_cast<uint32_t>(::getpid()) ^ 0x5E0000U);
     // On a busy sanitizer runner the default limits leave hardly any order to send. With this age limit the
@@ -503,6 +503,7 @@ void gateway_reads_an_intent_again(protocol::OrderAction action, unsigned venue,
     }
     const pid_t pid = test::spawn_exe(LLTS_NODE_PATH, args);
     LLTS_REQUIRE(pid > 0);
+    test::StopNode node(pid, names.tag);
     using namespace std::chrono_literals;
     auto wait_until = [](auto pred) {
         const auto deadline = std::chrono::steady_clock::now() + 45s;
@@ -558,8 +559,8 @@ void gateway_reads_an_intent_again(protocol::OrderAction action, unsigned venue,
         LLTS_EXPECT_EQ(nc->venue_duplicate_orders[0].load() + nc->venue_duplicate_orders[1].load(), 0U);
         nc->shutdown.store(1);
     }
-    LLTS_EXPECT_EQ(test::wait_exit(pid), 0);
-    const pid_t rp = test::spawn_exe(LLTS_NODE_PATH, {"replay", std::string(dir) + "/capture-1"});
+    LLTS_EXPECT_EQ(node.wait(), 0);
+    const pid_t rp = test::spawn_exe(LLTS_NODE_PATH, {"replay", dir + "/capture-1"});
     LLTS_REQUIRE(rp > 0);
     LLTS_EXPECT_EQ(test::wait_exit(rp), 0);
     std::filesystem::remove_all(dir);
@@ -576,8 +577,7 @@ LLTS_TEST(node_reread_cancel_ouch) { gateway_reads_an_intent_again(protocol::Ord
 LLTS_TEST(node_reread_cancel_fix) { gateway_reads_an_intent_again(protocol::OrderAction::CANCEL, 1); }
 
 LLTS_TEST(node_keeps_the_successor_of_a_replace_whose_report_was_lost) {
-    char dir[] = "/tmp/llts-node-strat-XXXXXX";
-    LLTS_REQUIRE(::mkdtemp(dir) != nullptr);
+    const std::string dir = test::run_dir("node-strat");
     sup::ShmNames names;
     names.set(static_cast<uint32_t>(::getpid()) ^ 0x5D0000U);
     const pid_t pid =
@@ -585,6 +585,7 @@ LLTS_TEST(node_keeps_the_successor_of_a_replace_whose_report_was_lost) {
                                          "--strategy", "0=join_touch_mm", "--strategy-leash-ms", "5000",
                                          "--max-order-age-us", "2000000"});  // (as above: a busy sanitizer runner)
     LLTS_REQUIRE(pid > 0);
+    test::StopNode node(pid, names.tag);
     using namespace std::chrono_literals;
     auto wait_until = [](auto pred) {
         const auto deadline = std::chrono::steady_clock::now() + 45s;
@@ -649,8 +650,8 @@ LLTS_TEST(node_keeps_the_successor_of_a_replace_whose_report_was_lost) {
         LLTS_EXPECT_EQ(nc->venue_duplicate_orders[0].load() + nc->venue_duplicate_orders[1].load(), 0U);
         nc->shutdown.store(1);
     }
-    LLTS_EXPECT_EQ(test::wait_exit(pid), 0);
-    const pid_t rp = test::spawn_exe(LLTS_NODE_PATH, {"replay", std::string(dir) + "/capture-1"});
+    LLTS_EXPECT_EQ(node.wait(), 0);
+    const pid_t rp = test::spawn_exe(LLTS_NODE_PATH, {"replay", dir + "/capture-1"});
     LLTS_REQUIRE(rp > 0);
     LLTS_EXPECT_EQ(test::wait_exit(rp), 0);
     std::filesystem::remove_all(dir);
@@ -660,14 +661,14 @@ LLTS_TEST(node_keeps_the_successor_of_a_replace_whose_report_was_lost) {
 // strategy ids (process 0 -> ids 0 and 2), reports come back on the one fill ring, the node
 // flattens on quiesce and the capture replays.
 LLTS_TEST(node_runs_a_strategy_group_in_one_process) {
-    char dir[] = "/tmp/llts-node-group-XXXXXX";
-    LLTS_REQUIRE(::mkdtemp(dir) != nullptr);
+    const std::string dir = test::run_dir("node-group");
     sup::ShmNames names;
     names.set(static_cast<uint32_t>(::getpid()) ^ 0x6C0000U);
     const pid_t pid =
         test::spawn_exe(LLTS_NODE_PATH, {"supervisor", "--run-dir", dir, "--tag", names.tag, "--duration-ms", "60000",
                                          "--strategy", "0=momentum_pair", "--strategy", "1=join_touch_mm"});
     LLTS_REQUIRE(pid > 0);
+    test::StopNode node(pid, names.tag);
     using namespace std::chrono_literals;
     auto wait_until = [](auto pred) {
         const auto deadline = std::chrono::steady_clock::now() + 45s;
@@ -714,8 +715,8 @@ LLTS_TEST(node_runs_a_strategy_group_in_one_process) {
         LLTS_EXPECT_EQ(nc->procs[sup::kSlotStrategy0].hot_allocs.load(std::memory_order_relaxed), 0ULL);
         nc->shutdown.store(1);
     }
-    LLTS_EXPECT_EQ(test::wait_exit(pid), 0);
-    const pid_t rp = test::spawn_exe(LLTS_NODE_PATH, {"replay", std::string(dir) + "/capture-1"});
+    LLTS_EXPECT_EQ(node.wait(), 0);
+    const pid_t rp = test::spawn_exe(LLTS_NODE_PATH, {"replay", dir + "/capture-1"});
     LLTS_REQUIRE(rp > 0);
     LLTS_EXPECT_EQ(test::wait_exit(rp), 0);
     std::filesystem::remove_all(dir);
@@ -726,14 +727,14 @@ LLTS_TEST(node_runs_a_strategy_group_in_one_process) {
 LLTS_TEST(node_limits_each_strategy_to_the_configured_rate) {
     constexpr uint64_t kRate = 100;
     constexpr uint64_t kBurst = 4;
-    char dir[] = "/tmp/llts-node-rate-XXXXXX";
-    LLTS_REQUIRE(::mkdtemp(dir) != nullptr);
+    const std::string dir = test::run_dir("node-rate");
     sup::ShmNames names;
     names.set(static_cast<uint32_t>(::getpid()) ^ 0x7D0000U);
     const pid_t pid =
         test::spawn_exe(LLTS_NODE_PATH, {"supervisor", "--run-dir", dir, "--tag", names.tag, "--duration-ms", "60000",
                                          "--strategy-rate", "100:4", "--strategy", "0=join_touch_mm"});
     LLTS_REQUIRE(pid > 0);
+    test::StopNode node(pid, names.tag);
     using namespace std::chrono_literals;
     using Clock = std::chrono::steady_clock;
     auto wait_until = [](auto pred) {
@@ -775,8 +776,8 @@ LLTS_TEST(node_limits_each_strategy_to_the_configured_rate) {
         LLTS_EXPECT_EQ(nc->crashes_handled.load(), 0U);
         nc->shutdown.store(1);
     }
-    LLTS_EXPECT_EQ(test::wait_exit(pid), 0);
-    const pid_t rp = test::spawn_exe(LLTS_NODE_PATH, {"replay", std::string(dir) + "/capture-1"});
+    LLTS_EXPECT_EQ(node.wait(), 0);
+    const pid_t rp = test::spawn_exe(LLTS_NODE_PATH, {"replay", dir + "/capture-1"});
     LLTS_REQUIRE(rp > 0);
     LLTS_EXPECT_EQ(test::wait_exit(rp), 0);
     std::filesystem::remove_all(dir);

@@ -61,7 +61,7 @@ struct Node {
         const unsigned tag = (family << 20U) | (static_cast<unsigned>(::getpid()) & 0xFFFFFU);
         char tag_hex[16];
         std::snprintf(tag_hex, sizeof(tag_hex), "%06x", tag);
-        run_dir = std::string("/tmp/llts-hw-") + tag_hex;
+        run_dir = test::run_dir(std::string("node-") + tag_hex);
         (void)std::system(("rm -rf " + run_dir).c_str());
         std::vector<std::string> args{"supervisor", "--tag", tag_hex, "--run-dir", run_dir};
         args.insert(args.end(), extra.begin(), extra.end());

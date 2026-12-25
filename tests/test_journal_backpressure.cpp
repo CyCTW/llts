@@ -40,8 +40,10 @@ namespace {
 struct TmpDir {
     std::string path;
     TmpDir() {
-        char tmpl[] = "/tmp/llts-jbp-XXXXXX";
-        path = ::mkdtemp(tmpl);
+        static int n = 0;
+        path = test::run_dir("tmp-" + std::to_string(n++));
+        std::error_code ec;
+        fs::create_directories(path, ec);
     }
     ~TmpDir() {
         std::error_code ec;
@@ -364,7 +366,8 @@ NodeRun run_node(const std::string& args, const std::function<bool(sup::NodeCont
     char tag[16];
     std::snprintf(tag, sizeof(tag), "%06x", (0x6U << 20U) | ((static_cast<unsigned>(::getpid()) & 0xFFFFU) << 4U) | (idx++ & 15U));
     NodeRun r;
-    r.dir = std::string("/tmp/llts-jbptest-") + tag;
+    r.dir = test::run_dir(std::string("node-") + tag);
+    test::Leftovers::get().node(tag);
     std::error_code ec;
     fs::remove_all(r.dir, ec);
     const std::string cmd = std::string(LLTS_NODE_PATH) + " supervisor " + args + " --tag " + tag + " --run-dir " + r.dir +

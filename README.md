@@ -132,3 +132,13 @@ scripts/regression.sh
 ```
 
 實測（M3）：零延遲全可見回測與 Phase 1 閉環 SHA-256 逐位元相同；佇列回測 6.12 M events/s；21/21 混沌情境通過。詳見 [docs/phase6-learning-notes.md](docs/phase6-learning-notes.md) 與 [全專案總結](https://cyctw.github.io/llts/roadmap/summary)。
+
+### 測試留下的程序與檔案
+
+測試啟動的節點會跟著測試程式結束，不論測試是失敗、當掉、被 `SIGKILL`、ctest 逾時，或回歸被 Ctrl-C 中止：
+
+- 測試設定環境變數 `LLTS_NODE_EXIT_WITH=PID[:啟動時間]`，節點的 supervisor 每 100 ms 檢查一次，該程序不在了就停止整個節點。**預設不設定，正式節點的行為不變。** 指定的程序不存在時，節點拒絕啟動。
+- 每個測試程式的檔案都在 `<build>/test-run/<測試>-<PID>-XXXXXX/`。另一個小程式 `llts_test_guard` 等測試與它的子程序都離開後，刪除這個目錄與該節點的共享記憶體；20 秒後還沒停的，確認 PID 與啟動時間相符才強制結束。只處理這次測試自己建立的東西。
+- 失敗時，紀錄檔與部分 journal 留在 `<build>/test-failures/<測試>/`，最多 64 MB，`README.txt` 列出留下與沒留下的檔案。同一個測試下次失敗時覆蓋，重新建置該目錄時一併清掉。
+- 單一測試最多寫 4096 MB（`LLTS_TEST_MAX_MB`）、最長 3600 秒（`LLTS_TEST_MAX_SECONDS`），超過就結束該測試；0 表示不限。
+- `scripts/regression.sh` 在每種組態結束後確認沒有殘留程序與目錄，有就判定失敗（摘要的「Left behind」欄）。

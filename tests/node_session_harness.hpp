@@ -21,6 +21,7 @@
 
 #include "llts/ipc/shm_region.hpp"
 #include "llts/supervisor/node_control.hpp"
+#include "llts/supervisor/node_shm.hpp"
 #include "tests/proc_util.hpp"
 
 #ifndef LLTS_NODE_PATH
@@ -66,7 +67,7 @@ struct Node {
         char hex[16];
         std::snprintf(hex, sizeof(hex), "%06x", (family << 20U) | (static_cast<unsigned>(::getpid()) & 0xFFFFFU));
         tag = hex;
-        run_dir = "/tmp/llts-sessions-" + tag;
+        run_dir = test::run_dir("node-" + tag);
         log_path = run_dir + ".out";
         (void)std::system(("rm -rf " + run_dir).c_str());
         // A long leash: on a busy sanitizer runner the default kills strategies, which is not tested here.
@@ -201,6 +202,12 @@ struct Node {
                 ::kill(sup, SIGKILL);
             }
             (void)wait_exit(sup);
+        }
+        // A killed supervisor leaves the segments behind; the next node of this test has the same tag.
+        if (!tag.empty()) {
+            sup::ShmNames names{};
+            names.set(static_cast<uint32_t>(std::strtoul(tag.c_str(), nullptr, 16)));
+            sup::unlink_node_shm(names);
         }
         if (failure_count() != 0) {
             std::printf("---- node output ----\n%s\n", slurp(log_path).c_str());
