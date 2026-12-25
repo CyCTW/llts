@@ -347,6 +347,38 @@ LLTS_TEST(fix_operator_reset_starts_both_directions_over) {
     LLTS_EXPECT_TRUE(l.venue_orders == std::vector<uint64_t>{3});  // nothing from before
 }
 
+// Only time in which this side looked counts: the answer may be there already, or the venue was paused as well.
+LLTS_TEST(fix_operator_reset_is_not_given_up_because_of_a_pause_of_our_own) {
+    for (const uint64_t pause : {6 * kSec, 3'600 * kSec}) {
+        FixLink l;
+        fix::FixSeqPersist p{};
+        stopped(l, p);
+        reset(l);
+        l.now += pause;
+        l.gw->heartbeat(l.now);
+        LLTS_EXPECT_TRUE(l.gw->down_reason() == SessionDown::RESETTING);
+        answer(l, fix::msg_type::Logon, "Y");
+        LLTS_EXPECT_TRUE(l.gw->logged_in());
+        LLTS_EXPECT_EQ(p.next_out_seq.load(), 2ULL);
+    }
+    // No answer is still found out in the same time, and soon after a pause.
+    for (const uint64_t pause : {uint64_t{0}, 3'600 * kSec}) {
+        FixLink l;
+        fix::FixSeqPersist p{};
+        stopped(l, p);
+        reset(l);
+        l.now += pause;
+        const uint64_t from = l.now;
+        while (l.gw->down_reason() == SessionDown::RESETTING && l.now < from + 20 * kSec) {
+            l.now += kSec / 10;
+            l.gw->heartbeat(l.now);
+        }
+        LLTS_EXPECT_TRUE(l.gw->down_reason() == SessionDown::RESET_NO_ANSWER);
+        LLTS_EXPECT_LE(l.now - from, fix::FixSession<>::kResetAnswerNs + kSec / 5);
+        LLTS_EXPECT_GE(l.now - from, (pause == 0 ? fix::FixSession<>::kResetAnswerNs : 3 * kSec));
+    }
+}
+
 LLTS_TEST(fix_operator_reset_that_is_not_confirmed_stops_with_the_reason) {
     const auto check = [](SessionDown why, auto&& venue_says) {
         FixLink l;
@@ -376,10 +408,15 @@ LLTS_TEST(fix_operator_reset_that_is_not_confirmed_stops_with_the_reason) {
     check(SessionDown::RESET_NO_FLAG, [](FixLink& l) { answer(l, fix::msg_type::Logon, "N", 900); });
     check(SessionDown::RESET_NO_ANSWER, [](FixLink& l) {
         answer(l, fix::msg_type::Heartbeat, "", 900);  // what was on its way is no answer
-        l.gw->heartbeat(l.now + fix::FixSession<>::kResetAnswerNs - 1);
+        const uint64_t end = l.now + fix::FixSession<>::kResetAnswerNs;
+        while (l.now + kSec / 10 < end) {
+            l.now += kSec / 10;
+            l.gw->heartbeat(l.now);
+        }
+        l.gw->heartbeat(end - 1);
         LLTS_EXPECT_TRUE(l.gw->down_reason() == SessionDown::RESETTING);
         LLTS_EXPECT_TRUE(l.up.q.size() == 1);  // no ResendRequest for it either
-        l.gw->heartbeat(l.now + fix::FixSession<>::kResetAnswerNs);
+        l.gw->heartbeat(end);
     });
 }
 

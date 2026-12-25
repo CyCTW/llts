@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include "llts/common/platform.hpp"
+#include "llts/common/silence.hpp"
 #include "llts/exec/fix_codec.hpp"
 #include "llts/exec/session_relogin.hpp"
 
@@ -140,7 +141,8 @@ public:
             resetting_ = true;  // from here on nothing is persisted
             old_out_ = next_out_;
             old_in_ = next_in_;
-            reset_sent_ns_ = now_ns;
+            reset_silence_.reset();
+            (void)reset_silence_.observe(0, now_ns, 0);
             next_out_ = next_in_ = 1;
             resend_floor_ = 1;
             resend_pending_ = false;
@@ -214,7 +216,8 @@ public:
     // Liveness timer. Returns false if the peer is considered dead.
     bool on_timer(uint64_t now_ns) noexcept {
         if (state_ != FixSessionState::ACTIVE) {
-            if (resetting_ && now_ns - reset_sent_ns_ >= kResetAnswerNs) {
+            // Only time in which we looked: after a pause of our own the answer may be waiting to be read.
+            if (resetting_ && reset_silence_.observe(0, now_ns, kResetAnswerNs / 4U) >= kResetAnswerNs) {
                 reset_failed(SessionDown::RESET_NO_ANSWER, now_ns);
             }
             return true;
@@ -614,7 +617,7 @@ private:
     uint64_t too_low_seq_{0};
     bool reset_sent_{false};
     bool resetting_{false};  // our Logon with ResetSeqNumFlag=Y is not answered yet
-    uint64_t reset_sent_ns_{0};
+    common::Silence reset_silence_{};  // since then
     uint64_t old_out_{1}, old_in_{1};
     uint64_t last_tx_ns_{0};
     uint64_t last_rx_ns_{0};

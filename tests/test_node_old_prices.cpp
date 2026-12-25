@@ -305,10 +305,9 @@ LLTS_TEST(the_core_that_takes_over_waits_for_the_market) {
 // trading may go on again is no reason to go on with the old prices.
 namespace {
 
-// The whole node for 1 s while the venue is stopped; `meanwhile` runs before the venue goes on.
+// The whole node, 1 s if not told otherwise, while the venue is stopped; `meanwhile` runs before the venue goes on.
 template <typename F>
-void pause_node(const Node& n, std::vector<Window>& windows, F meanwhile) {
-    constexpr unsigned kPauseMs = 1'000;
+void pause_node(const Node& n, std::vector<Window>& windows, F meanwhile, unsigned pause_ms = 1'000) {
     const pid_t sim = pid_of(n, sup::kSlotExchangeSim);
     std::vector<pid_t> all{n.sup};
     for (std::size_t s = 0; s < sup::kNumSlots; ++s) {
@@ -318,12 +317,12 @@ void pause_node(const Node& n, std::vector<Window>& windows, F meanwhile) {
     }
     (void)::kill(sim, SIGSTOP);
     signal_all(all, SIGSTOP);
-    sleep_ms(kPauseMs);
+    sleep_ms(pause_ms);
     const uint64_t from = sup::xproc_now_ns();
     signal_all(all, SIGCONT);
     meanwhile();
     sleep_ms(kQuietMs);
-    windows.push_back({kPauseMs, from, sup::xproc_now_ns() - kPassMs * kMs});
+    windows.push_back({pause_ms, from, sup::xproc_now_ns() - kPassMs * kMs});
     (void)::kill(sim, SIGCONT);
 }
 
@@ -387,8 +386,9 @@ LLTS_TEST(difference_accepted_right_after_a_pause) {
     expect_no_old_order_sent(n);
 }
 
-// FIX waits for an operator, who has asked for the reset when the node is paused. The venue answers afterwards.
-LLTS_TEST(sequence_reset_during_a_pause) {
+// FIX waits for an operator, who has asked for the reset when the node is paused. The venue answers afterwards; that
+// this is more than the 5 s it has for its answer is not its fault.
+void sequence_reset_during_a_pause(unsigned pause_ms) {
     Node n;
     LLTS_REQUIRE(n.boot(0x6U, with({})));
     std::vector<Window> windows;
@@ -406,7 +406,7 @@ LLTS_TEST(sequence_reset_during_a_pause) {
     LLTS_EXPECT_TRUE(wait_for(1'000, [&] {
         return fix.reset.outcome.load() == static_cast<uint32_t>(sup::SeqResetResult::SENT);
     }));
-    pause_node(n, windows, [] {});
+    pause_node(n, windows, [] {}, pause_ms);
     LLTS_EXPECT_TRUE(wait_for(10'000, [&] { return fix.reset.finished.load() > finished; }));
     LLTS_EXPECT_EQ(fix.reset.outcome.load(), static_cast<uint32_t>(sup::SeqResetResult::DONE));
     LLTS_REQUIRE(n.trades());
@@ -415,5 +415,7 @@ LLTS_TEST(sequence_reset_during_a_pause) {
     expect_nothing_opened(n, "reset", windows);
     expect_no_old_order_sent(n);
 }
+LLTS_TEST(sequence_reset_during_a_short_pause) { sequence_reset_during_a_pause(1'000); }
+LLTS_TEST(sequence_reset_during_a_long_pause) { sequence_reset_during_a_pause(7'000); }
 
 LLTS_TEST_MAIN()
