@@ -236,6 +236,11 @@ void only(const char* who, const std::vector<std::size_t>& slots, const std::vec
                 continue;
             }
             sleep_ms(ms - 20);
+            // md_synced is written only when it changes: a pause leaves it at 1. The core must not go by it.
+            LLTS_EXPECT_EQ(n.nc->md_synced.load(), 1U);
+            if (slots.front() == sup::kSlotMdGw && ms >= 1'000) {
+                LLTS_EXPECT_EQ(n.nc->md_wait.load(), static_cast<uint32_t>(sup::MdWait::MD_GW_SILENT));
+            }
             (void)::kill(sim, SIGSTOP);
             sleep_ms(20);
             const uint64_t from = sup::xproc_now_ns();
@@ -293,6 +298,121 @@ LLTS_TEST(the_core_that_takes_over_waits_for_the_market) {
     n.finish();
     std::vector<Window> none{{0, ~0ULL, 0}};
     expect_nothing_opened(n, "takeover", none);
+    expect_no_old_order_sent(n);
+}
+
+// Together with what an operator does (ctl accept-diff, ctl reset-seq): the node is paused meanwhile, and that the
+// trading may go on again is no reason to go on with the old prices.
+namespace {
+
+// The whole node for 1 s while the venue is stopped; `meanwhile` runs before the venue goes on.
+template <typename F>
+void pause_node(const Node& n, std::vector<Window>& windows, F meanwhile) {
+    constexpr unsigned kPauseMs = 1'000;
+    const pid_t sim = pid_of(n, sup::kSlotExchangeSim);
+    std::vector<pid_t> all{n.sup};
+    for (std::size_t s = 0; s < sup::kNumSlots; ++s) {
+        if (pid_of(n, s) != sim) {
+            all.push_back(pid_of(n, s));
+        }
+    }
+    (void)::kill(sim, SIGSTOP);
+    signal_all(all, SIGSTOP);
+    sleep_ms(kPauseMs);
+    const uint64_t from = sup::xproc_now_ns();
+    signal_all(all, SIGCONT);
+    meanwhile();
+    sleep_ms(kQuietMs);
+    windows.push_back({kPauseMs, from, sup::xproc_now_ns() - kPassMs * kMs});
+    (void)::kill(sim, SIGCONT);
+}
+
+sup::PositionState position(const Node& n, unsigned v) {
+    return static_cast<sup::PositionState>(n.nc->position_report[v][0].state.load());
+}
+bool open_difference(const Node& n) {
+    return position(n, test::kOuch) == sup::PositionState::OPEN || position(n, test::kFix) == sup::PositionState::OPEN;
+}
+void accept_differences(const Node& n) {
+    for (const unsigned v : {test::kOuch, test::kFix}) {
+        if (position(n, v) == sup::PositionState::OPEN) {
+            (void)n.command(std::string("accept-diff ") + (v == test::kOuch ? "OUCH " : "FIX ") +
+                            std::to_string(n.nc->position_report[v][0].diff.load()));
+        }
+    }
+}
+
+}  // namespace
+
+// The node is in CANCEL_ONLY only because of a position difference. Paused, and then the operator accepts it before
+// there is any new market data: that ends CANCEL_ONLY, not the wait for the market.
+LLTS_TEST(difference_accepted_right_after_a_pause) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0x6U, with({})));
+    std::vector<Window> windows;
+    LLTS_REQUIRE(wait_for(60'000, [&] { return n.nc->venue_net_fill[0].load() != 0 && n.nc->venue_net_fill[1].load() != 0; }));
+    LLTS_REQUIRE(n.restart_venue(sup::SimFixRestart::RESET));
+    LLTS_REQUIRE(wait_for(30'000, [&] { return open_difference(n); }));
+    const uint64_t locks = n.nc->journal_lock_events.load(), recovered = n.nc->journal_recoveries.load();
+    const pid_t journald = pid_of(n, sup::kSlotJournald);
+    LLTS_REQUIRE(::kill(journald, SIGSTOP) == 0);
+    const bool locked = wait_for(20'000, [&] { return n.nc->journal_lock_events.load() > locks; });
+    (void)::kill(journald, SIGCONT);
+    LLTS_REQUIRE(locked);
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->recovery_wait.load() == sup::kWaitDiff; }));
+
+    pause_node(n, windows, [&] {
+        sleep_ms(250);  // a difference counts once it was the same for 200 ms
+        accept_differences(n);
+        LLTS_EXPECT_EQ(n.nc->journal_recoveries.load(), recovered);
+    });
+    LLTS_EXPECT_TRUE(wait_for(20'000, [&] {
+        accept_differences(n);  // the venue may have been stopped while it booked a fill: then it could not be compared
+        return n.nc->journal_recoveries.load() > recovered;
+    }));
+    LLTS_REQUIRE(n.trades());
+
+    // What was accepted holds over a pause.
+    const auto accepted = [&] {
+        return position(n, test::kOuch) == sup::PositionState::ACCEPTED || position(n, test::kFix) == sup::PositionState::ACCEPTED;
+    };
+    LLTS_EXPECT_TRUE(wait_for(5'000, accepted));
+    pause_node(n, windows, [] {});
+    LLTS_REQUIRE(n.trades());
+    LLTS_EXPECT_TRUE(wait_for(5'000, accepted));
+    LLTS_EXPECT_FALSE(open_difference(n));
+    LLTS_EXPECT_EQ(n.nc->ha_takeovers.load(), 0ULL);
+    n.finish();
+    expect_nothing_opened(n, "accept", windows);
+    expect_no_old_order_sent(n);
+}
+
+// FIX waits for an operator, who has asked for the reset when the node is paused. The venue answers afterwards.
+LLTS_TEST(sequence_reset_during_a_pause) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0x6U, with({})));
+    std::vector<Window> windows;
+    auto& fix = n.nc->gw_session[test::kFix];
+    LLTS_REQUIRE(n.trades() && n.kill_venue(sup::SimFixRestart::LOST));
+    LLTS_REQUIRE(wait_for(20'000, [&] {
+        return fix.down_reason.load() == static_cast<uint32_t>(exec::SessionDown::SEQ_TOO_LOW);
+    }));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->md_wait.load() == 0 && n.nc->md_synced.load() != 0; }));
+    const uint64_t finished = fix.reset.finished.load();
+    const pid_t sim = pid_of(n, sup::kSlotExchangeSim);
+    LLTS_REQUIRE(::kill(sim, SIGSTOP) == 0);
+    fix.reset.asked_ns.store(sup::xproc_now_ns());  // as ctl does; that would wait here for the answer
+    fix.reset.request.fetch_add(1);
+    LLTS_EXPECT_TRUE(wait_for(1'000, [&] {
+        return fix.reset.outcome.load() == static_cast<uint32_t>(sup::SeqResetResult::SENT);
+    }));
+    pause_node(n, windows, [] {});
+    LLTS_EXPECT_TRUE(wait_for(10'000, [&] { return fix.reset.finished.load() > finished; }));
+    LLTS_EXPECT_EQ(fix.reset.outcome.load(), static_cast<uint32_t>(sup::SeqResetResult::DONE));
+    LLTS_REQUIRE(n.trades());
+    LLTS_EXPECT_EQ(n.nc->ha_takeovers.load(), 0ULL);
+    n.finish();
+    expect_nothing_opened(n, "reset", windows);
     expect_no_old_order_sent(n);
 }
 
