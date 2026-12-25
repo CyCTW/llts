@@ -4254,6 +4254,8 @@ int worker_main(std::size_t slot_idx, const char* tag, const char* run_dir) {
         w.spin = true;
     }
     w.heartbeat();
+    // Reading a long log back is progress: a restarted journald, md-gw or core does so before it is ready.
+    persistence::scan_progress = {[](void* p) { static_cast<WorkerCtx*>(p)->heartbeat(); }, &w};
     const int rc = run_role(w, spec);
     if (w.sup_lost && w.writable_nc) {
         w.nc->orphan_role_exited[slot_idx].store(1U, std::memory_order_release);
@@ -4463,7 +4465,8 @@ struct Supervisor {
     bool pending_strategy_rearm[sup::kNumStrategies]{};
     uint64_t strategy_cancel_baseline[sup::kNumStrategies]{};
     bool pending_gw_recon[sup::kNumVenues]{};
-    common::HeartbeatWatch watch[sup::kNumSlots]{};
+    common::HeartbeatWatch watch[sup::kNumSlots]{};        // READY
+    common::HeartbeatWatch start_watch[sup::kNumSlots]{};  // STARTING
     common::ProcessIdentity owner{};  // LLTS_NODE_EXIT_WITH; pid 0 = none
     bool owner_gone{false};
     uint64_t next_owner_check_ns{0};
@@ -4847,6 +4850,7 @@ struct Supervisor {
         ps.state.store(static_cast<uint32_t>(ProcState::STARTING), std::memory_order_release);
         ps.heartbeat_ns.store(xproc_now_ns(), std::memory_order_relaxed);
         watch[slot].reset();
+        start_watch[slot].reset();
         ps.started_ns.store(xproc_now_ns(), std::memory_order_relaxed);
         ps.alloc_guard_armed.store(0, std::memory_order_relaxed);
         ps.hot_allocs.store(0, std::memory_order_relaxed);
@@ -4904,6 +4908,9 @@ struct Supervisor {
             sleep_us(10);
         }
     }
+
+    // Before its first heartbeat a process is loaded and attached by the system, which takes long on a busy machine.
+    static constexpr uint64_t kStartSilenceNs = 5'000'000'000ULL;
 
     uint64_t heartbeat_timeout_ns(std::size_t slot) const {
         const Role r = sup::kSlotSpecs[slot].role;
@@ -5013,19 +5020,31 @@ struct Supervisor {
                 }
             }
         }
-        // Zero-syscall heartbeat watchdog: READY processes must keep heartbeat_ns fresh.
+        // Zero-syscall heartbeat watchdog: READY processes must keep heartbeat_ns fresh. One that is starting has
+        // no limit for how long it takes (reading a long log, waiting for a market or a venue), only for how long
+        // it does nothing at all.
         const uint64_t now = xproc_now_ns();
         for (std::size_t s = 0; s < sup::kNumSlots; ++s) {
             ProcSlot& ps = nc->procs[s];
             const int32_t pid = ps.pid.load();
-            if (pid <= 0 || ps.state.load() != static_cast<uint32_t>(ProcState::READY)) {
+            const uint32_t state = ps.state.load();
+            const bool ready = pid > 0 && state == static_cast<uint32_t>(ProcState::READY);
+            const bool starting = pid > 0 && state == static_cast<uint32_t>(ProcState::STARTING);
+            if (!ready) {
                 watch[s].reset();
+            }
+            if (!starting) {
+                start_watch[s].reset();
+            }
+            if (!ready && !starting) {
                 continue;
             }
-            if (watch[s].expired(ps.heartbeat_ns.load(std::memory_order_relaxed), now, heartbeat_timeout_ns(s))) {
+            common::HeartbeatWatch& hw = starting ? start_watch[s] : watch[s];
+            if (hw.expired(ps.heartbeat_ns.load(std::memory_order_relaxed), now,
+                           starting ? kStartSilenceNs : heartbeat_timeout_ns(s))) {
                 nc->hangs_detected.fetch_add(1, std::memory_order_relaxed);
-                log("HUNG %s#%u (no heartbeat for %.1f ms) -> SIGKILL", sup::role_name(sup::kSlotSpecs[s].role),
-                    sup::kSlotSpecs[s].instance, static_cast<double>(watch[s].silent_ns()) / 1e6);
+                log("HUNG %s#%u (no heartbeat for %.1f ms%s) -> SIGKILL", sup::role_name(sup::kSlotSpecs[s].role),
+                    sup::kSlotSpecs[s].instance, static_cast<double>(hw.silent_ns()) / 1e6, starting ? " while starting" : "");
                 ps.state.store(static_cast<uint32_t>(ProcState::FAULTED));
                 ::kill(pid, SIGKILL);
                 ::kill(pid, SIGCONT);

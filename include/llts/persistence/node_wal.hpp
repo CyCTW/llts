@@ -389,6 +389,7 @@ inline bool resume(Journal& j, Ring& ring, const std::string& dir, uint64_t now)
             if (!ok) {
                 return false;
             }
+            persistence::scan_progress();
         }
         ring.control()->read_idx.store(last * 2, std::memory_order_release);
     }

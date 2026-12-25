@@ -242,6 +242,43 @@ LLTS_TEST(MmapSegmentedJournal_Rolling_StrictWal_TailSkip_And_MidLogCorruption) 
     cleanup_dir(mid_dir);
 }
 
+// Whoever watches a process that reads a long log back sees that it goes on, also where no record is handed out.
+LLTS_TEST(MmapSegmentedJournal_ScanShowsItsProgress) {
+    const std::string dir = make_temp_dir("journal_progress");
+    MmapSegmentedJournal::Config cfg{};
+    cfg.directory = dir;
+    cfg.segment_size_bytes = 1U << 20U;
+    const uint64_t payload[4]{1, 2, 3, 4};
+    constexpr uint64_t kRecords = 10 * kScanProgressRecords;
+    uint32_t segments = 0;
+    {
+        MmapSegmentedJournal j;
+        LLTS_REQUIRE(j.open(cfg));
+        for (uint64_t i = 0; i < kRecords; ++i) {
+            LLTS_REQUIRE(j.append(1, SegmentedRecordKind::MARKET_READ, reinterpret_cast<const uint8_t*>(payload),
+                                  sizeof(payload)) != 0);
+        }
+        segments = j.current_segment_id() + 1U;
+    }
+    LLTS_REQUIRE(segments > 1);
+    uint64_t calls = 0, handed_out = 0;
+    scan_progress = {[](void* p) { ++*static_cast<uint64_t*>(p); }, &calls};
+    const auto scan = [&](uint64_t from, uint64_t through) {
+        calls = handed_out = 0;
+        const auto r = MmapSegmentedJournal::scan_directory(
+            dir, [&](uint64_t, uint64_t, SegmentedRecordKind, const uint8_t*, uint16_t) { ++handed_out; }, from, through);
+        LLTS_EXPECT_TRUE(r.status == JournalScanStatus::OK);
+    };
+    scan(0, UINT64_MAX);
+    LLTS_EXPECT_EQ(handed_out, kRecords);
+    LLTS_EXPECT_EQ(calls, 2U * segments + kRecords / kScanProgressRecords);
+    scan(kRecords - 1U, kRecords);  // a standby that has almost all of it
+    LLTS_EXPECT_EQ(handed_out, 1U);
+    LLTS_EXPECT_EQ(calls, segments + kRecords / kScanProgressRecords);
+    scan_progress = {};
+    cleanup_dir(dir);
+}
+
 LLTS_TEST(MmapSegmentedJournal_BackgroundFlusherRacesSegmentRolls) {
     // The warm flusher thread msyncs while the writer appends and rolls (munmap/remap) segments.
     // Under TSan this must be race-free, and every record must survive the scan intact.
