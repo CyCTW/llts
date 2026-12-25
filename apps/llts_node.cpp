@@ -189,6 +189,7 @@ struct WorkerCtx {
     mutable bool sup_lost{false};
     mutable uint64_t next_sup_probe_ns{0};
     mutable common::HeartbeatWatch sup_watch{};
+    mutable uint64_t sup_looked_ns{0};
     mutable uint64_t fault_pause_done{0};
     uint32_t idle_loops{0};
     uint64_t arm_token{0};  // RSK-06: per-boot ARM auth token (core + ctrl only, via environment)
@@ -235,6 +236,12 @@ struct WorkerCtx {
         }
         if (nc->workers_stop.load(std::memory_order_acquire) != 0) {
             return true;
+        }
+        // Called every pass: the heartbeat (another process writes it) is looked at every 0.1 ms only.
+        if (const uint64_t t = xproc_now_ns(); LLTS_LIKELY(t - sup_looked_ns < 100'000ULL)) {
+            return false;
+        } else {
+            sup_looked_ns = t;
         }
         const uint64_t hb = nc->supervisor_heartbeat_ns.load(std::memory_order_relaxed);
         if (hb == 0) {
