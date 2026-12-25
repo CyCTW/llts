@@ -770,6 +770,84 @@ LLTS_TEST(core_hw_credit_partition_fire_and_reclaim) {
     LLTS_EXPECT_EQ(back->hw.bank_version, 3U);
 }
 
+// The position is also kept per venue, and an accepted difference to a venue is a recorded parameter:
+// it is in the state and in the snapshot, and record 0 ends it.
+LLTS_TEST(accepted_position_difference_is_part_of_the_state) {
+    core::TradingCoreConfig cfg{};
+    cfg.strategy_slots = 4;
+    cfg.rings = 2;
+    cfg.strategy_limits = loose_limits();
+    cfg.ack_timeout_ns = 0;
+    using TC = core::TradingCore<core::NodeCoreTraits>;
+    auto tc = std::make_unique<TC>(cfg);
+    tc->eng.set_trading_armed(true);
+    RecSink s;
+    drive(*tc, s, 100, 1);
+    const unsigned v = tc->eng.order(100)->venue;
+    LLTS_EXPECT_EQ(tc->eng.venue_position(v, 1), 3);
+    LLTS_EXPECT_EQ(tc->eng.venue_position(1U - v, 1), 0);
+    tc->report(rep(100, ExecType::CANCELED), s);
+    tc->report(rep(100, ExecType::PARTIAL_FILL, 100, 2, 5, 2), s);  // late, the order is closed
+    LLTS_EXPECT_EQ(tc->eng.venue_position(v, 1), 5);
+    LLTS_EXPECT_EQ(tc->eng.account_position(1), 5);
+
+    const auto accept = [&](uint32_t target, int64_t diff, uint64_t record) {
+        protocol::ControlCommand c{};
+        c.cmd_type = static_cast<uint16_t>(protocol::ControlCmdType::UPDATE_PARAM);
+        c.header.ts_ns = 77;
+        c.target_id = target;
+        c.value_ticks = diff;
+        c.param0 = record;
+        tc->control(c, s);
+    };
+    const auto none = tc->state().crc;
+    accept(core::accepted_diff_target(1, 1), -17, 2);
+    LLTS_EXPECT_EQ(tc->accepted_diff[1][1].diff, -17);
+    LLTS_EXPECT_EQ(tc->accepted_diff[1][1].record, 2ULL);
+    LLTS_EXPECT_EQ(tc->accepted_diff[1][1].ts_ns, 77ULL);
+    LLTS_EXPECT_EQ(tc->accepted_diff[0][1].record, 0ULL);
+    LLTS_EXPECT_TRUE(tc->state().crc != none);
+    LLTS_EXPECT_EQ(tc->eng.account_position(1), 5);
+    accept(core::accepted_diff_target(200, 1), 1, 1);  // out of range: nothing
+    accept(core::accepted_diff_target(0, 60'000), 1, 1);
+
+    capture::ByteWriter w;
+    LLTS_REQUIRE(tc->save_state(w));
+    auto back = std::make_unique<TC>(cfg);
+    capture::ByteReader r{w.b.data(), w.b.size()};
+    LLTS_REQUIRE(back->load_state(r));
+    LLTS_EXPECT_EQ(back->accepted_diff[1][1].diff, -17);
+    LLTS_EXPECT_EQ(back->eng.venue_position(v, 1), 5);
+    LLTS_EXPECT_TRUE(back->state().crc == tc->state().crc);
+    accept(core::accepted_diff_target(1, 1), 0, 0);
+    LLTS_EXPECT_TRUE(tc->state().crc == none);
+}
+
+LLTS_TEST(position_difference_counts_once_it_has_settled) {
+    sup::PositionTrack t;
+    constexpr uint64_t k = sup::PositionTrack::kSettleNs;
+    LLTS_EXPECT_FALSE(t.settled());
+    t.cut(1, 5, 1'000);
+    t.cut(1, 5, 1'000 + k - 1);
+    LLTS_EXPECT_FALSE(t.settled());
+    t.cut(1, 5, 1'000 + k);
+    LLTS_EXPECT_TRUE(t.settled());
+    t.cut(1, 6, 2'000 + k);  // a fill on its way
+    LLTS_EXPECT_FALSE(t.settled());
+    t.cut(1, 5, 3'000 + k);
+    LLTS_EXPECT_FALSE(t.settled());
+    t.cut(1, 5, 3'000 + 2 * k);
+    LLTS_EXPECT_TRUE(t.settled());
+    t.cut(2, 5, 4'000 + 2 * k);  // another trade record of the venue
+    LLTS_EXPECT_FALSE(t.settled());
+    t.cut(2, 5, 4'000 + 3 * k);
+    LLTS_EXPECT_TRUE(t.settled());
+    t.interrupt();
+    LLTS_EXPECT_FALSE(t.settled());
+    t.cut(2, 5, 5'000 + 9 * k);
+    LLTS_EXPECT_FALSE(t.settled());
+}
+
 // An order ord-gw refused because it was too old (FLAG_STALE on the report) never reached the
 // venue, so it is not one of the venue's consecutive rejects - and does not end a run of them.
 LLTS_TEST(orders_refused_as_too_old_do_not_trip_the_reject_breaker) {

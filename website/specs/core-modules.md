@@ -230,7 +230,7 @@ stateDiagram-v2
     UNKNOWN --> REJECTED: "遲來 REJECTED / Ghost 結案"
 ```
 
-- **冪等去重**：每筆委託記錄已處理之 `exec_id` 集合，重送回報絕不重複加計成交量。
+- **冪等去重**：同一筆成交不論由閘道、drop copy 或補送來幾次，都只計一次，見 [ExecID 重複使用](#exec-reuse)。
 - **撤單與改單交錯**（`tests/test_order_change_races.cpp` 逐一驗證）：
   - 撤單一律送給「還活著的那張單」：以已被 `REPLACED` 的舊 ID 撤單，core 沿改單鏈轉送給最後的後繼單；以尚未確認的後繼 ID 撤單，記在原單上，等改單有結果再送。只有整條鏈都已終結時才不送。
   - `CANCEL_REJECTED` 可能回答撤單，也可能回答改單。core 送給策略時，改單被拒一律以 `exec_id` 帶後繼 ID，撤單被拒則為 0；宿主只在後繼 ID 相符時才清掉改單在途標記，因此 core 自己發的撤單（批撤、急停、STP）被拒不會被誤認成改單失敗。
@@ -308,20 +308,21 @@ session 斷線、對帳中或 ord-gw 重啟時沒有人讀訂單環，環裡的�
 | OUCH，回覆 End of Session | 重新登入、對帳、恢復 | 否 |
 | OUCH，沒有任何回應 | [15 秒後](#ouch-silence)判定斷線，重新登入、對帳、恢復 | 否 |
 
-對帳時，交易所已沒有的單以 ghost 結案，在那之前曝險都保留。重啟前的成交已在 core 的帳本裡，不受影響；重啟後的成交依 `exec_id` 去重，前提是交易所在同一個交易日內不重複使用編號。
+對帳時，交易所已沒有的單以 ghost 結案，在那之前曝險都保留。重啟前的成交已在 core 的帳本裡，不受影響；重啟後的成交即使重複使用先前的 `ExecID`，只要是別張單的成交就照常計入，見 [ExecID 重複使用](#exec-reuse)。
 
 **需要人工時的步驟。**
 
 1. `ctl <tag> status` 顯示 `reason: venue sequence number too low, needs an operator`。節點輸出另有一行，寫出收到與預期的序號。
-2. 請對方恢復原本的序號，或在登入回覆帶 `ResetSeqNumFlag=Y`。
-3. 結束該閘道程序（`kill` 狀態中 `ord-gw` 的 pid），supervisor 會重新啟動它並登入一次。
+2. 聯絡交易所，確認它的序號為什麼重新開始，再選一種做法：
+   - **對方能恢復原本的序號，或會在登入回覆帶 `ResetSeqNumFlag=Y`**：請對方處理後，結束該閘道程序（`kill` 狀態中 `ord-gw` 的 pid），supervisor 會重新啟動它並登入一次。漏掉的回報有機會補送，優先採用。
+   - **對方請我方重置**：執行 [`ctl <tag> reset-seq FIX`](#reset-seq)，不必結束程序。
 
 這段期間另一條連線照常交易；FIX 上未確認的單維持 `UNKNOWN`，持續占用風控額度。如果 core 剛好在這時接手，`TRADING` 會維持 `LOCKED`，直到兩條連線都恢復。
 
 **交易所遺失成交記錄時。** 對帳只比對場上委託，不比對成交，所以不會報錯，部位以 core 的帳本為準。模擬交易所重啟後，`venue_net_fill` 從 0 開始，和 core 的部位差了重啟前的成交，這會造成兩個結果：
 
 - 節點結束時的 `summary: core_pos=… venue_net=…` 兩個數字不同。
-- [WAL 反壓](/specs/journal-backpressure)恢復時要求兩者相等，因此交易所重啟後若再發生反壓，節點會停在 `CANCEL_ONLY`，不會自動恢復。狀態只顯示 `cancel_only=1`，沒有寫出原因；需要核對部位後重新啟動節點。
+- supervisor 記錄 `POSITION DIFFERENCE`，狀態顯示 `NOT ACCEPTED`。交易照常，但之後若發生 [WAL 反壓](/specs/journal-backpressure#position-diff)，節點會停在 `CANCEL_ONLY`，直到操作人員核對部位並以 `ctl <tag> accept-diff` 確認。可以提前確認。
 
 **行情。** 行情序號同樣會從頭開始，處理方式見[行情重新開始](#feed-restart)。
 
@@ -342,6 +343,72 @@ OUCH 走 SoupBinTCP，沒有 `TestRequest`。協定的做法是雙方閒置 1 �
 - **等待期間的風險。** 判定斷線之前，新單仍會送往這條連線。沒有回應的委託在 5 秒後轉為 `UNKNOWN`，持續占用風控額度。
 - **調整。** `llts_node supervisor --ouch-silence-ms N`，最小 2000，更小的值會拒絕啟動，因為對方每秒才送一次心跳。
 - **只計算閘道自己有在執行的時間。** 閘道每 100 ms 檢查一次，每次最多累計 200 ms。閘道被暫停或排不到 CPU 時，對方送來的訊息可能還沒讀，這段時間不算對方沒有回應。
+
+#### 由我方重置 FIX 序號 {#reset-seq}
+
+`ctl <tag> reset-seq FIX [--force] [--operator N]` 讓閘道以 `ResetSeqNumFlag=Y`、序號 1 重新登入，不需要結束程序。系統不會自己這樣做。
+
+::: warning 重置前先想清楚
+交易所已送出、我方還沒收到的回報，重置後**無法再補送**。
+:::
+
+| 重置後的對帳 | 內容 |
+| :--- | :--- |
+| 補得回來 | 哪些委託還在場上。已不在場上的單結案並釋放曝險，還需要的撤單重送 |
+| 補不回來 | 閘道與 drop copy 都沒收到的成交。對帳不比對成交，部位會少算 |
+
+**步驟。**
+
+1. 和交易所確認雙方都同意重置。
+2. 執行 `ctl <tag> reset-seq FIX`。指令會先列出上面的後果，再等待結果，最多約 7 秒。
+3. 結果是 `done` 時，閘道先對帳，完成後才送新單。送過的委託一律不補送；對帳完成前，未確認的單持續占用風控額度。
+4. 用 `ctl <tag> status` 查看部位差額，並和交易所核對部位。
+
+**連線正常時會拒絕**，因為重置會放棄還在路上的回報。確定要做才加 `--force`；連線會中斷一次，之後照常對帳。
+
+| 結果 | 閘道的狀態 | 結束碼 |
+| :--- | :--- | :--- |
+| `done` | 對帳後恢復交易 | 0 |
+| `FAILED, venue refused the sequence reset`：對方回 `Logout` 或 `Reject` | 停止，不再登入 | 4 |
+| `FAILED, venue did not answer the sequence reset`：5 秒內沒有回應 | 停止，不再登入 | 4 |
+| `FAILED, venue did not confirm the sequence reset`：登入回覆不帶 `ResetSeqNumFlag=Y`，無法確定對方的序號 | 送出 `Logout` 後停止，不再登入 | 4 |
+| `FAILED, the gateway restarted before the venue answered` | 新程序以舊序號登入一次 | 4 |
+| `refused`：連線正常，或上一次重置還沒有結果 | 不變 | 4 |
+| 閘道沒有回應，沒有送出任何訊息 | 不變 | 5 |
+| 目標或參數錯誤；`OUCH` 沒有自己的序號可重置 | 不變 | 1 |
+
+失敗時保留重置前的序號，問題排除後可以再執行一次。停止期間另一條連線照常交易；但 FIX 上結果不明的單仍算場上掛單，市價越過它的價位時，另一條連線的反向新單會因自成交防護被拒絕。
+
+操作人員編號、時間（UTC）、重置前後的下一個序號與結果都會寫進 supervisor 記錄；`ctl <tag> status` 顯示最近一次：
+
+```
+session FIX sequence reset by operator 7 at 2026-12-25T06:40:12Z: done; next numbers out=812 in=1450 -> out=2 in=2
+```
+
+#### ExecID 重複使用 {#exec-reuse}
+
+交易所重啟後可能從頭編 `ExecID`。只比編號的話，新成交會被當成重複而丟掉，部位因此少算。core 在編號（依交易所區分）已經出現過時，會再比對訂單與內容：
+
+| 情況 | 處理 |
+| :--- | :--- |
+| 同一張單，內容相同 | 重複，不再計入。改單前後的所有單號都視為同一張單 |
+| 另一張單，屬於同一個交易所，而且剩餘數量足夠 | 新的成交，計入部位。兩筆成交都記住，之後任何一筆再送來都不重複計 |
+| 同一張單，但數量、價格、方向或剩餘數量不同 | 衝突，**不計入**並告警。可能是重用編號，也可能是交易所更正成交 |
+| 訂單紀錄已回收、屬於另一個交易所，或超過該單剩餘的數量 | 衝突，**不計入**並告警 |
+
+- 我方單號不會重複使用，所以單號不同就一定是另一筆成交。不以會話或交易日區分，因為重新連線後，補送與 drop copy 仍會送來先前會話的成交。
+- 任一來源沒有提供的欄位不拿來比較。OUCH 的成交回報沒有方向，就是這種情況。
+- 已結案的單，剩餘數量以「交易所可能已經成交、core 還沒看到」的數量計算，不當成 0。
+
+有衝突時，部位可能少算那幾筆。狀態會一直顯示次數與最近一筆兩邊的內容，core 換手或重新啟動後仍在：
+
+```text
+EXEC ID CONFLICT: 1 fill(s) NOT counted, the position may be wrong by them. Last 3 s ago: OUCH ExecID 7, same order, other content: before order 281474976710664 BUY 3 at 100010, 7 left; now order 281474976710664 BUY 4 at 100010, 6 left (not counted)
+```
+
+請向交易所核對這筆成交。漏計的部分也會出現在[部位差額](/specs/journal-backpressure#position-diff)，而且先前的確認會失效。
+
+**容量。** core 記住 65,536 個編號。附近沒有空位時，最早占用該位置的編號會被淘汰，狀態的 `ids no longer remembered` 會增加。被淘汰的成交若之後再送來，會被當成新成交：該單已沒有剩餘數量時不會多計，還有剩餘時會重複計入，並出現在部位差額。單日成交接近這個數量時應加大 `kDedupCap`。
 
 ### 帳戶與連線的訊息上限 {#message-limits}
 交易所限制每個帳戶、每條連線每秒可以送多少筆訊息，超過就拒收。節點可以分別設定兩個上限，新單、改單、撤單都計入。**預設不限**，此時決策和沒有這個功能時完全相同，延遲的 P50、P99、P99.9 也不變（單程序平均約多 0–4 ns，視編譯器排列程式碼的位置而定）。

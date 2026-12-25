@@ -15,6 +15,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "llts/hal/shm_device.hpp"
@@ -221,13 +222,15 @@ LLTS_TEST(exits_early) { ends_by_itself("exit", 0); }
 LLTS_TEST(crash) { ends_by_itself("crash", 128 + SIGSEGV); }
 
 LLTS_TEST(killed) {
-    for (const char* how : {"killed", "booting"}) {
+    // What is kept names a file the node has by then: md-gw opens its own before Stage 3 ("killed" waits for
+    // Stage 5), journald before Stage 1 ("booting"). A node that stops in Stage 2 never starts md-gw.
+    for (const auto& [how, file] : {std::pair{"killed", "/market/"}, std::pair{"booting", "/journal/"}}) {
         Victim v(how);
         LLTS_REQUIRE(v.start(how));
         ::kill(v.pid, SIGKILL);
         (void)test::wait_exit(v.pid);
         v.expect_gone(how, kSoon, true);
-        LLTS_EXPECT_TRUE(slurp(v.kept() / "README.txt").find("/market/") != std::string::npos);
+        LLTS_EXPECT_TRUE(slurp(v.kept() / "README.txt").find(file) != std::string::npos);
     }
 }
 

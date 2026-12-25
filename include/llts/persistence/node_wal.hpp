@@ -61,7 +61,8 @@ using Ring = ipc::ShmSpscRing;
 //   v11: md-gw follows a feed that starts over: MD_REQUEST carries the request id (8 bytes, was empty),
 //       MD_SNAPSHOT_HEADER that id and the MoldUDP64 session (64 bytes, was 40); new records MD_STALLED
 //       and MD_SILENT: the book is not valid any more because nothing new arrives
-constexpr uint64_t kVersion = 11;
+//   v12: an accepted position difference is a recorded UPDATE_PARAM and part of the core state
+constexpr uint64_t kVersion = 12;
 
 // Back-pressure policy, as fractions of the ring's frame capacity.
 constexpr uint64_t kAlertNum = 1, kAlertDen = 2;      // >= 50 %: alert (counted, logged)

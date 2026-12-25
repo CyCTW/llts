@@ -76,6 +76,10 @@ struct FixSessionStats {
 //   - MsgSeqNum lower than expected without PossDupFlag or a reset: nothing in the message counts (also
 //     not a ResendRequest), Logout, session closed. What still arrives on a closed session is ignored.
 //   - Logon with ResetSeqNumFlag=Y starts both directions over at 1; SequenceReset-Reset only goes up.
+//   - logon(now, true) asks for such a reset (an operator's decision, never made here). Only the venue's
+//     Logon with ResetSeqNumFlag=Y confirms it; until then the old numbers stay in FixSeqPersist, and
+//     they are back after a refusal, an answer without the flag, or none within kResetAnswerNs. The
+//     session is closed then.
 //   - Optional FixSeqPersist so a restarted gateway resumes its sequence numbers.
 //   - The session never logs on again by itself: when active() is false, down_reason() tells why, and the
 //     owner calls on_connect() + logon() (exec::ReloginTimer says when).
@@ -86,6 +90,8 @@ class FixSession {
     static_assert(is_power_of_two(StoreCapacity));
 
 public:
+    static constexpr uint64_t kResetAnswerNs = 5'000'000'000ULL;
+
     using SendFn = void (*)(void* ctx, const char* data, std::size_t len);
 
     explicit FixSession(FixSessionConfig cfg = {})
@@ -118,6 +124,7 @@ public:
     // decided on a market that is gone, and the reconciliation that follows a logon would take one that
     // arrives after it for lost. An acceptor's reports are still resent.
     void on_connect() noexcept {
+        end_reset();
         parser_->reset();
         state_ = FixSessionState::DISCONNECTED;
         down_ = SessionDown::NONE;
@@ -130,8 +137,15 @@ public:
 
     void logon(uint64_t now_ns, bool reset_seq = false) noexcept {
         if (reset_seq) {
-            restore_seqs(1, 1);
+            resetting_ = true;  // from here on nothing is persisted
+            old_out_ = next_out_;
+            old_in_ = next_in_;
+            reset_sent_ns_ = now_ns;
+            next_out_ = next_in_ = 1;
             resend_floor_ = 1;
+            resend_pending_ = false;
+            resend_target_ = 0;
+            down_ = SessionDown::RESETTING;
         }
         send_logon(now_ns, reset_seq);
         state_ = FixSessionState::LOGON_SENT;
@@ -200,6 +214,9 @@ public:
     // Liveness timer. Returns false if the peer is considered dead.
     bool on_timer(uint64_t now_ns) noexcept {
         if (state_ != FixSessionState::ACTIVE) {
+            if (resetting_ && now_ns - reset_sent_ns_ >= kResetAnswerNs) {
+                reset_failed(SessionDown::RESET_NO_ANSWER, now_ns);
+            }
             return true;
         }
         const uint64_t hb = cfg_.heartbeat_interval_ns;
@@ -253,8 +270,24 @@ private:
         return {a.data(), n};
     }
 
+    // Back to the numbers from before a reset that was not confirmed.
+    void end_reset() noexcept {
+        if (resetting_) {
+            resetting_ = false;
+            restore_seqs(old_out_, old_in_);
+        }
+    }
+    void reset_failed(SessionDown why, uint64_t now_ns) noexcept {
+        if (why == SessionDown::RESET_NO_FLAG) {
+            logout(now_ns);
+        }
+        end_reset();
+        state_ = FixSessionState::CLOSED;
+        down_ = why;
+    }
+
     void persist() noexcept {
-        if (persist_ != nullptr) {
+        if (persist_ != nullptr && !resetting_) {
             persist_->next_out_seq.store(next_out_, std::memory_order_relaxed);
             persist_->next_in_seq.store(next_in_, std::memory_order_relaxed);
         }
@@ -406,6 +439,19 @@ private:
         last_rx_ns_ = now_ns;
         test_req_outstanding_ = false;
 
+        if (LLTS_UNLIKELY(resetting_)) {
+            if (t == msg_type::Logout || t == msg_type::Reject) {
+                return reset_failed(SessionDown::RESET_REFUSED, now_ns);
+            }
+            if (t != msg_type::Logon) {
+                return;  // still from before
+            }
+            if (!m.flag(tag::ResetSeqNumFlag)) {
+                return reset_failed(SessionDown::RESET_NO_FLAG, now_ns);
+            }
+            resetting_ = false;
+        }
+
         if (t == msg_type::Logon) {
             ++stats_.logons_received;
             bool answer = false;
@@ -431,8 +477,9 @@ private:
             }
             state_ = FixSessionState::ACTIVE;
             if (!cfg_.initiator || answer) {
-                // Acceptor answers every Logon (also a re-logon from a restarted initiator).
-                send_logon(now_ns, answer);
+                // Acceptor answers every Logon (also a re-logon from a restarted initiator), and confirms
+                // a reset.
+                send_logon(now_ns, m.flag(tag::ResetSeqNumFlag));
             }
             down_ = SessionDown::NONE;
         }
@@ -566,6 +613,9 @@ private:
     uint64_t breaks_{0};
     uint64_t too_low_seq_{0};
     bool reset_sent_{false};
+    bool resetting_{false};  // our Logon with ResetSeqNumFlag=Y is not answered yet
+    uint64_t reset_sent_ns_{0};
+    uint64_t old_out_{1}, old_in_{1};
     uint64_t last_tx_ns_{0};
     uint64_t last_rx_ns_{0};
     bool test_req_outstanding_{false};

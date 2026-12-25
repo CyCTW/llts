@@ -18,6 +18,7 @@
 #include "llts/ha/ha_fencing.hpp"
 #include "llts/protocol/canonical_events.hpp"
 #include "llts/risk/rate_window.hpp"
+#include "llts/supervisor/position_check.hpp"
 
 namespace llts::sup {
 
@@ -493,6 +494,36 @@ void gw_apply_report(GwOrderView& view, const protocol::ExecutionReport& r, OnTe
 
 inline constexpr uint64_t kNodeMagic = 0x4C4C54534E4F4445ULL;  // "LLTSNODE"
 
+// ctl reset-seq: an operator starts the sequence numbers of a FIX session over. ctl writes the request
+// (holding cli_owner), the gateway answers; it never does this by itself.
+enum class SeqResetResult : uint32_t {
+    NONE = 0,
+    SENT = 1,        // the Logon is out; the session is down until it is answered
+    DONE = 2,
+    FAILED = 3,      // SeqReset::reason tells why; the session stays down
+    SESSION_UP = 4,  // refused: the session works (unless forced)
+    BUSY = 5,        // refused: another reset is not answered yet
+    EXPIRED = 6,     // the gateway was not running when it was asked for
+};
+struct SeqReset {
+    static constexpr uint64_t kMaxAgeNs = 2'000'000'000ULL;
+    std::atomic<uint64_t> request{0};
+    std::atomic<uint64_t> asked_ns{0};
+    std::atomic<uint64_t> operator_id{0};
+    std::atomic<uint32_t> force{0};
+    // The gateway:
+    std::atomic<uint64_t> taken{0};   // the request it has decided on
+    std::atomic<uint32_t> result{0};  // SeqResetResult: SENT or why not
+    // The last one that was sent: SENT, DONE or FAILED (exec::SessionDown), operator, time (UTC, s), numbers.
+    std::atomic<uint32_t> outcome{0};
+    std::atomic<uint32_t> reason{0};
+    std::atomic<uint64_t> by{0};
+    std::atomic<uint64_t> at_utc{0};
+    std::atomic<uint64_t> old_out{0}, old_in{0};
+    std::atomic<uint64_t> new_out{0}, new_in{0};
+    std::atomic<uint64_t> finished{0};  // DONE or FAILED so far
+};
+
 // One order session as its ord-gw sees it, for `ctl <tag> status` and the supervisor's log.
 struct GwSession {
     std::atomic<uint32_t> down_reason{0};   // exec::SessionDown, 0 while the session is up
@@ -501,6 +532,7 @@ struct GwSession {
     std::atomic<uint64_t> logons{0};        // logins sent since the node started
     std::atomic<uint64_t> logons_at_loss{0};
     std::atomic<uint64_t> last_rx_ns{0};    // last message from the venue
+    SeqReset reset{};
 };
 
 // The market data feed as md-gw sees it, for `ctl <tag> status` and the supervisor's log.
@@ -755,6 +787,8 @@ struct NodeControl {
     std::atomic<uint32_t> journal_cancel_only{0};
     std::atomic<uint32_t> journal_fault{0};
     std::atomic<uint32_t> journal_recovery_ready{0};
+    std::atomic<uint32_t> recovery_wait{0};       // core, in CANCEL_ONLY: RecoveryWait bits
+    std::atomic<uint64_t> recovery_since_ns{0};   // ... since then; 0 = not in CANCEL_ONLY
     std::atomic<uint32_t> core_done{0};
     alignas(kCacheLineSize) std::atomic<uint64_t> journal_appended{0};
     std::atomic<uint64_t> journal_durable{0};
@@ -766,8 +800,8 @@ struct NodeControl {
     std::atomic<uint32_t> raw_done{0};
 
     // Readiness gates
-    std::atomic<uint32_t> md_synced{0};
-    std::atomic<uint32_t> session_active[kNumVenues]{};
+    alignas(kCacheLineSize) std::atomic<uint32_t> md_synced{0};  // on its own: core and md-gw look at it in every loop
+    alignas(kCacheLineSize) std::atomic<uint32_t> session_active[kNumVenues]{};
     std::atomic<uint32_t> core_replayed{0};
     std::atomic<uint32_t> core_reconciled{0};
     std::atomic<uint64_t> core_unknown_orders{0};       // RSK-03: live count (replay / link down / ack timeout)
@@ -795,6 +829,21 @@ struct NodeControl {
     // Exchange-side truth published by exchange-sim
     std::atomic<int64_t> venue_net_fill[kNumVenues]{};       // since exchange-sim (re)started: a restart loses its trades
     std::atomic<int64_t> venue_net_fill_ever[kNumVenues]{};  // over all restarts (tests)
+    VenueFillInHand venue_fill_in_hand[kNumVenues]{};
+    VenuePosition venue_position[kNumVenues]{};
+    PositionReport position_report[kNumVenues][kNodeInstruments]{};  // written by core
+    ExecReuseReport exec_reuse{};                                    // written by core
+    // Fault injection: the venues give no position; a venue trades N (signed) and nobody is told.
+    std::atomic<uint32_t> fault_sim_no_positions{0};
+    // How the FIX venue answers a Logon with ResetSeqNumFlag=Y: 0 as it should, 1 Logout, 2 not at all,
+    // 3 with a Logon without the flag.
+    std::atomic<uint32_t> fault_sim_reset_answer{0};
+    // The venues use the ExecIDs from 1 on again after a restart; the next N drop copies of a venue for
+    // fills of two or more say one less than was traded.
+    std::atomic<uint32_t> fault_sim_reuse_exec_ids{0};
+    std::atomic<uint32_t> fault_sim_wrong_drop_copy[kNumVenues]{};
+    std::atomic<int32_t> fault_sim_untold_fill[kNumVenues]{};
+    std::atomic<uint32_t> fault_sim_die_in_fill{0};  // 1-4: killed at that point of the next fill it books
     std::atomic<uint64_t> venue_last_order[kNumVenues][kCoreStrategySlots]{};  // highest sequence accepted per strategy
     exec::fix::FixSeqPersist sim_fix_seq{};                  // exchange-sim's side of the FIX session
     std::atomic<uint64_t> venue_acks[kNumVenues]{};
@@ -823,6 +872,9 @@ struct NodeControl {
     // Continue sending idle MoldUDP64 heartbeats to expose any loss at the tail.
     std::atomic<uint32_t> sim_pause{0};
     std::atomic<uint32_t> sim_frozen{0};     // exchange-sim: final counters published, no more MD
+    std::atomic<uint32_t> sim_md_restart{0};   // SimMdRestart bits, read when exchange-sim starts
+    std::atomic<uint64_t> sim_md_next_seq{1};  // of the last packet exchange-sim put on the lines, written with each
+    std::atomic<uint32_t> sim_md_session{1};   // number in exchange-sim's MoldUDP64 session
     std::atomic<uint64_t> sim_msgs{0};       // ITCH messages generated (venue 0 feed)
     std::atomic<uint64_t> sim_packets{0};
     std::atomic<uint64_t> sim_lost_both_msgs{0};  // messages lost on BOTH lines (drop and/or pipe full)
@@ -836,9 +888,6 @@ struct NodeControl {
     std::atomic<uint64_t> md_dup_msgs{0};
     std::atomic<uint64_t> md_stale_published{0};  // RSK-02: FLAG_STALE snapshots published by md-gw
     MdFeed md_feed;
-    std::atomic<uint32_t> sim_md_restart{0};   // SimMdRestart bits, read when exchange-sim starts
-    std::atomic<uint64_t> sim_md_next_seq{1};  // of the last packet exchange-sim put on the lines
-    std::atomic<uint32_t> sim_md_session{1};   // number in exchange-sim's MoldUDP64 session
     // md-gw falls behind as on a busy machine: it stands still for N ms (but for its heartbeat), and then
     // works off what has piled up at 1.5 times the rate of the feed, slowly getting faster. 0 again when it has caught up.
     std::atomic<uint32_t> fault_md_gw_lag_ms{0};

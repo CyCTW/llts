@@ -3,7 +3,7 @@
 本章規定 `llts_node` 多程序節點的**持久化與重播契約**：core 的單一寫入者 WAL 如何在 journald 變慢、停止或被殺時維持「不丟失、不覆寫、可驗證」，行情如何由 md-gw 獨立記錄，以及離線重播到底驗證了什麼、沒驗證什麼。
 
 ::: info 適用範圍與版本
-本章描述的是**目前已實作**的行為（`include/llts/persistence/node_wal.hpp`、`node_market.hpp`、`node_decisions.hpp`、`node_replay.hpp`、`apps/llts_node.cpp`），capture 格式版本 `kVersion = 11`（較舊版本的 capture 以 `VERSION` 拒絕重播，見[版本與相容性](#capture-version)）、分段格式 `kSegFormatVersion = 2`。標示「規劃」的段落尚未實作。
+本章描述的是**目前已實作**的行為（`include/llts/persistence/node_wal.hpp`、`node_market.hpp`、`node_decisions.hpp`、`node_replay.hpp`、`apps/llts_node.cpp`），capture 格式版本 `kVersion = 12`（較舊版本的 capture 以 `VERSION` 拒絕重播，見[版本與相容性](#capture-version)）、分段格式 `kSegFormatVersion = 2`。標示「規劃」的段落尚未實作。
 :::
 
 ---
@@ -77,7 +77,7 @@ stateDiagram-v2
     ARMED --> CANCEL_ONLY: journald 停止 (心跳 ≥ 500 ms 且有待寫紀錄)
     CANCEL_ONLY --> DRAINED: lag = 0
     DRAINED --> RECONCILING: core 對兩個 venue 重新對帳
-    RECONCILING --> READY: 本地與 venue 皆無在途單\n且部位 = venue 成交淨額
+    RECONCILING --> READY: 本地與 venue 皆無在途單\n且沒有未確認的部位差額
     READY --> ARMED: 屏障之後簽發的 ARM_TRADING
     CANCEL_ONLY --> FAULT: ring 全滿 → GAP
     FAULT --> FAULT: 只撤單與回報；不在本次 capture 內恢復
@@ -95,11 +95,46 @@ stateDiagram-v2
 
 - `journal_fault == 0`（GAP 或 IO 錯誤永不在程序內恢復）。
 - lag 歸零後，core **重新**向兩個 ord-gw 對帳，且仍保持 lag < 25 %、journald 心跳新鮮。
-- 本地在途單 = 0、兩個 venue 的在途客戶單 = 0、core 部位 = venue 成交淨額（exchange-sim drop copy，外部真相）。
+- 本地在途單 = 0、兩個 venue 的在途客戶單 = 0。
+- 每個 venue 的 core 部位都等於該 venue 的成交淨額，或差額已由操作人員[確認](#position-diff)。
 - md-gw `BOOK_SYNCED`、兩個 session 皆 ACTIVE。
 - `ARM_TRADING` 的簽發時間晚於 core 宣告 `journal_recovery_ready` 時記下的**屏障**：任何在降級前排隊、或在恢復判斷前簽發的舊 ARM 都會被記為 `CONTROL_IGNORED`，不會意外解鎖。
 
 supervisor 看到 `journal_recovery_ready` 後每 100 ms 最多請求一次 ARM，結果（套用或忽略）都寫進 WAL。
+
+停在 `CANCEL_ONLY` 時，`ctl <tag> status` 與 supervisor 的記錄會列出還在等什麼：
+
+```text
+CANCEL_ONLY for 5.2 s, waiting for: [position difference not accepted]
+position OUCH instrument=1  here=50 venue=33  difference=+17 NOT ACCEPTED  compared 0.0 s ago
+position FIX  instrument=1  here=-4 venue=-4  difference=+0 ok  compared 0.0 s ago
+```
+
+### 部位差額與人工確認 {#position-diff}
+
+對帳只比對場上委託。閘道與 drop copy 都漏掉的成交，只有比較部位才看得出來，所以有未確認的差額時不會自動恢復。最常見的原因是交易所重啟後遺失了先前的成交記錄，這種差額不會自己消失。
+
+**處理步驟。**
+
+1. 看狀態的差額（這裡的部位減去交易所的成交淨額），並向交易所或結算單位核對實際部位。
+2. 核對無誤後輸入同一個數字：`llts_node ctl <tag> accept-diff OUCH 17`。
+3. 其他恢復條件都成立時，節點會自行恢復。
+
+不必等到停住才確認。交易所重啟、對帳完成後，交易中就能查看並確認，之後發生反壓時便會自動恢復。
+
+**確認的效力。**
+
+- core 收到指令時以當下的數字重新比對，不符就拒絕並顯示目前的數字。連線中斷、正在對帳、有結果不明的委託，或差額還在變動時也會拒絕。
+- 只解除部位差額這一項。不修改 core 的部位，也不解除人工 kill、虧損 kill、`DISARM` 或其他停止原因。
+- 只對這一個數字、這個交易所的這份成交記錄有效。差額改變或交易所再次重啟，確認就失效；之後差額變回原來的數字，也要重新確認。
+- 每個交易所分開確認，一正一負不會互相抵銷。節點目前只交易一個商品；紀錄格式與 `--instrument` 選項可以容納多個。
+- 寫進 WAL（時間、交易所、商品、數字、操作人員），core 換手與重新啟動後仍有效，離線重播結果相同。整個節點冷啟動會建立新的 capture，部位從 0 開始，確認不會沿用。
+
+**比較的時點。** 交易中一直有成交在途，直接相減會看到短暫的差額。因此只在一致的時點比較：交易所把成交淨額和對應的 drop copy 一起更新，core 讀完這個交易所的所有 drop copy 之後才相減。差額維持 200 ms 不變才會顯示、告警或接受確認；`compared` 是上一次比較的時間。
+
+::: warning 接真實交易所時的限制
+交易所的成交淨額目前由模擬交易所提供。真實交易所需要累計成交或部位查詢才能做這個檢查。沒有這項資料時，狀態顯示 `the venue gives no figures: CANNOT BE COMPARED`，不會當成沒有差額；反壓後也不會自動恢復，需要核對部位後重新啟動節點。
+:::
 
 **啟動期間的反壓**：第 5 階段完成解鎖之前，supervisor 不會因為反壓解除而請求 ARM；交易維持未解鎖，由第 5 階段最後一步統一送出。那一步每 200 ms 重送，直到 core 接受，因此啟動期間發生過反壓也不會卡在未解鎖（`tests/test_boot_arm_gate.cpp`）。
 
@@ -129,7 +164,7 @@ supervisor 看到 `journal_recovery_ready` 後每 100 ms 最多請求一次 ARM�
 ### journald 複寫與 core 快照（SUP-04，組 C 決議 5）
 
 - **複寫**：每次 group commit 成功、公布 `journal_durable` 之後，journald 把剛持久化的 frame 推給每個**非主 core** slot 的複寫 ring（`rpl0` 給 slot 7、`rpl1` 給 slot 10），再釋放 `jtp` 槽位。複寫不阻塞：ring 滿時丟棄並計入 `ha_repl_dropped`。熱備發現序號跳號時，用 `apply_durable(dir, from, through)` 從磁碟補讀（最多每 20 ms 一次）。因為先公布持久化序號才推送，熱備收到的任何 frame 都已經在磁碟上。
-- **快照**：熱備每 `--snapshot-every N` 筆（預設 200,000）把整個 core 狀態（`MultiStrategyCore` 全部表、SOR、ghost/orphan、drop copy 計數、`local_seq`、epoch 等）寫成 `snapshot/core-<wal_seq>.snap`。寫入順序是暫存檔、`fsync`、`rename`、目錄 `fsync`，只保留 2 份。標頭帶 capture id、WAL 序號、payload FNV-1a 與 core 狀態 CRC；載入時任一項不符就改用前一份。快照格式版本為 3（版本 2 的委託多一個 `cancel_owed` 旗標；版本 3 加上帳戶與連線的訊息名額，以及委託的撤單決定時間），其他版本的快照會被略過、改從完整 WAL 還原。對帳進行中的狀態不寫快照。
+- **快照**：熱備每 `--snapshot-every N` 筆（預設 200,000）把整個 core 狀態（`MultiStrategyCore` 全部表、SOR、ghost/orphan、drop copy 計數、`local_seq`、epoch 等）寫成 `snapshot/core-<wal_seq>.snap`。寫入順序是暫存檔、`fsync`、`rename`、目錄 `fsync`，只保留 2 份。標頭帶 capture id、WAL 序號、payload FNV-1a 與 core 狀態 CRC；載入時任一項不符就改用前一份。快照格式版本為 4（版本 2 的委託多一個 `cancel_owed` 旗標；版本 3 加上帳戶與連線的訊息名額，以及委託的撤單決定時間；版本 4 加上確認過的部位差額、每個交易所的部位，以及已計入成交的內容），其他版本的快照會被略過、改從完整 WAL 還原。對帳進行中的狀態不寫快照。
 - **等價性**：`core_snapshot_plus_suffix_equals_full_history` 驗證「載入快照 + 套用其後紀錄」與「從頭套用」得到逐位元組相同的狀態與相同的輸出。
 
 ---
@@ -153,11 +188,12 @@ supervisor 看到 `journal_recovery_ready` 後每 100 ms 最多請求一次 ARM�
 | 9 | 紀錄配置與版本 8 相同；`RECON_ROW` 的 `exec_id` 是它所回覆的對帳請求編號；`ADOPT_ORDER` 的訂單若是 core 已結案的單，代表重新納管；已結案的單收到成交時仍計入部位；交給策略的回報帶有買賣方向 | 版本 8 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`。每次冷啟動都建立新 capture，升級不需轉檔 |
 | 10 | 紀錄配置與版本 9 相同；撤單被以 `UNKNOWN_ORDER` 拒絕而 core 仍認為單子在場時，不當作撤單結束，等待後要求對帳；`UPDATE_PARAM` 新增 target 6（等待時間，ns） | 版本 9 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`。每次冷啟動都建立新 capture，升級不需轉檔 |
 | 11 | 行情[重新開始](/specs/core-modules#feed-restart)時丟棄舊簿並重建：`MD_REQUEST` 帶請求編號（8 B，之前沒有內容），`MD_SNAPSHOT_HEADER` 增加請求編號與 MoldUDP64 session（64 B，之前 40 B）；新增 `MD_STALLED`、`MD_SILENT`，表示因為沒有新行情而不再同步。core 的紀錄與決策不變 | 版本 10 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION`。每次冷啟動都建立新 capture，升級不需轉檔 |
+| 12 | 操作人員[確認的部位差額](#position-diff)記為 `UPDATE_PARAM`，並成為 core 狀態與快照的一部分；快照另外保存每個交易所的部位。`exec_id` 相同但屬於另一張單的成交[會計入](/specs/core-modules#exec-reuse)，之前會丟掉 | 版本 11 的 capture 須用當時的執行檔重播；新執行檔回報 `VERSION` |
 
 每次 supervisor 冷啟動（`boot_epoch` 遞增）建立一個**不可重用**的 capture 目錄：
 
 ```text
-<run-dir>/capture-<boot_epoch>/manifest   llts-capture version=11 capture_id=… boot_epoch=… ring_frames=…
+<run-dir>/capture-<boot_epoch>/manifest   llts-capture version=12 capture_id=… boot_epoch=… ring_frames=…
 <run-dir>/capture-<boot_epoch>/journal/   core WAL（journald 寫）
 <run-dir>/capture-<boot_epoch>/market/    md-gw 原始輸入（md-gw 自己寫）
 <run-dir>/journal、<run-dir>/market        相容用 symlink，指向目前的 capture

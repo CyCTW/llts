@@ -165,8 +165,14 @@ LLTS_TEST(silent_feed_shows_and_stops_new_orders) {
     const std::string s = n.status();
     LLTS_EXPECT_TRUE(has(s, "market data  DOWN") && has(s, "synced=0") && has(s, "reason: no packets on either line"));
     LLTS_EXPECT_TRUE(has(slurp(n.log_path), "no packets on either line"));
+    // md-gw writes md_synced only if it is not right: it must notice what somebody else has left there.
+    n.nc->md_synced.store(1);
+    LLTS_EXPECT_TRUE(wait_for(1'000, [&] { return n.nc->md_synced.load() == 0; }));
     LLTS_REQUIRE(n.trades());
     LLTS_EXPECT_TRUE(synced(n));
+    n.nc->md_synced.store(0);
+    LLTS_EXPECT_TRUE(wait_for(1'000, [&] { return synced(n); }));
+    LLTS_REQUIRE(n.trades());
     LLTS_EXPECT_EQ(restarts(n), before);
     n.finish();
 }
