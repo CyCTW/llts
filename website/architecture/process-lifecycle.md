@@ -99,7 +99,7 @@ flowchart TB
 | `kill --strategy N` | 同上 | 停用一個策略：不再送新單，並[撤掉它的所有掛單](/specs/core-modules#strategy-stop)。指令等到掛單歸零（它有硬體規則時也等額度收回）才以 0 結束；時間到了還沒清完就顯示 `NOT DONE` 與剩餘數量，以 6 結束，節點會繼續撤。同一程序的其他成員不受影響 |
 | `kill` / `kill --instrument N` | 同上 | 全域或單一商品停止送新單。**已掛出的單仍在場上，仍可能成交**；要撤掉全部掛單請用 `estop` |
 | `restore` | 同上 | 解除上面三種 `kill`（範圍參數相同），需授權 |
-| `reconcile VENUE` | 同上 | 對該 venue 發起三方對帳 |
+| `reconcile OUCH\|FIX` | 同上 | 對該 venue 發起三方對帳（也可寫 0 或 1） |
 | `estop` | `oob_kill` + CLI 信箱 → ctrl → core | 急停（組 C 決策 8，混沌 S14N）：先立 OOB kill 關閉所有出口閘門，再經 ctrl 送 `CANCEL_ALL`，core 解除武裝並撤銷所有在場單；恢復需 `oob-reset` 再 `arm` |
 | `accept-diff OUCH\|FIX N` | CLI 信箱 → ctrl → core | 確認部位差額（`UPDATE_PARAM`），見[部位差額與人工確認](/specs/journal-backpressure#position-diff) |
 | `reset-seq FIX [--force]` | CLI 信箱鎖 → `NodeControl` → ord-gw 1 | 以 `ResetSeqNumFlag=Y` 重新登入，後果與步驟見[由我方重置 FIX 序號](/specs/core-modules#reset-seq) |
@@ -185,6 +185,10 @@ supervisor 的結束碼：
 **子程序不理會這三種訊號。** Ctrl-C 會送給終端裡的每一個程序；子程序若跟著結束，就沒有人撤單了。它們只聽 supervisor 的指示。要演練單一程序當掉，請用 `kill -9`。
 
 **急停不依賴這條路徑。** 停止卡住或 supervisor 沒有反應時，`ctl estop` 與 `ctl oob-kill` 照常有效。
+
+### 啟動參數檢查
+
+`llts_node` 的每個子指令都會先檢查參數，有錯就不啟動、不送出任何指令，以 1 結束並指出是哪一個參數：不認得的參數、缺少值、不是數字、超出範圍，或同一個參數給了兩個不同的值。給兩次相同的值可以。
 
 
 ---

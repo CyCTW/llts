@@ -78,8 +78,7 @@ struct Node {
         std::vector<std::string> args{"-c", "exec \"$0\" \"$@\" > " + log_path + " 2>&1", LLTS_NODE_PATH, "supervisor",
                                       "--tag", tag, "--run-dir", run_dir, "--strategy-leash-ms", "5000",
                                       "--quote-interval-us", "2000"};
-        args.insert(args.end(), extra.begin(), extra.end());
-        sup = spawn_exe("/bin/sh", args, own_group);
+        sup = spawn_exe("/bin/sh", with_options(std::move(args), extra), own_group);
         const std::string ctl_name = "/l" + tag + "_ctl";
         if (sup <= 0 || !wait_for(30'000, [&] {
                 if (!ctl.valid() && !ctl.attach(ctl_name.c_str(), sizeof(NodeControl), false)) {

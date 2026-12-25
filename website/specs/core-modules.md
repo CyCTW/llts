@@ -621,12 +621,12 @@ limits: account=100/s connection=100/s  cancels unsent=422 (OUCH=422 FIX=0) all_
   | 停用的原因 | 範圍 | 如何恢復 |
   | :--- | :--- | :--- |
   | 程序當掉或卡死 | 該程序的所有成員 | supervisor 重啟程序、舊委託清完後自動恢復 |
-  | 虧損上限、連續拒單熔斷 | 該策略 | `ctl arm --strategy N` |
-  | `ctl kill --strategy N` | 該策略 | `ctl restore --strategy N` |
+  | 虧損上限、連續拒單熔斷 | 該策略 | `ctl <tag> arm --strategy N` |
+  | `ctl <tag> kill --strategy N` | 該策略 | `ctl <tag> restore --strategy N` |
   | 群組看門狗停用成員（回呼太久） | 該成員 | 重啟程序；撤單由宿主送出，每秒重試一次 |
 
   在場、尚未回應、改單中（撤改單後存活的那張）與 `UNKNOWN` 的單都會撤。撤單被交易所拒絕時每秒再送一次；斷線期間單子為 `UNKNOWN`，重連對帳後若仍在場就再撤，直到歸零。檢查跟著 ack 逾時掃描（每 100 ms），策略沉默時由時鐘紀錄推進，所以重播與熱備的結果相同。`ctl status` 顯示被停用的策略與剩餘掛單數，supervisor 日誌在停用、清完與 5 秒仍未清完時各記一次。
-- **策略急停只有操作員能解除** {#strategy-kill}：虧損上限（`--max-loss-ticks`）或連續拒單熔斷觸發後，該策略不能再下新單或改單，撤單照常。只有 `llts_node ctl arm --strategy N` 能解除。supervisor 在程序重啟後自動送的策略 ARM 只結束 `STRATEGY_FAULTED`，不會解除急停；解除過的急停在重啟後也不會再出現。
+- **策略急停只有操作員能解除** {#strategy-kill}：虧損上限（`--max-loss-ticks`）或連續拒單熔斷觸發後，該策略不能再下新單或改單，撤單照常。只有 `llts_node ctl <tag> arm --strategy N` 能解除。supervisor 在程序重啟後自動送的策略 ARM 只結束 `STRATEGY_FAULTED`，不會解除急停；解除過的急停在重啟後也不會再出現。
   - 解除時持倉與損益不歸零。若虧損仍超過上限，下一筆雙邊行情會立即再次觸發，需先處理部位或以較高的上限重新啟動節點。
   - 整個節點冷啟動會建立新的 capture，不帶入前一次的部位與急停。
 - **閘道端 fencing**：`ord-gw` 在每筆 `ORDER_INTENT` 送上線前用 `ha::FencingGate` 檢查 `fence_epoch_of(header.seq)`。舊 epoch 的 NEW 回 `REJECTED`，CANCEL/REPLACE 回 `CANCEL_REJECTED`，計入 `gw_stale_epoch_rejects[v]`。`ord-gw` 先讀取目前 epoch、再確認 `orq` 已清空，才公布 `gw_fenced_epoch[v]`。

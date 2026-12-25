@@ -129,7 +129,7 @@ LLTS_TEST(lost_trades_hold_the_recovery_until_accepted) {
     LLTS_EXPECT_TRUE(state(n, v) == PositionState::OPEN && cancel_only(n));
     LLTS_EXPECT_EQ(n.command(std::string("accept-diff ") + kVenue[v] + " 1x"), 1);
     LLTS_EXPECT_EQ(n.command("accept-diff XYZ 1"), 1);
-    LLTS_EXPECT_EQ(n.command(std::string("accept-diff ") + kVenue[v] + " " + std::to_string(diff) + " --instrument 9"), 4);
+    LLTS_EXPECT_EQ(n.command(std::string("accept-diff ") + kVenue[v] + " " + std::to_string(diff) + " --instrument 9"), 1);
     accept_all(n);
     LLTS_EXPECT_TRUE(recovers(n, before));  // (that the position has not moved: finish())
     LLTS_EXPECT_TRUE(wait_for(5'000, [&] { return has(slurp(n.log_path), "CANCEL_ONLY is over"); }));

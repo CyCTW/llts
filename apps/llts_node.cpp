@@ -44,9 +44,11 @@
 //                          once (default 0 = no limit, B = 1). Cancels are not counted.
 //   --max-loss-ticks N     kill a strategy whose cash + position at the mid falls to -N ticks or below
 //                          (default 0 = off). Stays killed, also across core restarts and takeovers,
-//                          until `llts_node ctl arm --strategy SID`.
+//                          until `llts_node ctl <tag> arm --strategy SID`.
 //   --cancel-drain-ms N    a stop waits at most N ms until every order is confirmed as closed (default 10000).
 //   --replay               replay this boot's capture offline after shutdown and print the verdict.
+//
+// Wrong options are refused, by name (common/args.hpp).
 //
 // `llts_node ctl <tag> stop`, SIGINT (Ctrl-C), SIGTERM, SIGHUP and the end of --duration-ms all stop the node the
 // same way, see Supervisor::stop_node(). Exit code 6: orders may still be open at the venues, they are listed.
@@ -75,6 +77,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <bit>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -99,6 +102,7 @@
 #include <mach-o/dyld.h>
 #endif
 
+#include "llts/common/args.hpp"
 #include "llts/common/process_identity.hpp"
 #include "llts/common/silence.hpp"
 #include "llts/hal/shm_device.hpp"
@@ -6071,6 +6075,154 @@ struct Supervisor {
     }
 };
 
+std::vector<std::string> split(const std::string& v, char at) {
+    std::vector<std::string> parts(1);
+    for (const char c : v) {
+        if (c == at) {
+            parts.emplace_back();
+        } else {
+            parts.back() += c;
+        }
+    }
+    return parts;
+}
+
+// SIDE:OP:TRIGGER:QUOTA:QTY[:OFFSET]  e.g. buy:le:49990:20:5  (OP le watches asks, ge bids)
+bool parse_hw_rule(const std::string& v, sup::NodeControl::HwRuleConfig& rule) {
+    const std::vector<std::string> f = split(v, ':');
+    constexpr int64_t kMostPrice = 1'000'000'000'000;
+    int64_t trigger = 0;
+    int32_t quota = 0, qty = 0, offset = 0;
+    if (f.size() < 5 || f.size() > 6 || (f[0] != "buy" && f[0] != "sell") || (f[1] != "le" && f[1] != "ge") ||
+        !common::parse_number<int64_t>(f[2], trigger, -kMostPrice, kMostPrice) ||
+        !common::parse_number<int32_t>(f[3], quota, 1, 1'000'000'000) || !common::parse_number<int32_t>(f[4], qty, 1, quota) ||
+        (f.size() == 6 && !common::parse_number<int32_t>(f[5], offset, -1'000'000'000, 1'000'000'000))) {
+        return false;
+    }
+    const bool le = f[1] == "le";
+    rule.enabled = 1;
+    rule.side = static_cast<uint8_t>(f[0] == "sell" ? protocol::Side::SELL : protocol::Side::BUY);
+    rule.compare_op = static_cast<uint8_t>(le ? hal::CompareOp::LE : hal::CompareOp::GE);
+    rule.watch_side = static_cast<uint8_t>(le ? hal::WatchSide::ASK : hal::WatchSide::BID);
+    rule.trigger_px = trigger;
+    rule.quota = quota;
+    rule.order_qty = qty;
+    rule.price_offset = offset;
+    return true;
+}
+
+// Every option of `llts_node supervisor`. False: a.error() says which one is wrong.
+bool read_supervisor_options(common::Args& a, Supervisor& s, uint32_t& tag) {
+    constexpr uint64_t kYearMs = 366ULL * 86'400'000ULL, kHourMs = 3'600'000ULL, kHourUs = 3'600'000'000ULL, kMany = 1'000'000'000'000ULL;
+    uint64_t refused_cancel_wait_ms = s.refused_cancel_wait_ns / 1'000'000U, ouch_silence_ms = s.ouch_silence_ns / 1'000'000U,
+             rate_window_us = s.rate_window_ns / 1000U;
+    std::string v;
+    while (a.next()) {
+        if (a.text("--run-dir", s.run_dir) || a.number("--tag", tag, 0U, 0xFFFFFFU, 16) || a.flag("--spin", s.spin) ||
+            a.flag("--split-gateway-rx", s.split_gateway_rx) || a.flag("--chaos", s.chaos) || a.flag("--replay", s.replay_after) ||
+            a.number("--duration-ms", s.duration_ms, 0U, kYearMs) || a.number("--md-rate", s.md_rate, 0U, 100'000'000U) ||
+            a.number("--quote-interval-us", s.quote_interval_us, 0U, kHourUs) ||
+            a.number("--kill-drill", s.kill_drill, 0U, 1'000'000U) ||
+            a.number("--strategy-kill-drill", s.strategy_kill_drill, 0U, 1'000'000U) ||
+            a.number("--md-min-messages", s.md_min_messages, 0U, kMany) ||
+            a.number("--md-min-samples", s.md_min_samples, 0U, kMany) ||
+            a.number("--strategy-leash-ms", s.strategy_leash_ms, 1U, kHourMs) ||
+            a.number("--journal-delay-us", s.journal_delay_us, 0U, 60'000'000U) ||
+            a.number("--journal-stall-ms", s.journal_stall_ms, 0U, kHourMs) ||
+            a.number("--journal-stall-at-ms", s.journal_stall_at_ms, 0U, kYearMs) ||
+            a.number("--journal-flood", s.journal_flood, 0U, 10'000'000U) ||
+            a.number("--snapshot-every", s.snapshot_every, 1U, kMany) || a.number("--hw-wd-us", s.hw_wd_us, 10U, 3'600'000'000U) ||
+            a.number("--refused-cancel-wait-ms", refused_cancel_wait_ms, 0U, kHourMs) ||
+            a.number("--reject-breaker", s.reject_breaker, 0U, 1'000'000'000U) ||
+            a.number("--max-order-age-us", s.max_order_age_us, 0U, kHourUs) ||
+            // (the venue sends a heartbeat every second)
+            a.number("--ouch-silence-ms", ouch_silence_ms, exec::SilenceTimer::kMinLimitNs / 1'000'000U, kHourMs) ||
+            a.number("--account-rate", s.account_rate, 0U, risk::kMaxRateLimit) ||
+            a.number("--venue-rate", s.venue_rate, 0U, risk::kMaxRateLimit) ||
+            a.number("--cancel-reserve", s.cancel_reserve_pct, 0U, 99U) ||
+            a.number("--rate-window-us", rate_window_us, 1'000'000U, 60'000'000U) ||
+            a.number("--cancel-drain-ms", s.cancel_drain_ms, 0U, 600'000U) ||
+            a.number("--max-loss-ticks", s.max_loss_ticks, 0, static_cast<int64_t>(kMany))) {
+            continue;
+        }
+        if (a.name() == "--pause-limit-ms") {
+            constexpr uint64_t kLeastMs = sup::kPauseLimitMinNs / 1'000'000U;  // a busy machine pauses for less all the time
+            uint64_t ms = 0;
+            if (a.take(v) && ((common::parse_number<uint64_t>(v, ms, 0U, kHourMs) && (ms == 0 || ms >= kLeastMs)) ||
+                              a.bad(v, "0 (off) or " + std::to_string(kLeastMs) + " to " + std::to_string(kHourMs))) &&
+                a.once(a.name(), v)) {
+                s.pause_limit_ns = ms * 1'000'000U;
+            }
+            continue;
+        }
+        if (a.name() == "--jtp-slots") {
+            uint64_t n = 0;
+            if (!a.take(v)) {
+                break;
+            }
+            if (!common::parse_number<uint64_t>(v, n, 64U, 1ULL << 26U) || !std::has_single_bit(n)) {
+                a.bad(v, "a power of two, 64 to " + std::to_string(1ULL << 26U));
+            } else if (a.once(a.name(), v)) {
+                s.jtp_slots = n;
+            }
+        } else if (a.name() == "--hw-rule") {
+            if (a.take(v) && a.once(a.name(), v) && !parse_hw_rule(v, s.hw_rule)) {
+                a.bad(v, "buy|sell:le|ge:TRIGGER:QUOTA:QTY[:OFFSET], QTY at most QUOTA");
+            }
+        } else if (a.name() == "--strategy-rate") {
+            // [SID=]N[:BURST], repeatable; without SID it is the rate of every strategy not named
+            if (!a.take(v)) {
+                break;
+            }
+            const auto eq = v.find('=');
+            const bool named = eq != std::string::npos;
+            const std::vector<std::string> f = split(named ? v.substr(eq + 1) : v, ':');
+            std::size_t sid = 0;
+            uint64_t rate = 0;
+            uint32_t burst = 1;
+            if ((named && !common::parse_number<std::size_t>(v.substr(0, eq), sid, 0U, sup::kCoreStrategySlots - 1U)) || f.size() > 2 ||
+                !common::parse_number<uint64_t>(f[0], rate, 0U, 1'000'000'000U) ||
+                (f.size() == 2 && !common::parse_number<uint32_t>(f[1], burst, 1U, 1'000'000'000U))) {
+                a.bad(v, "[SID=]N[:BURST], SID 0 to " + std::to_string(sup::kCoreStrategySlots - 1U));
+            } else if (a.once(a.name() + (named ? " " + std::to_string(sid) : ""), named ? v.substr(eq + 1) : v)) {
+                for (std::size_t k = 0; k < s.rates.size(); ++k) {
+                    if (named ? k == sid : !s.rate_named[k]) {
+                        s.rates[k].given = true;
+                        s.rates[k].per_sec = rate;
+                        s.rates[k].burst = rate != 0 ? burst : 0;
+                        s.rate_named[k] = named;
+                    }
+                }
+            }
+        } else if (a.name() == "--strategy") {
+            // SID=NAME: run registry entry NAME in strategy slot SID
+            if (!a.take(v)) {
+                break;
+            }
+            const auto eq = v.find('=');
+            const std::string name = eq == std::string::npos ? std::string() : v.substr(eq + 1);
+            std::size_t sid = 0;
+            if (eq == std::string::npos || !common::parse_number<std::size_t>(v.substr(0, eq), sid, 0U, sup::kNumStrategies - 1U) ||
+                name.size() >= sup::kStrategyNameLen || sup::find_strategy(node_registry::kNodeStrategies, name) == nullptr) {
+                a.bad(v, "SID=NAME, SID 0 to " + std::to_string(sup::kNumStrategies - 1U) + " and NAME from `llts_node strategies`");
+            } else if (a.once(a.name() + " " + std::to_string(sid), name)) {
+                s.strategy_names[sid] = name;
+            }
+        } else {
+            a.unknown();
+        }
+    }
+    s.refused_cancel_wait_ns = refused_cancel_wait_ms * 1'000'000U;
+    s.ouch_silence_ns = ouch_silence_ms * 1'000'000U;
+    s.rate_window_ns = rate_window_us * 1000U;
+    return a.ok();
+}
+
+int refused(const char* command, const std::string& why) {
+    std::fprintf(stderr, "llts_node %s: %s\n", command, why.c_str());
+    return 1;
+}
+
 int supervisor_main(int argc, char** argv) {
     Supervisor s{};
     s.exe = self_exe_path(argv[0]);
@@ -6078,158 +6230,9 @@ int supervisor_main(int argc, char** argv) {
         return 1;
     }
     uint32_t tag = static_cast<uint32_t>(::getpid()) ^ static_cast<uint32_t>(xproc_now_ns());
-    for (int i = 2; i < argc; ++i) {
-        const std::string a = argv[i];
-        if (a == "--run-dir" && i + 1 < argc) {
-            s.run_dir = argv[++i];
-        } else if (a == "--tag" && i + 1 < argc) {
-            tag = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 16));
-        } else if (a == "--duration-ms" && i + 1 < argc) {
-            s.duration_ms = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--spin") {
-            s.spin = true;
-        } else if (a == "--split-gateway-rx") {
-            s.split_gateway_rx = true;
-        } else if (a == "--chaos") {
-            s.chaos = true;
-        } else if (a == "--md-rate" && i + 1 < argc) {
-            s.md_rate = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--quote-interval-us" && i + 1 < argc) {
-            s.quote_interval_us = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--kill-drill" && i + 1 < argc) {
-            s.kill_drill = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--strategy-kill-drill" && i + 1 < argc) {
-            s.strategy_kill_drill = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--md-min-messages" && i + 1 < argc) {
-            s.md_min_messages = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--md-min-samples" && i + 1 < argc) {
-            s.md_min_samples = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--strategy-leash-ms" && i + 1 < argc) {
-            s.strategy_leash_ms = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--jtp-slots" && i + 1 < argc) {
-            s.jtp_slots = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--journal-delay-us" && i + 1 < argc) {
-            s.journal_delay_us = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-        } else if (a == "--journal-stall-ms" && i + 1 < argc) {
-            s.journal_stall_ms = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--journal-stall-at-ms" && i + 1 < argc) {
-            s.journal_stall_at_ms = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--journal-flood" && i + 1 < argc) {
-            s.journal_flood = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--snapshot-every" && i + 1 < argc) {
-            s.snapshot_every = std::max<uint64_t>(1, std::strtoull(argv[++i], nullptr, 10));
-        } else if (a == "--hw-rule" && i + 1 < argc) {
-            // SIDE:OP:TRIGGER:QUOTA:QTY[:OFFSET]  e.g. buy:le:49990:20:5  (OP le watches asks, ge bids)
-            char side[8]{}, op[4]{};
-            long long trig = 0, off = 0;
-            int quota = 0, qty = 0;
-            const int n = std::sscanf(argv[++i], "%7[a-z]:%3[a-z]:%lld:%d:%d:%lld", side, op, &trig, &quota, &qty, &off);
-            if (n < 5 || quota <= 0 || qty <= 0 || qty > quota || (std::strcmp(op, "le") != 0 && std::strcmp(op, "ge") != 0)) {
-                std::fprintf(stderr, "bad --hw-rule %s (want SIDE:le|ge:TRIGGER:QUOTA:QTY[:OFFSET])\n", argv[i]);
-                return 2;
-            }
-            const bool le = std::strcmp(op, "le") == 0;
-            s.hw_rule.enabled = 1;
-            s.hw_rule.side = static_cast<uint8_t>(std::strcmp(side, "sell") == 0 ? protocol::Side::SELL : protocol::Side::BUY);
-            s.hw_rule.compare_op = static_cast<uint8_t>(le ? hal::CompareOp::LE : hal::CompareOp::GE);
-            s.hw_rule.watch_side = static_cast<uint8_t>(le ? hal::WatchSide::ASK : hal::WatchSide::BID);
-            s.hw_rule.trigger_px = trig;
-            s.hw_rule.quota = quota;
-            s.hw_rule.order_qty = qty;
-            s.hw_rule.price_offset = static_cast<int32_t>(off);
-        } else if (a == "--hw-wd-us" && i + 1 < argc) {
-            s.hw_wd_us = static_cast<uint32_t>(std::max<unsigned long long>(10, std::strtoull(argv[++i], nullptr, 10)));
-        } else if (a == "--refused-cancel-wait-ms" && i + 1 < argc) {
-            s.refused_cancel_wait_ns = std::strtoull(argv[++i], nullptr, 10) * 1'000'000ULL;
-        } else if (a == "--reject-breaker" && i + 1 < argc) {
-            s.reject_breaker = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-        } else if (a == "--max-order-age-us" && i + 1 < argc) {
-            s.max_order_age_us = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--pause-limit-ms" && i + 1 < argc) {
-            s.pause_limit_ns = std::strtoull(argv[++i], nullptr, 10) * 1'000'000ULL;
-            if (s.pause_limit_ns != 0 && s.pause_limit_ns < sup::kPauseLimitMinNs) {
-                std::fprintf(stderr, "supervisor: --pause-limit-ms must be 0 (off) or at least %llu: a busy machine does that all the time\n",
-                             static_cast<unsigned long long>(sup::kPauseLimitMinNs / 1'000'000ULL));
-                return 1;
-            }
-        } else if (a == "--ouch-silence-ms" && i + 1 < argc) {
-            s.ouch_silence_ns = std::strtoull(argv[++i], nullptr, 10) * 1'000'000ULL;
-            if (s.ouch_silence_ns < exec::SilenceTimer::kMinLimitNs) {
-                std::fprintf(stderr, "supervisor: --ouch-silence-ms must be at least %llu: the venue sends a heartbeat every second\n",
-                             static_cast<unsigned long long>(exec::SilenceTimer::kMinLimitNs / 1'000'000ULL));
-                return 1;
-            }
-        } else if (a == "--strategy-rate" && i + 1 < argc) {
-            // [SID=]N[:BURST], repeatable; without SID it is the rate of every strategy not named
-            const std::string v = argv[++i];
-            const auto eq = v.find('=');
-            unsigned long long sid = sup::kCoreStrategySlots, rate = 0, burst = 1;
-            char rest = 0;
-            const bool named = eq != std::string::npos;
-            const int n = std::sscanf(v.c_str() + (named ? eq + 1 : 0), "%llu%c%llu", &rate, &rest, &burst);
-            if ((named && (std::sscanf(v.c_str(), "%llu=", &sid) != 1 || sid >= sup::kCoreStrategySlots)) || n < 1 || n == 2 ||
-                (n == 3 && rest != ':') || rate > 1'000'000'000ULL || burst == 0) {
-                std::fprintf(stderr, "bad --strategy-rate '%s' ([SID=]N[:BURST], SID < %zu)\n", v.c_str(),
-                             sup::kCoreStrategySlots);
-                return 1;
-            }
-            for (std::size_t k = 0; k < s.rates.size(); ++k) {
-                if (named ? k == sid : !s.rate_named[k]) {
-                    s.rates[k].given = true;
-                    s.rates[k].per_sec = rate;
-                    s.rates[k].burst = rate != 0 ? burst : 0;
-                    s.rate_named[k] = named;
-                }
-            }
-        } else if ((a == "--account-rate" || a == "--venue-rate" || a == "--cancel-reserve" || a == "--rate-window-us" ||
-                    a == "--cancel-drain-ms") && i + 1 < argc) {
-            char* end = nullptr;
-            const std::string v = argv[++i];
-            const unsigned long long n = std::strtoull(v.c_str(), &end, 10);
-            const unsigned long long most = a == "--cancel-reserve" ? 99U
-                                            : a == "--rate-window-us" ? 60'000'000U
-                                            : a == "--cancel-drain-ms" ? 600'000U
-                                                                       : risk::kMaxRateLimit;
-            const unsigned long long least = a == "--rate-window-us" ? 1'000'000U : 0U;
-            if (v.empty() || v[0] < '0' || v[0] > '9' || *end != 0 || n < least || n > most) {
-                std::fprintf(stderr, "bad %s '%s' (%llu to %llu)\n", a.c_str(), v.c_str(), least, most);
-                return 1;
-            }
-            if (a == "--account-rate") {
-                s.account_rate = static_cast<uint32_t>(n);
-            } else if (a == "--venue-rate") {
-                s.venue_rate = static_cast<uint32_t>(n);
-            } else if (a == "--cancel-reserve") {
-                s.cancel_reserve_pct = static_cast<uint32_t>(n);
-            } else if (a == "--rate-window-us") {
-                s.rate_window_ns = n * 1000U;
-            } else {
-                s.cancel_drain_ms = n;
-            }
-        } else if (a == "--max-loss-ticks" && i + 1 < argc) {
-            char* end = nullptr;
-            const long long n = std::strtoll(argv[++i], &end, 10);
-            if (end == argv[i] || *end != '\0' || n < 0) {
-                std::fprintf(stderr, "bad --max-loss-ticks '%s' (N >= 0, 0 = off)\n", argv[i]);
-                return 1;
-            }
-            s.max_loss_ticks = n;
-        } else if (a == "--replay") {
-            s.replay_after = true;
-        } else if (a == "--strategy" && i + 1 < argc) {
-            // SID=NAME: run registry entry NAME in strategy slot SID
-            const std::string v = argv[++i];
-            const auto eq = v.find('=');
-            const unsigned long sid = eq == std::string::npos ? sup::kNumStrategies : std::strtoul(v.c_str(), nullptr, 10);
-            const std::string name = eq == std::string::npos ? std::string() : v.substr(eq + 1);
-            if (sid >= sup::kNumStrategies || name.size() >= sup::kStrategyNameLen ||
-                sup::find_strategy(node_registry::kNodeStrategies, name) == nullptr) {
-                std::fprintf(stderr, "--strategy %s: expected SID=NAME with SID < %zu and NAME from `llts_node strategies`\n",
-                             v.c_str(), sup::kNumStrategies);
-                return 1;
-            }
-            s.strategy_names[sid] = name;
-        }
+    common::Args a(argc, argv, 2);
+    if (!read_supervisor_options(a, s, tag)) {
+        return refused("supervisor", a.error());
     }
     s.names.n.set(tag);
     if (s.run_dir.empty()) {
@@ -6713,79 +6716,76 @@ int ctl_main(int argc, char** argv) {
         return 1;
     }
     Names names;
-    std::snprintf(names.n.tag, sizeof(names.n.tag), "%s", argv[2]);
+    uint32_t tag = 0;
+    if (!common::parse_number<uint32_t>(argv[2], tag, 0U, 0xFFFFFFU, 16)) {
+        return refused("ctl", "'" + std::string(argv[2]) + "' is no tag of a node: expected a hexadecimal number up to ffffff");
+    }
+    names.n.set(tag);
     const std::string verb = argv[3];
+    constexpr std::string_view kVerbs[] = {"status", "stats", "arm", "disarm", "kill", "restore", "reconcile", "estop", "oob-kill",
+                                           "oob-reset", "stop", "accept-diff", "reset-seq"};
+    if (std::find(std::begin(kVerbs), std::end(kVerbs), verb) == std::end(kVerbs)) {
+        return refused("ctl", "unknown command '" + verb + "'");
+    }
+    // What the command is about, before the options.
+    unsigned venue = sup::kNumVenues;
+    int64_t diff = 0;
+    int first = 4;
+    if (verb == "reconcile" || verb == "accept-diff" || verb == "reset-seq") {
+        const std::string v = argc > 4 ? argv[4] : "";
+        for (unsigned k = 0; k < sup::kNumVenues; ++k) {
+            venue = v == kSessionName[k] || (verb == "reconcile" && v == std::to_string(k)) ? k : venue;
+        }
+        if (venue == sup::kNumVenues) {
+            return refused("ctl", verb + " '" + v + "': expected a venue, OUCH or FIX");
+        }
+        if (verb == "reset-seq" && venue != 1) {
+            return refused("ctl", "session OUCH has no sequence numbers of its own to reset");
+        }
+        first = 5;
+    }
+    if (verb == "accept-diff") {
+        const std::string_view v = argc > 5 ? argv[5] : "";
+        constexpr int64_t kMost = 1'000'000'000'000'000;
+        // (status prints it with its sign)
+        if (v.starts_with("+-") || !common::parse_number<int64_t>(v.starts_with("+") ? v.substr(1) : v, diff, -kMost, kMost)) {
+            return refused("ctl", "accept-diff '" + std::string(v) + "': expected the difference shown by status, e.g. accept-diff OUCH 17");
+        }
+        first = 6;
+    }
     auto scope = protocol::ControlScope::GLOBAL;
-    uint32_t target = 0;
+    uint32_t target = verb == "reconcile" ? venue : 0U;
     uint64_t op = 1000U + static_cast<uint64_t>(::getuid());
     uint64_t timeout_ms = verb == "stop" ? 0 : 3000;  // stop: as long as it takes by its own limits
-    int i = 4;
-    if (verb == "reconcile") {
-        if (argc < 5) {
-            std::fprintf(stderr, "ctl: reconcile needs a venue\n");
-            return 1;
-        }
-        scope = protocol::ControlScope::GATEWAY;
-        target = static_cast<uint32_t>(std::strtoul(argv[4], nullptr, 10));
-        i = 5;
-    }
-    uint32_t diff_venue = 0;
-    int64_t diff = 0;
-    if (verb == "accept-diff") {
-        const std::string venue = argc > 4 ? argv[4] : "";
-        char* end = nullptr;
-        errno = 0;
-        diff = argc > 5 ? std::strtoll(argv[5], &end, 10) : 0;
-        while (diff_venue < sup::kNumVenues && venue != kSessionName[diff_venue]) {
-            ++diff_venue;
-        }
-        if (diff_venue == sup::kNumVenues || end == nullptr || end == argv[5] || *end != '\0' || errno != 0) {
-            std::fprintf(stderr, "ctl: accept-diff needs a venue (OUCH or FIX) and the difference shown by status, "
-                                 "e.g. accept-diff OUCH 17\n");
-            return 1;
-        }
-        i = 6;
-    }
-    unsigned reset_venue = 0;
     bool force = false;
-    if (verb == "reset-seq") {
-        const std::string venue = argc > 4 ? argv[4] : "";
-        while (reset_venue < sup::kNumVenues && venue != kSessionName[reset_venue]) {
-            ++reset_venue;
-        }
-        if (reset_venue != 1) {
-            std::fprintf(stderr, reset_venue == 0 ? "ctl: session OUCH has no sequence numbers of its own to reset\n"
-                                                  : "ctl: reset-seq needs the session: FIX\n");
-            return 1;
-        }
-        i = 5;
-    }
-    for (; i < argc; i += 2) {
-        const std::string a = argv[i];
-        if (a == "--force" && verb == "reset-seq") {
-            force = true;
-            --i;
+    const bool one_strategy = verb == "arm" || verb == "kill" || verb == "restore";
+    const bool one_instrument = verb == "kill" || verb == "restore" || verb == "accept-diff";
+    common::Args a(argc, argv, first);
+    while (a.next()) {
+        if ((one_strategy && a.number("--strategy", target, 0U, static_cast<uint32_t>(sup::kCoreStrategySlots - 1U))) ||
+            (one_instrument && a.number("--instrument", target, sup::kInstrument, sup::kInstrument)) ||
+            (verb == "reset-seq" && a.flag("--force", force)) ||
+            a.number("--operator", op, 1U, ~uint64_t{0}) || a.number("--timeout-ms", timeout_ms, 1U, 86'400'000U)) {
             continue;
         }
-        const char* v = i + 1 < argc ? argv[i + 1] : nullptr;
-        if (v == nullptr) {
-            std::fprintf(stderr, "ctl: %s needs a value\n", a.c_str());
-            return 1;
-        }
-        if (a == "--strategy") {
-            scope = protocol::ControlScope::STRATEGY;
-            target = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
-        } else if (a == "--instrument") {
-            scope = protocol::ControlScope::INSTRUMENT;
-            target = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
-        } else if (a == "--operator") {
-            op = std::strtoull(v, nullptr, 10);
-        } else if (a == "--timeout-ms") {
-            timeout_ms = std::strtoull(v, nullptr, 10);
+        if (a.name() == "--strategy" || a.name() == "--instrument" || a.name() == "--force") {
+            a.fail(verb + " takes no " + a.name());
         } else {
-            std::fprintf(stderr, "ctl: unknown option %s\n", a.c_str());
-            return 1;
+            a.unknown();
         }
+    }
+    if (a.given("--strategy") && a.given("--instrument")) {
+        a.fail("--strategy and --instrument exclude each other");
+    }
+    if (!a.ok()) {
+        return refused("ctl", a.error());
+    }
+    if (verb == "reconcile") {
+        scope = protocol::ControlScope::GATEWAY;
+    } else if (a.given("--strategy")) {
+        scope = protocol::ControlScope::STRATEGY;
+    } else if (a.given("--instrument")) {
+        scope = protocol::ControlScope::INSTRUMENT;
     }
     sup::NodeControlMapping ctl;
     if (!ctl.attach(names.get(sup::kShmControl), sup::kMaxProcs)) {
@@ -6825,15 +6825,10 @@ int ctl_main(int argc, char** argv) {
         return rc;
     }
     if (verb == "reset-seq") {
-        if (scope != protocol::ControlScope::GLOBAL) {
-            std::fprintf(stderr, "ctl: reset-seq takes no --strategy or --instrument\n");
-            return 1;
-        }
-        return ctl_reset_seq(nc, reset_venue, force, op, timeout_ms);
+        return ctl_reset_seq(nc, venue, force, op, timeout_ms);
     }
     if (verb == "accept-diff") {
-        return ctl_accept_diff(nc, diff_venue, scope == protocol::ControlScope::INSTRUMENT ? target : sup::kInstrument, diff,
-                               op, timeout_ms);
+        return ctl_accept_diff(nc, venue, sup::kInstrument, diff, op, timeout_ms);
     }
     if (verb == "reconcile") {
         return ctl_submit(nc, T::RECONCILE_REQUEST, scope, target, 0, op, timeout_ms);
@@ -6863,13 +6858,24 @@ int ctl_main(int argc, char** argv) {
         std::printf("oob_kill=0\n");
         return 0;
     }
-    std::fprintf(stderr, "ctl: unknown verb %s\n", verb.c_str());
-    return 1;
+    return refused("ctl", "unknown command '" + verb + "'");
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    // The commands that take exactly one argument, or none.
+    if (argc >= 2) {
+        const std::string_view command = argv[1];
+        const int want = command == "replay" || command == "hw-sim" ? 3 : command == "strategies" ? 2 : argc;
+        if (argc < want || (want == 3 && *argv[2] == '\0')) {
+            return refused(argv[1], command == "replay" ? "which capture? expected <run-dir>/capture-<boot-epoch>"
+                                                        : "expected the prefix of the shared memory");
+        }
+        if (argc > want) {
+            return refused(argv[1], "unexpected argument '" + std::string(argv[want]) + "'");
+        }
+    }
     if (argc >= 3 && std::strcmp(argv[1], "hw-sim") == 0) {
         // Phase 5 Stage B: the HAL device fast path in its own process, attached to the SHM
         // segments created by the host-side ShmDevice.
@@ -6917,10 +6923,10 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "ctl") == 0) {
         return ctl_main(argc, argv);
     }
-    if (argc >= 5 && std::strcmp(argv[1], "worker") == 0) {
-        const auto slot = static_cast<std::size_t>(std::strtoul(argv[2], nullptr, 10));
-        if (slot >= sup::kNumSlots) {
-            return 1;
+    if (argc == 5 && std::strcmp(argv[1], "worker") == 0) {
+        std::size_t slot = 0;
+        if (!common::parse_number<std::size_t>(argv[2], slot, 0U, sup::kNumSlots - 1U)) {
+            return refused("worker", "'" + std::string(argv[2]) + "' is no slot");
         }
         return worker_main(slot, argv[3], argv[4]);
     }

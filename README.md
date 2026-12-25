@@ -59,7 +59,7 @@ ctest --test-dir build-release --output-on-failure
 
 停止：在終端按 Ctrl-C，或執行 `./build-release/llts_node ctl <tag> stop`。節點會先撤掉全部掛單並確認、對帳、寫完日誌才結束；還有單沒確認時結束碼為 6 並逐筆列出（見[停止節點](website/architecture/process-lifecycle.md#停止節點)）。
 
-選項：`--run-dir DIR`（journal 與 boot_epoch 所在目錄，預設 `/tmp/llts-run-<tag>`）、`--tag HEX`（SHM 名稱前綴，6 個十六進位字元）。
+選項：`--run-dir DIR`（journal 與 boot_epoch 所在目錄，預設 `/tmp/llts-run-<tag>`）、`--tag HEX`（SHM 名稱前綴，最多 6 個十六進位字元）。打錯的參數會拒絕啟動。
 
 帳戶與連線的訊息上限（預設不限）：
 

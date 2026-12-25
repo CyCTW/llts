@@ -55,6 +55,24 @@ inline pid_t spawn_exe(const std::string& exe, const std::vector<std::string>& a
     return pid;
 }
 
+// `usual` options and `wanted` ones. A node refuses an option that is given twice with different values, so
+// what is wanted replaces the usual (`--strategy 0=...` only the one of strategy 0).
+inline std::vector<std::string> with_options(std::vector<std::string> usual, const std::vector<std::string>& wanted) {
+    const auto key = [](const std::vector<std::string>& v, std::size_t i) {
+        return v[i] == "--strategy" && i + 1 < v.size() ? v[i] + v[i + 1].substr(0, v[i + 1].find('=')) : v[i];
+    };
+    for (std::size_t w = 0; w < wanted.size(); ++w) {
+        for (std::size_t i = 0; wanted[w].starts_with("--") && i + 1 < usual.size(); ++i) {
+            if (usual[i].starts_with("--") && key(usual, i) == key(wanted, w)) {
+                usual.erase(usual.begin() + static_cast<std::ptrdiff_t>(i), usual.begin() + static_cast<std::ptrdiff_t>(i) + 2);
+                break;
+            }
+        }
+    }
+    usual.insert(usual.end(), wanted.begin(), wanted.end());
+    return usual;
+}
+
 inline pid_t spawn_self(const std::vector<std::string>& args) { return spawn_exe(self_path(), args); }
 
 // SIGSTOP takes effect some time after kill() returned.
