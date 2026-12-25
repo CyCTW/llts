@@ -103,6 +103,7 @@
 #endif
 
 #include "llts/common/args.hpp"
+#include "llts/common/line_writer.hpp"
 #include "llts/common/process_identity.hpp"
 #include "llts/common/silence.hpp"
 #include "llts/hal/shm_device.hpp"
@@ -329,6 +330,27 @@ bool try_mlockall() noexcept {
 #endif
 }
 
+// What a worker process has to say. Never waits for whoever should read it (common::LineWriter): a terminal
+// that is held up must not hold up the core or a gateway.
+struct WorkerOutput {
+    common::LineWriter& writer{common::LineWriter::start(STDERR_FILENO, 16U << 10U)};
+    std::atomic<ProcSlot*> slot{nullptr};
+    static WorkerOutput& get() {
+        static WorkerOutput o;
+        return o;
+    }
+};
+__attribute__((format(printf, 1, 2))) void say(const char* fmt, ...) {
+    WorkerOutput& o = WorkerOutput::get();
+    va_list ap;
+    va_start(ap, fmt);
+    const bool ok = o.writer.vprint(fmt, ap);
+    va_end(ap);
+    if (ProcSlot* p = o.slot.load(std::memory_order_relaxed); !ok && p != nullptr) {
+        p->lines_dropped.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 struct HotAllocGuard {
     bool armed{false};
     uint64_t baseline_new{0};
@@ -375,7 +397,7 @@ bool attach_ring(Ring& r, const char* name) {
         }
         sleep_us(5000);
     }
-    std::fprintf(stderr, "[llts] attach failed: %s\n", name);
+    say("[llts] attach failed: %s", name);
     return false;
 }
 
@@ -1166,7 +1188,7 @@ int run_md_gw(WorkerCtx& w) {
                                     capture::Start{capture::kVersion, w.nc->capture_id, generation, 0}) != 0;
     auto failed = [&] {
         if (recording) {
-            std::fprintf(stderr, "[md-gw] market capture failed in %s -> CANCEL_ONLY (journal fault)\n", mdir.c_str());
+            say("[md-gw] market capture failed in %s -> CANCEL_ONLY (journal fault)", mdir.c_str());
         }
         recording = false;
         capture::fault(*w.nc);
@@ -1671,7 +1693,7 @@ int run_strategy_slot(WorkerCtx& w, unsigned sid) {
     const sup::StrategyRegistration* e =
         sup::find_strategy(node_registry::kNodeStrategies, name.empty() ? std::string_view("demo") : name);
     if (e == nullptr) {
-        std::fprintf(stderr, "[llts] strategy %u: unknown registry entry '%.*s'\n", sid, static_cast<int>(name.size()),
+        say("[llts] strategy %u: unknown registry entry '%.*s'", sid, static_cast<int>(name.size()),
                      name.data());
         return 4;
     }
@@ -1778,7 +1800,7 @@ int run_core(WorkerCtx& w) {
             w.nc->ha_standby_disk_catchups.fetch_add(1, std::memory_order_relaxed);
             if (r == ~0ULL) {
                 prefix_ok = false;  // gapped / damaged: promotion falls back to an empty, faulted core
-                std::fprintf(stderr, "[core standby] WAL prefix not applicable at %llu -> standby cold\n",
+                say("[core standby] WAL prefix not applicable at %llu -> standby cold",
                              static_cast<unsigned long long>(applied));
             } else {
                 applied = r;
@@ -1855,7 +1877,7 @@ int run_core(WorkerCtx& w) {
         }
         w.nc->ha_standby_warm.store(0, std::memory_order_relaxed);  // that was this one; until there is another
         w.nc->ha_primary_slot.store(static_cast<uint32_t>(w.slot_idx), std::memory_order_release);
-        std::fprintf(stderr, "[core %zu] primary heartbeat stale -> took fencing epoch %llu, fencing pid %d\n", w.slot_idx,
+        say("[core %zu] primary heartbeat stale -> took fencing epoch %llu, fencing pid %d", w.slot_idx,
                      static_cast<unsigned long long>(ha_node->epoch()), old_pid);
         if (old_pid > 0 && old_pid != pid) {
             ::kill(old_pid, SIGKILL);  // STONITH (a SIGSTOPped primary dies too)
@@ -1904,7 +1926,7 @@ int run_core(WorkerCtx& w) {
         // reconciliation adopts and cancels everything still live; NEW stays blocked until an
         // operator restart (fresh capture).
         capture::fault(*w.nc);
-        std::fprintf(stderr, "[core] WAL prefix not restorable -> empty state, journal fault latched\n");
+        say("[core] WAL prefix not restorable -> empty state, journal fault latched");
         decisions = std::make_unique<capture::Decisions>();
     }
     const uint64_t epoch = ha_node->epoch();
@@ -1924,7 +1946,7 @@ int run_core(WorkerCtx& w) {
         w.nc->ha_last_takeover_ns.store(t, std::memory_order_relaxed);
         w.nc->ha_last_takeover_gap_ns.store(t - takeover_hb_ns, std::memory_order_relaxed);
         w.nc->ha_last_catchup_records.store(replayed > applied ? replayed - applied : 0, std::memory_order_relaxed);
-        std::fprintf(stderr, "[core %zu] PRIMARY epoch %llu bound %.1f ms after the last primary heartbeat (%llu records to catch up)\n",
+        say("[core %zu] PRIMARY epoch %llu bound %.1f ms after the last primary heartbeat (%llu records to catch up)",
                      w.slot_idx, static_cast<unsigned long long>(epoch), static_cast<double>(t - takeover_hb_ns) / 1e6,
                      static_cast<unsigned long long>(replayed > applied ? replayed - applied : 0));
     }
@@ -2441,7 +2463,7 @@ int run_core(WorkerCtx& w) {
             const bool cut = position_cut(v, now);
             const sup::PositionTrack& t = tracks[v];
             if (accepted_diff(v).record != 0 && cut && t.settled() && !diff_accepted(v)) {
-                std::fprintf(stderr, "[core] the accepted position difference %lld of venue %u no longer holds: %s\n",
+                say("[core] the accepted position difference %lld of venue %u no longer holds: %s",
                              static_cast<long long>(accepted_diff(v).diff), v,
                              accepted_diff(v).record != t.record ? "the venue has started over" : "the difference has changed");
                 auto c = accept_cmd(v, 0, 0);
@@ -2515,7 +2537,7 @@ int run_core(WorkerCtx& w) {
         w.heartbeat();
         if (!ha_node->still_primary()) {
             // SUP-04: another core holds a newer epoch - this one is fenced; touch nothing more.
-            std::fprintf(stderr, "[core %zu] fenced by epoch %llu -> exit\n", w.slot_idx,
+            say("[core %zu] fenced by epoch %llu -> exit", w.slot_idx,
                          static_cast<unsigned long long>(w.nc->ha.fencing_epoch.load()));
             return 0;
         }
@@ -2965,8 +2987,8 @@ int run_core(WorkerCtx& w) {
             }
             for (; taken_back_logged < decisions->taken_back; ++taken_back_logged) {
                 const auto& b = decisions->last_taken_back[taken_back_logged % decisions->last_taken_back.size()];
-                std::fprintf(stderr, "[core] order %llu is closed here but open at the venue: taken back and canceled "
-                             "(leaves: ledger %lld, venue %lld)\n",
+                say("[core] order %llu is closed here but open at the venue: taken back and canceled "
+                             "(leaves: ledger %lld, venue %lld)",
                              static_cast<unsigned long long>(b.clord), static_cast<long long>(b.ledger),
                              static_cast<long long>(b.at_venue));
             }
@@ -2986,7 +3008,7 @@ int run_core(WorkerCtx& w) {
     if (w.sup_lost) {
         w.nc->orphan_core_live_at_exit.store(eng->live_orders(), std::memory_order_relaxed);
         w.nc->orphan_core_flat.store(eng->live_orders() == 0 ? 1U : 0U, std::memory_order_release);
-        std::fprintf(stderr, "[core] supervisor gone: orphan shutdown, %zu live order(s) at exit\n",
+        say("[core] supervisor gone: orphan shutdown, %zu live order(s) at exit",
                      static_cast<std::size_t>(eng->live_orders()));
     }
     std::size_t listed = 0;
@@ -3199,7 +3221,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
         w.nc->gw_recon_view_only[v].fetch_add(view_only, std::memory_order_relaxed);
         w.nc->gw_recon_venue_only[v].fetch_add(venue_only, std::memory_order_relaxed);
         if (view_only != 0 || venue_only != 0) {
-            std::fprintf(stderr, "[ord-gw %u] three-way reconciliation: venue rows=%zu view-only=%llu venue-only=%llu\n", v,
+            say("[ord-gw %u] three-way reconciliation: venue rows=%zu view-only=%llu venue-only=%llu", v,
                          recon.rows, static_cast<unsigned long long>(view_only),
                          static_cast<unsigned long long>(venue_only));
         }
@@ -3298,8 +3320,8 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
         const auto r = static_cast<uint32_t>(why);
         if constexpr (requires { ad.session().too_low_seq(); }) {
             if (why == exec::SessionDown::SEQ_TOO_LOW && session.down_reason.load(std::memory_order_relaxed) != r) {
-                std::fprintf(stderr, "[ord-gw %u] the venue sent MsgSeqNum %llu, expected %llu, without a reset: "
-                             "session closed, no further login\n", v,
+                say("[ord-gw %u] the venue sent MsgSeqNum %llu, expected %llu, without a reset: "
+                             "session closed, no further login", v,
                              static_cast<unsigned long long>(ad.session().too_low_seq()),
                              static_cast<unsigned long long>(ad.session().next_in_seq()));
             }
@@ -3455,7 +3477,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                 // GW-02: the view is full -> the order could not be tracked by duplicate
                 // detection / reconciliation / retirement: never send it.
                 if (w.nc->gw_view_full_rejects[v].fetch_add(1, std::memory_order_relaxed) % 1024U == 0) {
-                    std::fprintf(stderr, "[ord-gw %u] order view full (%zu entries): NEW rejected\n", v,
+                    say("[ord-gw %u] order view full (%zu entries): NEW rejected", v,
                                  sup::kGwOrderCap);
                 }
                 r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::NO_ROUTE);
@@ -3712,8 +3734,8 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
             new_session();
             check_venue = limits.on();
             w.nc->session_drops[v].fetch_add(1, std::memory_order_acq_rel);
-            std::fprintf(stderr, "[ord-gw %u] the venue lost messages of this session or reset its sequence numbers: "
-                         "reconciling, no new orders until then\n", v);
+            say("[ord-gw %u] the venue lost messages of this session or reset its sequence numbers: "
+                         "reconciling, no new orders until then", v);
         }
         w.nc->session_active[v].store(active ? 1U : 0U, std::memory_order_release);
         if (rx && rx->state() != exec::GatewayState::OPEN) {
@@ -3871,7 +3893,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
         receiver.join();
         w.nc->session_active[v].store(0, std::memory_order_release);
         if (!w.stop()) {
-            std::fprintf(stderr, "[ord-gw %u] receive session stopped (reason %u), reconnecting\n",
+            say("[ord-gw %u] receive session stopped (reason %u), reconnecting",
                          v, static_cast<unsigned>(rx->state()));
             return 4;
         }
@@ -4095,7 +4117,7 @@ int run_journald(WorkerCtx& w) {
         // Acknowledged history damaged, or unrelated files: never release ring slots past
         // it. Fail closed: the core sees the fault and the lag and stays cancel-only.
         capture::fault(*w.nc);
-        std::fprintf(stderr, "[journald] cannot resume journal in %s -> journal fault (cancel-only)\n", dir.c_str());
+        say("[journald] cannot resume journal in %s -> journal fault (cancel-only)", dir.c_str());
         w.set_ready();
         while (!w.stop()) {
             w.heartbeat();
@@ -4142,7 +4164,7 @@ int run_journald(WorkerCtx& w) {
             if (fsize_capped) {
                 w.nc->journal_disk_full.fetch_add(1, std::memory_order_relaxed);
             }
-            std::fprintf(stderr, "[journald] append / commit failed -> journal fault (cancel-only)\n");
+            say("[journald] append / commit failed -> journal fault (cancel-only)");
             while (!w.stop()) {
                 w.heartbeat();
                 sleep_us(1000);
@@ -4320,6 +4342,7 @@ int run_ctrl(WorkerCtx& w) {
 int run_role(WorkerCtx& w, const sup::SlotSpec& spec);
 
 int worker_main(std::size_t slot_idx, const char* tag, const char* run_dir) {
+    (void)WorkerOutput::get();  // its thread and buffer: not in a hot loop
     WorkerCtx w{};
     w.slot_idx = slot_idx;
     std::snprintf(w.names.n.tag, sizeof(w.names.n.tag), "%s", tag);
@@ -4328,7 +4351,7 @@ int worker_main(std::size_t slot_idx, const char* tag, const char* run_dir) {
     // ARC-06: strategies get a read-only NodeControl (own ProcSlot page writable only).
     sup::NodeControlMapping ctl;
     if (!ctl.attach(w.names.get(sup::kShmControl), spec.role == Role::STRATEGY ? slot_idx : sup::kMaxProcs)) {
-        std::fprintf(stderr, "[llts] worker %zu: control segment missing\n", slot_idx);
+        say("[llts] worker %zu: control segment missing", slot_idx);
         return 2;
     }
     w.nc = ctl.get();
@@ -4340,10 +4363,11 @@ int worker_main(std::size_t slot_idx, const char* tag, const char* run_dir) {
         (void)::unsetenv(kArmTokenEnv);
     }
     if (w.nc->magic.load(std::memory_order_acquire) != sup::kNodeMagic || w.nc->schema_hash != protocol::kSchemaHash) {
-        std::fprintf(stderr, "[llts] worker %zu: SCHEMA_HASH mismatch, refusing to attach\n", slot_idx);
+        say("[llts] worker %zu: SCHEMA_HASH mismatch, refusing to attach", slot_idx);
         return 5;
     }
     w.slot = &w.nc->procs[slot_idx];
+    WorkerOutput::get().slot.store(w.slot, std::memory_order_relaxed);
     // --spin busy-polls only the hot path (exchange-sim, md-gw, core, ord-gw, strategies).
     // journald / telemetryd / ctrl keep sleeping so the spinners are not oversubscribed.
     w.spin = w.nc->spin_mode != 0 && spec.role != Role::JOURNALD && spec.role != Role::TELEMETRYD && spec.role != Role::CTRL;
@@ -4359,6 +4383,7 @@ int worker_main(std::size_t slot_idx, const char* tag, const char* run_dir) {
     if (w.sup_lost && w.writable_nc) {
         w.nc->orphan_role_exited[slot_idx].store(1U, std::memory_order_release);
     }
+    (void)WorkerOutput::get().writer.flush(std::chrono::milliseconds(200));
     return rc;
 }
 
@@ -4529,6 +4554,16 @@ const char* order_state_name(uint8_t state) {
     }
 }
 
+// One order that may still be open after the stop.
+std::string open_order_line(const sup::StopReport::Order& o) {
+    char b[200];
+    (void)std::snprintf(b, sizeof(b), "%-4s order %llu  strategy %u  %s %lld @ %lld  %s", kSessionName[o.venue % sup::kNumVenues],
+                        static_cast<unsigned long long>(o.clord), o.strategy,
+                        o.side == static_cast<uint8_t>(protocol::Side::BUY) ? "BUY" : "SELL", static_cast<long long>(o.leaves),
+                        static_cast<long long>(o.price), order_state_name(o.state));
+    return b;
+}
+
 struct Supervisor {
     std::string exe;
     std::string run_dir;
@@ -4633,16 +4668,19 @@ struct Supervisor {
     uint64_t next_owner_check_ns{0};
     uint32_t signals_seen{0};
     uint64_t first_signal_ns{0};
+    common::LineWriter& out{common::LineWriter::start(STDOUT_FILENO, 32U << 10U)};
     bool hurry{false};  // told to stop twice: do not wait for the venues any longer
 
     void log(const char* fmt, ...) __attribute__((format(printf, 2, 3))) {
+        char line[common::LineWriter::kLongest];
         va_list ap;
         va_start(ap, fmt);
-        std::printf("[supervisor +%8.3f ms] ", static_cast<double>(xproc_now_ns() - t0) / 1e6);
-        std::vprintf(fmt, ap);
-        std::printf("\n");
-        std::fflush(stdout);
+        (void)std::vsnprintf(line, sizeof(line), fmt, ap);
         va_end(ap);
+        // Does not wait for the terminal: the heartbeat of this process and the watchdog must go on.
+        if (!out.print("[supervisor +%8.3f ms] %s", static_cast<double>(xproc_now_ns() - t0) / 1e6, line) && nc != nullptr) {
+            nc->supervisor_lines_dropped.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     [[nodiscard]] uint64_t strategy_pauses() const {
@@ -5064,11 +5102,7 @@ struct Supervisor {
             log("stop: NOT CONFIRMED: %llu order(s) may still be open at the venues%s", static_cast<unsigned long long>(open),
                 known ? "" : " (last count, core did not leave a list)");
             for (std::size_t i = 0; known && i < open && i < sup::StopReport::kListed; ++i) {
-                const auto& o = r.orders[i];
-                log("  %-4s order %llu  strategy %u  %s %lld @ %lld  %s", kSessionName[o.venue % sup::kNumVenues],
-                    static_cast<unsigned long long>(o.clord), o.strategy,
-                    o.side == static_cast<uint8_t>(protocol::Side::BUY) ? "BUY" : "SELL", static_cast<long long>(o.leaves),
-                    static_cast<long long>(o.price), order_state_name(o.state));
+                log("  %s", open_order_line(r.orders[i]).c_str());
             }
             if (known && open > sup::StopReport::kListed) {
                 log("  and %llu more", static_cast<unsigned long long>(open - sup::StopReport::kListed));
@@ -5942,8 +5976,17 @@ struct Supervisor {
         sup::unlink_node_shm(names.n);
         if (replay_after && !owner_gone) {
             const auto r = capture::replay_capture(capture);
-            capture::print(r);
-            std::fflush(stdout);
+            char* text = nullptr;
+            std::size_t len = 0;
+            if (std::FILE* f = ::open_memstream(&text, &len); f != nullptr) {
+                capture::print(r, f);
+                std::fclose(f);
+                while (len != 0 && text[len - 1] == '\n') {
+                    text[--len] = '\0';
+                }
+                (void)out.print("%s", text);
+                std::free(text);
+            }
         }
         return rc;
     }
@@ -6240,7 +6283,9 @@ int supervisor_main(int argc, char** argv) {
     }
     std::signal(SIGPIPE, SIG_IGN);
     catch_stop_signals();
-    return s.run();
+    const int rc = s.run();
+    (void)s.out.flush(std::chrono::seconds(2));  // not longer: a stop comes to its end
+    return rc;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -6286,6 +6331,14 @@ int ctl_status(const NodeControl& nc) {
                 static_cast<long long>(nc.hw_reserved.load()));
     if (const uint32_t p = nc.stop.phase.load(); p != 0 || nc.shutdown.load() != 0) {
         std::printf("STOPPING: %s\n", sup::kStopPhaseText[std::min<uint32_t>(p, static_cast<uint32_t>(sup::StopPhase::DONE))]);
+    }
+    uint64_t dropped = nc.supervisor_lines_dropped.load();
+    for (const ProcSlot& p : nc.procs) {
+        dropped += p.lines_dropped.load();
+    }
+    if (dropped != 0) {
+        std::printf("OUTPUT NOT READ: %llu line(s) of this node are lost (supervisor %llu), is its terminal or pipe held up?\n",
+                    static_cast<unsigned long long>(dropped), static_cast<unsigned long long>(nc.supervisor_lines_dropped.load()));
     }
     const uint64_t now_ns = xproc_now_ns();
     const auto ago = [now_ns](uint64_t t) { return now_ns > t ? static_cast<double>(now_ns - t) / 1e9 : 0.0; };
@@ -6658,8 +6711,15 @@ int ctl_stop(NodeControl& nc, uint64_t op, uint64_t timeout_ms) {
     }
     const int rc = static_cast<int>(nc.stop.result.load(std::memory_order_relaxed)) - 1;
     if (rc == sup::kStopOrdersLeft) {
-        std::printf("stopped, but NOT CONFIRMED: %llu order(s) may still be open at the venues, listed in the output of the node\n",
-                    static_cast<unsigned long long>(nc.stop.open.load()));
+        const uint64_t open = nc.stop.open.load();
+        std::printf("stopped, but NOT CONFIRMED: %llu order(s) may still be open at the venues%s\n", static_cast<unsigned long long>(open),
+                    nc.stop.known.load() != 0 ? ":" : ". The core did not leave a list");
+        for (std::size_t i = 0; i < std::min<uint64_t>(open, sup::StopReport::kListed); ++i) {
+            std::printf("  %s\n", open_order_line(nc.stop.orders[i]).c_str());
+        }
+        if (open > sup::StopReport::kListed) {
+            std::printf("  and %llu more\n", static_cast<unsigned long long>(open - sup::StopReport::kListed));
+        }
     } else if (rc != 0) {
         std::printf("stopped with problems, see the output of the node\n");
     } else {
@@ -6838,6 +6898,7 @@ int ctl_main(int argc, char** argv) {
         // (no NEW reaches a venue from here on); CANCEL_ALL through ctrl then has core disarm and
         // cancel every live order. Recovery: oob-reset, then arm.
         nc.oob_kill.store(1, std::memory_order_release);
+        (void)std::setvbuf(stdout, nullptr, _IOFBF, 1U << 16U);  // a terminal that is held up does not keep CANCEL_ALL back
         std::printf("oob_kill=1\n");
         return ctl_submit(nc, T::CANCEL_ALL, protocol::ControlScope::GLOBAL, 0, 0, op, timeout_ms);
     }

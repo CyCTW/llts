@@ -221,6 +221,7 @@ struct alignas(kProcSlotPage) ProcSlot {
     // How often this process (md-gw, core, strategy) stood still for pause_limit_ns or longer, since boot.
     std::atomic<uint64_t> pauses{0};
     std::atomic<uint64_t> pause_last_ns{0}, pause_max_ns{0};  // how long
+    std::atomic<uint64_t> lines_dropped{0};  // of its output, because nobody read it. Goes on after a restart
 };
 static_assert(sizeof(ProcSlot) == kProcSlotPage);
 
@@ -833,6 +834,7 @@ struct NodeControl {
     // the workers to leave (workers_stop).
     std::atomic<uint32_t> shutdown{0};
     StopReport stop{};
+    std::atomic<uint64_t> supervisor_lines_dropped{0};  // as ProcSlot::lines_dropped
     std::atomic<uint32_t> workers_stop{0};  // written by the supervisor only
     std::atomic<uint32_t> quiesce{0};
     std::atomic<uint32_t> arm_request{0};

@@ -64,6 +64,7 @@ struct Node {
     NodeControl* nc{nullptr};
     std::string tag, run_dir, log_path;
     uint64_t repeated_before{0};  // counted by venue processes that are gone
+    int write_to{-1};             // set before boot(): the node writes there instead of log_path
     bool own_group{false};        // set before boot(): kill(-sup, SIGINT) is Ctrl-C in the terminal of the node
 
     // `during`: called once the control segment is there, long before the node trades.
@@ -75,10 +76,10 @@ struct Node {
         log_path = run_dir + ".out";
         (void)std::system(("rm -rf " + run_dir).c_str());
         // A long leash: on a busy sanitizer runner the default kills strategies, which is not tested here.
-        std::vector<std::string> args{"-c", "exec \"$0\" \"$@\" > " + log_path + " 2>&1", LLTS_NODE_PATH, "supervisor",
+        std::vector<std::string> args{"-c", "exec \"$0\" \"$@\"" + (write_to < 0 ? " > " + log_path + " 2>&1" : ""), LLTS_NODE_PATH, "supervisor",
                                       "--tag", tag, "--run-dir", run_dir, "--strategy-leash-ms", "5000",
                                       "--quote-interval-us", "2000"};
-        sup = spawn_exe("/bin/sh", with_options(std::move(args), extra), own_group);
+        sup = spawn_exe("/bin/sh", with_options(std::move(args), extra), own_group, write_to);
         const std::string ctl_name = "/l" + tag + "_ctl";
         if (sup <= 0 || !wait_for(30'000, [&] {
                 if (!ctl.valid() && !ctl.attach(ctl_name.c_str(), sizeof(NodeControl), false)) {

@@ -23,7 +23,8 @@
 namespace llts::test {
 
 // own_group: like a command typed into a terminal, kill(-pid, SIGINT) is Ctrl-C.
-inline pid_t spawn_exe(const std::string& exe, const std::vector<std::string>& args, bool own_group = false) {
+// output: where stdout and stderr go, -1: where those of the test go.
+inline pid_t spawn_exe(const std::string& exe, const std::vector<std::string>& args, bool own_group = false, int output = -1) {
     std::vector<char*> argv;
     argv.push_back(const_cast<char*>(exe.c_str()));
     for (const auto& a : args) {
@@ -45,8 +46,15 @@ inline pid_t spawn_exe(const std::string& exe, const std::vector<std::string>& a
         ::posix_spawnattr_setpgroup(&attr, 0);
         ::posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF);
     }
+    posix_spawn_file_actions_t files;
+    ::posix_spawn_file_actions_init(&files);
+    if (output >= 0) {
+        ::posix_spawn_file_actions_adddup2(&files, output, STDOUT_FILENO);
+        ::posix_spawn_file_actions_adddup2(&files, output, STDERR_FILENO);
+    }
     pid_t pid = 0;
-    const int rc = ::posix_spawn(&pid, exe.c_str(), nullptr, &attr, argv.data(), environ);
+    const int rc = ::posix_spawn(&pid, exe.c_str(), &files, &attr, argv.data(), environ);
+    ::posix_spawn_file_actions_destroy(&files);
     ::posix_spawnattr_destroy(&attr);
     if (rc != 0) {
         return -1;
