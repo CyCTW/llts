@@ -800,8 +800,8 @@ struct NodeControl {
     std::atomic<uint32_t> raw_done{0};
 
     // Readiness gates
-    std::atomic<uint32_t> md_synced{0};
-    std::atomic<uint32_t> session_active[kNumVenues]{};
+    alignas(kCacheLineSize) std::atomic<uint32_t> md_synced{0};  // on its own: core and md-gw look at it in every loop
+    alignas(kCacheLineSize) std::atomic<uint32_t> session_active[kNumVenues]{};
     std::atomic<uint32_t> core_replayed{0};
     std::atomic<uint32_t> core_reconciled{0};
     std::atomic<uint64_t> core_unknown_orders{0};       // RSK-03: live count (replay / link down / ack timeout)
@@ -872,6 +872,9 @@ struct NodeControl {
     // Continue sending idle MoldUDP64 heartbeats to expose any loss at the tail.
     std::atomic<uint32_t> sim_pause{0};
     std::atomic<uint32_t> sim_frozen{0};     // exchange-sim: final counters published, no more MD
+    std::atomic<uint32_t> sim_md_restart{0};   // SimMdRestart bits, read when exchange-sim starts
+    std::atomic<uint64_t> sim_md_next_seq{1};  // of the last packet exchange-sim put on the lines, written with each
+    std::atomic<uint32_t> sim_md_session{1};   // number in exchange-sim's MoldUDP64 session
     std::atomic<uint64_t> sim_msgs{0};       // ITCH messages generated (venue 0 feed)
     std::atomic<uint64_t> sim_packets{0};
     std::atomic<uint64_t> sim_lost_both_msgs{0};  // messages lost on BOTH lines (drop and/or pipe full)
@@ -885,9 +888,6 @@ struct NodeControl {
     std::atomic<uint64_t> md_dup_msgs{0};
     std::atomic<uint64_t> md_stale_published{0};  // RSK-02: FLAG_STALE snapshots published by md-gw
     MdFeed md_feed;
-    std::atomic<uint32_t> sim_md_restart{0};   // SimMdRestart bits, read when exchange-sim starts
-    std::atomic<uint64_t> sim_md_next_seq{1};  // of the last packet exchange-sim put on the lines
-    std::atomic<uint32_t> sim_md_session{1};   // number in exchange-sim's MoldUDP64 session
     // md-gw falls behind as on a busy machine: it stands still for N ms (but for its heartbeat), and then
     // works off what has piled up at 1.5 times the rate of the feed, slowly getting faster. 0 again when it has caught up.
     std::atomic<uint32_t> fault_md_gw_lag_ms{0};

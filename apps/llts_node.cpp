@@ -859,8 +859,8 @@ int run_exchange_sim(WorkerCtx& w) {
             w.nc->venue_lost_in_flight[0].store(lost_in_flight, std::memory_order_relaxed);
             work = true;
         }
-        if (const uint32_t ms = w.nc->fault_sim_md_silent_ms.exchange(0); ms != 0) {
-            md_silent_until = now + ms * 1'000'000ULL;
+        if (w.nc->fault_sim_md_silent_ms.load(std::memory_order_relaxed) != 0) {  // no write in every loop
+            md_silent_until = now + w.nc->fault_sim_md_silent_ms.exchange(0) * 1'000'000ULL;
         }
         if (line_b_from == ~0ULL && now >= next_old_hb) {
             uint8_t pkt[md::kMoldUdp64HeaderSize];
@@ -1258,7 +1258,11 @@ int run_md_gw(WorkerCtx& w) {
         } else if (!valid && was_valid) {
             feed.unsynced_ns.store(xproc_now_ns(), std::memory_order_relaxed);
         }
-        w.nc->md_synced.store(valid ? 1U : 0U, std::memory_order_release);
+        // Core reads it in every loop: written only if it is not what it should be. Compared with what is there and not
+        // with was_valid, so that whatever an md-gw before this one or the supervisor has left is put right.
+        if (const uint32_t synced = valid ? 1U : 0U; w.nc->md_synced.load(std::memory_order_relaxed) != synced) {
+            w.nc->md_synced.store(synced, std::memory_order_release);
+        }
         // RSK-02: while the book is not valid (gap declared, waiting for a snapshot) publish a
         // FLAG_STALE snapshot on the transition and then every 50 ms, so core blocks new
         // opening orders and strategies stop quoting on that instrument.
