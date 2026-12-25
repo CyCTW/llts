@@ -92,6 +92,7 @@
 #endif
 
 #include "llts/common/process_identity.hpp"
+#include "llts/common/silence.hpp"
 #include "llts/hal/shm_device.hpp"
 #include "llts/core/multi_strategy_core.hpp"
 #include "llts/exec/gateway_inbox.hpp"
@@ -184,6 +185,8 @@ struct WorkerCtx {
     int32_t sup_pid{0};      // SUP-01(1): supervisor PID captured at worker attach
     mutable bool sup_lost{false};
     mutable uint64_t next_sup_probe_ns{0};
+    mutable common::HeartbeatWatch sup_watch{};
+    mutable uint64_t fault_pause_done{0};
     uint32_t idle_loops{0};
     uint64_t arm_token{0};  // RSK-06: per-boot ARM auth token (core + ctrl only, via environment)
     // Group C decision 4 (orphan shutdown): once the supervisor is gone a role with a drain
@@ -227,13 +230,19 @@ struct WorkerCtx {
         if (hb == 0) {
             return false;
         }
+        if (const uint64_t p = nc->fault_pause.load(std::memory_order_relaxed); LLTS_UNLIKELY(p != fault_pause_done)) {
+            fault_pause_done = p;
+            if ((p >> 32U & 0xFFFFU) == slot_idx + 1U) {
+                sleep_us(static_cast<unsigned>(p & 0xFFFFFFFFU) * 1000U);
+            }
+        }
+        // Not the age of the heartbeat: that is also old when this process was paused itself.
         const uint64_t now = xproc_now_ns();
-        if (now <= hb) {
+        bool dead = sup_watch.expired(hb, now, nc->supervisor_leash_ns);
+        if (sup_watch.silent_ns() <= 50'000'000ULL) {
             return false;
         }
-        const uint64_t age = now - hb;
-        bool dead = age > nc->supervisor_leash_ns;
-        if (!dead && age > 50'000'000ULL && now >= next_sup_probe_ns) {
+        if (!dead && now >= next_sup_probe_ns) {
             next_sup_probe_ns = now + 50'000'000ULL;
             if (sup_pid > 0 && (::getppid() != sup_pid || (::kill(sup_pid, 0) != 0 && errno == ESRCH))) {
                 dead = true;
@@ -3845,6 +3854,7 @@ int worker_main(std::size_t slot_idx, const char* tag, const char* run_dir) {
     w.nc = ctl.get();
     w.writable_nc = !ctl.read_only();
     w.sup_pid = w.nc->supervisor_pid;
+    w.fault_pause_done = w.nc->fault_pause.load(std::memory_order_relaxed);
     if (const char* tok = std::getenv(kArmTokenEnv); tok != nullptr) {
         w.arm_token = std::strtoull(tok, nullptr, 16);
         (void)::unsetenv(kArmTokenEnv);

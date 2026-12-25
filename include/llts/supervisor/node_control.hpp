@@ -557,6 +557,9 @@ struct NodeControl {
     std::atomic<uint64_t> supervisor_heartbeat_ns{0};
     uint64_t supervisor_leash_ns{2'000'000'000ULL};
     std::atomic<uint64_t> supervisor_dead_detected{0};
+    // Fault injection (make_fault_pause): that process sleeps once, between reading the supervisor's
+    // heartbeat and reading the time.
+    std::atomic<uint64_t> fault_pause{0};
     // Group C decision 4: orphan shutdown. The first writable worker to see the supervisor gone
     // latches it; core, ord-gw, journald and the exchange simulator then drain in order
     // (cancel everything -> reports in -> journal durable) before exiting. No reattach.
@@ -990,6 +993,10 @@ struct ShmNames {
         std::snprintf(out, cap, "/l%s_%s%u", tag, suffix, idx);
     }
 };
+
+[[nodiscard]] constexpr uint64_t make_fault_pause(uint16_t request, std::size_t slot, uint32_t ms) noexcept {
+    return static_cast<uint64_t>(request) << 48U | static_cast<uint64_t>(slot + 1U) << 32U | ms;
+}
 
 // Ring suffixes
 inline constexpr const char* kShmControl = "ctl";

@@ -222,9 +222,6 @@ struct Node {
             return false;
         }
         nc = reinterpret_cast<NodeControl*>(ctl.header());
-        // A strategy stopped just after it read the supervisor's heartbeat compares it with the time it goes
-        // on: it would think the supervisor died, and exit. Not what this test is about.
-        nc->supervisor_leash_ns = 120'000'000'000ULL;
         return wait_for(90'000, [&] { return nc->stage.load() == 5 && armed(); });
     }
     [[nodiscard]] bool armed() const {
