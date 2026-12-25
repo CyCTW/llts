@@ -288,6 +288,18 @@ public:
         }
     }
 
+    // NEW and REPLACE waiting now: what purge_queue would drop.
+    [[nodiscard]] std::size_t orders_waiting() const noexcept {
+        std::size_t n = 0;
+        if constexpr (kQueue) {
+            for (std::size_t i = 0; q_.waiting() != 0 && i < MaxOrders; ++i) {
+                const auto action = q_.at(i).action;
+                n += action == protocol::OrderAction::NEW || action == protocol::OrderAction::REPLACE ? 1U : 0U;
+            }
+        }
+        return n;
+    }
+
     // The core changed (restart, HA takeover). What the old one read from the intent ring but never
     // recorded is lost without an answer, so every action still unanswered is followed by a cancel:
     // the new core cancels the order if it knows it and refuses the cancel (which frees the slot)

@@ -13,6 +13,7 @@
 #include "llts/common/clock.hpp"
 #include "llts/common/platform.hpp"
 #include "llts/exec/fix_session.hpp"
+#include "llts/exec/session_relogin.hpp"
 #include "llts/ipc/shm_region.hpp"
 #include "llts/ha/ha_fencing.hpp"
 #include "llts/protocol/canonical_events.hpp"
@@ -209,6 +210,10 @@ struct alignas(kProcSlotPage) ProcSlot {
     std::atomic<uint32_t> alloc_guard_armed{0};  // ARC-04: 1 once hot-path AllocationGuard armed
     std::atomic<uint32_t> mlock_ok{0};           // ARC-04: 1 if best-effort mlockall succeeded
     std::atomic<uint64_t> hot_allocs{0};         // ARC-04: operator new count observed while armed
+    // Strategy with a queue: NEW and REPLACE waiting in its host now. Written only by the process, up to
+    // 1 ms old, 0 when it starts. A dead process's value stays until the next one starts: look at `state`.
+    std::atomic<uint64_t> orders_waiting{0};
+    std::atomic<uint64_t> orders_waiting_ns{0};  // heartbeat_ns of the pass that counted them: equal = still exact
 };
 static_assert(sizeof(ProcSlot) == kProcSlotPage);
 
@@ -809,6 +814,7 @@ struct NodeControl {
     std::atomic<uint64_t> gw_replaces_sent[kNumVenues]{};  // RSK-10 native REPLACE frames per venue
     std::atomic<uint64_t> gw_view_full_rejects[kNumVenues]{};  // GW-02: NEW refused, view full
     uint64_t gw_max_order_age_ns{kGwMaxOrderAgeNs};            // --max-order-age-us, set in Stage 0
+    uint64_t gw_ouch_silence_ns{exec::SilenceTimer::kDefaultLimitNs};  // --ouch-silence-ms, set in Stage 0
     std::atomic<uint64_t> gw_too_old_rejects[kNumVenues]{};    // NEW / REPLACE refused, too old
     std::atomic<uint64_t> gw_sent_age_max_ns[kNumVenues]{};    // oldest NEW / REPLACE put on the wire
     // GW-01 three-way reconciliation (Group C decision 3): core ledger <-> ord-gw view <-> venue.

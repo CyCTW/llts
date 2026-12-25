@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -196,18 +197,20 @@ struct Node {
     ipc::ShmRegion ctl;
     NodeControl* nc{nullptr};
     std::string run_dir;
+    std::string tag;
 
     bool boot() {
-        const unsigned tag = (0x4U << 20U) | (static_cast<unsigned>(::getpid()) & 0xFFFFFU);
+        const unsigned id = (0x4U << 20U) | (static_cast<unsigned>(::getpid()) & 0xFFFFFU);
         char hex[16];
-        std::snprintf(hex, sizeof(hex), "%06x", tag);
+        std::snprintf(hex, sizeof(hex), "%06x", id);
+        tag = hex;
         run_dir = std::string("/tmp/llts-queued-") + hex;
         std::filesystem::remove_all(run_dir);
         // A long leash: on a busy sanitizer runner the default 250 ms makes the watchdog kill the
-        // strategies over and over, and this test injects its own faults.
+        // strategies over and over; this test injects its own faults, and stops the strategies for them.
         sup = test::spawn_exe(LLTS_NODE_PATH,
                               {"supervisor", "--tag", hex, "--run-dir", run_dir, "--strategy", "0=queued_touch_mm",
-                               "--strategy", "1=queued_touch_mm", "--strategy-rate", "300:4", "--strategy-leash-ms", "5000"});
+                               "--strategy", "1=queued_touch_mm", "--strategy-rate", "300:4", "--strategy-leash-ms", "20000"});
         char ctl_name[32];
         std::snprintf(ctl_name, sizeof(ctl_name), "/l%s_ctl", hex);
         if (sup <= 0 || !wait_for(30'000, [&] {
@@ -219,6 +222,9 @@ struct Node {
             return false;
         }
         nc = reinterpret_cast<NodeControl*>(ctl.header());
+        // A strategy stopped just after it read the supervisor's heartbeat compares it with the time it goes
+        // on: it would think the supervisor died, and exit. Not what this test is about.
+        nc->supervisor_leash_ns = 120'000'000'000ULL;
         return wait_for(90'000, [&] { return nc->stage.load() == 5 && armed(); });
     }
     [[nodiscard]] bool armed() const {
@@ -227,30 +233,142 @@ struct Node {
     [[nodiscard]] uint64_t strat(std::size_t s, std::size_t idx) const {
         return nc->procs[sup::kSlotStrategy0 + s].stat[idx].load();
     }
-    // Both strategies keep sending actions that had to wait.
+    // Both strategies keep sending actions that had to wait. Under a sanitizer on a busy machine that is about
+    // one a second.
     bool queues_run() {
         const std::array<uint64_t, 2> before{strat(0, sup::stat::kStratReleased), strat(1, sup::stat::kStratReleased)};
-        return wait_for(30'000, [&] {
+        return wait_for(120'000, [&] {
             return strat(0, sup::stat::kStratReleased) > before[0] + 20 && strat(1, sup::stat::kStratReleased) > before[1] + 20;
         });
     }
     [[nodiscard]] std::array<uint64_t, 2> purged() const {
         return {strat(0, sup::stat::kStratPurged), strat(1, sup::stat::kStratPurged)};
     }
-    // `fault` hits while actions wait. They always do at this rate, but not at every instant: again,
-    // up to five times, until both queues had something to drop.
-    template <typename Fault, typename Back>
-    bool drops_what_waits(Fault&& fault, Back&& back) {
-        const auto before = purged();
-        for (int i = 0; i < 5; ++i) {
-            if (!queues_run() || !fault() || !wait_for(60'000, back)) {
+    // Strategy s stopped at a moment when `waiting` orders wait in its host for certain.
+    struct Paused {
+        pid_t pid{0};
+        uint64_t waiting{0};
+        uint64_t purged{0};
+        std::chrono::steady_clock::time_point since{};
+    };
+    // What a strategy publishes can be 1 ms old, and a pass of its loop that is under way when it stops goes
+    // on afterwards: it may still replace or withdraw what waits. So stop it as soon as it publishes, and
+    // count only a stop before the next pass. The number carries the heartbeat of the pass that counted, and
+    // every pass starts with a new heartbeat: while both are equal the number is exact. (Comparing times
+    // read here with the heartbeat is no proof: what another process stores can be seen 1 us late.)
+    // Few stops are that quick, some in a thousand. One look; false = not this time.
+    [[nodiscard]] bool pause(std::size_t s, uint64_t& last, Paused& out) {
+        const sup::ProcSlot& slot = nc->procs[sup::kSlotStrategy0 + s];
+        const pid_t pid = slot.pid.load();
+        const uint64_t counted = slot.orders_waiting_ns.load();
+        if (counted == last) {
+            return false;
+        }
+        last = counted;
+        if (pid <= 0 || slot.orders_waiting.load() == 0 || ::kill(pid, SIGSTOP) != 0) {
+            return false;
+        }
+        const auto stop_by = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        bool stopped = test::is_stopped(pid);
+        while (!stopped && std::chrono::steady_clock::now() < stop_by) {
+            stopped = test::is_stopped(pid);
+        }
+        out = Paused{pid, slot.orders_waiting.load(), strat(s, sup::stat::kStratPurged), std::chrono::steady_clock::now()};
+        if (stopped && out.waiting != 0 && exact(s)) {
+            return true;
+        }
+        (void)::kill(pid, SIGCONT);
+        out = Paused{};
+        ++pauses_missed;
+        return false;
+    }
+    [[nodiscard]] bool exact(std::size_t s) const {
+        const sup::ProcSlot& slot = nc->procs[sup::kSlotStrategy0 + s];
+        return slot.orders_waiting_ns.load() == slot.heartbeat_ns.load();
+    }
+    uint64_t pauses_missed{0};
+
+    static constexpr std::chrono::seconds kFindLimit{180};
+    // `fault` hits while orders wait in both strategies. The node registers it (`hit`), the strategies go on
+    // and must drop every one of them; then trading is back (`back`) and the queues run again.
+    template <typename Fault, typename Hit, typename Back>
+    bool drops_what_waits(const char* what, Fault&& fault, Hit&& hit, Back&& back) {
+        const auto start = std::chrono::steady_clock::now();
+        std::array<Paused, 2> p{};
+        std::array<uint64_t, 2> last{};
+        while (p[0].pid == 0 || p[1].pid == 0) {
+            const auto now = std::chrono::steady_clock::now();
+            const bool give_up = now > start + kFindLimit;
+            for (std::size_t s = 0; s < p.size(); ++s) {
+                // The first one must not stay stopped for long: it has a leash.
+                if (p[s].pid != 0 && (give_up || now > p[s].since + std::chrono::seconds(10))) {
+                    (void)::kill(p[s].pid, SIGCONT);
+                    p[s] = Paused{};
+                } else if (p[s].pid == 0 && !give_up) {
+                    (void)pause(s, last[s], p[s]);
+                }
+            }
+            if (give_up) {
+                std::printf("  %s: in %lld s there was no moment with orders waiting in both strategies: nothing was tested\n",
+                            what, static_cast<long long>(kFindLimit.count()));
+                std::fflush(stdout);
                 return false;
             }
-            if (wait_for(1'000, [&] { return purged()[0] > before[0] && purged()[1] > before[1]; })) {
-                return queues_run();
-            }
         }
-        return false;
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+        const bool registered = fault() && wait_for(10'000, hit);
+        const bool still = exact(0) && exact(1);  // nothing ran since: the orders wait now, after the fault
+        for (const Paused& x : p) {
+            (void)::kill(x.pid, SIGCONT);
+        }
+        bool ok = registered && still;
+        for (std::size_t s = 0; s < p.size(); ++s) {
+            const auto dropped = [&] { return strat(s, sup::stat::kStratPurged) - p[s].purged; };
+            const auto same = [&] { return nc->procs[sup::kSlotStrategy0 + s].pid.load() == p[s].pid; };
+            const bool all = wait_for(10'000, [&] { return !same() || dropped() >= p[s].waiting; }) && same();
+            std::printf("  %s: strategy %zu had %llu waiting, dropped %llu%s\n", what, s,
+                        static_cast<unsigned long long>(p[s].waiting), static_cast<unsigned long long>(dropped()),
+                        all ? "" : same() ? "  <-- NOT ALL DROPPED" : "  <-- THE PROCESS IS A NEW ONE: nothing to compare");
+            ok = ok && all;
+        }
+        std::printf("  %s: %s%s, found the moment after %lld ms (%llu pauses missed it so far)\n", what,
+                    registered ? "registered" : "THE NODE DID NOT REGISTER THE FAULT",
+                    still ? "" : ", A STRATEGY RAN ON BEFORE THE FAULT", static_cast<long long>(ms),
+                    static_cast<unsigned long long>(pauses_missed));
+        std::fflush(stdout);  // not lost when ctest kills the test
+        if (!wait_for(60'000, back)) {
+            std::printf("  %s: trading did not come back\n", what);
+            return false;
+        }
+        if (!queues_run()) {
+            std::printf("  %s: the queues do not run again\n", what);
+            return false;
+        }
+        return ok;
+    }
+    // While both are stopped: `ctl status` prints the same numbers.
+    [[nodiscard]] bool status_shows_what_waits() const {
+        const std::string cmd = std::string(LLTS_NODE_PATH) + " ctl " + tag + " status 2>&1";
+        std::string text;
+        if (FILE* f = ::popen(cmd.c_str(), "r"); f != nullptr) {
+            std::array<char, 512> buf{};
+            while (std::fgets(buf.data(), buf.size(), f) != nullptr) {
+                text += buf.data();
+            }
+            (void)::pclose(f);
+        }
+        std::size_t at = 0;
+        for (std::size_t s = 0; s < 2; ++s) {
+            const std::string want =
+                " orders_waiting=" + std::to_string(nc->procs[sup::kSlotStrategy0 + s].orders_waiting.load()) + "\n";
+            at = text.find(want, at);
+            if (at == std::string::npos) {
+                std::printf("  ctl status does not show%s%s", want.c_str(), text.c_str());
+                return false;
+            }
+            at += want.size() - 1;
+        }
+        return true;
     }
     bool kill9(std::size_t slot) {
         const int32_t pid = nc->procs[slot].pid.load();
@@ -329,42 +447,50 @@ LLTS_TEST(queued_orders_do_not_survive_a_core_strategy_gateway_or_session_failur
     };
 
     // the primary core: locked, the standby takes over, re-armed
-    uint64_t arms = 0;
+    uint64_t arms = 0, epoch = 0;
     LLTS_EXPECT_TRUE(n.drops_what_waits(
+        "core killed",
         [&] {
             arms = n.nc->arm_count.load();
             const int32_t pid = n.nc->ha_primary_pid.load();
+            epoch = n.nc->ha.fencing_epoch.load();
             return pid > 0 && ::kill(pid, SIGKILL) == 0;
         },
+        [&] { return n.nc->ha.fencing_epoch.load() > epoch; },
         [&] { return n.nc->arm_count.load() > arms && up(); }));
 
     // the session of venue 0 for 30 ms: trading goes on at venue 1, the queues are emptied all the same
     uint64_t drops = 0;
     LLTS_EXPECT_TRUE(n.drops_what_waits(
+        "session dropped",
         [&] {
+            LLTS_EXPECT_TRUE(n.status_shows_what_waits());
             drops = n.nc->session_drops[0].load();
             n.nc->fault_session_drop_ms[0].store(30);
             return true;
         },
-        [&] { return n.nc->session_drops[0].load() > drops && up(); }));
+        [&] { return n.nc->session_drops[0].load() > drops; }, up));
 
     // the gateway of venue 0: its session died with it
     uint32_t restarts = 0;
     LLTS_EXPECT_TRUE(n.drops_what_waits(
+        "gateway killed",
         [&] {
             restarts = n.nc->procs[sup::kSlotOrdGw0].restarts.load();
             return n.kill9(sup::kSlotOrdGw0);
         },
-        [&] { return n.nc->procs[sup::kSlotOrdGw0].restarts.load() > restarts && up(); }));
+        [&] { return n.nc->procs[sup::kSlotOrdGw0].restarts.load() > restarts; }, up));
 
     // strategy 0: its queue is gone with it; the core cancels its orders, strategy 1 goes on
     const uint32_t s0 = n.nc->procs[sup::kSlotStrategy0].restarts.load();
     const uint64_t canceled = n.nc->strategy_cancel_done[0].load();
+    const uint64_t released = n.strat(0, sup::stat::kStratReleased);
     LLTS_EXPECT_TRUE(n.kill9(sup::kSlotStrategy0));
     LLTS_EXPECT_TRUE(wait_for(30'000, [&] {
         return n.nc->procs[sup::kSlotStrategy0].restarts.load() > s0 && n.nc->strategy_cancel_done[0].load() > canceled;
     }));
-    LLTS_EXPECT_TRUE(wait_for(30'000, [&] { return n.strat(0, sup::stat::kStratReleased) > 0; }));
+    // The counters of the old process stay until the new one, which starts at zero, writes its own.
+    LLTS_EXPECT_TRUE(wait_for(30'000, [&] { return n.strat(0, sup::stat::kStratReleased) < released; }));
     LLTS_EXPECT_TRUE(n.queues_run());
 
     for (std::size_t s = 0; s < 2; ++s) {

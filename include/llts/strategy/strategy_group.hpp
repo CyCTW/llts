@@ -213,6 +213,9 @@ public:
     [[nodiscard]] std::size_t live_orders() const noexcept {
         return std::apply([](const auto&... h) noexcept { return (h.live_orders() + ...); }, hosts_);
     }
+    [[nodiscard]] std::size_t orders_waiting() const noexcept {
+        return std::apply([](const auto&... h) noexcept { return (h.orders_waiting() + ...); }, hosts_);
+    }
     [[nodiscard]] int64_t net_position() const noexcept {
         return std::apply([](const auto&... h) noexcept { return (h.net_position() + ...); }, hosts_);
     }

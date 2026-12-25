@@ -161,6 +161,12 @@ public:
         send(hb, n);
     }
 
+    // Nothing arrived for too long (SilenceTimer): the session is over, as if the venue had ended it.
+    void peer_silent() noexcept {
+        logged_in_ = false;
+        down_ = SessionDown::PEER_SILENT;
+    }
+
     // on_exec(const protocol::ExecutionReport&)
     template <typename OnExec>
     void on_bytes(const uint8_t* data, std::size_t len, uint64_t now_ns, OnExec&& on_exec) noexcept {

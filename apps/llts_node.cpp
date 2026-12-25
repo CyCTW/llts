@@ -33,6 +33,8 @@
 //   --journal-flood N      fault injection: N DISARM commands while journald is stopped (forces a GAP).
 //   --max-order-age-us N   ord-gw refuses a NEW / REPLACE decided more than N us ago (default 20000;
 //                          0 = off). Cancels are always sent.
+//   --ouch-silence-ms N    ord-gw gives the OUCH session up and logs on again when nothing, not even a
+//                          heartbeat, has arrived for N ms (default 15000, at least 2000).
 //   --snapshot-every N     hot-standby core writes a state snapshot every N WAL records (default 200000).
 //   --hw-rule SPEC         HAL-01: core arms one one-shot hardware rule SIDE:le|ge:TRIGGER:QUOTA:QTY[:OFFSET]
 //   --hw-wd-us N           HAL-01: hardware watchdog timeout in microseconds (default 5000).
@@ -457,6 +459,10 @@ int run_exchange_sim(WorkerCtx& w) {
     uint64_t md_packets = 0, drop_a = 0, drop_b = 0, drop_both = 0, snaps = 0;
 
     uint64_t sim_msgs = 0, lost_both_msgs = 0, pipe_full = 0;
+    uint64_t now = xproc_now_ns();
+    uint64_t silent_until[2]{};  // fault injection: the venue neither reads nor writes
+    std::vector<std::vector<uint8_t>> ouch_held;
+    uint64_t ouch_sent_ns = 0;
     bool foreign_entry = false;  // fault injection: an order entered outside every gateway session
     uint32_t foreign_seq = 0;
     uint64_t far_levels = 0;
@@ -486,7 +492,13 @@ int run_exchange_sim(WorkerCtx& w) {
             }
         },
         [&](const uint8_t* d, std::size_t n) {
-            if (!foreign_entry) {
+            if (foreign_entry) {
+                return;
+            }
+            ouch_sent_ns = now;
+            if (now < silent_until[0]) {
+                ouch_held.emplace_back(d, d + n);  // a venue that stalls says nothing: it arrives later
+            } else {
                 pipe_write_blocking(vo[0], d, n);
             }
         });
@@ -585,7 +597,6 @@ int run_exchange_sim(WorkerCtx& w) {
 
     sim::SyntheticFlowGenerator flow0(sim::SyntheticFlowConfig{sup::kInstrument, 100'000, 1, 0x5EED0001ULL});
     sim::SyntheticFlowGenerator flow1(sim::SyntheticFlowConfig{sup::kInstrument, 100'000, 1, 0x5EED0002ULL});
-    uint64_t now = xproc_now_ns();
     flow0.seed_initial_book(*v0, now);
     flow1.seed_initial_book(v1->engine(), now);
 
@@ -608,7 +619,6 @@ int run_exchange_sim(WorkerCtx& w) {
     uint64_t max_lag = 0, late_steps = 0;
     uint64_t next_idle_hb = 0;
     uint64_t reject_until = 0, cod_seen = 0, lost_in_flight = 0;  // Group C decision 8 chaos faults
-    uint64_t silent_until[2]{};
     uint64_t fix_logons = 0, fix_orders_at_logon = 0;
     bool fix_unreconciled = false;
     // OUCH: without a login on this connection nothing counts. A real venue would close it.
@@ -674,6 +684,15 @@ int run_exchange_sim(WorkerCtx& w) {
             }
         }
         const bool silent[2] = {now < silent_until[0], now < silent_until[1]};
+        if (!silent[0]) {
+            for (const auto& m : ouch_held) {
+                pipe_write_blocking(vo[0], m.data(), m.size());
+            }
+            ouch_held.clear();
+            if (ouch_open && now - ouch_sent_ns >= exec::SilenceTimer::kVenueHeartbeatNs) {
+                v0->emit_exec_heartbeat();
+            }
+        }
         if (w.nc->fault_sim_end_session[0].exchange(0) != 0) {
             uint8_t f[exec::kSoupHeaderSize];
             const std::size_t n = exec::SoupBinTcpCodec::encode_frame(exec::SoupPacketType::END_OF_SESSION, nullptr, 0, f, sizeof(f));
@@ -1371,6 +1390,12 @@ int run_hosted(WorkerCtx& w, unsigned sid, sup::StrategyMain main) {
     };
     io.idle = [](void* p, bool did_work) { static_cast<Node*>(p)->w->idle(did_work); };
     io.stat = [](void* p, std::size_t i, uint64_t v) { static_cast<Node*>(p)->w->stat(i, v); };
+    io.orders_waiting = [](void* p, uint64_t n) {
+        const WorkerCtx& c = *static_cast<Node*>(p)->w;
+        sup::ProcSlot& s = *(c.stat_page != nullptr ? c.stat_page : c.slot);
+        s.orders_waiting.store(n, std::memory_order_relaxed);
+        s.orders_waiting_ns.store(c.slot->heartbeat_ns.load(std::memory_order_relaxed), std::memory_order_release);
+    };
     io.loop_begin = [](void* p) {
         auto* n = static_cast<Node*>(p);
         n->alloc_guard.arm_if_node_armed(*n->w);
@@ -2725,6 +2750,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
     uint64_t breaks = 0;
     uint64_t last_rx = session.last_rx_ns.load(std::memory_order_relaxed);
     uint64_t next_pub = 0, next_timer = 0;
+    exec::SilenceTimer silence(w.nc->gw_ouch_silence_ns);
     // Orphan shutdown: carry core's cancels to the venue and the answers back until core left.
     w.drain_budget_ns = 3'000'000'000ULL + w.nc->cancel_drain_ns;
     w.drain_done = [&] {
@@ -3189,6 +3215,11 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
         if (now >= next_timer) {
             ad.heartbeat(limits.on() ? xproc_now_ns() : now);  // (limits: messages are sent later than `now`)
             next_timer = now + 100'000'000;
+            if constexpr (requires { ad.peer_silent(); }) {  // (FIX: TestRequest, in heartbeat())
+                if (active && silence.expired(last_rx, now)) {
+                    ad.peer_silent();  // the next pass finds the session lost
+                }
+            }
         }
         if (now >= next_pub) {
             w.stat(sup::stat::kGwOrdersSent, sent);
@@ -3767,6 +3798,7 @@ struct Supervisor {
     uint32_t reject_breaker{0};  // Group C decision 8: --reject-breaker N (0 = off)
     uint64_t refused_cancel_wait_ns{core::TradingCoreConfig{}.refused_cancel_wait_ns};  // --refused-cancel-wait-ms
     uint64_t max_order_age_us{sup::kGwMaxOrderAgeNs / 1000U};  // --max-order-age-us N (0 = off)
+    uint64_t ouch_silence_ns{exec::SilenceTimer::kDefaultLimitNs};  // --ouch-silence-ms N
     // --strategy-rate [SID=]N[:BURST]; the core's default for the rest, or an equal share under a limit
     std::array<risk::StrategyRate, sup::kCoreStrategySlots> rates{};
     std::array<bool, sup::kCoreStrategySlots> rate_named{};  // set with SID=
@@ -3981,6 +4013,7 @@ struct Supervisor {
         nc->core_reject_breaker = reject_breaker;
         nc->core_refused_cancel_wait_ns = refused_cancel_wait_ns;
         nc->gw_max_order_age_ns = max_order_age_us * 1000U;
+        nc->gw_ouch_silence_ns = ouch_silence_ns;
         for (std::size_t s = 0; s < sup::kCoreStrategySlots; ++s) {
             nc->strategy_msgs_per_sec[s] = rates[s].per_sec;
             nc->strategy_burst[s] = rates[s].burst;
@@ -4318,7 +4351,10 @@ struct Supervisor {
         watch_backlog();
         watch_sessions();
         for (unsigned v = 0; v < sup::kNumVenues; ++v) {
-            if (pending_gw_recon[v] && nc->session_active[v].load() != 0 && nc->core_reconciled.load() != 0) {
+            // Also while core is still reconciling (boot, takeover, journal recovery): the gateway that died may
+            // have taken core's request with it, and core would wait for that answer forever. Core starts over
+            // under a new request id, so rows of the old answer do not count.
+            if (pending_gw_recon[v] && nc->session_active[v].load() != 0) {
                 pending_gw_recon[v] = false;
                 send_core_cmd(protocol::ControlCmdType::RECONCILE_REQUEST, v, protocol::ControlScope::GATEWAY);
                 log("ord-gw %u session re-established -> core reconciles venue %u", v, v);
@@ -4905,6 +4941,13 @@ int supervisor_main(int argc, char** argv) {
             s.reject_breaker = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (a == "--max-order-age-us" && i + 1 < argc) {
             s.max_order_age_us = std::strtoull(argv[++i], nullptr, 10);
+        } else if (a == "--ouch-silence-ms" && i + 1 < argc) {
+            s.ouch_silence_ns = std::strtoull(argv[++i], nullptr, 10) * 1'000'000ULL;
+            if (s.ouch_silence_ns < exec::SilenceTimer::kMinLimitNs) {
+                std::fprintf(stderr, "supervisor: --ouch-silence-ms must be at least %llu: the venue sends a heartbeat every second\n",
+                             static_cast<unsigned long long>(exec::SilenceTimer::kMinLimitNs / 1'000'000ULL));
+                return 1;
+            }
         } else if (a == "--strategy-rate" && i + 1 < argc) {
             // [SID=]N[:BURST], repeatable; without SID it is the rate of every strategy not named
             const std::string v = argv[++i];
@@ -5053,9 +5096,13 @@ int ctl_status(const NodeControl& nc) {
     }
     for (std::size_t s = 0; s < sup::kNumSlots; ++s) {
         const ProcSlot& p = nc.procs[s];
-        std::printf("  slot %2zu %-14s pid=%-7d state=%u restarts=%u gen=%u\n", s,
+        std::printf("  slot %2zu %-14s pid=%-7d state=%u restarts=%u gen=%u", s,
                     sup::role_name(sup::kSlotSpecs[s].role), p.pid.load(), p.state.load(), p.restarts.load(),
                     p.generation.load());
+        if (sup::kSlotSpecs[s].role == Role::STRATEGY && p.state.load() == static_cast<uint32_t>(ProcState::READY)) {
+            std::printf(" orders_waiting=%llu", static_cast<unsigned long long>(p.orders_waiting.load()));
+        }
+        std::printf("\n");
     }
     return 0;
 }
@@ -5320,7 +5367,7 @@ int main(int argc, char** argv) {
                  "              [--strategy-kill-drill K] [--strategy-leash-ms MS]\n"
                  "              [--jtp-slots N] [--journal-delay-us N] [--journal-stall-ms N]\n"
                  "              [--journal-stall-at-ms T] [--journal-flood N] [--snapshot-every N] [--hw-rule SPEC] [--hw-wd-us N]\n"
-                 "              [--reject-breaker N] [--refused-cancel-wait-ms N] [--max-order-age-us N] [--strategy-rate [SID=]N[:BURST]]... [--max-loss-ticks N] [--replay]\n"
+                 "              [--reject-breaker N] [--refused-cancel-wait-ms N] [--max-order-age-us N] [--ouch-silence-ms N] [--strategy-rate [SID=]N[:BURST]]... [--max-loss-ticks N] [--replay]\n"
                  "              [--account-rate N] [--venue-rate N] [--cancel-reserve PCT] [--rate-window-us N] [--cancel-drain-ms N]\n"
                  "              [--strategy SID=NAME]...\n"
                  "  %s strategies\n"

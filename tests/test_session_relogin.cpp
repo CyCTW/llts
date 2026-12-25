@@ -534,6 +534,39 @@ LLTS_TEST(fix_no_resend_request_brings_an_order_back) {
     LLTS_EXPECT_TRUE(gw->logged_in());
 }
 
+// The venue's heartbeats keep a session up on which nothing else happens; without them it is over after the
+// limit. Time in which the gateway itself did not run does not count.
+LLTS_TEST(ouch_silence_counts_only_while_we_are_looking) {
+    constexpr uint64_t kTick = 100 * kMs;
+    SilenceTimer t(SilenceTimer::kDefaultLimitNs);
+    LLTS_EXPECT_EQ(SilenceTimer::kDefaultLimitNs, 15 * kSec);
+    uint64_t now = 1'000 * kSec, rx = now;
+    for (int i = 0; i < 3'000; ++i, now += kTick) {  // 5 minutes of nothing but heartbeats
+        rx = i % 10 == 0 ? now : rx;
+        LLTS_REQUIRE(!t.expired(rx, now));
+    }
+    // 14 heartbeats are missing, the next one arrives; then we are stopped for a minute, twice.
+    for (rx = now; now - rx < 14'900 * kMs; now += kTick) {
+        LLTS_REQUIRE(!t.expired(rx, now));
+    }
+    rx = now;
+    LLTS_EXPECT_TRUE(!t.expired(rx, now));
+    LLTS_EXPECT_TRUE(!t.expired(rx, now += 60 * kSec));
+    LLTS_EXPECT_TRUE(!t.expired(rx, now += 60 * kSec));
+    rx = now += kTick;  // what had been waiting is read
+    uint64_t gone = 0;
+    for (; gone == 0 && now - rx < 60 * kSec; now += kTick) {
+        gone = t.expired(rx, now) ? now - rx : 0;
+    }
+    LLTS_EXPECT_EQ(gone, 15 * kSec);
+    rx = now;  // logged on again
+    LLTS_EXPECT_TRUE(!t.expired(rx, now));
+
+    OuchVenueAdapter ad(0);
+    ad.peer_silent();
+    LLTS_EXPECT_TRUE(!ad.logged_in() && ad.down_reason() == SessionDown::PEER_SILENT && may_relogin(ad.down_reason()));
+}
+
 LLTS_TEST(ouch_session_tells_why_it_ended_and_can_log_on_again) {
     OuchVenueAdapter ad(0);
     Pipe up;
