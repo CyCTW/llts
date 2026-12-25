@@ -238,4 +238,149 @@ LLTS_TEST(md_gw_falls_behind_while_the_venue_restarts) {
     n.finish();
 }
 
+// ---- the hardware rule (it hears the feed by itself, also while md-gw has no book) ----
+
+namespace {
+
+const std::vector<std::string> kHw{"--hw-rule", "buy:le:150000:10:2"};  // every ask fires it
+
+uint64_t fired(const Node& n) { return n.nc->hw_fired.load(); }
+bool stopped_by(const Node& n, uint32_t bits) { return (n.nc->hw_stop.load() & bits) == bits; }
+bool device_killed(const Node& n) { return (n.nc->hw_status_flags.load() & hal::kHalStatusKilled) != 0; }
+
+// No market data for `ms`; returns when md-gw has noticed (2 s; a gap at the beginning may be repaired before)
+// and the device has been switched off for it.
+bool lose_market_data(Node& n, uint32_t ms) {
+    n.nc->fault_sim_md_silent_ms.store(ms);
+    return wait_for(10'000, [&] { return n.nc->md_feed.down.load() == static_cast<uint32_t>(MarketDown::SILENT) && stopped_by(n, sup::kHwStopMarketData) && n.nc->md_synced.load() == 0 && device_killed(n); });
+}
+void expect_no_fire(Node& n, unsigned ms) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));  // the counter is published by core, every 1 ms if it runs
+    const uint64_t f = fired(n);
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    LLTS_EXPECT_EQ(fired(n), f);
+}
+void expect_fires_again(Node& n) {
+    const uint64_t f = fired(n);
+    LLTS_EXPECT_TRUE(wait_for(20'000, [&] { return fired(n) >= f + 2; }));
+}
+void finish_hw(Node& n) {
+    LLTS_EXPECT_TRUE(has(n.status(), "hardware rule: "));
+    n.nc->quiesce.store(1);
+    LLTS_EXPECT_TRUE(wait_for(10'000, [&] { return n.nc->hw_reserved.load() == 0 && n.nc->hw_orders_adopted.load() == fired(n); }));
+    n.finish();
+}
+
+}  // namespace
+
+LLTS_TEST(hw_rule_is_withdrawn_while_the_market_data_is_down) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0x8U, kHw));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return fired(n) >= 2; }));
+    LLTS_REQUIRE(lose_market_data(n, 5'000));
+    expect_no_fire(n, 1'500);
+    LLTS_EXPECT_EQ(n.nc->hw_reserved.load(), 0);
+    LLTS_EXPECT_GT(n.nc->hw_md_stop_ns.load(), 0ULL);
+    LLTS_EXPECT_TRUE(has(n.status(), "hardware rule: STOPPED by [market data]"));
+    std::printf("  market data lost -> device off: %.3f ms, sent meanwhile %llu\n",
+                static_cast<double>(n.nc->hw_md_stop_ns.load()) / 1e6,
+                static_cast<unsigned long long>(n.nc->hw_fired_unsynced.load()));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return synced(n); }));
+    expect_fires_again(n);
+    finish_hw(n);
+}
+
+LLTS_TEST(hw_rule_stays_away_if_something_else_stopped_it_meanwhile) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0x9U, kHw));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return fired(n) >= 1; }));
+    LLTS_REQUIRE(lose_market_data(n, 4'000));
+    n.nc->oob_kill.store(1);
+    LLTS_REQUIRE(wait_for(20'000, [&] { return synced(n) && !stopped_by(n, sup::kHwStopMarketData); }));
+    LLTS_EXPECT_TRUE(stopped_by(n, sup::kHwStopOobKill));
+    expect_no_fire(n, 1'000);
+    n.nc->oob_kill.store(0);
+    LLTS_REQUIRE(wait_for(30'000, [&] { return n.armed(); }));
+    expect_fires_again(n);
+    // The operator halts the rule's strategy during the next outage.
+    LLTS_REQUIRE(lose_market_data(n, 4'000));
+    LLTS_REQUIRE(n.command("kill --strategy 0") == 0);
+    LLTS_REQUIRE(wait_for(20'000, [&] { return synced(n) && !stopped_by(n, sup::kHwStopMarketData); }));
+    LLTS_EXPECT_EQ(n.nc->hw_stop.load(), uint32_t{sup::kHwStopKilled});
+    LLTS_EXPECT_TRUE(device_killed(n));
+    expect_no_fire(n, 1'000);
+    LLTS_REQUIRE(n.command("restore --strategy 0") == 0);
+    expect_fires_again(n);
+    finish_hw(n);
+}
+
+LLTS_TEST(hw_rule_of_a_strategy_over_its_loss_limit_stays_away) {
+    std::vector<std::string> args = kHw;
+    args.insert(args.end(), {"--max-loss-ticks", "1"});
+    Node n;
+    LLTS_REQUIRE(n.boot(0xAU, args));
+    LLTS_REQUIRE(wait_for(30'000, [&] { return (n.nc->core_strategy_killed_mask.load() & 1U) != 0; }));
+    LLTS_REQUIRE(wait_for(5'000, [&] { return stopped_by(n, sup::kHwStopKilled) && device_killed(n); }));
+    LLTS_REQUIRE(lose_market_data(n, 3'000));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return synced(n) && !stopped_by(n, sup::kHwStopMarketData); }));
+    LLTS_EXPECT_TRUE(stopped_by(n, sup::kHwStopKilled));
+    expect_no_fire(n, 1'000);
+    finish_hw(n);
+}
+
+LLTS_TEST(hw_credit_is_right_after_many_short_gaps) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0xBU, kHw));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return fired(n) >= 1; }));
+    const uint64_t stops = n.nc->hw_stops[0].load(), armed = n.nc->hw_rules_armed.load(),
+                   snapshots = n.nc->md_snapshots.load();
+    int64_t most = 0;
+    // 60 gaps; more if the machine is too busy to notice enough of them.
+    for (int i = 0; i < 60 || (i < 600 && n.nc->hw_stops[0].load() < stops + 20); ++i) {
+        n.nc->fault_sim_md_silent_ms.store(5);
+        for (int k = 0; k < 100; ++k) {
+            most = std::max(most, n.nc->hw_reserved.load());
+            std::this_thread::sleep_for(std::chrono::microseconds(500));
+        }
+    }
+    std::printf("  book rebuilt %llu times, stops for market data %llu, rules put on the device %llu, reclaimed %llu, longest %.3f ms, sent meanwhile %llu\n",
+                static_cast<unsigned long long>(n.nc->md_snapshots.load() - snapshots),
+                static_cast<unsigned long long>(n.nc->hw_stops[0].load() - stops),
+                static_cast<unsigned long long>(n.nc->hw_rules_armed.load() - armed),
+                static_cast<unsigned long long>(n.nc->hw_rules_reclaimed.load()),
+                static_cast<double>(n.nc->hw_md_stop_max_ns.load()) / 1e6,
+                static_cast<unsigned long long>(n.nc->hw_fired_unsynced.load()));
+    LLTS_EXPECT_GE(n.nc->hw_stops[0].load(), stops + 20);
+    LLTS_EXPECT_LE(most, 10);
+    expect_fires_again(n);
+    finish_hw(n);
+}
+
+LLTS_TEST(hw_rule_waits_for_the_market_data_after_a_takeover) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0xCU, kHw));
+    LLTS_REQUIRE(wait_for(20'000, [&] { return fired(n) >= 1; }));
+    LLTS_REQUIRE(lose_market_data(n, 6'000));
+    LLTS_REQUIRE(n.kill_core());
+    LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->hw_kill.load() != 0 && device_killed(n); }));
+    const uint64_t f = fired(n);
+    LLTS_REQUIRE(wait_for(20'000, [&] { return synced(n); }));
+    LLTS_EXPECT_EQ(fired(n), f);
+    LLTS_REQUIRE(n.trades());
+    expect_fires_again(n);
+    finish_hw(n);
+}
+
+// The device follows the first session it hears and would ignore a new one for good.
+LLTS_TEST(hw_rule_fires_on_the_new_session) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0xDU, kHw));
+    LLTS_REQUIRE(n.trades());
+    LLTS_REQUIRE(wait_for(20'000, [&] { return fired(n) >= 1; }));
+    restart_and_trade(n, sup::kSimMdNewSession);
+    LLTS_REQUIRE(n.trades());
+    expect_fires_again(n);
+    finish_hw(n);
+}
+
 LLTS_TEST_MAIN()

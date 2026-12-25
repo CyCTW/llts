@@ -1157,7 +1157,12 @@ int run_md_gw(WorkerCtx& w) {
             work = true;
         }
         const bool valid = gap.is_book_valid();
-        w.nc->md_synced.store(valid ? 1U : 0U, std::memory_order_relaxed);
+        if (valid && !was_valid) {
+            feed.session.store(md::session_hash(arb.session()), std::memory_order_relaxed);
+        } else if (!valid && was_valid) {
+            feed.unsynced_ns.store(xproc_now_ns(), std::memory_order_relaxed);
+        }
+        w.nc->md_synced.store(valid ? 1U : 0U, std::memory_order_release);
         // RSK-02: while the book is not valid (gap declared, waiting for a snapshot) publish a
         // FLAG_STALE snapshot on the transition and then every 50 ms, so core blocks new
         // opening orders and strategies stop quoting on that instrument.
@@ -1780,6 +1785,8 @@ int run_core(WorkerCtx& w) {
     HwSync hw_sync = HwSync::IDLE;
     uint64_t hw_gen = 0, hw_quiesce_ns = 0, hw_next_hb = 0, hw_hb_seq = 0, hw_next_publish = 0, hw_next_rearm = 0;
     int hw_kill_written = -1;
+    uint32_t hw_stop = 0;
+    uint64_t hw_session = 0;  // md_feed.session when the device was programmed
     uint32_t hw_held = w.nc->account_permits.on() || w.nc->venue_permits[0].on() ? ~0U : 0U;  // permits; ~0: not known yet
     auto hw_mmio = [&](uint32_t addr, uint64_t v) {
         const hal::ShmMmioRecord m{addr, 0, v};
@@ -1838,15 +1845,29 @@ int run_core(WorkerCtx& w) {
     auto hw_write_arm_kill = [&](bool arm, bool kill) {
         hw_mmio(hal::kHalAddrArmKill, (static_cast<uint64_t>(kill ? 1U : 0U) << 32) | (arm ? 1U : 0U));
     };
-    // Called every loop once reconciled. `gate`: the exit gate is open and the core trades.
-    auto hw_step = [&](uint64_t now, bool gate) {
+    // Called every loop once reconciled. `stop`: HwStop bits, 0: the rule may be on the device.
+    auto hw_step = [&](uint64_t now, uint32_t stop) {
+        const bool gate = stop == 0;
+        if (stop != hw_stop) {
+            for (unsigned i = 0; i < sup::kHwStops; ++i) {
+                if ((stop & ~hw_stop & (1U << i)) != 0) {
+                    w.nc->hw_stops[i].fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            hw_stop = stop;
+            w.nc->hw_stop.store(stop, std::memory_order_relaxed);
+        }
         hw_drain(now);
         const uint64_t gen = w.nc->hw_device_gen.load(std::memory_order_acquire);
         if (w.nc->hw_device_ready.load(std::memory_order_acquire) == 0) {
             hw_sync = HwSync::IDLE;
             return;
         }
-        if (gen != hw_gen || hw_sync == HwSync::IDLE) {
+        // The device listens to the first MoldUDP64 session it hears after the port was written. When
+        // the feed came back with another one, it is programmed from the start.
+        const uint64_t session = w.nc->md_feed.session.load(std::memory_order_acquire);
+        const bool deaf = hw_sync == HwSync::PROGRAMMED && (stop & sup::kHwStopMarketData) == 0 && session != hw_session;
+        if (gen != hw_gen || hw_sync == HwSync::IDLE || deaf) {
             // New core incarnation or new device: disarm + kill, let every posted write (ours and a
             // dead predecessor's) reach the device, then publish an empty bank on its inactive
             // bank. That flip's BANK_COMMIT reclaims every instance the ledger still holds.
@@ -1874,6 +1895,7 @@ int run_core(WorkerCtx& w) {
                 hw_mmio(hal::template_addr(0, q), hal::qword_of(t, q));
             }
             hw_mmio(hal::kHalAddrHeartbeat, ++hw_hb_seq);
+            hw_session = session;
             hw_sync = HwSync::PROGRAMMED;
             hw_next_hb = now;
             return;
@@ -2081,6 +2103,25 @@ int run_core(WorkerCtx& w) {
     uint64_t recovery_barrier = 0, recovery_started_ns = 0, pressure_ns = 0;
     bool flat_seen = false;
     bool md_ring_stale = false;
+    // The same test for a strategy's new orders and for the hardware rule. After an outage it holds until
+    // the core itself has read the rebuilt book.
+    auto md_stale = [&] { return md_ring_stale || w.nc->md_synced.load(std::memory_order_acquire) == 0; };
+    // Everything that keeps the rule off the device, each on its own: the market data coming back ends
+    // only the stop it caused.
+    auto hw_stops = [&] {
+        const uint16_t sid = w.nc->hw_rule.strategy_id;
+        const bool killed = eng->strategy_killed(sid) ||
+                            eng->inline_risk().effective_gate(0, sid, sup::kInstrument) != risk::TradingGateState::ACTIVE;
+        return (md_stale() ? sup::kHwStopMarketData : 0U) |
+               (w.nc->trading_state.load(std::memory_order_acquire) != static_cast<uint32_t>(sup::TradingState::ARMED)
+                    ? sup::kHwStopLocked : 0U) |
+               (w.nc->oob_kill.load(std::memory_order_acquire) != 0 ? sup::kHwStopOobKill : 0U) |
+               (pressure || w.nc->journal_cancel_only.load(std::memory_order_acquire) != 0 ||
+                        w.nc->journal_fault.load(std::memory_order_acquire) != 0
+                    ? sup::kHwStopCancelOnly : 0U) |
+               (killed ? sup::kHwStopKilled : 0U) | (decisions->reconciling() ? sup::kHwStopReconciling : 0U) |
+               (quiesced ? sup::kHwStopShutdown : 0U);
+    };
     auto venues_flat = [&] {
         return eng->live_orders() == 0 && w.nc->venue_live_client_orders[0].load() == 0 &&
                w.nc->venue_live_client_orders[1].load() == 0 &&
@@ -2332,7 +2373,7 @@ int run_core(WorkerCtx& w) {
             }
         }
         if (reconciled) {
-            hw_step(now, sup::exit_gate_open(*w.nc) && !pressure && !quiesced && !decisions->reconciling());
+            hw_step(now, hw_stops());
         }
         w.nc->core_unknown_orders.store(eng->unknown_orders(), std::memory_order_relaxed);
         if (!reconciled && !decisions->reconciling()) {
@@ -2406,10 +2447,9 @@ int run_core(WorkerCtx& w) {
         // 4. strategy intents, deficit round robin. The intent, its source ring, the clock
         //    sample, the venue health and the admission decision are recorded as one input.
         if (reconciled) {
-            const bool md_stale = md_ring_stale || w.nc->md_synced.load(std::memory_order_acquire) == 0;
             const uint32_t health = (w.nc->session_active[0].load(std::memory_order_relaxed) != 0 ? 1U : 0U) |
                                     (w.nc->session_active[1].load(std::memory_order_relaxed) != 0 ? 2U : 0U) |
-                                    (md_stale ? capture::kHealthMdStale : 0U) |
+                                    (md_stale() ? capture::kHealthMdStale : 0U) |
                                     core::health_wait(0, w.nc->gw_cancels_since_ns[0].load(std::memory_order_relaxed), now) |
                                     core::health_wait(1, w.nc->gw_cancels_since_ns[1].load(std::memory_order_relaxed), now);
             uint16_t source = 0;
@@ -3399,6 +3439,8 @@ int run_hw_sim(WorkerCtx& w) {
     out.audits.reserve(64);
     dev->set_sink(&out);
     uint64_t rx_frames = 0, tx_frames = 0;
+    bool killed = true;  // the core's last kill bit
+    uint64_t unkilled_ns = 0;
     auto flush = [&] {
         for (const auto& e : out.audits) {
             while (!audit.try_push(e)) {
@@ -3453,6 +3495,18 @@ int run_hw_sim(WorkerCtx& w) {
                 hal::ShmMmioRecord m{};
                 std::memcpy(&m, p, sizeof(m));
                 dev->mmio_write(m.addr, m.value);
+                if (m.addr == hal::kHalAddrArmKill) {
+                    const bool kill = (m.value >> 32U) != 0;
+                    const uint64_t since = w.nc->md_feed.unsynced_ns.load(std::memory_order_acquire);
+                    if (kill && !killed && since > unkilled_ns && w.nc->md_synced.load(std::memory_order_acquire) == 0) {
+                        const uint64_t took = xproc_now_ns() - since;
+                        w.nc->hw_md_stop_ns.store(took, std::memory_order_relaxed);
+                        w.nc->hw_md_stop_max_ns.store(std::max(took, w.nc->hw_md_stop_max_ns.load(std::memory_order_relaxed)),
+                                                      std::memory_order_relaxed);
+                    }
+                    unkilled_ns = !kill && killed ? xproc_now_ns() : unkilled_ns;
+                    killed = kill;
+                }
             }
             cmd.consume(len);
             flush();
@@ -3481,6 +3535,9 @@ int run_hw_sim(WorkerCtx& w) {
                     if (fl != 0) {
                         dev->rx_frame(frame.data(), fl);
                         ++rx_frames;
+                        if (!out.frames.empty() && w.nc->md_synced.load(std::memory_order_acquire) == 0) {
+                            w.nc->hw_fired_unsynced.fetch_add(out.frames.size(), std::memory_order_relaxed);
+                        }
                         flush();
                     }
                     off += 2U + ml;
@@ -4357,6 +4414,9 @@ struct Supervisor {
                 break;
             }
             case Role::MD_GW:
+                if (nc->md_synced.load() != 0) {
+                    nc->md_feed.unsynced_ns.store(xproc_now_ns());
+                }
                 nc->md_synced.store(0);
                 (void)mkt.recover_after_producer_crash();
                 log("  market ring producer_epoch bumped; strategies resync on restart");
@@ -5193,6 +5253,24 @@ int ctl_status(const NodeControl& nc) {
                 static_cast<unsigned long long>(nc.core_unknown_orders.load()), nc.core_reconciled.load(),
                 nc.hw_device_ready.load(), static_cast<unsigned long long>(nc.hw_fired.load()),
                 static_cast<long long>(nc.hw_reserved.load()));
+    if (nc.hw_rule.enabled != 0) {
+        const uint32_t stop = nc.hw_stop.load();
+        std::printf("hardware rule: %s", stop == 0 ? "allowed" : "STOPPED by");
+        for (unsigned i = 0; i < sup::kHwStops; ++i) {
+            if ((stop & (1U << i)) != 0) {
+                std::printf(" [%s]", sup::kHwStopText[i]);
+            }
+        }
+        std::printf("  stops:");
+        for (unsigned i = 0; i < sup::kHwStops; ++i) {
+            if (const uint64_t n = nc.hw_stops[i].load(); n != 0) {
+                std::printf(" %s=%llu", sup::kHwStopText[i], static_cast<unsigned long long>(n));
+            }
+        }
+        std::printf("  market data lost -> device off: last %.3f ms, longest %.3f ms, orders sent meanwhile=%llu\n",
+                    static_cast<double>(nc.hw_md_stop_ns.load()) / 1e6, static_cast<double>(nc.hw_md_stop_max_ns.load()) / 1e6,
+                    static_cast<unsigned long long>(nc.hw_fired_unsynced.load()));
+    }
     if (nc.account_permits.on() || nc.venue_permits[0].on()) {
         const uint64_t waiting = nc.gw_cancels_waiting[0].load() + nc.gw_cancels_waiting[1].load();
         std::printf("limits: account=%u/s connection=%u/s  cancels unsent=%llu (OUCH=%llu FIX=%llu) all_sent_in_ms=%.0f  "

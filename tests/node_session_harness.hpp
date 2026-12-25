@@ -156,6 +156,10 @@ struct Node {
         const int32_t pid = nc->ha_primary_pid.load();
         return pid > 0 && ::kill(pid, SIGKILL) == 0 && wait_for(30'000, [&] { return nc->ha_takeovers.load() > before; });
     }
+    // llts_node ctl <tag> <command>: its exit code.
+    int command(const std::string& command) const {
+        return std::system((std::string(LLTS_NODE_PATH) + " ctl " + tag + " " + command + " > /dev/null 2>&1").c_str());
+    }
     std::string status() const {
         const std::string out = run_dir + ".status";
         (void)std::system((std::string(LLTS_NODE_PATH) + " ctl " + tag + " status > " + out + " 2>&1").c_str());
