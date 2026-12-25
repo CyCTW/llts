@@ -69,6 +69,7 @@ struct StrategyProcessIo {
     TradingEra (*era)(void* node){nullptr};                      // only read for strategies with a queue
     void (*idle)(void* node, bool did_work){nullptr};
     void (*stat)(void* node, std::size_t idx, uint64_t v){nullptr};
+    void (*orders_waiting)(void* node, uint64_t n){nullptr};  // only strategies with a queue
     // Optional hot-path allocation guard hooks (ARC-04): armed once the node is ARMED, counts
     // published with the stats, disarmed when the loop ends.
     void (*loop_begin)(void* node){nullptr};
@@ -116,6 +117,9 @@ int run_host_loop(StrategyProcessIo& io, HostT& host, Inherit&& inherit, Strateg
     [[maybe_unused]] bool stale_feed = false;
     if constexpr (HostT::kQueue) {
         era = io.era != nullptr ? io.era(io.node) : TradingEra{};
+        if (io.orders_waiting != nullptr) {
+            io.orders_waiting(io.node, 0);  // not what the process before this one left
+        }
     }
     while (!io.stop(io.node)) {
         if (io.loop_begin != nullptr) {
@@ -199,6 +203,9 @@ int run_host_loop(StrategyProcessIo& io, HostT& host, Inherit&& inherit, Strateg
                 io.stat(io.node, stat_idx.released, st.released);
                 io.stat(io.node, stat_idx.purged, st.purged);
                 io.stat(io.node, stat_idx.bounced, st.bounced);
+                if (io.orders_waiting != nullptr) {
+                    io.orders_waiting(io.node, host.orders_waiting());  // last: the counters belong to it
+                }
             }
             if (io.publish != nullptr) {
                 io.publish(io.node);

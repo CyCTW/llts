@@ -6,12 +6,15 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <list>
 #include <map>
 #include <memory>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "examples/strategies/risk_guarded.hpp"
@@ -1408,6 +1411,7 @@ struct Node {
     uint64_t a{0}, b{0};
     std::vector<protocol::OrderIntent> out;
     std::vector<std::size_t> sent_by_step;
+    std::vector<std::pair<int, uint64_t>> waiting;  // published: step, number
     void (*script)(Node&){nullptr};
 
     void snap(uint8_t flags = 0) {
@@ -1464,6 +1468,10 @@ void run_node(Node& n, void (*script)(Node&)) {
     io.may_trade = [](void* p) { return static_cast<Node*>(p)->armed; };
     io.era = [](void* p) { return static_cast<Node*>(p)->era; };
     io.stat = [](void*, std::size_t, uint64_t) {};
+    io.orders_waiting = [](void* p, uint64_t w) {
+        Node& node = *static_cast<Node*>(p);
+        node.waiting.emplace_back(node.step, w);
+    };
     io.loop_begin = [](void* p) {
         Node& node = *static_cast<Node*>(p);
         if (++node.step <= 20) {
@@ -1562,6 +1570,29 @@ LLTS_TEST(queue_in_the_node_loop_is_emptied_when_the_conditions_change) {
             LLTS_EXPECT_EQ(n->out.back().action, static_cast<uint8_t>(OrderAction::CANCEL));
         }
     }
+}
+
+LLTS_TEST(node_loop_publishes_how_many_orders_wait) {
+    auto n = std::make_unique<Node>();
+    run_node(*n, [](Node& s) {
+        one_waiting_replace(s);
+        if (s.step == 26 || s.step == 29) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));  // published every 1 ms: due in this pass
+        } else if (s.step == 28) {
+            ++s.era.session_drops;
+        }
+    });
+    const auto at = [&](int step) {
+        for (const auto& [published_in, number] : n->waiting) {
+            if (published_in == step) {
+                return static_cast<int64_t>(number);
+            }
+        }
+        return int64_t{-1};
+    };
+    LLTS_EXPECT_EQ(at(0), 0);   // before the first pass: what a process before this one left is gone
+    LLTS_EXPECT_EQ(at(26), 1);  // the second replace
+    LLTS_EXPECT_EQ(at(29), 0);  // dropped with the session
 }
 
 LLTS_TEST_MAIN()

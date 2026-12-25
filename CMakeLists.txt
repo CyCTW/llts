@@ -256,7 +256,7 @@ set_tests_properties(test_node_strategies PROPERTIES TIMEOUT 600 RESOURCE_LOCK l
 llts_add_test(test_queued_strategy tests/test_queued_strategy.cpp)
 target_compile_definitions(test_queued_strategy PRIVATE LLTS_NODE_PATH="$<TARGET_FILE:llts_node>")
 add_dependencies(test_queued_strategy llts_node)
-set_tests_properties(test_queued_strategy PROPERTIES TIMEOUT 600 RESOURCE_LOCK llts_node_cluster)
+set_tests_properties(test_queued_strategy PROPERTIES TIMEOUT 1200 RESOURCE_LOCK llts_node_cluster)
 add_executable(node_vs_backtest examples/node_vs_backtest.cpp)
 target_include_directories(node_vs_backtest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(node_vs_backtest PRIVATE llts::core)

@@ -210,6 +210,10 @@ struct alignas(kProcSlotPage) ProcSlot {
     std::atomic<uint32_t> alloc_guard_armed{0};  // ARC-04: 1 once hot-path AllocationGuard armed
     std::atomic<uint32_t> mlock_ok{0};           // ARC-04: 1 if best-effort mlockall succeeded
     std::atomic<uint64_t> hot_allocs{0};         // ARC-04: operator new count observed while armed
+    // Strategy with a queue: NEW and REPLACE waiting in its host now. Written only by the process, up to
+    // 1 ms old, 0 when it starts. A dead process's value stays until the next one starts: look at `state`.
+    std::atomic<uint64_t> orders_waiting{0};
+    std::atomic<uint64_t> orders_waiting_ns{0};  // heartbeat_ns of the pass that counted them: equal = still exact
 };
 static_assert(sizeof(ProcSlot) == kProcSlotPage);
 

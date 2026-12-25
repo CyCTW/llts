@@ -4,10 +4,15 @@
 // (posix_spawn instead of fork, so sanitizer runtimes start cleanly in every child).
 
 #include <spawn.h>
+#if defined(__APPLE__)
+#include <sys/proc.h>
+#include <sys/sysctl.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -53,6 +58,24 @@ inline pid_t spawn_exe(const std::string& exe, const std::vector<std::string>& a
 }
 
 inline pid_t spawn_self(const std::vector<std::string>& args) { return spawn_exe(self_path(), args); }
+
+// SIGSTOP takes effect some time after kill() returned.
+inline bool is_stopped(pid_t pid) {
+#if defined(__APPLE__)
+    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+    kinfo_proc info{};
+    std::size_t n = sizeof(info);
+    return ::sysctl(mib, 4, &info, &n, nullptr, 0) == 0 && n == sizeof(info) && info.kp_proc.p_stat == SSTOP;
+#else
+    std::FILE* f = std::fopen(("/proc/" + std::to_string(pid) + "/stat").c_str(), "r");
+    char state = 0;
+    const bool read = f != nullptr && std::fscanf(f, "%*d (%*[^)]) %c", &state) == 1;
+    if (f != nullptr) {
+        std::fclose(f);
+    }
+    return read && state == 'T';
+#endif
+}
 
 inline int wait_exit(pid_t pid) {
     int st = 0;

@@ -1390,6 +1390,12 @@ int run_hosted(WorkerCtx& w, unsigned sid, sup::StrategyMain main) {
     };
     io.idle = [](void* p, bool did_work) { static_cast<Node*>(p)->w->idle(did_work); };
     io.stat = [](void* p, std::size_t i, uint64_t v) { static_cast<Node*>(p)->w->stat(i, v); };
+    io.orders_waiting = [](void* p, uint64_t n) {
+        const WorkerCtx& c = *static_cast<Node*>(p)->w;
+        sup::ProcSlot& s = *(c.stat_page != nullptr ? c.stat_page : c.slot);
+        s.orders_waiting.store(n, std::memory_order_relaxed);
+        s.orders_waiting_ns.store(c.slot->heartbeat_ns.load(std::memory_order_relaxed), std::memory_order_release);
+    };
     io.loop_begin = [](void* p) {
         auto* n = static_cast<Node*>(p);
         n->alloc_guard.arm_if_node_armed(*n->w);
@@ -5090,9 +5096,13 @@ int ctl_status(const NodeControl& nc) {
     }
     for (std::size_t s = 0; s < sup::kNumSlots; ++s) {
         const ProcSlot& p = nc.procs[s];
-        std::printf("  slot %2zu %-14s pid=%-7d state=%u restarts=%u gen=%u\n", s,
+        std::printf("  slot %2zu %-14s pid=%-7d state=%u restarts=%u gen=%u", s,
                     sup::role_name(sup::kSlotSpecs[s].role), p.pid.load(), p.state.load(), p.restarts.load(),
                     p.generation.load());
+        if (sup::kSlotSpecs[s].role == Role::STRATEGY && p.state.load() == static_cast<uint32_t>(ProcState::READY)) {
+            std::printf(" orders_waiting=%llu", static_cast<unsigned long long>(p.orders_waiting.load()));
+        }
+        std::printf("\n");
     }
     return 0;
 }
