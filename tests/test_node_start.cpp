@@ -1,5 +1,5 @@
 // A process that was started again and does not get ready: the supervisor tells one that stands still from one
-// that is only slow.
+// that is only slow, and nobody takes a standby core for warm before it is.
 
 #include <signal.h>
 
@@ -53,6 +53,10 @@ pid_t stop_while_starting(const Node& n, std::size_t slot) {
         }
     }
     return -1;
+}
+
+std::size_t standby_slot(const Node& n) {
+    return n.nc->ha_primary_slot.load() == sup::kSlotCore ? sup::kSlotCoreStandby : sup::kSlotCore;
 }
 
 }  // namespace
@@ -142,6 +146,31 @@ LLTS_TEST(slow_start_is_left_alone) {
         LLTS_EXPECT_EQ(pid_of(n, slots[i]), slow[i]);
     }
     LLTS_EXPECT_EQ(n.nc->hangs_detected.load(), hangs);
+    LLTS_REQUIRE(n.trades());
+    n.finish();
+}
+
+// The bug: ha_standby_warm stayed 1 from the standby that had taken over, or had died, until the next one was ready.
+LLTS_TEST(standby_counts_as_warm_only_while_there_is_one) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0x9U));
+    const auto warm = [&] { return n.nc->ha_standby_warm.load() == 1; };
+    for (const bool takeover : {true, false}) {
+        LLTS_REQUIRE(n.trades());
+        LLTS_REQUIRE(wait_for(20'000, [&] { return ready(n, standby_slot(n)) && warm(); }));
+        const uint64_t takeovers = n.nc->ha_takeovers.load();
+        // The process that is started for the one that dies becomes the next standby.
+        const pid_t next = stop_while_starting(n, takeover ? n.nc->ha_primary_slot.load() : standby_slot(n));
+        LLTS_REQUIRE(next > 0);
+        LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->ha_takeovers.load() >= takeovers + (takeover ? 1U : 0U); }));
+        std::printf("  %s: the next one is not ready yet, warm=%u\n", takeover ? "takeover" : "standby died",
+                    n.nc->ha_standby_warm.load());
+        LLTS_EXPECT_TRUE(in_state(n, standby_slot(n), sup::ProcState::STARTING));
+        LLTS_EXPECT_FALSE(warm());
+        LLTS_REQUIRE(::kill(next, SIGCONT) == 0);
+        LLTS_EXPECT_TRUE(wait_for(20'000, [&] { return ready(n, standby_slot(n)) && warm(); }));
+        LLTS_EXPECT_EQ(pid_of(n, standby_slot(n)), next);
+    }
     LLTS_REQUIRE(n.trades());
     n.finish();
 }

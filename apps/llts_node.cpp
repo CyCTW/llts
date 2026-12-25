@@ -1838,6 +1838,7 @@ int run_core(WorkerCtx& w) {
         if (!promoted) {
             return 0;
         }
+        w.nc->ha_standby_warm.store(0, std::memory_order_relaxed);  // that was this one; until there is another
         w.nc->ha_primary_slot.store(static_cast<uint32_t>(w.slot_idx), std::memory_order_release);
         std::fprintf(stderr, "[core %zu] primary heartbeat stale -> took fencing epoch %llu, fencing pid %d\n", w.slot_idx,
                      static_cast<unsigned long long>(ha_node->epoch()), old_pid);
@@ -4949,6 +4950,7 @@ struct Supervisor {
                 if (dead_pid <= 0 || (dead_pid != nc->ha_primary_pid.load(std::memory_order_acquire) &&
                                       dead_pid != nc->ha.primary_pid.load(std::memory_order_acquire))) {
                     // SUP-04: a hot standby (or a fenced ex-primary) owns no ring - just restart it.
+                    nc->ha_standby_warm.store(0, std::memory_order_relaxed);
                     log("  core %zu was not the epoch holder (standby) -> restart as standby", slot);
                     break;
                 }
