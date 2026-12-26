@@ -72,6 +72,7 @@ flowchart LR
 | `killed` | 規則所屬策略被急停（虧損上限、連續拒單、操作人員），或帳戶、商品被急停 |
 | `reconciling` | 正在對帳 |
 | `shutdown` | 節點關閉中 |
+| `strategy down` | 規則所屬策略的程序當掉或卡死，或策略群組的看門狗停用了該成員；策略重新啟動、舊委託與硬體額度都清掉、supervisor 重新 ARM 該策略後才解除 |
 
 撤下時 core 對裝置拉起 kill 並發布空的規則庫，額度等 `BANK_COMMIT` 才釋放。重新布署是一個新版本的規則，額度依當時的部位重新計算。觸發價與價格偏移是 `--hw-rule` 設定的固定值，不含任何由訂單簿推算的數字，所以行情重新開始後仍是同一個觸發價；市場已經大幅移動時，要由操作人員調整設定。
 
@@ -82,13 +83,26 @@ flowchart LR
 
 同一時間裝置上最多只有一條一次性規則，重新布署至少間隔 200 ms，所以第 2 部分每次最多再送出一筆（`QTY`）。送出的單照常以稽核紀錄入帳，計入部位與曝險。
 
-裝置只聽它第一個聽到的 MoldUDP64 session。行情換了 session 時，core 會重新設定裝置，否則它會忽略之後所有行情。
+**策略當掉到規則失效要多久。** supervisor 發現時先在共享記憶體立下旗標，core 每圈都看它，不必等指令送達：
+
+| 情況 | 時間由什麼組成 | 實測（Release，當掉 10 次、卡死 10 次） |
+| :--- | :--- | :--- |
+| 策略當掉 | supervisor 主迴圈一圈（約 0.2 ms 加排程）＋ core 一圈＋裝置一圈 | 平均 1.0 ms，最長 1.6 ms |
+| 策略卡死 | `--strategy-leash-ms`（預設 250 ms）＋同上 | 期限（測試設 500 ms）加 0.2 ms，最長加 0.4 ms |
+| 策略卡死且 supervisor 也沒空處理 | core 自己每 1 ms 檢查該策略的心跳，期限相同 | 期限加約 1 ms |
+| 撤規則途中 core 也當掉 | 裝置的看門狗（`--hw-wd-us`，預設 5 ms）先停用裝置，新的 core 再撤規則 | — |
+
+這段時間內最多再送出一筆（`QTY`），照常入帳。策略的批撤要等硬體額度也收回才算完成，因此策略重新啟動後一定是新版本的規則，不會沿用舊的。
+
+裝置只聽它第一個聽到的 MoldUDP64 session。行情換了 session 時，core 會重新設定裝置，否則它會忽略之後所有行情。行情沿用同一個 session 但從 1 重新編號時也會重新設定：裝置在 `BANK_COMMIT` 回報的兩個行情序號（最高、連續）隨 UDP 埠寫入歸零，不會停在重啟前的數字。這兩個序號只供診斷，規則比對與 core 的額度都不使用。
 
 `llts_node ctl <tag> status` 在有設定規則時多一行：
 
 ```text
 hardware rule: STOPPED by [market data]  stops: market data=3 trading locked=1  market data lost -> device off: last 0.120 ms, longest 0.350 ms, orders sent meanwhile=0
 ```
+
+發生過策略當掉或卡死時，再多一行 `strategy lost -> device off`：從 supervisor 發現到裝置停用的時間，以及這段期間裝置送出的筆數。
 
 ### 通道 1：`HalControlRegisters`（128 Bytes MMIO BAR0 控制與狀態暫存器，HAL-02）
 

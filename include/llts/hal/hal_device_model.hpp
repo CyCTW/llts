@@ -130,6 +130,7 @@ public:
             case kHalAddrUdpPort:
                 udp_port_ = static_cast<uint16_t>(v);
                 session_latched_ = false;
+                last_mold_seq_ = contig_mold_seq_ = 0;  // they belong to the session it has listened to
                 return;
             default:
                 violation_ = true;  // RO or unmapped

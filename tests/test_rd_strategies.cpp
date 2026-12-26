@@ -1507,6 +1507,153 @@ LLTS_TEST(rd_r5_depth_imbalance_taker_top5_hook_and_dry_run_purity) {
     LLTS_EXPECT_TRUE(cl.digest.sha == sock.digest.sha);
 }
 
+// The order that closes a position at once is still on its way (a message limit holds it, say): it is not
+// taken for the take-profit order, which has to go first.
+LLTS_TEST(rd_r5_depth_imbalance_taker_leaves_its_exit_alone) {
+    examples::DepthImbalanceTaker s{};
+    s.reset();
+    uint64_t t = 1'000'000;
+    const auto tick = [&](int64_t bid) {
+        strategy::DecisionBatch out{};
+        s.on_book_update(md::TopOfBook{.bid_price = bid, .bid_qty = 100, .ask_price = bid + 2, .ask_qty = 100}, s.strategy_position(),
+                         ++t, out);
+        return out;
+    };
+    const auto sent = [&](uint64_t id, protocol::Side side, protocol::OrderAction what, exec::OuchTif tif) {
+        if (what == protocol::OrderAction::NEW) {
+            s.on_order_submitted(side, id, 100, 10);
+        }
+        s.on_order_state({.ts_ns = t, .clord_id = id, .op_clord_id = what == protocol::OrderAction::NEW ? id : 0, .price_ticks = 100,
+                          .total_qty = 10, .action = what, .side = side, .tif = tif});
+    };
+    const auto ends = [&](uint64_t id, bool filled, int64_t px) {
+        exec::OuchOutboundDecoded r{};
+        r.type = filled ? exec::OuchOutboundType::EXECUTED : exec::OuchOutboundType::CANCELED;
+        if (filled) {
+            r.executed = {.timestamp_ns = t, .client_order_id = id, .exec_id = id, .exec_qty = 10, .exec_price_ticks = px, .leaves_qty = 0,
+                          .instrument_id = 1};
+        } else {
+            r.canceled = {.timestamp_ns = t, .client_order_id = id, .canceled_qty = 10, .leaves_qty = 0, .reason = 0, .instrument_id = 1};
+        }
+        s.on_exec_report(r);
+    };
+    using protocol::OrderAction;
+    using protocol::Side;
+    sent(1, Side::BUY, OrderAction::NEW, exec::OuchTif::IOC);
+    ends(1, true, 100);
+    LLTS_REQUIRE(s.strategy_position() == 10);
+    LLTS_REQUIRE(tick(100).count == 1U);  // take profit
+    sent(2, Side::SELL, OrderAction::NEW, exec::OuchTif::DAY);
+    LLTS_EXPECT_EQ(tick(100).count, 0U);
+    auto d = tick(90);  // stop loss: the take-profit order goes first
+    LLTS_REQUIRE(d.count == 1U && d.items[0].action == strategy::QuoteActionKind::CANCEL_ORDER);
+    LLTS_EXPECT_EQ(d.items[0].orig_clord_id, 2U);
+    sent(2, Side::SELL, OrderAction::CANCEL, exec::OuchTif::DAY);
+    LLTS_EXPECT_EQ(tick(90).count, 0U);
+    ends(2, false, 0);
+    d = tick(90);
+    LLTS_REQUIRE(d.count == 1U && d.items[0].order_type == exec::OuchOrderType::MARKET);
+    sent(3, Side::SELL, OrderAction::NEW, exec::OuchTif::IOC);
+    for (int i = 0; i < 5; ++i) {
+        LLTS_EXPECT_EQ(tick(90).count, 0U);  // it waits
+    }
+    ends(3, false, 0);  // nothing left to trade with: once more
+    d = tick(90);
+    LLTS_REQUIRE(d.count == 1U && d.items[0].order_type == exec::OuchOrderType::MARKET);
+    sent(4, Side::SELL, OrderAction::NEW, exec::OuchTif::IOC);
+    ends(4, true, 90);
+    LLTS_EXPECT_EQ(s.strategy_position(), 0);
+
+    // The take-profit order fills while its cancel is on the way: nothing is left to sell.
+    sent(5, Side::BUY, OrderAction::NEW, exec::OuchTif::IOC);
+    ends(5, true, 100);
+    LLTS_REQUIRE(tick(100).count == 1U);
+    sent(6, Side::SELL, OrderAction::NEW, exec::OuchTif::DAY);
+    d = tick(90);
+    LLTS_REQUIRE(d.count == 1U && d.items[0].action == strategy::QuoteActionKind::CANCEL_ORDER);  // after an exit too
+    sent(6, Side::SELL, OrderAction::CANCEL, exec::OuchTif::DAY);
+    LLTS_EXPECT_EQ(tick(90).count, 0U);
+    ends(6, true, 103);
+    LLTS_EXPECT_EQ(s.strategy_position(), 0);
+    LLTS_EXPECT_EQ(tick(90).count, 0U);
+
+    // A restarted process has the position from the core and has not seen its fills.
+    s.reset();
+    const auto inherited = [&](int64_t bid) {
+        strategy::DecisionBatch out{};
+        s.on_book_update(md::TopOfBook{.bid_price = bid, .bid_qty = 1, .ask_price = bid + 2, .ask_qty = 100}, 10, ++t, out);
+        return out;
+    };
+    d = inherited(90);  // reversal
+    LLTS_REQUIRE(d.count == 1U && d.items[0].order_type == exec::OuchOrderType::MARKET);
+    sent(7, Side::SELL, OrderAction::NEW, exec::OuchTif::IOC);
+    LLTS_EXPECT_EQ(inherited(90).count, 0U);
+}
+
+namespace {
+// Counts what the strategy inside it has open against its position, at every step.
+struct ExitWatch {
+    examples::DepthImbalanceTaker in{};
+    uint64_t oversold{0}, canceled_resting{0}, canceled_ioc{0}, exits{0}, steps{0};
+    std::vector<uint64_t> ioc;
+    void reset() noexcept { in.reset(); }
+    void on_book_update(const md::TopOfBook& tob, int64_t pos, uint64_t now, strategy::DecisionBatch& out) noexcept {
+        in.on_book_update(tob, pos, now, out);
+        look(pos, out);
+    }
+    void on_book_depth(const md::BookDepth<5>& d, int64_t pos, uint64_t now, strategy::DecisionBatch& out) noexcept {
+        in.on_book_depth(d, pos, now, out);
+        look(pos, out);
+    }
+    void look(int64_t pos, const strategy::DecisionBatch& out) noexcept {
+        ++steps;
+        int64_t closing = pos == 0 ? 0 : in.orders().total(pos > 0 ? protocol::Side::SELL : protocol::Side::BUY, strategy::leg::kAll).qty;
+        for (std::size_t i = 0; i < out.count; ++i) {
+            const auto& d = out.items[i];
+            if (d.action == strategy::QuoteActionKind::CANCEL_ORDER) {
+                const bool own_exit = std::find(ioc.begin(), ioc.end(), d.orig_clord_id) != ioc.end();
+                ++(own_exit ? canceled_ioc : canceled_resting);
+            } else if (pos != 0) {
+                exits += d.order_type == exec::OuchOrderType::MARKET ? 1U : 0U;
+                closing += d.qty;
+            }
+        }
+        oversold += pos != 0 && closing > std::abs(pos) ? 1U : 0U;
+    }
+    void on_order_submitted(protocol::Side side, uint64_t id, int64_t px, uint32_t qty) noexcept {
+        in.on_order_submitted(side, id, px, qty);
+    }
+    void on_order_state(const strategy::OrderStateEvent& e) noexcept {
+        in.on_order_state(e);
+        if (e.action == protocol::OrderAction::NEW && e.tif == exec::OuchTif::IOC) {
+            ioc.push_back(e.clord_id);
+        }
+    }
+    void on_exec_report(const exec::OuchOutboundDecoded& r) noexcept { in.on_exec_report(r); }
+    void on_decision_rejected(const strategy::StrategyDecision& d, protocol::RejectReason why) noexcept {
+        in.on_decision_rejected(d, why);
+    }
+};
+}  // namespace
+
+// Whole runs with orders in flight: the take-profit order goes before the exit is sent, so both together
+// never close more than there is; and no exit is canceled.
+LLTS_TEST(rd_r5_depth_imbalance_taker_never_closes_more_than_it_has) {
+    const auto rec = record_synthetic_market(phase6_recording(30'000, 503));
+    auto pc = phase6_pipeline_config(1);
+    pc.risk.self_trade_prevention = true;
+    for (const auto& lat : {latency_constant("zero", 0), latency_constant("c", 20'000), latency_measured()}) {
+        auto bt = std::make_unique<Backtester<ExitWatch, QueueVenue>>();
+        bt->reset(rec, BacktestConfig{pc, lat.cfg}, QueueVenueConfig{}, ExitWatch{});
+        bt->run();
+        const ExitWatch& w = bt->strategy();
+        LLTS_EXPECT_EQ(w.oversold, 0U);
+        LLTS_EXPECT_EQ(w.canceled_ioc, 0U);
+        LLTS_EXPECT_GT(w.canceled_resting, 50U);
+        LLTS_EXPECT_GT(w.exits, 50U);
+    }
+}
+
 // R5-7: MultiLegBacktester supports per-leg QueueVenueConfig (L2_LEVEL + PRORATA) and
 // cross-leg trip_kill_switch_all() mid-run via run_until().
 LLTS_TEST(rd_r5_multileg_l2_venue_config_and_cross_leg_kill_switch) {

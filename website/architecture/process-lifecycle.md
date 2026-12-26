@@ -93,17 +93,19 @@ flowchart TB
 
 | 指令 | 路徑 | 說明 |
 | :--- | :--- | :--- |
-| `status` | 唯讀 | 階段、`TRADING`、`oob_kill`、`operator_hold`、ARM 次數／拒絕遮罩、journal、core 部位、硬體快路徑與各槽位 pid／狀態／重啟次數；有設[訊息上限](/specs/core-modules#message-limits)時，另有一行顯示未送出的撤單數與預計送完的時間 |
+| `status` | 唯讀 | 階段、`TRADING`、`oob_kill`、`operator_hold`、ARM 次數／拒絕遮罩、journal、core 部位、硬體快路徑與各槽位 pid／狀態／重啟次數；有設[訊息上限](/specs/core-modules#message-limits)時，另有一行顯示未送出的撤單數與預計送完的時間；被停用的策略各有一行，列出原因與剩餘掛單數 |
 | `stats` | 唯讀 | telemetryd 遙測快照：行情延遲、各 venue T2T、下單／行情速率、journal lag 與快照年齡 |
 | `arm` / `disarm` | CLI 信箱 → ctrl → `cc` → core | 全域 ARM 經 `CoreArmAuthority` 完整檢核；`arm --strategy N` 為策略層 ARM，也是解除該策略急停（虧損上限、連續拒單熔斷）的唯一方法 |
-| `kill` / `restore` | 同上 | `KILL_SWITCH`，`--strategy N` / `--instrument N` / 預設全域；`restore` 需授權 |
+| `kill --strategy N` | 同上 | 停用一個策略：不再送新單，並[撤掉它的所有掛單](/specs/core-modules#strategy-stop)。指令等到掛單歸零（它有硬體規則時也等額度收回）才以 0 結束；時間到了還沒清完就顯示 `NOT DONE` 與剩餘數量，以 6 結束，節點會繼續撤。同一程序的其他成員不受影響 |
+| `kill` / `kill --instrument N` | 同上 | 全域或單一商品停止送新單。**已掛出的單仍在場上，仍可能成交**；要撤掉全部掛單請用 `estop` |
+| `restore` | 同上 | 解除上面三種 `kill`（範圍參數相同），需授權 |
 | `reconcile VENUE` | 同上 | 對該 venue 發起三方對帳 |
 | `estop` | `oob_kill` + CLI 信箱 → ctrl → core | 急停（組 C 決策 8，混沌 S14N）：先立 OOB kill 關閉所有出口閘門，再經 ctrl 送 `CANCEL_ALL`，core 解除武裝並撤銷所有在場單；恢復需 `oob-reset` 再 `arm` |
 | `accept-diff OUCH\|FIX N` | CLI 信箱 → ctrl → core | 確認部位差額（`UPDATE_PARAM`），見[部位差額與人工確認](/specs/journal-backpressure#position-diff) |
 | `reset-seq FIX [--force]` | CLI 信箱鎖 → `NodeControl` → ord-gw 1 | 以 `ResetSeqNumFlag=Y` 重新登入，後果與步驟見[由我方重置 FIX 序號](/specs/core-modules#reset-seq) |
 | `oob-kill` / `oob-reset` | 直接寫 `oob_kill` | 帶外急停不經 ctrl 與 core；重設僅在 core 不是 `ARMED` 時允許 |
 
-信箱一次只服務一個 CLI（`cli_owner` 為其 pid，持有者已死時可接手）。ctrl 回覆 `SUBMITTED`／`REFUSED` 與 `command_id`；core 對每個 ctrl 來源指令寫回 `APPLIED`、`IGNORED` 或 `REJECTED`（含 ARM 拒絕遮罩），CLI 以結束碼回報：0 已套用、4 拒絕／忽略、5 逾時。ctrl 在 push 與回覆之間崩潰時，重啟的 ctrl 會以新的 `command_id` 再送一次；所有可轉送的指令皆為冪等。
+信箱一次只服務一個 CLI（`cli_owner` 為其 pid，持有者已死時可接手）。ctrl 回覆 `SUBMITTED`／`REFUSED` 與 `command_id`；core 對每個 ctrl 來源指令寫回 `APPLIED`、`IGNORED` 或 `REJECTED`（含 ARM 拒絕遮罩），CLI 以結束碼回報：0 已套用、1 用法錯誤、2 找不到節點、4 拒絕／忽略、5 逾時、6 已套用但仍有掛單（只有 `kill --strategy`）。ctrl 在 push 與回覆之間崩潰時，重啟的 ctrl 會以新的 `command_id` 再送一次；所有可轉送的指令皆為冪等。
 
 操作員 `disarm`、`estop` 或全域 `kill` 會設 `operator_hold`：之後 core 接管或 journal 恢復觸發的自動 `arm_request` 由 ctrl 丟棄並計入 `ctrl_auto_arm_suppressed`，直到操作員再下 `arm`。恢復流程不會推翻操作員的決定。
 
@@ -185,7 +187,7 @@ stateDiagram-v2
 
 | 崩潰程序 | 即時保護動作（毫秒級自動處置） | 對其他程序的影響 | 重啟與恢復策略 |
 | :--- | :--- | :--- | :--- |
-| **1. 單一 `llts-strategy` 崩潰** | `llts-supervisor` 偵測退出或 `heartbeat_tsc` 超時，立即通知 `llts-core`：<br>① 停用該策略的 Intent Ring 消費並標記 `STRATEGY_FAULTED`<br>② **立即自動批次撤銷該策略所有在途未結委託（Mass Cancel）**<br>③ 保留其已成交部位於風控總帳，鎖定其開倉權限 | **其他策略完全零中斷**；`llts-core`、`md-gw`、`ord-gw` 正常持續交易 | 產出 Core Dump 告警；可選擇隔離該策略或經人工確認後以遞增 `producer_epoch` 單獨冷啟，不需重啟核心 |
+| **1. 單一 `llts-strategy` 崩潰** | `llts-supervisor` 偵測退出或 `heartbeat_tsc` 超時，立即通知 `llts-core`：<br>① 停用該策略的 Intent Ring 消費並標記 `STRATEGY_FAULTED`<br>② **立即自動批次撤銷該策略所有在途未結委託（Mass Cancel）**<br>③ 保留其已成交部位於風控總帳，鎖定其開倉權限<br>④ 規則屬於該策略時[撤下硬體規則](/specs/hw-sw-codesign#hw-stop)並收回未用的額度 | **其他策略完全零中斷**；`llts-core`、`md-gw`、`ord-gw` 正常持續交易 | 產出 Core Dump 告警；可選擇隔離該策略或經人工確認後以遞增 `producer_epoch` 單獨冷啟，不需重啟核心 |
 | **2. `llts-core` 崩潰** | `llts-supervisor` 偵測後立刻將 `trading_state` 置為 `LOCKED`（`ord-gw` 切為 cancel-only，**保留現有交易所 Session 不斷線**），重設 core 輸出 Ring 的 `producer_epoch`；若為操作員 OOB 急停則另立獨立 sticky `oob_kill`，`core` 無法覆寫 | 新單全面凍結（安全優先）；行情與交易所連線保持存活 | **熱備 core 接手**（SUP-04，組 C 決議 5）：主 core 心跳停止 500 ms 後，熱備以 CAS 取得下一個 fencing epoch，`SIGKILL` 舊主（`SIGSTOP` 卡死的舊主同樣處理），等 supervisor 回收舊主並 fence ring（寫入 `ha_fenced_pid`）後才 bind；補上 `jtp` 未持久化尾端（快照與 WAL 早已套用），所有未結單轉 `UNKNOWN`，等兩個 `ord-gw` 都公布 `gw_fenced_epoch ≥` 新 epoch → Stage 4（與活著的 `ord-gw` 對帳清零 `UNKNOWN`）→ 經授權 `ARM_TRADING` 重新上膛。舊 epoch 的殘留委託在 `ord-gw` 被 `FencingGate` 拒絕。死掉的 slot 重啟後成為新的熱備（熱備本身崩潰只重啟，不鎖單）；若 core 拒絕（例如剛重播完 WAL 尚未低於收單門檻、`md_synced` 短暫為 0），supervisor 每次拒絕後以新 `command_id` 重送，最長 60 s，遇到 `DISARM`、OOB 急停、關機、journal fault 或 journal 恢復流程即停止。若 core 在啟動期間崩潰，重新上膛交給 Stage 5 |
 | **3. 單一 `llts-ord-gw` 崩潰** | `supervisor` 清除該場 `session_active` 並遞增 exec Ring `producer_epoch`；`llts-core` 偵測連線由 1→0 後，**立即將該場所有未確認終態的委託標記為 `UNKNOWN`**（保留風控額度不釋放、不自動改路由） | 僅影響該場委託；另一場仍正常運作（掛單逾時 5 秒亦轉 `UNKNOWN` 並觸發對帳） | `supervisor` 重啟該 `ord-gw` 並以持久化序號重連 Logon；重連後觸發該場線上對帳（預配置零分配表），確認終態並清零 `UNKNOWN`。只是連線斷線、程序仍在時，`ord-gw` 自己重新登入並對帳，見[委託連線斷線與自動重新登入](/specs/core-modules#session-relogin) |
 | **4. 單一 `llts-md-gw` 崩潰** | `supervisor` 清除 `md_synced` 並遞增行情 Ring `producer_epoch`；`md-gw` 重啟補包期間主動發布帶 **`FLAG_STALE`** 的快照，`core` 依 `md_synced == 0` 與 `FLAG_STALE` 立即封鎖新開倉單（撤單照常放行） | 策略停止報價、`core` 拒絕新開倉，既有撤單與平倉保護不受阻 | `supervisor` 重啟 `md-gw` 並走 Snapshot + Incremental 重建委託簿，待 `BOOK_SYNCED` 後解除 `FLAG_STALE` |

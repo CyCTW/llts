@@ -377,6 +377,24 @@ LLTS_TEST(hw_rule_waits_for_the_market_data_after_a_takeover) {
     finish_hw(n);
 }
 
+// The feed counts from 1 again: so does what the device says it has heard. It says so with the next rule it gets.
+// That may have to wait for the FIX session (up to 3.2 s): the old feed runs for twice as long (about 60,000/s),
+// so that the new one has not come as far by then.
+LLTS_TEST(hw_sequence_numbers_follow_the_feed_that_started_over) {
+    Node n;
+    LLTS_REQUIRE(n.boot(0xEU, kHw));
+    LLTS_REQUIRE(wait_for(60'000, [&] { return n.nc->hw_commit_seq.load() > 400'000; }));
+    const uint64_t before = n.nc->hw_commit_seq.load();
+    LLTS_REQUIRE(kill_venue(n, 0));
+    const uint64_t t0 = sup::xproc_now_ns();
+    LLTS_EXPECT_TRUE(wait_for(20'000, [&] { const uint64_t seq = n.nc->hw_commit_seq.load(); return seq != 0 && seq < before; }));
+    std::printf("  last sequence the device named: %llu before, %llu after %.0f ms\n", static_cast<unsigned long long>(before),
+                static_cast<unsigned long long>(n.nc->hw_commit_seq.load()), static_cast<double>(sup::xproc_now_ns() - t0) / 1e6);
+    LLTS_REQUIRE(n.trades());
+    expect_fires_again(n);
+    finish_hw(n);
+}
+
 // The device follows the first session it hears and would ignore a new one for good.
 LLTS_TEST(hw_rule_fires_on_the_new_session) {
     Node n;

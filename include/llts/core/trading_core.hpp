@@ -68,6 +68,8 @@ struct CoreInput {
     uint16_t enabled;  // admission gate: ARMED && WAL headroom && !quiesce
 };
 inline constexpr uint64_t kAckScanNs = 100'000'000ULL;  // ack timeouts are looked for this often
+// A cancel for a stopped strategy that the venue refused is sent again after this long.
+inline constexpr uint64_t kStoppedCancelRetryNs = 1'000'000'000ULL;
 // An input that only carries the time and the venues' health, for when no strategy sends anything. It
 // moves the ack timeouts and nothing else: no intent, rate or market data accounting.
 inline constexpr uint16_t kClockRing = 0xFFFF;
@@ -543,7 +545,8 @@ public:
     // without an overdue order (or a cancel held back by the gateway) cost nothing in the WAL.
     [[nodiscard]] bool clock_due(uint32_t healthy, uint64_t now) const noexcept {
         return cfg_.ack_timeout_ns != 0 && now >= next_ack_scan_ns + kAckScanNs &&
-               eng.ack_scan_due(now, cfg_.ack_timeout_ns, held_since(healthy, now));
+               (eng.ack_scan_due(now, cfg_.ack_timeout_ns, held_since(healthy, now)) ||
+                eng.stopped_cancel_due(now, kStoppedCancelRetryNs));
     }
 
     template <class Sink>
@@ -561,6 +564,7 @@ public:
         if (cfg_.ack_timeout_ns != 0 && now >= next_ack_scan_ns) {
             next_ack_scan_ns = now + kAckScanNs;
             last_ack_timeout_venues |= eng.mark_ack_timeouts(now, cfg_.ack_timeout_ns, held_since(in.healthy, now));
+            (void)eng.cancel_stopped(now, kStoppedCancelRetryNs, dispatcher(s, now));
         }
         if (LLTS_UNLIKELY(in.ring == kClockRing)) {
             return;  // no strategy sent this
@@ -922,6 +926,10 @@ public:
                 break;
             case protocol::ControlCmdType::KILL_SWITCH:
                 apply_kill_gate(c);
+                // Stopping one strategy also takes its orders away, like every other way to stop it.
+                if (strategy && c.value_ticks != 1 && c.target_id < Traits::kStrategies) {
+                    (void)eng.cancel_strategy(static_cast<uint16_t>(c.target_id), dispatcher(s));
+                }
                 break;
             case protocol::ControlCmdType::UPDATE_PARAM:
                 // Recorded parameters (replay and snapshots see the same value as the live core).
