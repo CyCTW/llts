@@ -298,7 +298,12 @@ module llts_hw_top
           HAL_ADDR_QUOTA_EPOCH: quota_epoch <= mmio_wdata;
           HAL_ADDR_WD_TIMEOUT:  wd_timeout  <= mmio_wdata[31:0];
           HAL_ADDR_TCP_SEQ:     ;  // owned by tx_template_patcher
-          HAL_ADDR_UDP_PORT:    udp_port    <= mmio_wdata[15:0];
+          HAL_ADDR_UDP_PORT: begin
+            // The parser listens for a new session; the watermarks belong to the one before.
+            udp_port        <= mmio_wdata[15:0];
+            last_mold_seq   <= '0;
+            contig_mold_seq <= '0;
+          end
           default:              violation   <= 1'b1;  // RO / unmapped
         endcase
       end

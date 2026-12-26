@@ -64,6 +64,7 @@ struct StrategyProcessIo {
     void (*heartbeat)(void* node){nullptr};
     void (*set_ready)(void* node){nullptr};
     bool (*may_trade)(void* node){nullptr};          // exit gate open (ARMED) && !quiesce
+    bool (*market_down)(void* node){nullptr};        // no valid book, also when md-gw cannot say so any more
     int64_t (*core_position)(void* node, uint8_t sid){nullptr};  // the core's ledger for one strategy id
     exec::OrderIdGenerator (*ids_for)(void* node, uint8_t sid){nullptr};  // group member id spaces
     MessageRate (*rate_for)(void* node, uint8_t sid){nullptr};             // group member rates
@@ -71,6 +72,7 @@ struct StrategyProcessIo {
     void (*idle)(void* node, bool did_work){nullptr};
     void (*stat)(void* node, std::size_t idx, uint64_t v){nullptr};
     void (*orders_waiting)(void* node, uint64_t n){nullptr};  // only strategies with a queue
+    void (*members_muted)(void* node, uint32_t mask){nullptr};  // only groups: who its watchdog has shut up
     // The loop did not run for this long: the market data it has, and what waits in the ring, is old. 0 = off.
     uint64_t pause_limit_ns{0};
     void (*paused)(void* node, uint64_t gap_ns){nullptr};
@@ -137,6 +139,14 @@ int run_host_loop(StrategyProcessIo& io, HostT& host, Inherit&& inherit, Strateg
             io.orders_waiting(io.node, 0);  // not what the process before this one left
         }
     }
+    constexpr bool kGroup = requires { host.faulted_mask(); };
+    [[maybe_unused]] uint32_t muted = 0;
+    [[maybe_unused]] uint64_t next_fault_cancel = 0;
+    if constexpr (kGroup) {
+        if (io.members_muted != nullptr) {
+            io.members_muted(io.node, 0);  // (the same: not what the process before this one left)
+        }
+    }
     while (!io.stop(io.node)) {
         if (io.loop_begin != nullptr) {
             io.loop_begin(io.node);
@@ -190,6 +200,8 @@ int run_host_loop(StrategyProcessIo& io, HostT& host, Inherit&& inherit, Strateg
             host.on_report(r, sink);
             work = true;
         }
+        // Before the snapshots are read: when it is over, the new book is among them.
+        const bool market_down = io.market_down != nullptr && io.market_down(io.node);
         for (int k = 0; k < 64; ++k) {
             std::size_t bytes = 0;
             const Status st = io.market->try_read(cur, &snap, sizeof(snap), bytes);
@@ -227,12 +239,22 @@ int run_host_loop(StrategyProcessIo& io, HostT& host, Inherit&& inherit, Strateg
         }
         if (trading && host.has_book() && now >= next_timer) {
             next_timer = now + io.host.timer_interval_ns;
-            work = host.on_timer(now, sink) > 0 || work;  // 0 for strategies without HasTimerHook
+            work = host.on_timer(now, sink, market_down) > 0 || work;  // 0 for strategies without HasTimerHook
         }
         if constexpr (HostT::kQueue) {
             // Last, so the strategy has seen everything new. Do not sleep past the next release.
             work = host.poll(now, sink, stale_feed) > 0 || work;
             work = work || host.next_wakeup_ns() <= now + 50'000;
+        }
+        if constexpr (kGroup) {
+            if (const uint32_t m = host.faulted_mask(); m != muted && io.members_muted != nullptr) {
+                muted = m;
+                io.members_muted(io.node, m);
+            }
+            if (muted != 0 && now >= next_fault_cancel) {
+                next_fault_cancel = now + 1'000'000'000;
+                work = host.cancel_faulted(now, sink) > 0 || work;
+            }
         }
         if (now >= next_pub) {
             const auto st = host.stats();

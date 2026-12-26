@@ -565,7 +565,64 @@ void run_c02_regression(HalDevice& dev) {
     LLTS_EXPECT_TRUE(sw4 == HwQuotaCoordinator::SwResult::SKIPPED_HW_OWNS_SIGNAL);
 }
 
+struct AuditSink final : HalOutputSink {
+    std::vector<protocol::HwAuditEvent> audits;
+    void on_tx_frame(const uint8_t*, std::size_t) noexcept override {}
+    void on_audit(const protocol::HwAuditEvent& e) noexcept override { audits.push_back(e); }
+};
+
+// The port is written again (core does that when the feed starts over): the watermarks start over too,
+// whether the feed comes back in the same session or in another one.
+template <typename Device>
+void run_watermark_restart(Device& dev) {
+    AuditSink sink;
+    dev.set_sink(&sink);
+    uint32_t version = 0;
+    const auto commit = [&](uint64_t high, int64_t contiguous) {
+        sink.audits.clear();
+        ++version;
+        dev.mmio_write(kHalAddrBankSelect, (static_cast<uint64_t>(version) << 32) | (version & 1U));
+        dev.sync();
+        LLTS_REQUIRE(sink.audits.size() == 1U);
+        LLTS_EXPECT_EQ(sink.audits[0].client_order_id, high);
+        LLTS_EXPECT_EQ(sink.audits[0].price_ticks, contiguous);
+    };
+    const auto packets = [&](uint64_t from, uint64_t to, char session) {
+        for (uint64_t i = from; i <= to; ++i) {
+            IngressHeader ih;
+            ih.mold_seq = i;
+            ih.mold_session.back() = session;
+            md::ItchAddOrder a;
+            a.side = protocol::Side::SELL;
+            a.shares = 50;
+            a.instrument_id = 1;
+            a.price_ticks = 990;
+            uint8_t itch[64], f[256];
+            const std::size_t il = md::ItchEncoder::encode_add_order(a, itch, sizeof(itch));
+            dev.rx_frame(f, build_ingress_frame(ih, itch, il, f, sizeof(f)));
+        }
+    };
+    packets(1, 40, '1');
+    commit(40, 40);
+    packets(1, 3, '1');  // repeated packets: nothing goes back
+    commit(40, 40);
+    dev.mmio_write(kHalAddrUdpPort, kIngUdpPortDefault);
+    commit(0, 0);
+    packets(1, 5, '1');
+    commit(5, 5);
+    dev.mmio_write(kHalAddrUdpPort, kIngUdpPortDefault);
+    packets(1, 2, '2');
+    commit(2, 2);
+}
+
 }  // namespace
+
+LLTS_TEST(rtl_and_swmock_watermarks_start_over_with_the_feed) {
+    SwMockDevice sw;
+    run_watermark_restart(sw);
+    VerilatorDevice rtl;
+    run_watermark_restart(rtl);
+}
 
 LLTS_TEST(rtl_and_swmock_c02_commit_watermark_immune_to_unrelated_and_retransmits) {
     {

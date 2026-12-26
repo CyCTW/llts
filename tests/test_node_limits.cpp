@@ -422,10 +422,8 @@ LLTS_TEST(hardware_orders_share_the_limits) {
 
 // Something else used the account's limit up (here: this test takes the permits). The gateways hold the
 // orders back until they are too old; the refusals neither kill a strategy nor lose an order. Strategy 1
-// opens a position with IOC orders that it never cancels, so every one that is held gets too old. With a
-// position it is different: it cancels an order that should close it at the next tick and sends a new one,
-// and none gets too old. So the permits are taken only while it has no position. (No post-only quotes:
-// a late one crosses the market now and then, and that is a venue reject.)
+// sends IOC orders, to open a position and to close it, and never cancels them: every one that is held gets
+// too old. (No post-only quotes: a late one crosses the market now and then, and that is a venue reject.)
 LLTS_TEST(orders_held_back_too_long_are_refused_without_tripping_the_breaker) {
     Node n;
     LLTS_REQUIRE(n.boot(0x9U, 100, 0, {"--max-order-age-us", "50000", "--reject-breaker", "3",
@@ -435,8 +433,7 @@ LLTS_TEST(orders_held_back_too_long_are_refused_without_tripping_the_breaker) {
     const uint64_t before = old();
     LLTS_EXPECT_TRUE(wait_for(30'000, [&] {
         risk::RatePermits::Permit p;
-        while (n.nc->core_strategy_position[1].load() == 0 &&
-               n.nc->account_permits.claim_open(14, sup::xproc_now_ns(), p)) {
+        while (n.nc->account_permits.claim_open(14, sup::xproc_now_ns(), p)) {
             n.nc->account_permits.sent(p, sup::xproc_now_ns());
         }
         return old() > before + 6 && n.nc->gw_openings_delayed[0].load() + n.nc->gw_openings_delayed[1].load() > 20;

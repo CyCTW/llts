@@ -32,6 +32,7 @@ public:
     void reset() noexcept {
         orders_.reset();
         last_entry_ns_ = 0;
+        ioc_id_ = 0;
         pos_ = 0;
         avg_px_ = 0;
         stats_ = {};
@@ -103,7 +104,9 @@ public:
             const strategy::OwnOrderView* tp = orders_.first(exit_side, strategy::leg::kAll);
             if (stop) {
                 if (tp != nullptr) {
-                    if (!tp->changing()) {
+                    // The take-profit order makes room for the exit. The exit itself is an IOC order that
+                    // ends on its own: canceling it would only send it again, later.
+                    if (!tp->changing() && tp->clord_id != ioc_id_) {
                         out.push({.action = strategy::QuoteActionKind::CANCEL_ORDER,
                                   .side = exit_side,
                                   .orig_clord_id = tp->clord_id});
@@ -185,7 +188,12 @@ public:
         (void)orders_.on_order_submitted(side, id, px, qty);
     }
 
-    void on_order_state(const strategy::OrderStateEvent& e) noexcept { orders_.on_order_state(e); }
+    void on_order_state(const strategy::OrderStateEvent& e) noexcept {
+        orders_.on_order_state(e);
+        if (e.action == protocol::OrderAction::NEW && e.tif == exec::OuchTif::IOC) {
+            ioc_id_ = e.clord_id;  // entries and exits; the take-profit order is a DAY order
+        }
+    }
 
     void on_exec_report(const exec::OuchOutboundDecoded& rpt) noexcept {
         strategy::OwnFill f{};
@@ -230,6 +238,7 @@ private:
     DepthImbalanceConfig cfg_{};
     strategy::OwnOrderBook<16> orders_{};
     uint64_t last_entry_ns_{0};
+    uint64_t ioc_id_{0};  // the last order that does not rest: one at a time
     int64_t pos_{0};
     int64_t avg_px_{0};
     Stats stats_{};

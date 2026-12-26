@@ -1406,6 +1406,7 @@ struct Node {
     ipc::ShmSpscRing intents, fills;
     sup::TradingEra era{};
     bool armed{true};
+    bool market_down{false};
     int step{0};
     int snaps{0};
     int pauses{0};
@@ -1447,6 +1448,19 @@ struct Puppet {
     void on_order_state(const OrderStateEvent& e) noexcept { events.push_back(e); }
 };
 
+// Notes what the timer shows it.
+struct Clockwork {
+    static inline std::vector<std::pair<int, bool>> timers{};  // step, had a price
+    static inline const Node* node{nullptr};
+    void reset() noexcept {}
+    void on_book_update(const md::TopOfBook&, int64_t, uint64_t, DecisionBatch&) noexcept {}
+    void on_exec_report(const exec::OuchOutboundDecoded&) noexcept {}
+    void on_order_submitted(Side, uint64_t, int64_t, uint32_t) noexcept {}
+    void on_timer(const md::TopOfBook& tob, int64_t, uint64_t, DecisionBatch&) noexcept {
+        timers.emplace_back(node->step, tob.has_both() || tob.has_bid() || tob.has_ask());
+    }
+};
+
 template <class S = Puppet>
 void run_node(Node& n, void (*script)(Node&), uint64_t pause_limit_ns = 0) {
     static int serial = 0;
@@ -1461,7 +1475,8 @@ void run_node(Node& n, void (*script)(Node&), uint64_t pause_limit_ns = 0) {
     io.market = &n.market;
     io.intents = &n.intents;
     io.fills = &n.fills;
-    io.host = {.instrument_id = 7};
+    io.host = {.instrument_id = 7, .timer_interval_ns = 0};
+    io.market_down = [](void* p) { return static_cast<Node*>(p)->market_down; };
     io.ids = {1, 0, 0, 1};
     io.node = &n;
     io.stop = [](void* p) { return static_cast<Node*>(p)->step >= 40; };
@@ -1491,7 +1506,6 @@ void run_node(Node& n, void (*script)(Node&), uint64_t pause_limit_ns = 0) {
         node.sent_by_step.push_back(node.out.size());
     };
     io.pause_limit_ns = pause_limit_ns;
-    io.host.timer_interval_ns = 0;  // (only with an on_timer)
     io.paused = [](void* p, uint64_t) { ++static_cast<Node*>(p)->pauses; };
     LLTS_EXPECT_EQ(sup::run_hosted_strategy(io, S{}), 0);
     for (const char* k : {"m", "i", "f"}) {
@@ -1692,6 +1706,25 @@ LLTS_TEST(node_loop_publishes_how_many_orders_wait) {
     LLTS_EXPECT_EQ(at(0), 0);   // before the first pass: what a process before this one left is gone
     LLTS_EXPECT_EQ(at(26), 1);  // the second replace
     LLTS_EXPECT_EQ(at(29), 0);  // dropped with the session
+}
+
+// A gap in the market data (steps 24-26), then md-gw dies without a word (30-32).
+LLTS_TEST(timer_in_the_node_loop_has_no_price_while_the_market_data_is_down) {
+    auto n = std::make_unique<Node>();
+    Clockwork::node = n.get();
+    Clockwork::timers.clear();
+    run_node<Clockwork>(*n, [](Node& node) {
+        if (node.step == 24) {
+            node.snap(protocol::FLAG_STALE);
+        } else if (node.step == 27 || node.step == 33) {
+            node.snap();
+        }
+        node.market_down = node.step >= 30 && node.step < 33;
+    });
+    LLTS_REQUIRE(Clockwork::timers.size() > 15U);
+    for (const auto& [step, price] : Clockwork::timers) {
+        LLTS_EXPECT_EQ(price, !((step >= 24 && step < 27) || (step >= 30 && step < 33)));
+    }
 }
 
 LLTS_TEST_MAIN()

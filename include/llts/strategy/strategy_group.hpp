@@ -136,11 +136,11 @@ public:
     }
 
     template <IntentSink Sink>
-    std::size_t on_timer(uint64_t now_ns, Sink& sink) noexcept {
+    std::size_t on_timer(uint64_t now_ns, Sink& sink, bool market_down = false) noexcept {
         std::size_t n = 0;
         for_each_member([&]<std::size_t I>(auto& h) noexcept {
             if (!stats_[I].faulted) {
-                n += timed<I>(sink, now_ns, [&]() noexcept { return h.on_timer(now_ns, sink); });
+                n += timed<I>(sink, now_ns, [&]() noexcept { return h.on_timer(now_ns, sink, market_down); });
             }
         });
         return n;
@@ -204,6 +204,19 @@ public:
         });
     }
 
+    // A faulted member decides nothing any more, so a cancel of it that was refused, or did not fit into
+    // the ring, is sent again here. Call it now and then. Returns intents pushed.
+    template <IntentSink Sink>
+    std::size_t cancel_faulted(uint64_t now_ns, Sink& sink) noexcept {
+        std::size_t n = 0;
+        for_each_member([&]<std::size_t I>(auto& h) noexcept {
+            if (stats_[I].faulted && h.live_orders() != 0) {
+                n += h.cancel_all(now_ns, sink);
+            }
+        });
+        return n;
+    }
+
     void set_position(std::size_t i, int64_t pos) noexcept {
         for_each_member([&]<std::size_t I>(auto& h) noexcept {
             if (I == i) {
@@ -256,6 +269,14 @@ public:
     [[nodiscard]] const md::BookDepth<5>& book() const noexcept { return std::get<0>(hosts_).book(); }
     [[nodiscard]] const MemberStats& member_stats(std::size_t i) const noexcept { return stats_[i]; }
     [[nodiscard]] uint64_t faults() const noexcept { return faults_; }
+    // Bit i = member i is faulted (muted for good).
+    [[nodiscard]] uint32_t faulted_mask() const noexcept {
+        uint32_t m = 0;
+        for (std::size_t i = 0; i < kSize; ++i) {
+            m |= stats_[i].faulted ? 1U << i : 0U;
+        }
+        return m;
+    }
     [[nodiscard]] uint64_t unrouted_reports() const noexcept { return unrouted_; }
     template <std::size_t I>
     [[nodiscard]] auto& host() noexcept {

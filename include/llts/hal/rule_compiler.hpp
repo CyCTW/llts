@@ -723,6 +723,7 @@ public:
         tcp_seq_ = tcp_seq;
         udp_port_ = udp_port;
         session_latched_ = false;
+        last_mold_seq_ = contig_mold_seq_ = 0;
     }
     void set_arm(bool a) noexcept { set_arm_kill(a, kill_); }
     void set_kill(bool k) noexcept { set_arm_kill(arm_, k); }

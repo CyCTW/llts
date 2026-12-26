@@ -14,6 +14,7 @@
 #include "llts/persistence/node_market.hpp"
 #include "llts/sim/exchange_simulator.hpp"
 #include "llts/strategy/strategy_host.hpp"
+#include "llts/supervisor/node_control.hpp"
 #include "tests/test_framework.hpp"
 
 using namespace llts;
@@ -1008,6 +1009,46 @@ LLTS_TEST(strategy_is_told_once_that_its_book_is_gone) {
     LLTS_EXPECT_EQ(s.books, 2);
     (void)host->on_stale(w.m->make_stale_snapshot(w.now), true, sink);
     LLTS_EXPECT_EQ(s.downs, 2);
+}
+
+// Messages are missing: the last book still has its levels. A timer does not get to see them.
+LLTS_TEST(timer_of_a_strategy_does_not_see_an_outdated_book) {
+    World w;
+    Venue v(kS1, 1, w.now);
+    v.run(300, w.now);
+    w.both(v, 0);
+    Listener s;
+    Sink sink;
+    auto host = std::make_unique<strategy::StrategyHost<Listener>>(s, strategy::HostConfig{}, exec::OrderIdGenerator{});
+    (void)host->on_snapshot(w.published.back(), sink);
+    (void)host->on_timer(w.now, sink);
+    LLTS_EXPECT_EQ(s.empty_timers, 0);
+    protocol::MarketBook5Snapshot old = w.published.back();
+    LLTS_REQUIRE(old.bid_levels > 0 && old.ask_levels > 0);
+    old.header.flags |= protocol::FLAG_STALE;
+    for (const bool trading : {true, false}) {
+        (void)host->on_stale(old, trading, sink);
+        (void)host->on_timer(w.now, sink);
+    }
+    LLTS_EXPECT_EQ(s.empty_timers, 2);
+    host->observe(old);
+    (void)host->on_timer(w.now, sink);
+    LLTS_EXPECT_EQ(s.empty_timers, 3);
+    (void)host->on_snapshot(w.published.back(), sink);
+    (void)host->on_timer(w.now, sink);
+    LLTS_EXPECT_EQ(s.empty_timers, 3);
+}
+
+// md-gw is gone or stands still: nobody publishes a stale book, the strategy process has to look elsewhere.
+LLTS_TEST(silent_md_gw_counts_as_market_down) {
+    auto nc = std::make_unique<sup::NodeControl>();
+    LLTS_EXPECT_TRUE(sup::market_data_down(*nc));
+    nc->md_synced.store(1);
+    LLTS_EXPECT_TRUE(!sup::market_data_down(*nc));
+    nc->md_wait.store(static_cast<uint32_t>(sup::MdWait::MD_GW_SILENT));
+    LLTS_EXPECT_TRUE(sup::market_data_down(*nc));
+    nc->md_wait.store(static_cast<uint32_t>(sup::MdWait::NONE));
+    LLTS_EXPECT_TRUE(!sup::market_data_down(*nc));
 }
 
 LLTS_TEST_MAIN()

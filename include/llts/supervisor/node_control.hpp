@@ -216,6 +216,8 @@ struct alignas(kProcSlotPage) ProcSlot {
     // 1 ms old, 0 when it starts. A dead process's value stays until the next one starts: look at `state`.
     std::atomic<uint64_t> orders_waiting{0};
     std::atomic<uint64_t> orders_waiting_ns{0};  // heartbeat_ns of the pass that counted them: equal = still exact
+    // Strategy group: bit i = its own watchdog has shut member i up. 0 when the process starts.
+    std::atomic<uint32_t> members_muted{0};
     // How often this process (md-gw, core, strategy) stood still for pause_limit_ns or longer, since boot.
     std::atomic<uint64_t> pauses{0};
     std::atomic<uint64_t> pause_last_ns{0}, pause_max_ns{0};  // how long
@@ -566,8 +568,18 @@ struct MdFeed {
     std::atomic<uint32_t> restart_reason{0};  // md::FeedRestart
     std::atomic<uint64_t> restart_ns{0};
     std::atomic<uint64_t> session{0};        // hash of the MoldUDP64 session, set before md_synced
+    std::atomic<uint64_t> numbering{0};      // `restarts` the valid book belongs to, set with `session`
     std::atomic<uint64_t> unsynced_ns{0};    // when md_synced became 0
 };
+
+// Why a strategy id does not trade (NodeControl::core_strategy_stop). Its orders are canceled whatever the reason.
+enum StrategyStop : uint32_t {
+    kStrategyDown = 1U << 0,    // its process crashed or hung and is not back yet
+    kStrategyLimit = 1U << 1,   // the loss limit or the reject breaker killed it: until `ctl arm --strategy`
+    kStrategyHalted = 1U << 2,  // `ctl kill --strategy`: until `ctl restore --strategy`
+};
+inline constexpr unsigned kStrategyStops = 3;
+inline constexpr const char* kStrategyStopText[kStrategyStops] = {"process down", "limit", "operator"};
 
 // Why the core keeps the hardware rule off the device (bits). Any one is enough.
 enum HwStop : uint32_t {
@@ -578,10 +590,11 @@ enum HwStop : uint32_t {
     kHwStopKilled = 1U << 4,       // the rule's strategy (loss limit, rejects, operator), its account or instrument
     kHwStopReconciling = 1U << 5,
     kHwStopShutdown = 1U << 6,
+    kHwStopStrategyDown = 1U << 7,  // the process of the rule's strategy crashed or hangs, and is not back to work yet
 };
-inline constexpr unsigned kHwStops = 7;
+inline constexpr unsigned kHwStops = 8;
 inline constexpr const char* kHwStopText[kHwStops] = {"market data", "trading locked", "oob kill", "cancel only",
-                                                      "killed",      "reconciling",    "shutdown"};
+                                                      "killed",      "reconciling",    "shutdown", "strategy down"};
 
 // How exchange-sim's market data starts over after a restart (bits).
 enum SimMdRestart : uint32_t {
@@ -687,7 +700,14 @@ struct NodeControl {
     std::atomic<uint64_t> hw_md_stop_ns{0};          // md_synced = 0 -> the device is killed: last and longest time
     std::atomic<uint64_t> hw_md_stop_max_ns{0};
     std::atomic<uint64_t> hw_fired_unsynced{0};      // orders the device sent while md_synced was 0
+    std::atomic<uint64_t> hw_commit_seq{0};          // highest feed sequence the device named at its last bank commit
+    std::atomic<uint64_t> hw_killed_at_ns{0};        // hw-sim: when it last got a kill
+    std::atomic<uint64_t> hw_down_stop_ns{0};        // strategy_down_ns -> the device is killed: last and longest time
+    std::atomic<uint64_t> hw_down_stop_max_ns{0};
+    std::atomic<uint64_t> hw_fired_strategy_down{0};  // orders the device sent while its strategy was down
     std::atomic<uint32_t> fault_hw_skip_heartbeat{0};  // fault injection: core stops heartbeats
+    // Fault injection: what the device does not get to see yet, 1 = what core writes, 2 = the market data.
+    std::atomic<uint32_t> fault_hw_hold{0};
 
     // ---- Group C decision 7: local operator CLI (llts_node ctl) -> llts-ctrl -> cc -> core ----
     // One request at a time: a CLI process takes cli_owner (its pid; a dead owner may be
@@ -743,7 +763,7 @@ struct NodeControl {
     std::atomic<uint64_t> venue_msgs[kNumVenues]{};
     int64_t max_loss_ticks{0};          // --max-loss-ticks, set in Stage 0 (recorded UPDATE_PARAM); 0 = off
     std::atomic<uint64_t> core_loss_kills{0};              // strategies killed by it
-    std::atomic<uint32_t> core_strategy_killed_mask{0};    // bit s: core strategy slot s killed
+    std::atomic<uint32_t> core_strategy_killed_mask{0};    // bit s: core strategy slot s killed or halted
     std::atomic<uint32_t> fault_sim_reject_ms[kNumVenues]{};  // S05: venue rejects every NEW for N ms
     std::atomic<uint64_t> sim_rejects_injected[kNumVenues]{};
     // Venue 0: enter N resting bids far below the market, each on a price of its own, spread wider
@@ -844,9 +864,14 @@ struct NodeControl {
     std::atomic<int64_t> core_strategy_position[kCoreStrategySlots]{};
     std::atomic<uint64_t> core_strategy_live[kCoreStrategySlots]{};
     std::atomic<uint64_t> core_strategy_accepted[kCoreStrategySlots]{};
+    std::atomic<uint32_t> core_strategy_stop[kCoreStrategySlots]{};  // StrategyStop bits, 0 = may trade
     // Incremented by core when a FAULTED strategy has 0 live orders left (mass cancel done).
     std::atomic<uint64_t> strategy_cancel_done[kNumStrategies]{};
     std::atomic<uint64_t> strategy_cancel_done_ns[kNumStrategies]{};
+    // Written by the supervisor: when it found the strategy process dead or hanging; 0 again when it lets the
+    // strategy trade. Not a command to core, which may die with it: core looks at it for the hardware rule.
+    std::atomic<uint64_t> strategy_down_ns[kNumStrategies]{};
+    uint64_t strategy_leash_ns{250'000'000};  // --strategy-leash-ms, set in Stage 0
     std::atomic<uint64_t> core_stp_rejects{0};
     // RSK-01/02: Tier 1 rejects in core (md stale / collar / kill layer)
     std::atomic<uint64_t> core_stale_md_rejects{0};
@@ -988,6 +1013,13 @@ struct NodeControl {
            nc.journal_cancel_only.load(std::memory_order_acquire) == 0 &&
            nc.journal_fault.load(std::memory_order_acquire) == 0 &&
            nc.trading_state.load(std::memory_order_acquire) == static_cast<uint32_t>(TradingState::ARMED);
+}
+
+// No valid prices, also where nobody is left to publish a stale book: md-gw is gone (the supervisor clears
+// md_synced), or stands still (the core sees that, and opens nothing until it has read a newer book).
+[[nodiscard]] inline bool market_data_down(const NodeControl& nc) noexcept {
+    return nc.md_synced.load(std::memory_order_acquire) == 0 ||
+           nc.md_wait.load(std::memory_order_relaxed) != static_cast<uint32_t>(MdWait::NONE);
 }
 
 // ---------------------------------------------------------------------------------------------

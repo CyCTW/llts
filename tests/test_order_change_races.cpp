@@ -20,6 +20,8 @@
 //     applied, exactly once, also across a core restart or a standby takeover;
 //   * an order the core closed but the venue still has is taken back and canceled; a fill of a closed
 //     order counts, once;
+//   * whatever stops a strategy (its process, a limit, the operator) takes its orders away, again after
+//     a refused cancel, and leaves the other strategy of the process alone;
 //   * a loss-limit kill, decided by a market mark, outlives the core that decided it: only the
 //     operator lifts it.
 
@@ -883,7 +885,7 @@ std::unique_ptr<Journaled> replacing_node() {
     return n;
 }
 
-enum class Trigger { STRATEGY_FAULT, CANCEL_ALL, REJECT_BREAKER, HOST_CANCEL };
+enum class Trigger { STRATEGY_FAULT, CANCEL_ALL, REJECT_BREAKER, OPERATOR_KILL, HOST_CANCEL };
 enum class Outcome {
     REPLACED,        // the venue replaced A by B
     REFUSED_STALE,   // the gateway refused everything the dead core still had in the order ring
@@ -903,6 +905,9 @@ void pull(Journaled& n, Trigger t) {
         case Trigger::REJECT_BREAKER:
             n.report(venue(31, ExecType::REJECTED));  // the 2nd in a row (see below): strategy 0 killed
             break;
+        case Trigger::OPERATOR_KILL:
+            n.control(ControlCmdType::KILL_SWITCH, ControlScope::STRATEGY, 0);
+            break;
         case Trigger::HOST_CANCEL:
             n.intent(OrderAction::CANCEL, kA, kA, 0, 0);
             n.intent(OrderAction::CANCEL, kOther, kOther, 0, 2);
@@ -917,8 +922,8 @@ void pull(Journaled& n, Trigger t) {
 // cancel, exactly once.
 LLTS_TEST(kill_and_fault_cancels_survive_a_core_restart) {
     for (const Trigger trig :
-         {Trigger::STRATEGY_FAULT, Trigger::CANCEL_ALL, Trigger::REJECT_BREAKER, Trigger::HOST_CANCEL}) {
-        const bool all = trig != Trigger::REJECT_BREAKER;  // the breaker kills strategy 0 only
+         {Trigger::STRATEGY_FAULT, Trigger::CANCEL_ALL, Trigger::REJECT_BREAKER, Trigger::OPERATOR_KILL, Trigger::HOST_CANCEL}) {
+        const bool all = trig != Trigger::REJECT_BREAKER && trig != Trigger::OPERATOR_KILL;  // strategy 0 only
         auto live = replacing_node();
         if (trig == Trigger::REJECT_BREAKER) {
             live->intent(OrderAction::NEW, 30, 0, 98, 0);
@@ -2284,6 +2289,127 @@ LLTS_TEST(restored_marks_neither_invent_nor_miss_a_loss_limit_kill) {
     quote(*live, 995);
     follow();
     LLTS_EXPECT_TRUE(live->core->eng.strategy_killed(0));
+}
+
+// ---- a stopped strategy and its orders ------------------------------------------------------------
+namespace {
+
+enum class Stop { PROCESS_DOWN, LIMIT, OPERATOR };
+
+void stop_strategy(Journaled& n, Stop how, uint32_t sid) {
+    using protocol::ControlCmdType;
+    using protocol::ControlScope;
+    if (how == Stop::LIMIT) {
+        n.control(ControlCmdType::MASS_CANCEL_STRATEGY, ControlScope::STRATEGY, sid, 1);  // what the limits do too
+    } else {
+        n.control(how == Stop::OPERATOR ? ControlCmdType::KILL_SWITCH : ControlCmdType::STRATEGY_FAULTED,
+                  ControlScope::STRATEGY, sid);
+    }
+}
+// No strategy says anything; the core looks at its clocks if it has a reason to.
+void idle_until(Journaled& n, uint64_t until) {
+    n.t = until;
+    if (n.core->clock_due(1U, n.t)) {
+        const auto in = core::clock_input(1U, n.t);
+        n.put(CoreKind::STRATEGY_INPUT, in);
+        n.core->intent(in, n.t, n);
+    }
+}
+void answer(Journaled& n, uint64_t id, ExecType et, uint64_t exec_id = 0) {
+    auto r = venue(id, et, 101, et == ExecType::CANCEL_REJECTED ? 0 : 10, 10, exec_id);
+    r.header.ts_ns = ++n.t;
+    n.report(r);
+}
+
+}  // namespace
+
+// One order rests, one is being replaced, one has not been answered, one is lost with its session. After
+// the stop each is canceled, a refused cancel is repeated, and strategy 2 notices nothing.
+LLTS_TEST(orders_of_a_stopped_strategy_are_canceled_until_they_are_gone) {
+    Journaled::ack_timeout_ns = kTimeout;
+    for (const Stop how : {Stop::PROCESS_DOWN, Stop::LIMIT, Stop::OPERATOR}) {
+        for (const bool restart : {false, true}) {
+            auto n = replacing_node();  // kA is being replaced by kB, kOther belongs to strategy 2
+            constexpr uint64_t kResting = 51, kNew = 52;
+            n->t = 60 * kSec;
+            n->intent(OrderAction::NEW, kResting, 0, 97, 0);
+            answer(*n, kResting, ExecType::NEW_ACK);
+            n->intent(OrderAction::NEW, kNew, 0, 96, 0);
+            stop_strategy(*n, how, 0);
+            const bool both = how == Stop::PROCESS_DOWN;  // the process of strategy 0 is that of strategy 2
+            LLTS_EXPECT_EQ(n->cancels(kResting), 1U);
+            LLTS_EXPECT_EQ(n->cancels(kNew), 1U);
+            LLTS_EXPECT_EQ(n->cancels(kOther), both ? 1U : 0U);
+            answer(*n, kA, ExecType::REPLACED, kB);
+            LLTS_EXPECT_EQ(n->cancels(kB), 1U);
+            answer(*n, kNew, ExecType::CANCELED);
+            // (The operator's gate is part of the Tier 1 checks, which this core does without.)
+            LLTS_EXPECT_TRUE(how == Stop::OPERATOR || new_is_refused(*n, 60, 0));
+
+            answer(*n, kResting, ExecType::CANCEL_REJECTED);
+            const uint64_t refused = n->t;
+            LLTS_EXPECT_EQ(n->core->eng.open_orders(0), 2U);  // still there, and not hidden
+            idle_until(*n, refused + kSec / 2);
+            LLTS_EXPECT_EQ(n->cancels(kResting), 1U);  // not at once: the venue has just refused
+            if (restart) {
+                n = n->replacement(n->wal.size());
+                n->core->eng.set_trading_armed(true);
+                n->reconcile({kResting, kB, kOther});
+                n->wire.clear();
+                n->t = refused + 2 * kSec;
+                idle_until(*n, n->t);
+                n->t += kSec;
+            }
+            idle_until(*n, n->t + 2 * kSec);
+            LLTS_EXPECT_EQ(n->cancels(kResting), restart ? 1U : 2U);
+            LLTS_EXPECT_EQ(n->cancels(kOther), both && !restart ? 1U : 0U);
+            answer(*n, kResting, ExecType::CANCELED);
+            answer(*n, kB, ExecType::CANCELED);
+            LLTS_EXPECT_EQ(n->core->eng.open_orders(0), 0U);
+            LLTS_EXPECT_EQ(n->core->eng.open_orders(2), 1U);
+            LLTS_EXPECT_EQ(new_is_refused(*n, 61, 2), both);
+        }
+    }
+    Journaled::ack_timeout_ns = 0;
+}
+
+// The session is lost before the stop: nobody knows what is left. What reconciliation finds is canceled.
+LLTS_TEST(unknown_orders_of_a_stopped_strategy_are_canceled_when_they_turn_up) {
+    Journaled::ack_timeout_ns = kTimeout;
+    for (const Stop how : {Stop::PROCESS_DOWN, Stop::LIMIT, Stop::OPERATOR}) {
+        auto n = replacing_node();
+        answer(*n, kA, ExecType::REPLACED, kB);
+        n->t = 60 * kSec;
+        (void)n->core->eng.mark_venue_unknown(0);
+        LLTS_REQUIRE(n->core->eng.unknown_orders() == 2U);
+        stop_strategy(*n, how, 0);
+        const std::size_t sent = n->cancels(kB);
+        LLTS_EXPECT_EQ(n->core->eng.open_orders(0), 1U);
+        n->t = 62 * kSec;
+        n->reconcile({kB, kOther});
+        answer(*n, kB, ExecType::CANCEL_REJECTED);  // the gateway did not get that far
+        idle_until(*n, n->t + 2 * kSec);
+        LLTS_EXPECT_EQ(n->cancels(kB), sent + 1U);
+        answer(*n, kB, ExecType::CANCELED);
+        LLTS_EXPECT_EQ(n->core->eng.open_orders(0), 0U);
+        LLTS_EXPECT_EQ(n->core->eng.open_orders(2), 1U);
+    }
+    Journaled::ack_timeout_ns = 0;
+}
+
+// Restored by the operator: the strategy trades, and what it does then is left alone.
+LLTS_TEST(orders_of_a_restored_strategy_stay) {
+    Journaled::ack_timeout_ns = kTimeout;
+    auto n = replacing_node();
+    stop_strategy(*n, Stop::OPERATOR, 0);
+    answer(*n, kA, ExecType::REPLACED, kB);
+    answer(*n, kB, ExecType::CANCEL_REJECTED);
+    n->control(protocol::ControlCmdType::KILL_SWITCH, protocol::ControlScope::STRATEGY, 0, 1);
+    const std::size_t sent = n->cancels(kB);
+    idle_until(*n, 90 * kSec);
+    LLTS_EXPECT_EQ(n->cancels(kB), sent);
+    LLTS_EXPECT_FALSE(new_is_refused(*n, 61, 0));
+    Journaled::ack_timeout_ns = 0;
 }
 
 LLTS_TEST_MAIN()

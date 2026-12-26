@@ -109,7 +109,7 @@ flowchart LR
 | 前置風控 | 兩邊是同一個 `core::TradingCore`：拒絕皆以 `REJECTED 'O'` 回報**非同步**送回。管線的帳戶上限實質關閉（±`INT64_MAX/4`） | 同左，另有節點帳戶上限與跨策略 STP |
 | 非可成交的 IOC | 送到 venue，venue 回 `CANCELED` | core 的 SOR 找不到可成交 venue，直接 `REJECTED`（`NO_ROUTE`） |
 | `TopOfBook` 的筆數 | `bid_order_count` / `ask_order_count` 有值 | 快照不帶筆數，固定為 0 |
-| 計時器 | `Backtester::run_until` + `submit_decisions` 由測試驅動 | 策略實作 `on_timer(tob, net_pos, now, out)`（`HasTimerHook`）時，節點每 `HostConfig::timer_interval_ns`（預設 1 ms）呼叫一次 |
+| 計時器 | `Backtester::run_until` + `submit_decisions` 由測試驅動 | 策略實作 `on_timer(tob, net_pos, now, out)`（`HasTimerHook`）時，節點每 `HostConfig::timer_interval_ns`（預設 1 ms）呼叫一次；簿失效期間傳入空簿 |
 | 單筆數量上限 | `PipelineConfig::risk` | 節點 core 預設每槽位 `max_order_qty = 10`、部位 ±200、帳戶 ±300（`capture::Decisions`）；註冊表內的範例設定都讓單筆不超過 10 |
 
 ## 五、一致性驗證

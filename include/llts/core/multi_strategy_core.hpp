@@ -794,6 +794,39 @@ public:
         return n;
     }
 
+    // A stopped strategy: its process is down, a limit killed it, or its gate is closed. It opens nothing.
+    [[nodiscard]] bool strategy_stopped(uint16_t sid) const noexcept {
+        return sid < MaxStrategies && (strat_[sid].state == StrategyState::FAULTED || strat_[sid].risk.killed() ||
+                                       tier1_->strategy_gate(sid) == risk::TradingGateState::HALTED);
+    }
+    // Orders of stopped strategies that work at the venue without a cancel on its way: the venue refused
+    // it, or the order turned up after the stop. They are canceled (again), a refused one every `retry_ns`.
+    template <typename Emit>
+    uint32_t cancel_stopped(uint64_t now_ns, uint64_t retry_ns, Emit&& emit) noexcept {
+        uint32_t n = 0;
+        if (!stopped_with_orders()) {
+            return n;
+        }
+        for (std::size_t i = 0; i < MaxOrders; ++i) {
+            CoreOrder& o = orders_[i];
+            if (left_by_stopped(o, now_ns, retry_ns) && mark_cancel_sent(o, emit)) {
+                send_cancel(o, emit);
+                ++strat_[o.strategy].stats.mass_canceled;
+                ++n;
+            }
+        }
+        return n;
+    }
+    [[nodiscard]] bool stopped_cancel_due(uint64_t now_ns, uint64_t retry_ns) const noexcept {
+        const bool any = stopped_with_orders();
+        for (std::size_t i = 0; any && i < MaxOrders; ++i) {
+            if (left_by_stopped(orders_[i], now_ns, retry_ns)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Loss limit re-evaluated at the last mark of every instrument (after a fill).
     template <typename Emit>
     uint32_t recheck_loss(Emit&& emit) noexcept {
@@ -1056,7 +1089,7 @@ public:
                 if (o.state == CoreOrderState::PENDING_CANCEL) {
                     o.state = CoreOrderState::LIVE;
                 }
-                o.sent_ns = 0;
+                o.sent_ns = strategy_stopped(o.strategy) ? now_ns_ : 0;  // (cancel_stopped() counts from here)
                 return true;
             case protocol::ExecType::REPLACED:
                 // client_order_id = original, exec_id = successor id, leaves_qty = successor's
@@ -1519,6 +1552,18 @@ private:
         return false;
     }
 
+    [[nodiscard]] bool stopped_with_orders() const noexcept {
+        for (uint16_t sid = 0; live_orders_ != 0 && sid < MaxStrategies; ++sid) {
+            if (strat_[sid].open_orders != 0 && strategy_stopped(sid)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    [[nodiscard]] bool left_by_stopped(const CoreOrder& o, uint64_t now_ns, uint64_t retry_ns) const noexcept {
+        return o.state == CoreOrderState::LIVE && strategy_stopped(o.strategy) &&
+               (o.sent_ns == 0 || (now_ns > o.sent_ns && now_ns - o.sent_ns > retry_ns));
+    }
     [[nodiscard]] bool cancel_held(std::size_t i, const std::array<uint64_t, 2>& held_since) const noexcept {
         const CoreOrder& o = orders_[i];
         return o.state == CoreOrderState::PENDING_CANCEL && cancel_ns_[i] != 0 && o.venue < held_since.size() &&
