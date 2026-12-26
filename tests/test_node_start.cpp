@@ -3,6 +3,7 @@
 
 #include <signal.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -111,6 +112,11 @@ LLTS_TEST(slow_start_is_left_alone) {
     }
     n.nc->fault_sim_md_silent_ms.store(22'000);
     LLTS_REQUIRE(wait_for(5'000, [&] { return n.nc->fault_sim_md_silent_ms.load() == 0; }));
+    // What was sent before that must be read first: it can be enough for a book.
+    LLTS_REQUIRE(wait_for(10'000, [&] {
+        const auto& rx = n.nc->md_feed.last_rx_ns;
+        return sup::xproc_now_ns() > std::max(rx[0].load(), rx[1].load()) + 1'000'000'000ULL;
+    }));
     for (const pid_t p : before) {
         LLTS_REQUIRE(::kill(p, SIGKILL) == 0);
     }

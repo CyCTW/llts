@@ -410,6 +410,14 @@ void sequence_reset_during_a_pause(unsigned pause_ms) {
     pause_node(n, windows, [] {}, pause_ms);
     LLTS_EXPECT_TRUE(wait_for(10'000, [&] { return fix.reset.finished.load() > finished; }));
     LLTS_EXPECT_EQ(fix.reset.outcome.load(), static_cast<uint32_t>(sup::SeqResetResult::DONE));
+    // If the core runs before journald after the pause, it sees no heartbeat and goes to CANCEL_ONLY. The venue has
+    // lost its trades, so that ends only when an operator accepts the difference.
+    LLTS_REQUIRE(wait_for(60'000, [&] {
+        if ((n.nc->recovery_wait.load() & sup::kWaitDiff) != 0) {
+            accept_differences(n);
+        }
+        return n.nc->journal_cancel_only.load() == 0;
+    }));
     LLTS_REQUIRE(n.trades());
     LLTS_EXPECT_EQ(n.nc->ha_takeovers.load(), 0ULL);
     n.finish();
