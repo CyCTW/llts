@@ -221,6 +221,20 @@ struct JournalScanResult {
     std::size_t affected_offset{0};
 };
 
+// Reading a whole log can take long, and the process does nothing else meanwhile. One that is watched sets this
+// (once, before it starts a thread) to show that it goes on: called per segment and every kScanProgressRecords.
+struct ScanProgress {
+    void (*fn)(void*){nullptr};
+    void* ctx{nullptr};
+    void operator()() const {
+        if (fn != nullptr) {
+            fn(ctx);
+        }
+    }
+};
+inline constinit ScanProgress scan_progress{};
+inline constexpr uint64_t kScanProgressRecords = 4096;
+
 // Pre-allocated Rolling Segmented mmap Event Journal:
 //   - Pre-allocates & pre-touches fixed-size page-aligned segment files via `mmap(MAP_SHARED)`
 //   - Switchable `DurabilityMode::AsyncMmap` vs `DurabilityMode::StrictWal`
@@ -488,6 +502,7 @@ public:
         std::vector<bool> seg_has_committed(segs.size(), false);
         for (std::size_t idx = 0; through == UINT64_MAX && idx < segs.size(); ++idx) {
             seg_has_committed[idx] = segment_has_any_committed_record(segs[idx].second);
+            scan_progress();
         }
 
         uint64_t expected = 0;
@@ -495,6 +510,7 @@ public:
             const uint32_t seg_id = segs[s_idx].first;
             const std::string& path = segs[s_idx].second;
             ++res.segments_scanned;
+            scan_progress();
 
             bool any_later_seg_committed = false;
             for (std::size_t k = s_idx + 1U; k < segs.size(); ++k) {
@@ -616,6 +632,9 @@ public:
                     res.affected_segment_id = seg_id;
                     res.affected_offset = pos;
                     return res;
+                }
+                if (LLTS_UNLIKELY(rh.seq % kScanProgressRecords == 0)) {
+                    scan_progress();
                 }
                 if (rh.seq > min_seq_exclusive) {
                     on_record(rh.seq, rh.ts_ns, static_cast<SegmentedRecordKind>(rh.kind), payload,

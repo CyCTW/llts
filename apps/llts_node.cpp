@@ -1471,10 +1471,11 @@ int run_strategy(WorkerCtx& w, unsigned sid) {
         }
         std::size_t bytes = 0;
         bool have = false;
+        const uint64_t md_until = w.nc->pause_limit_ns != 0 ? now + w.nc->pause_limit_ns : UINT64_MAX;
         for (int k = 0; k < 256; ++k) {
             const Status st = mkt.try_read(cur, &snap, sizeof(snap), bytes);
             if (st == Status::OK) {
-                have = bytes == sizeof(snap) && snap.header.ts_ns > md_from;
+                have = bytes == sizeof(snap) && snap.header.ts_ns > md_from && snap.header.ts_ns <= md_until;
                 continue;
             }
             if (st == Status::OVERRUN || st == Status::EPOCH_CHANGED) {
@@ -1843,6 +1844,7 @@ int run_core(WorkerCtx& w) {
         if (!promoted) {
             return 0;
         }
+        w.nc->ha_standby_warm.store(0, std::memory_order_relaxed);  // that was this one; until there is another
         w.nc->ha_primary_slot.store(static_cast<uint32_t>(w.slot_idx), std::memory_order_release);
         std::fprintf(stderr, "[core %zu] primary heartbeat stale -> took fencing epoch %llu, fencing pid %d\n", w.slot_idx,
                      static_cast<unsigned long long>(ha_node->epoch()), old_pid);
@@ -2785,6 +2787,7 @@ int run_core(WorkerCtx& w) {
         //    handled in between), so exactly that one is recorded (publication id + CRC +
         //    number consumed) and applied. Frozen under back-pressure to keep the reserve for
         //    cancels, reports and controls.
+        const uint64_t ahead_until = pause_limit_ns != 0 ? now + pause_limit_ns : UINT64_MAX;
         if (!pressure && !quiesced && wal.can_admit()) {
             alignas(64) protocol::MarketBook5Snapshot ms{};
             alignas(64) protocol::MarketBook5Snapshot use{};
@@ -2798,8 +2801,8 @@ int run_core(WorkerCtx& w) {
                         wait_for_md(sup::MdWait::BOOK);
                         continue;
                     }
-                    if (LLTS_UNLIKELY(ms.header.ts_ns <= md_after)) {
-                        continue;  // md-gw had it before the pause
+                    if (LLTS_UNLIKELY(ms.header.ts_ns <= md_after || ms.header.ts_ns > ahead_until)) {
+                        continue;  // md-gw had it before the pause, or it cannot be told
                     }
                     ++consumed;
                     if (ms.bid_levels > 0 && ms.ask_levels > 0) {
@@ -2849,7 +2852,8 @@ int run_core(WorkerCtx& w) {
                                              static_cast<uint32_t>(sup::TradingState::ARMED);
                     // Stopped since this pass began: what waits here now is from meanwhile, and `now` is old too.
                     const bool stopped = pause_limit_ns != 0 && xproc_now_ns() - now >= pause_limit_ns;
-                    const bool old = stopped || oi.header.ts_ns < decided_from;
+                    // A time ahead says as little about when it was decided as none. (`now` is not old here.)
+                    const bool old = stopped || oi.header.ts_ns < decided_from || oi.header.ts_ns > ahead_until;
                     if (LLTS_UNLIKELY(old) && oi.action != static_cast<uint8_t>(protocol::OrderAction::CANCEL)) {
                         w.nc->old_intents.fetch_add(1, std::memory_order_relaxed);
                     }
@@ -4328,6 +4332,8 @@ int worker_main(std::size_t slot_idx, const char* tag, const char* run_dir) {
         w.spin = true;
     }
     w.heartbeat();
+    // Reading a long log back is progress: a restarted journald, md-gw or core does so before it is ready.
+    persistence::scan_progress = {[](void* p) { static_cast<WorkerCtx*>(p)->heartbeat(); }, &w};
     const int rc = run_role(w, spec);
     if (w.sup_lost && w.writable_nc) {
         w.nc->orphan_role_exited[slot_idx].store(1U, std::memory_order_release);
@@ -4562,7 +4568,8 @@ struct Supervisor {
     bool pending_strategy_rearm[sup::kNumStrategies]{};
     uint64_t strategy_cancel_baseline[sup::kNumStrategies]{};
     bool pending_gw_recon[sup::kNumVenues]{};
-    common::HeartbeatWatch watch[sup::kNumSlots]{};
+    common::HeartbeatWatch watch[sup::kNumSlots]{};        // READY
+    common::HeartbeatWatch start_watch[sup::kNumSlots]{};  // STARTING
     common::ProcessIdentity owner{};  // LLTS_NODE_EXIT_WITH; pid 0 = none
     bool owner_gone{false};
     uint64_t next_owner_check_ns{0};
@@ -4974,6 +4981,7 @@ struct Supervisor {
         ps.state.store(static_cast<uint32_t>(ProcState::STARTING), std::memory_order_release);
         ps.heartbeat_ns.store(xproc_now_ns(), std::memory_order_relaxed);
         watch[slot].reset();
+        start_watch[slot].reset();
         ps.started_ns.store(xproc_now_ns(), std::memory_order_relaxed);
         ps.alloc_guard_armed.store(0, std::memory_order_relaxed);
         ps.hot_allocs.store(0, std::memory_order_relaxed);
@@ -5032,6 +5040,9 @@ struct Supervisor {
         }
     }
 
+    // Before its first heartbeat a process is loaded and attached by the system, which takes long on a busy machine.
+    static constexpr uint64_t kStartSilenceNs = 5'000'000'000ULL;
+
     uint64_t heartbeat_timeout_ns(std::size_t slot) const {
         const Role r = sup::kSlotSpecs[slot].role;
         if (r == Role::STRATEGY) {
@@ -5070,6 +5081,7 @@ struct Supervisor {
                 if (dead_pid <= 0 || (dead_pid != nc->ha_primary_pid.load(std::memory_order_acquire) &&
                                       dead_pid != nc->ha.primary_pid.load(std::memory_order_acquire))) {
                     // SUP-04: a hot standby (or a fenced ex-primary) owns no ring - just restart it.
+                    nc->ha_standby_warm.store(0, std::memory_order_relaxed);
                     log("  core %zu was not the epoch holder (standby) -> restart as standby", slot);
                     break;
                 }
@@ -5147,19 +5159,31 @@ struct Supervisor {
                 }
             }
         }
-        // Zero-syscall heartbeat watchdog: READY processes must keep heartbeat_ns fresh.
+        // Zero-syscall heartbeat watchdog: READY processes must keep heartbeat_ns fresh. One that is starting has
+        // no limit for how long it takes (reading a long log, waiting for a market or a venue), only for how long
+        // it does nothing at all.
         const uint64_t now = xproc_now_ns();
         for (std::size_t s = 0; s < sup::kNumSlots; ++s) {
             ProcSlot& ps = nc->procs[s];
             const int32_t pid = ps.pid.load();
-            if (pid <= 0 || ps.state.load() != static_cast<uint32_t>(ProcState::READY)) {
+            const uint32_t state = ps.state.load();
+            const bool ready = pid > 0 && state == static_cast<uint32_t>(ProcState::READY);
+            const bool starting = pid > 0 && state == static_cast<uint32_t>(ProcState::STARTING);
+            if (!ready) {
                 watch[s].reset();
+            }
+            if (!starting) {
+                start_watch[s].reset();
+            }
+            if (!ready && !starting) {
                 continue;
             }
-            if (watch[s].expired(ps.heartbeat_ns.load(std::memory_order_relaxed), now, heartbeat_timeout_ns(s))) {
+            common::HeartbeatWatch& hw = starting ? start_watch[s] : watch[s];
+            if (hw.expired(ps.heartbeat_ns.load(std::memory_order_relaxed), now,
+                           starting ? kStartSilenceNs : heartbeat_timeout_ns(s))) {
                 nc->hangs_detected.fetch_add(1, std::memory_order_relaxed);
-                log("HUNG %s#%u (no heartbeat for %.1f ms) -> SIGKILL", sup::role_name(sup::kSlotSpecs[s].role),
-                    sup::kSlotSpecs[s].instance, static_cast<double>(watch[s].silent_ns()) / 1e6);
+                log("HUNG %s#%u (no heartbeat for %.1f ms%s) -> SIGKILL", sup::role_name(sup::kSlotSpecs[s].role),
+                    sup::kSlotSpecs[s].instance, static_cast<double>(hw.silent_ns()) / 1e6, starting ? " while starting" : "");
                 ps.state.store(static_cast<uint32_t>(ProcState::FAULTED));
                 if (sup::kSlotSpecs[s].role == Role::STRATEGY) {
                     strategy_down(sup::kSlotSpecs[s].instance);

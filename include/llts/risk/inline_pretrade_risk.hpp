@@ -7,6 +7,7 @@
 #include <limits>
 
 #include "llts/common/platform.hpp"
+#include "llts/common/time_near.hpp"
 #include "llts/protocol/canonical_events.hpp"
 #include "llts/risk/risk_rules.hpp"
 
@@ -648,8 +649,7 @@ public:
         // -------------------------------------------------------------------------
         if (LLTS_UNLIKELY(s.md_state != MdHealthState::VALID || s.last_md_ts_ns == 0)) {
             mask |= kRiskRejectStaleMd;
-        } else if (s.max_md_age_ns > 0 && req.now_ns > s.last_md_ts_ns &&
-                   (req.now_ns - s.last_md_ts_ns) > s.max_md_age_ns) {
+        } else if (s.max_md_age_ns > 0 && !common::time_near(s.last_md_ts_ns, req.now_ns, s.max_md_age_ns)) {
             mask |= kRiskRejectStaleMd;
         }
 

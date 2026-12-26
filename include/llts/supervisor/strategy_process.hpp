@@ -171,6 +171,8 @@ int run_host_loop(StrategyProcessIo& io, HostT& host, Inherit&& inherit, Strateg
                 (void)host.on_stale(gone, ready && io.may_trade(io.node), sink);
             }
         }
+        // With a time further ahead than that, nobody can tell when it was received.
+        const uint64_t md_until = io.pause_limit_ns != 0 ? now + io.pause_limit_ns : UINT64_MAX;
         const bool trading = ready && io.may_trade(io.node);
         if (trading && !was_trading && host.live_orders() == 0 && io.core_position != nullptr) {
             inherit();  // restart: inherit the core's ledger
@@ -208,8 +210,8 @@ int run_host_loop(StrategyProcessIo& io, HostT& host, Inherit&& inherit, Strateg
                     continue;
                 }
                 work = true;
-                if (LLTS_UNLIKELY(snap.header.ts_ns <= md_from)) {
-                    continue;  // from before the pause
+                if (LLTS_UNLIKELY(snap.header.ts_ns <= md_from || snap.header.ts_ns > md_until)) {
+                    continue;  // from before the pause, or it cannot be told
                 }
                 ++ready_snaps;
                 const bool stale = (snap.header.flags & protocol::FLAG_STALE) != 0;

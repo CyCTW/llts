@@ -1416,10 +1416,10 @@ struct Node {
     std::vector<std::pair<int, uint64_t>> waiting;  // published: step, number
     void (*script)(Node&){nullptr};
 
-    void snap(uint8_t flags = 0) {
+    void snap(uint8_t flags = 0, uint64_t ahead_ns = 0) {
         protocol::MarketBook5Snapshot s{};
-        s.header = protocol::make_header<protocol::MarketBook5Snapshot>(static_cast<uint64_t>(++snaps), sup::xproc_now_ns(),
-                                                                        0, flags);
+        s.header = protocol::make_header<protocol::MarketBook5Snapshot>(static_cast<uint64_t>(++snaps),
+                                                                        sup::xproc_now_ns() + ahead_ns, 0, flags);
         s.instrument_id = 7;
         s.bid_levels = s.ask_levels = 1;
         s.bids[0] = {100, 10};
@@ -1623,6 +1623,27 @@ LLTS_TEST(node_loop_that_stood_still_waits_for_market_data_received_afterwards) 
     LLTS_EXPECT_EQ(n->sent_by_step[31], 4U);  // step 32
     LLTS_EXPECT_EQ(n->out[3].price_ticks, 99);
     LLTS_EXPECT_GE(n->out[3].header.ts_ns, resumed);
+}
+
+// Market data with a time ahead of the clock does not show that it was received after the pause.
+LLTS_TEST(node_loop_does_not_use_market_data_with_a_time_ahead) {
+    auto n = std::make_unique<Node>();
+    run_node(*n, [](Node& s) {
+        const auto open = [](int64_t px) {
+            Puppet::next.push({.action = QuoteActionKind::NEW_ORDER, .side = Side::BUY, .price_ticks = px, .qty = 10});
+        };
+        if (s.step == 25) {
+            std::this_thread::sleep_for(std::chrono::nanoseconds(kPauseLimit * 3 / 2));
+        } else if (s.step == 28) {
+            open(99);  // on the next snapshot
+            s.snap(0, 3'600'000'000'000ULL);
+        } else if (s.step == 32) {
+            s.snap();
+        }
+    }, kPauseLimit);
+    LLTS_EXPECT_EQ(n->pauses, 1);
+    LLTS_EXPECT_EQ(n->sent_by_step[30], 0U);
+    LLTS_EXPECT_EQ(n->sent_by_step[31], 1U);  // step 32
 }
 
 LLTS_TEST(queue_in_the_node_loop_is_emptied_when_the_conditions_change) {

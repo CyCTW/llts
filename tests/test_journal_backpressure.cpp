@@ -127,6 +127,23 @@ LLTS_TEST(UnitStaleJournaldLocksOnlyWithPendingRecords) {
     LLTS_EXPECT_FALSE(p.healthy(1'000 + capture::kStaleNs));
 }
 
+// A heartbeat ahead of the clock: a moment is normal (written after the core looked at the time), more is not.
+LLTS_TEST(UnitJournaldHeartbeatFarAheadOfTheClockIsNoSignOfLife) {
+    Rig rig(512);
+    capture::Producer p(rig.ring, *rig.nc);
+    auto& hb = rig.nc->procs[sup::kSlotJournald].heartbeat_ns;
+    constexpr uint64_t kNow = 10 * capture::kStaleNs;
+    LLTS_REQUIRE(p.put(Kind::MARKET_READ, Pod{1, 2}, kNow));
+    hb.store(kNow + 1'000);
+    p.check(kNow);
+    LLTS_EXPECT_TRUE(p.healthy(kNow));
+    LLTS_EXPECT_EQ(rig.nc->journal_cancel_only.load(), 0U);
+    hb.store(kNow + capture::kStaleNs);
+    LLTS_EXPECT_FALSE(p.healthy(kNow));
+    p.check(kNow);
+    LLTS_EXPECT_EQ(rig.nc->journal_cancel_only.load(), 1U);
+}
+
 LLTS_TEST(UnitFullRingNeverOverwritesAndPlacesExplicitGap) {
     TmpDir tmp;
     Rig rig(512);
