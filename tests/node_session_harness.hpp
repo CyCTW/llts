@@ -56,12 +56,16 @@ inline std::string slurp(const std::string& path) {
     return s.str();
 }
 
+inline bool has(const std::string& s, const char* what) { return s.find(what) != std::string::npos; }
+
 struct Node {
     pid_t sup{-1};
     ipc::ShmRegion ctl;
     NodeControl* nc{nullptr};
     std::string tag, run_dir, log_path;
     uint64_t repeated_before{0};  // counted by venue processes that are gone
+    int write_to{-1};             // set before boot(): the node writes there instead of log_path
+    bool own_group{false};        // set before boot(): kill(-sup, SIGINT) is Ctrl-C in the terminal of the node
 
     // `during`: called once the control segment is there, long before the node trades.
     bool boot(unsigned family, const std::vector<std::string>& extra = {}, const std::function<void()>& during = {}) {
@@ -72,11 +76,10 @@ struct Node {
         log_path = run_dir + ".out";
         (void)std::system(("rm -rf " + run_dir).c_str());
         // A long leash: on a busy sanitizer runner the default kills strategies, which is not tested here.
-        std::vector<std::string> args{"-c", "exec \"$0\" \"$@\" > " + log_path + " 2>&1", LLTS_NODE_PATH, "supervisor",
+        std::vector<std::string> args{"-c", "exec \"$0\" \"$@\"" + (write_to < 0 ? " > " + log_path + " 2>&1" : ""), LLTS_NODE_PATH, "supervisor",
                                       "--tag", tag, "--run-dir", run_dir, "--strategy-leash-ms", "5000",
                                       "--quote-interval-us", "2000"};
-        args.insert(args.end(), extra.begin(), extra.end());
-        sup = spawn_exe("/bin/sh", args);
+        sup = spawn_exe("/bin/sh", with_options(std::move(args), extra), own_group, write_to);
         const std::string ctl_name = "/l" + tag + "_ctl";
         if (sup <= 0 || !wait_for(30'000, [&] {
                 if (!ctl.valid() && !ctl.attach(ctl_name.c_str(), sizeof(NodeControl), false)) {
@@ -90,7 +93,8 @@ struct Node {
         if (during) {
             during();
         }
-        return wait_for(90'000, [&] { return nc->stage.load() == 5 && armed(); });
+        const auto ready = [&] { return nc->stage.load() == 5 && armed(); };
+        return wait_for(90'000, [&] { return ready() || nc->shutdown.load() != 0; }) && ready();
     }
     [[nodiscard]] bool armed() const {
         return nc->trading_state.load() == static_cast<uint32_t>(sup::TradingState::ARMED);
@@ -195,9 +199,17 @@ struct Node {
         for (const std::size_t s : {sup::kSlotCore, sup::kSlotCoreStandby, sup::kSlotOrdGw0, sup::kSlotOrdGw1}) {
             LLTS_EXPECT_EQ(nc->procs[s].hot_allocs.load(), 0ULL);
         }
+        // A stop reports a position that differs, and what it could not ask a venue. That is right only where the test
+        // has made a difference, the venue has started over and lost its trades, or a session is down.
+        const bool expected = off != 0 || !up(kOuch) || !up(kFix) || nc->procs[sup::kSlotExchangeSim].generation.load() > 1;
         nc->shutdown.store(1);
-        LLTS_EXPECT_EQ(wait_exit(sup), 0);
+        const int code = wait_exit(sup);
         sup = -1;
+        const std::string log = slurp(log_path);
+        const bool reported = has(log, "they DIFFER and nobody has accepted it\n") || has(log, "could NOT be compared\n") ||
+                              has(log, "The venues could NOT be asked");
+        LLTS_EXPECT_TRUE(expected || !reported);
+        LLTS_EXPECT_EQ(code, reported ? 1 : 0);
         const pid_t p = spawn_exe(LLTS_NODE_PATH, {"replay", run_dir + "/capture-1"});
         LLTS_EXPECT_EQ(p > 0 ? wait_exit(p) : -1, 0);
     }
@@ -223,7 +235,5 @@ struct Node {
         (void)std::system(("rm -rf " + run_dir + " " + log_path).c_str());
     }
 };
-
-inline bool has(const std::string& s, const char* what) { return s.find(what) != std::string::npos; }
 
 }  // namespace llts::test

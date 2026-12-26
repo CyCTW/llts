@@ -44,8 +44,15 @@
 //                          once (default 0 = no limit, B = 1). Cancels are not counted.
 //   --max-loss-ticks N     kill a strategy whose cash + position at the mid falls to -N ticks or below
 //                          (default 0 = off). Stays killed, also across core restarts and takeovers,
-//                          until `llts_node ctl arm --strategy SID`.
+//                          until `llts_node ctl <tag> arm --strategy SID`.
+//   --cancel-drain-ms N    a stop waits at most N ms until every order is confirmed as closed (default 10000).
 //   --replay               replay this boot's capture offline after shutdown and print the verdict.
+//
+// Wrong options are refused, by name (common/args.hpp).
+//
+// `llts_node ctl <tag> stop`, SIGINT (Ctrl-C), SIGTERM, SIGHUP and the end of --duration-ms all stop the node the
+// same way, see Supervisor::stop_node(). Exit code 6: orders may still be open at the venues, they are listed.
+// The signal a second time: do not wait for the venues any longer. The other processes ignore these signals.
 //
 // Environment (for tests):
 //   LLTS_NODE_EXIT_WITH=PID[:START]  shut the node down when that process is gone, however it ended. Not set
@@ -70,6 +77,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <bit>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -94,6 +102,8 @@
 #include <mach-o/dyld.h>
 #endif
 
+#include "llts/common/args.hpp"
+#include "llts/common/line_writer.hpp"
 #include "llts/common/process_identity.hpp"
 #include "llts/common/silence.hpp"
 #include "llts/hal/shm_device.hpp"
@@ -320,6 +330,27 @@ bool try_mlockall() noexcept {
 #endif
 }
 
+// What a worker process has to say. Never waits for whoever should read it (common::LineWriter): a terminal
+// that is held up must not hold up the core or a gateway.
+struct WorkerOutput {
+    common::LineWriter& writer{common::LineWriter::start(STDERR_FILENO, 16U << 10U)};
+    std::atomic<ProcSlot*> slot{nullptr};
+    static WorkerOutput& get() {
+        static WorkerOutput o;
+        return o;
+    }
+};
+__attribute__((format(printf, 1, 2))) void say(const char* fmt, ...) {
+    WorkerOutput& o = WorkerOutput::get();
+    va_list ap;
+    va_start(ap, fmt);
+    const bool ok = o.writer.vprint(fmt, ap);
+    va_end(ap);
+    if (ProcSlot* p = o.slot.load(std::memory_order_relaxed); !ok && p != nullptr) {
+        p->lines_dropped.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 struct HotAllocGuard {
     bool armed{false};
     uint64_t baseline_new{0};
@@ -366,7 +397,7 @@ bool attach_ring(Ring& r, const char* name) {
         }
         sleep_us(5000);
     }
-    std::fprintf(stderr, "[llts] attach failed: %s\n", name);
+    say("[llts] attach failed: %s", name);
     return false;
 }
 
@@ -849,7 +880,7 @@ int run_exchange_sim(WorkerCtx& w) {
                 next_sched = sched.next();
                 work = true;
             }
-        } else if (now >= next_flow) {
+        } else if (now >= next_flow && w.nc->sim_pause.load(std::memory_order_relaxed) == 0) {
             if (now >= orders_held_until) {
                 flow0.step(*v0, now);
             }
@@ -1157,7 +1188,7 @@ int run_md_gw(WorkerCtx& w) {
                                     capture::Start{capture::kVersion, w.nc->capture_id, generation, 0}) != 0;
     auto failed = [&] {
         if (recording) {
-            std::fprintf(stderr, "[md-gw] market capture failed in %s -> CANCEL_ONLY (journal fault)\n", mdir.c_str());
+            say("[md-gw] market capture failed in %s -> CANCEL_ONLY (journal fault)", mdir.c_str());
         }
         recording = false;
         capture::fault(*w.nc);
@@ -1662,7 +1693,7 @@ int run_strategy_slot(WorkerCtx& w, unsigned sid) {
     const sup::StrategyRegistration* e =
         sup::find_strategy(node_registry::kNodeStrategies, name.empty() ? std::string_view("demo") : name);
     if (e == nullptr) {
-        std::fprintf(stderr, "[llts] strategy %u: unknown registry entry '%.*s'\n", sid, static_cast<int>(name.size()),
+        say("[llts] strategy %u: unknown registry entry '%.*s'", sid, static_cast<int>(name.size()),
                      name.data());
         return 4;
     }
@@ -1769,7 +1800,7 @@ int run_core(WorkerCtx& w) {
             w.nc->ha_standby_disk_catchups.fetch_add(1, std::memory_order_relaxed);
             if (r == ~0ULL) {
                 prefix_ok = false;  // gapped / damaged: promotion falls back to an empty, faulted core
-                std::fprintf(stderr, "[core standby] WAL prefix not applicable at %llu -> standby cold\n",
+                say("[core standby] WAL prefix not applicable at %llu -> standby cold",
                              static_cast<unsigned long long>(applied));
             } else {
                 applied = r;
@@ -1846,7 +1877,7 @@ int run_core(WorkerCtx& w) {
         }
         w.nc->ha_standby_warm.store(0, std::memory_order_relaxed);  // that was this one; until there is another
         w.nc->ha_primary_slot.store(static_cast<uint32_t>(w.slot_idx), std::memory_order_release);
-        std::fprintf(stderr, "[core %zu] primary heartbeat stale -> took fencing epoch %llu, fencing pid %d\n", w.slot_idx,
+        say("[core %zu] primary heartbeat stale -> took fencing epoch %llu, fencing pid %d", w.slot_idx,
                      static_cast<unsigned long long>(ha_node->epoch()), old_pid);
         if (old_pid > 0 && old_pid != pid) {
             ::kill(old_pid, SIGKILL);  // STONITH (a SIGSTOPped primary dies too)
@@ -1895,7 +1926,7 @@ int run_core(WorkerCtx& w) {
         // reconciliation adopts and cancels everything still live; NEW stays blocked until an
         // operator restart (fresh capture).
         capture::fault(*w.nc);
-        std::fprintf(stderr, "[core] WAL prefix not restorable -> empty state, journal fault latched\n");
+        say("[core] WAL prefix not restorable -> empty state, journal fault latched");
         decisions = std::make_unique<capture::Decisions>();
     }
     const uint64_t epoch = ha_node->epoch();
@@ -1915,7 +1946,7 @@ int run_core(WorkerCtx& w) {
         w.nc->ha_last_takeover_ns.store(t, std::memory_order_relaxed);
         w.nc->ha_last_takeover_gap_ns.store(t - takeover_hb_ns, std::memory_order_relaxed);
         w.nc->ha_last_catchup_records.store(replayed > applied ? replayed - applied : 0, std::memory_order_relaxed);
-        std::fprintf(stderr, "[core %zu] PRIMARY epoch %llu bound %.1f ms after the last primary heartbeat (%llu records to catch up)\n",
+        say("[core %zu] PRIMARY epoch %llu bound %.1f ms after the last primary heartbeat (%llu records to catch up)",
                      w.slot_idx, static_cast<unsigned long long>(epoch), static_cast<double>(t - takeover_hb_ns) / 1e6,
                      static_cast<unsigned long long>(replayed > applied ? replayed - applied : 0));
     }
@@ -2259,6 +2290,7 @@ int run_core(WorkerCtx& w) {
         faulted_pending[s] = eng->strategy_state(s) == core::StrategyState::FAULTED;
     }
     bool quiesced = false;
+    w.nc->stop.core_quiet.store(0, std::memory_order_relaxed);
     uint64_t next_clock_check = 0, next_position_check = 0, exec_reuse_seen = 0;
     // Back-pressure state machine (journal_cancel_only latched by Producer::check / faults):
     //   pressure      : CANCEL_ALL recorded + applied, market reads frozen, NEW rejected
@@ -2431,7 +2463,7 @@ int run_core(WorkerCtx& w) {
             const bool cut = position_cut(v, now);
             const sup::PositionTrack& t = tracks[v];
             if (accepted_diff(v).record != 0 && cut && t.settled() && !diff_accepted(v)) {
-                std::fprintf(stderr, "[core] the accepted position difference %lld of venue %u no longer holds: %s\n",
+                say("[core] the accepted position difference %lld of venue %u no longer holds: %s",
                              static_cast<long long>(accepted_diff(v).diff), v,
                              accepted_diff(v).record != t.record ? "the venue has started over" : "the difference has changed");
                 auto c = accept_cmd(v, 0, 0);
@@ -2505,7 +2537,7 @@ int run_core(WorkerCtx& w) {
         w.heartbeat();
         if (!ha_node->still_primary()) {
             // SUP-04: another core holds a newer epoch - this one is fenced; touch nothing more.
-            std::fprintf(stderr, "[core %zu] fenced by epoch %llu -> exit\n", w.slot_idx,
+            say("[core %zu] fenced by epoch %llu -> exit", w.slot_idx,
                          static_cast<unsigned long long>(w.nc->ha.fencing_epoch.load()));
             return 0;
         }
@@ -2918,6 +2950,9 @@ int run_core(WorkerCtx& w) {
             w.stat(sup::stat::kCoreStpRejects, stp);
             w.stat(sup::stat::kCoreMassCanceled, mc);
             w.stat(sup::stat::kCoreLiveOrders, eng->live_orders());
+            if (quiesced && reconciled) {
+                w.nc->stop.core_quiet.store(1, std::memory_order_release);
+            }
             w.stat(sup::stat::kCoreReconGhosts, decisions->ghosts);
             w.stat(sup::stat::kCoreReconOrphans, decisions->orphans);
             w.nc->core_dropcopy_applied.store(decisions->dropcopy_applied, std::memory_order_relaxed);
@@ -2952,8 +2987,8 @@ int run_core(WorkerCtx& w) {
             }
             for (; taken_back_logged < decisions->taken_back; ++taken_back_logged) {
                 const auto& b = decisions->last_taken_back[taken_back_logged % decisions->last_taken_back.size()];
-                std::fprintf(stderr, "[core] order %llu is closed here but open at the venue: taken back and canceled "
-                             "(leaves: ledger %lld, venue %lld)\n",
+                say("[core] order %llu is closed here but open at the venue: taken back and canceled "
+                             "(leaves: ledger %lld, venue %lld)",
                              static_cast<unsigned long long>(b.clord), static_cast<long long>(b.ledger),
                              static_cast<long long>(b.at_venue));
             }
@@ -2973,9 +3008,17 @@ int run_core(WorkerCtx& w) {
     if (w.sup_lost) {
         w.nc->orphan_core_live_at_exit.store(eng->live_orders(), std::memory_order_relaxed);
         w.nc->orphan_core_flat.store(eng->live_orders() == 0 ? 1U : 0U, std::memory_order_release);
-        std::fprintf(stderr, "[core] supervisor gone: orphan shutdown, %zu live order(s) at exit\n",
+        say("[core] supervisor gone: orphan shutdown, %zu live order(s) at exit",
                      static_cast<std::size_t>(eng->live_orders()));
     }
+    std::size_t listed = 0;
+    eng->for_each_live([&](const core::CoreOrder& o) {
+        if (listed < sup::StopReport::kListed) {
+            w.nc->stop.orders[listed++] = {o.clord, o.price, o.leaves, o.strategy, o.venue, o.side, static_cast<uint8_t>(o.state)};
+        }
+    });
+    w.nc->stop.open.store(eng->live_orders(), std::memory_order_relaxed);
+    w.nc->stop.known.store(1, std::memory_order_release);
     // Final state for the offline replay's end-to-end comparison.
     (void)wal.put(Kind::CORE_STATE, decisions->state(), xproc_now_ns());
     wal.check(xproc_now_ns());
@@ -3178,7 +3221,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
         w.nc->gw_recon_view_only[v].fetch_add(view_only, std::memory_order_relaxed);
         w.nc->gw_recon_venue_only[v].fetch_add(venue_only, std::memory_order_relaxed);
         if (view_only != 0 || venue_only != 0) {
-            std::fprintf(stderr, "[ord-gw %u] three-way reconciliation: venue rows=%zu view-only=%llu venue-only=%llu\n", v,
+            say("[ord-gw %u] three-way reconciliation: venue rows=%zu view-only=%llu venue-only=%llu", v,
                          recon.rows, static_cast<unsigned long long>(view_only),
                          static_cast<unsigned long long>(venue_only));
         }
@@ -3277,8 +3320,8 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
         const auto r = static_cast<uint32_t>(why);
         if constexpr (requires { ad.session().too_low_seq(); }) {
             if (why == exec::SessionDown::SEQ_TOO_LOW && session.down_reason.load(std::memory_order_relaxed) != r) {
-                std::fprintf(stderr, "[ord-gw %u] the venue sent MsgSeqNum %llu, expected %llu, without a reset: "
-                             "session closed, no further login\n", v,
+                say("[ord-gw %u] the venue sent MsgSeqNum %llu, expected %llu, without a reset: "
+                             "session closed, no further login", v,
                              static_cast<unsigned long long>(ad.session().too_low_seq()),
                              static_cast<unsigned long long>(ad.session().next_in_seq()));
             }
@@ -3434,7 +3477,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
                 // GW-02: the view is full -> the order could not be tracked by duplicate
                 // detection / reconciliation / retirement: never send it.
                 if (w.nc->gw_view_full_rejects[v].fetch_add(1, std::memory_order_relaxed) % 1024U == 0) {
-                    std::fprintf(stderr, "[ord-gw %u] order view full (%zu entries): NEW rejected\n", v,
+                    say("[ord-gw %u] order view full (%zu entries): NEW rejected", v,
                                  sup::kGwOrderCap);
                 }
                 r.reject_reason = static_cast<uint8_t>(protocol::RejectReason::NO_ROUTE);
@@ -3691,8 +3734,8 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
             new_session();
             check_venue = limits.on();
             w.nc->session_drops[v].fetch_add(1, std::memory_order_acq_rel);
-            std::fprintf(stderr, "[ord-gw %u] the venue lost messages of this session or reset its sequence numbers: "
-                         "reconciling, no new orders until then\n", v);
+            say("[ord-gw %u] the venue lost messages of this session or reset its sequence numbers: "
+                         "reconciling, no new orders until then", v);
         }
         w.nc->session_active[v].store(active ? 1U : 0U, std::memory_order_release);
         if (rx && rx->state() != exec::GatewayState::OPEN) {
@@ -3850,7 +3893,7 @@ int ord_gw_loop(WorkerCtx& w, unsigned v, Adapter& ad) {
         receiver.join();
         w.nc->session_active[v].store(0, std::memory_order_release);
         if (!w.stop()) {
-            std::fprintf(stderr, "[ord-gw %u] receive session stopped (reason %u), reconnecting\n",
+            say("[ord-gw %u] receive session stopped (reason %u), reconnecting",
                          v, static_cast<unsigned>(rx->state()));
             return 4;
         }
@@ -4074,7 +4117,7 @@ int run_journald(WorkerCtx& w) {
         // Acknowledged history damaged, or unrelated files: never release ring slots past
         // it. Fail closed: the core sees the fault and the lag and stays cancel-only.
         capture::fault(*w.nc);
-        std::fprintf(stderr, "[journald] cannot resume journal in %s -> journal fault (cancel-only)\n", dir.c_str());
+        say("[journald] cannot resume journal in %s -> journal fault (cancel-only)", dir.c_str());
         w.set_ready();
         while (!w.stop()) {
             w.heartbeat();
@@ -4121,7 +4164,7 @@ int run_journald(WorkerCtx& w) {
             if (fsize_capped) {
                 w.nc->journal_disk_full.fetch_add(1, std::memory_order_relaxed);
             }
-            std::fprintf(stderr, "[journald] append / commit failed -> journal fault (cancel-only)\n");
+            say("[journald] append / commit failed -> journal fault (cancel-only)");
             while (!w.stop()) {
                 w.heartbeat();
                 sleep_us(1000);
@@ -4299,6 +4342,7 @@ int run_ctrl(WorkerCtx& w) {
 int run_role(WorkerCtx& w, const sup::SlotSpec& spec);
 
 int worker_main(std::size_t slot_idx, const char* tag, const char* run_dir) {
+    (void)WorkerOutput::get();  // its thread and buffer: not in a hot loop
     WorkerCtx w{};
     w.slot_idx = slot_idx;
     std::snprintf(w.names.n.tag, sizeof(w.names.n.tag), "%s", tag);
@@ -4307,7 +4351,7 @@ int worker_main(std::size_t slot_idx, const char* tag, const char* run_dir) {
     // ARC-06: strategies get a read-only NodeControl (own ProcSlot page writable only).
     sup::NodeControlMapping ctl;
     if (!ctl.attach(w.names.get(sup::kShmControl), spec.role == Role::STRATEGY ? slot_idx : sup::kMaxProcs)) {
-        std::fprintf(stderr, "[llts] worker %zu: control segment missing\n", slot_idx);
+        say("[llts] worker %zu: control segment missing", slot_idx);
         return 2;
     }
     w.nc = ctl.get();
@@ -4319,10 +4363,11 @@ int worker_main(std::size_t slot_idx, const char* tag, const char* run_dir) {
         (void)::unsetenv(kArmTokenEnv);
     }
     if (w.nc->magic.load(std::memory_order_acquire) != sup::kNodeMagic || w.nc->schema_hash != protocol::kSchemaHash) {
-        std::fprintf(stderr, "[llts] worker %zu: SCHEMA_HASH mismatch, refusing to attach\n", slot_idx);
+        say("[llts] worker %zu: SCHEMA_HASH mismatch, refusing to attach", slot_idx);
         return 5;
     }
     w.slot = &w.nc->procs[slot_idx];
+    WorkerOutput::get().slot.store(w.slot, std::memory_order_relaxed);
     // --spin busy-polls only the hot path (exchange-sim, md-gw, core, ord-gw, strategies).
     // journald / telemetryd / ctrl keep sleeping so the spinners are not oversubscribed.
     w.spin = w.nc->spin_mode != 0 && spec.role != Role::JOURNALD && spec.role != Role::TELEMETRYD && spec.role != Role::CTRL;
@@ -4338,6 +4383,7 @@ int worker_main(std::size_t slot_idx, const char* tag, const char* run_dir) {
     if (w.sup_lost && w.writable_nc) {
         w.nc->orphan_role_exited[slot_idx].store(1U, std::memory_order_release);
     }
+    (void)WorkerOutput::get().writer.flush(std::chrono::milliseconds(200));
     return rc;
 }
 
@@ -4471,6 +4517,53 @@ bool strategy_exists(const NodeControl& nc, std::size_t sid) {
     return sid / sup::kNumStrategies < (e != nullptr ? e->members : 1U);
 }
 
+// SIGINT, SIGTERM and SIGHUP ask for the same stop as `ctl stop`. The handler only counts.
+std::atomic<uint32_t> g_stop_signals{0};
+std::atomic<int> g_stop_signal{0};
+static_assert(std::atomic<uint32_t>::is_always_lock_free && std::atomic<int>::is_always_lock_free);
+constexpr int kStopSignals[] = {SIGINT, SIGTERM, SIGHUP};
+extern "C" void on_stop_signal(int sig) {
+    g_stop_signal.store(sig);
+    g_stop_signals.fetch_add(1);
+}
+// One Ctrl-C can arrive twice: from the terminal and passed on by a wrapper.
+constexpr uint64_t kSameSignalNs = 500'000'000ULL;
+
+void catch_stop_signals() {
+    for (const int sig : kStopSignals) {
+        struct sigaction now {};
+        if (::sigaction(sig, nullptr, &now) == 0 && now.sa_handler == SIG_IGN) {
+            continue;  // nohup, or started in the background by a script
+        }
+        struct sigaction a {};
+        a.sa_handler = on_stop_signal;
+        a.sa_flags = SA_RESTART;
+        sigemptyset(&a.sa_mask);
+        (void)::sigaction(sig, &a, nullptr);
+    }
+}
+
+const char* order_state_name(uint8_t state) {
+    switch (static_cast<core::CoreOrderState>(state)) {
+        case core::CoreOrderState::PENDING_NEW: return "new order not confirmed";
+        case core::CoreOrderState::LIVE: return "open, no cancel on its way";
+        case core::CoreOrderState::PENDING_CANCEL: return "cancel not confirmed";
+        case core::CoreOrderState::PENDING_REPLACE: return "change not confirmed";
+        case core::CoreOrderState::UNKNOWN: return "outcome not known";
+        default: return "?";
+    }
+}
+
+// One order that may still be open after the stop.
+std::string open_order_line(const sup::StopReport::Order& o) {
+    char b[200];
+    (void)std::snprintf(b, sizeof(b), "%-4s order %llu  strategy %u  %s %lld @ %lld  %s", kSessionName[o.venue % sup::kNumVenues],
+                        static_cast<unsigned long long>(o.clord), o.strategy,
+                        o.side == static_cast<uint8_t>(protocol::Side::BUY) ? "BUY" : "SELL", static_cast<long long>(o.leaves),
+                        static_cast<long long>(o.price), order_state_name(o.state));
+    return b;
+}
+
 struct Supervisor {
     std::string exe;
     std::string run_dir;
@@ -4573,15 +4666,21 @@ struct Supervisor {
     common::ProcessIdentity owner{};  // LLTS_NODE_EXIT_WITH; pid 0 = none
     bool owner_gone{false};
     uint64_t next_owner_check_ns{0};
+    uint32_t signals_seen{0};
+    uint64_t first_signal_ns{0};
+    common::LineWriter& out{common::LineWriter::start(STDOUT_FILENO, 32U << 10U)};
+    bool hurry{false};  // told to stop twice: do not wait for the venues any longer
 
     void log(const char* fmt, ...) __attribute__((format(printf, 2, 3))) {
+        char line[common::LineWriter::kLongest];
         va_list ap;
         va_start(ap, fmt);
-        std::printf("[supervisor +%8.3f ms] ", static_cast<double>(xproc_now_ns() - t0) / 1e6);
-        std::vprintf(fmt, ap);
-        std::printf("\n");
-        std::fflush(stdout);
+        (void)std::vsnprintf(line, sizeof(line), fmt, ap);
         va_end(ap);
+        // Does not wait for the terminal: the heartbeat of this process and the watchdog must go on.
+        if (!out.print("[supervisor +%8.3f ms] %s", static_cast<double>(xproc_now_ns() - t0) / 1e6, line) && nc != nullptr) {
+            nc->supervisor_lines_dropped.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     [[nodiscard]] uint64_t strategy_pauses() const {
@@ -4829,24 +4928,192 @@ struct Supervisor {
         }
     }
 
-    // A cancel must not get lost because the node stops: wait for the ones still held back, but not
-    // longer than --cancel-drain-ms.
-    void send_waiting_cancels() {
-        const auto pending = [&] { return cancels_waiting() + orq[0].used_slots() + orq[1].used_slots(); };
-        if (!rate_limited() || owner_gone || nc->stage.load() < 3 || pending() == 0) {
+    // Nothing waits any longer: whoever started the node is gone, it was told to stop twice, or it is told
+    // to stop while something else (the start, a drill) is still being waited for.
+    [[nodiscard]] bool interrupted() const {
+        return owner_gone || hurry || (stop_phase() == sup::StopPhase::NONE && nc->shutdown.load() != 0);
+    }
+    [[nodiscard]] sup::StopPhase stop_phase() const { return static_cast<sup::StopPhase>(nc->stop.phase.load()); }
+    void enter(sup::StopPhase p) { nc->stop.phase.store(static_cast<uint32_t>(p), std::memory_order_release); }
+
+    void watch_signals() {
+        const uint32_t n = g_stop_signals.load();
+        if (n == signals_seen) {
             return;
         }
-        log("shutdown: %llu cancel(s) wait for the message limit, sending them first (at most %llu ms)",
-            static_cast<unsigned long long>(cancels_waiting()), static_cast<unsigned long long>(cancel_drain_ms));
-        send_core_cmd(protocol::ControlCmdType::DISARM_TRADING, 0, protocol::ControlScope::GLOBAL);
-        if (wait_until(cancel_drain_ms, [&] { return pending() == 0; })) {
-            log("shutdown: every waiting cancel has been sent");
-        } else {
-            log("shutdown: TIMEOUT, %llu cancel(s) were NOT sent (OUCH=%llu FIX=%llu): their orders may still be live",
-                static_cast<unsigned long long>(cancels_waiting()),
-                static_cast<unsigned long long>(nc->gw_cancels_waiting[0].load()),
-                static_cast<unsigned long long>(nc->gw_cancels_waiting[1].load()));
+        signals_seen = n;
+        const uint64_t now = xproc_now_ns();
+        const int sig = g_stop_signal.load();
+        const char* name = sig == SIGINT ? "SIGINT" : sig == SIGTERM ? "SIGTERM" : "SIGHUP";
+        if (first_signal_ns == 0) {
+            first_signal_ns = now;
+            log("%s: stopping. Once more: do not wait for the venues any longer", name);
+            nc->shutdown.store(1, std::memory_order_release);
+        } else if (now - first_signal_ns > kSameSignalNs && !hurry) {
+            hurry = true;
+            log("%s again: not waiting any longer", name);
         }
+    }
+
+    // What may still be open: credit of the hardware first, core shows an order of it before it takes back the credit.
+    [[nodiscard]] uint64_t orders_open() const {
+        const auto credit = static_cast<uint64_t>(std::max<int64_t>(0, nc->hw_reserved.load(std::memory_order_acquire)));
+        return credit + nc->procs[sup::kSlotCore].stat[sup::stat::kCoreLiveOrders].load(std::memory_order_acquire);
+    }
+
+    // No new orders, everything canceled, and the venues asked whether really nothing is open. At most
+    // --cancel-drain-ms. A cancel that was refused is sent again every second. True: both venues have said so.
+    bool cancel_orders() {
+        const auto count = [](uint64_t n) { return static_cast<unsigned long long>(n); };
+        nc->quiesce.store(1, std::memory_order_release);  // core admits nothing and takes the hardware rule away
+        send_core_cmd(protocol::ControlCmdType::CANCEL_ALL, 0, protocol::ControlScope::GLOBAL);
+        const bool waited = cancels_waiting() != 0;
+        if (waited) {
+            log("shutdown: %llu cancel(s) wait for the message limit, sending them first (at most %llu ms)",
+                count(cancels_waiting()), count(cancel_drain_ms));
+        }
+        const auto quiet = [&] {
+            return nc->stop.core_quiet.load(std::memory_order_acquire) != 0 && orders_open() == 0 && cancels_waiting() == 0 &&
+                   orq[0].used_slots() + orq[1].used_slots() == 0;
+        };
+        const auto connected = [&] { return nc->session_active[0].load() != 0 && nc->session_active[1].load() != 0; };
+        uint64_t next = xproc_now_ns() + 1'000'000'000ULL, runs = 0;
+        bool asked = false;  // again every second: the question is lost with the session or the process that carries it
+        const bool agreed = wait_until(cancel_drain_ms, [&] {
+            const uint64_t now = xproc_now_ns();
+            const bool none = quiet();
+            if (now >= next) {
+                next = now + 1'000'000'000ULL;
+                asked = false;
+                if (!none) {
+                    log("stop: %llu order(s) not confirmed as closed yet", count(orders_open()));
+                    send_core_cmd(protocol::ControlCmdType::CANCEL_ALL, 0, protocol::ControlScope::GLOBAL);
+                }
+            }
+            if (!none || !connected()) {
+                return false;
+            }
+            if (!asked) {
+                asked = true;
+                runs = nc->core_recon_runs.load();
+                for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+                    send_core_cmd(protocol::ControlCmdType::RECONCILE_REQUEST, v, protocol::ControlScope::GATEWAY);
+                }
+                return false;
+            }
+            return nc->core_recon_runs.load() - runs >= sup::kNumVenues;
+        });
+        if (waited && cancels_waiting() == 0) {
+            log("shutdown: every waiting cancel has been sent");
+        } else if (cancels_waiting() != 0) {
+            log("shutdown: %s, %llu cancel(s) were NOT sent (OUCH=%llu FIX=%llu): their orders may still be live",
+                hurry ? "not waited for" : "TIMEOUT", count(cancels_waiting()), count(nc->gw_cancels_waiting[0].load()),
+                count(nc->gw_cancels_waiting[1].load()));
+        }
+        if (agreed) {
+            log("stop: no order open, the venues agree");
+        } else if (quiet()) {
+            log("stop: no order open as far as this node knows. The venues could NOT be asked (OUCH %s, FIX %s)",
+                nc->session_active[0].load() != 0 ? "connected" : "not connected",
+                nc->session_active[1].load() != 0 ? "connected" : "not connected");
+        }
+        return agreed;
+    }
+
+    // The positions of core and venues, once no fill can come any more. False: they differ and nobody has accepted
+    // it, or a venue that gives figures could not be compared.
+    bool compare_positions() {
+        const uint64_t from = xproc_now_ns();
+        bool ok = true;
+        const auto state = [&](unsigned v) {
+            const sup::PositionReport& r = nc->position_report[v][0];
+            return r.as_of_ns.load() > from ? static_cast<sup::PositionState>(r.state.load(std::memory_order_acquire))
+                                            : sup::PositionState::UNKNOWN;
+        };
+        const auto agree = [&](unsigned v) {
+            return state(v) == sup::PositionState::EQUAL || state(v) == sup::PositionState::ACCEPTED;
+        };
+        const auto comparable = [&](unsigned v) {
+            return nc->session_active[v].load() != 0 && nc->venue_position[v].record.load() != 0;
+        };
+        (void)wait_until(2'000, [&] { return (agree(0) || !comparable(0)) && (agree(1) || !comparable(1)); });
+        for (unsigned v = 0; v < sup::kNumVenues; ++v) {
+            const sup::PositionReport& r = nc->position_report[v][0];
+            const auto here = static_cast<long long>(r.core.load());
+            if (agree(v)) {
+                log("stop: position %s here=%lld venue=%lld%s", kSessionName[v], here, static_cast<long long>(r.venue.load()),
+                    state(v) == sup::PositionState::ACCEPTED ? " (difference accepted by an operator)" : "");
+            } else if (state(v) == sup::PositionState::OPEN) {
+                ok = false;
+                log("stop: position %s here=%lld venue=%lld: they DIFFER and nobody has accepted it", kSessionName[v], here,
+                    static_cast<long long>(r.venue.load()));
+            } else {
+                const bool figures = nc->venue_position[v].record.load() != 0;
+                ok = ok && !figures;
+                log("stop: position %s here=%lld could NOT be compared%s", kSessionName[v], here,
+                    figures ? "" : ": the venue gives no figures");
+            }
+        }
+        return ok;
+    }
+
+    // The one way to stop a running node: `ctl stop`, SIGINT, SIGTERM, SIGHUP, the end of --duration-ms.
+    // Exit code 0: nothing open, everything read, compared and written. An emergency stop does not need it.
+    int stop_node(int rc = 0) {
+        nc->shutdown.store(1, std::memory_order_release);
+        if (const uint64_t by = nc->stop.by.load(); by != 0) {
+            log("operator %llu: ctl stop", static_cast<unsigned long long>(by));
+        }
+        if (owner_gone || nc->stage.load() < 4) {
+            return shutdown_all(rc);  // no order was possible yet
+        }
+        const auto md_starts = [&] {
+            return nc->procs[sup::kSlotMdGw].generation.load() + nc->procs[sup::kSlotExchangeSim].generation.load();
+        };
+        const uint32_t md_started = md_starts();
+        enter(sup::StopPhase::CANCEL);
+        if (!cancel_orders()) {
+            rc = rc == 0 ? 1 : rc;
+        }
+        enter(sup::StopPhase::MARKET);
+        // The count is exact only as long as no process of the market data was restarted: a load run insists on that.
+        const bool counted = md_rate > 0 || md_started == 2;
+        if (counted ? !drain_md(md_rate > 0 ? 30'000 : 2'000) : (!drain_md_uncounted(2'000) || md_starts() != md_started)) {
+            log("stop: the market data was NOT read to its end");
+            rc = rc == 0 ? 1 : rc;
+        }
+        enter(sup::StopPhase::COMPARE);
+        if (!compare_positions()) {
+            rc = rc == 0 ? 1 : rc;
+        }
+        return shutdown_all(rc);
+    }
+
+    // After the processes have left: what is still open, and whether the journals are complete.
+    int stop_result(int rc) {
+        if (stop_phase() == sup::StopPhase::NONE) {
+            return rc;
+        }
+        const sup::StopReport& r = nc->stop;
+        const bool known = r.known.load(std::memory_order_acquire) != 0;
+        const uint64_t open = known ? r.open.load() : orders_open();
+        if (open != 0 || !known) {
+            rc = sup::kStopOrdersLeft;
+            log("stop: NOT CONFIRMED: %llu order(s) may still be open at the venues%s", static_cast<unsigned long long>(open),
+                known ? "" : " (last count, core did not leave a list)");
+            for (std::size_t i = 0; known && i < open && i < sup::StopReport::kListed; ++i) {
+                log("  %s", open_order_line(r.orders[i]).c_str());
+            }
+            if (known && open > sup::StopReport::kListed) {
+                log("  and %llu more", static_cast<unsigned long long>(open - sup::StopReport::kListed));
+            }
+        }
+        if (nc->journal_fault.load() == 0 && (nc->journal_done.load() == 0 || nc->raw_done.load() == 0)) {
+            log("stop: the %s journal is NOT complete", nc->journal_done.load() == 0 ? "core" : "market data");
+            rc = rc == 0 ? 1 : rc;
+        }
+        log("stop: %s", rc == 0 ? "complete" : "finished with the problems above");
+        return rc;
     }
 
     bool stage0() {
@@ -5000,7 +5267,20 @@ struct Supervisor {
         }
         envp.push_back(nullptr);
         pid_t pid = 0;
-        if (::posix_spawn(&pid, exe.c_str(), nullptr, nullptr, argv, envp.data()) != 0) {
+        // Ctrl-C reaches every process of the terminal. Only the supervisor acts on it: the others would be
+        // gone before their orders are canceled. Blocked from the first moment on, not only once they run.
+        sigset_t blocked;
+        sigemptyset(&blocked);
+        for (const int sig : kStopSignals) {
+            sigaddset(&blocked, sig);
+        }
+        posix_spawnattr_t attr;
+        ::posix_spawnattr_init(&attr);
+        ::posix_spawnattr_setsigmask(&attr, &blocked);
+        ::posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+        const int failed = ::posix_spawn(&pid, exe.c_str(), nullptr, &attr, argv, envp.data());
+        ::posix_spawnattr_destroy(&attr);
+        if (failed != 0) {
             log("spawn failed for slot %zu", slot);
             return false;
         }
@@ -5014,7 +5294,7 @@ struct Supervisor {
             if (pred()) {
                 return true;
             }
-            if (owner_gone) {
+            if (interrupted()) {
                 return false;
             }
             reap_and_watch();
@@ -5086,6 +5366,7 @@ struct Supervisor {
                     break;
                 }
                 nc->trading_state.store(static_cast<uint32_t>(sup::TradingState::LOCKED), std::memory_order_release);
+                nc->stop.core_quiet.store(0);
                 nc->core_replayed.store(0);
                 nc->core_reconciled.store(0);
                 for (auto& r : orq) {
@@ -5095,6 +5376,7 @@ struct Supervisor {
                     (void)r.recover_after_producer_crash();
                 }
                 (void)jtp.recover_after_producer_crash();
+                nc->stop.core_quiet.store(0, std::memory_order_release);  // the next one has to find that out itself
                 pending_core_rearm = true;
                 // SUP-04: the hot standby that took (or will take) the next epoch binds the rings
                 // only after this point.
@@ -5134,8 +5416,16 @@ struct Supervisor {
             default:
                 break;
         }
+        if (stop_phase() != sup::StopPhase::NONE && !stop_needs(spec.role)) {
+            log("  not started again: the node is stopping");
+            return;
+        }
         (void)spawn(slot);
     }
+
+    // Who cancels, confirms, reads the market to its end, compares and records, and ctrl for `ctl estop`. The
+    // others have nothing left to do.
+    [[nodiscard]] static constexpr bool stop_needs(Role r) { return r != Role::STRATEGY && r != Role::TELEMETRYD; }
 
     void strategy_down(unsigned s) {
         if (nc->strategy_down_ns[s].load(std::memory_order_relaxed) == 0) {
@@ -5146,6 +5436,7 @@ struct Supervisor {
     void reap_and_watch() {
         nc->supervisor_heartbeat_ns.store(xproc_now_ns(), std::memory_order_relaxed);
         watch_owner();
+        watch_signals();
         int status = 0;
         for (;;) {
             const pid_t p = ::waitpid(-1, &status, WNOHANG);
@@ -5210,7 +5501,9 @@ struct Supervisor {
                                                         : protocol::ControlCmdType::ARM_TRADING,
                               s, protocol::ControlScope::STRATEGY);
             }
-            if (boot_armed) {
+            if (stop_phase() != sup::StopPhase::NONE) {
+                log("core replayed + reconciled: it goes on with the stop");
+            } else if (boot_armed) {
                 nc->arm_request.store(1, std::memory_order_release);
                 log("core replayed + reconciled -> ARM_TRADING requested via ctrl");
                 core_rearm_next_ns = now + 200'000'000ULL;
@@ -5448,17 +5741,12 @@ struct Supervisor {
         if (owner_gone) {
             return shutdown_all(1);
         }
-        if (md_rate > 0) {
-            if (!wait_until(30'000, [&] {
-                    return nc->sim_msgs.load() >= md_min_messages && nc->md_lat_count.load() >= md_min_samples;
-                })) {
-                return fail("MD sample target timeout");
-            }
-            if (!drain_md()) {
-                return fail("MD drain timeout or inconsistent counters");
-            }
+        if (md_rate > 0 && nc->shutdown.load() == 0 && !wait_until(30'000, [&] {
+                return nc->sim_msgs.load() >= md_min_messages && nc->md_lat_count.load() >= md_min_samples;
+            }) && nc->shutdown.load() == 0) {
+            return fail("MD sample target timeout");
         }
-        return shutdown_all(0);
+        return stop_node();
     }
 
     void run_for_ms(uint64_t ms) {
@@ -5468,17 +5756,36 @@ struct Supervisor {
     // Freeze both sources of ITCH (the schedule AND incoming client orders). The simulator
     // still serves snapshots and idle heartbeats, so even a lost tail is detectable. Only
     // compare against the final message count once the producer has acknowledged the freeze.
-    bool drain_md() {
+    bool drain_md(uint64_t timeout_ms) {
         nc->sim_pause.store(1, std::memory_order_release);
         auto accounted = [&] {
             return nc->md_fwd_msgs.load() + nc->md_gap_msgs.load() + nc->md_snap_skipped_msgs.load();
         };
-        const bool caught_up = wait_until(30'000, [&] {
+        const bool caught_up = wait_until(timeout_ms, [&] {
             return nc->sim_frozen.load(std::memory_order_acquire) != 0 && accounted() >= nc->sim_msgs.load();
         });
         const bool ok = caught_up && accounted() == nc->sim_msgs.load();
         log("md drain: %s after freeze (generated=%llu accounted=%llu)", ok ? "complete" : "FAILED",
             static_cast<unsigned long long>(nc->sim_msgs.load()), static_cast<unsigned long long>(accounted()));
+        return ok;
+    }
+
+    // The same after a restart of md-gw or the simulator, whose counts have started over: until nothing more arrives.
+    bool drain_md_uncounted(uint64_t timeout_ms) {
+        nc->sim_pause.store(1, std::memory_order_release);
+        uint64_t seen = ~0ULL, since = 0;
+        const bool ok = wait_until(timeout_ms, [&] {
+            const uint64_t msgs = nc->md_fwd_msgs.load() + nc->md_gap_msgs.load() + nc->md_snap_skipped_msgs.load();
+            if (nc->sim_frozen.load(std::memory_order_acquire) == 0 || msgs != seen) {
+                seen = msgs;
+                since = xproc_now_ns();
+                return false;
+            }
+            // (a gateway that stands still reads nothing either)
+            return nc->procs[sup::kSlotMdGw].heartbeat_ns.load(std::memory_order_relaxed) >= since + 100'000'000ULL;
+        });
+        log("md drain: %s after freeze, without a comparison: a process of the market data was started again before the stop",
+            ok ? "nothing more arrived" : "FAILED, it had no end");
         return ok;
     }
 
@@ -5617,13 +5924,19 @@ struct Supervisor {
     }
 
     int fail(const char* what) {
+        if (!owner_gone && nc->shutdown.load() != 0) {
+            log("asked to stop during the start");
+            return stop_node();
+        }
         log("FATAL: %s", what);
-        return shutdown_all(1);
+        return stop_node(1);
     }
 
     int shutdown_all(int rc) {
         nc->shutdown.store(1, std::memory_order_release);
-        send_waiting_cancels();
+        if (stop_phase() != sup::StopPhase::NONE) {
+            enter(sup::StopPhase::PROCESSES);
+        }
         nc->workers_stop.store(1, std::memory_order_release);
         const uint64_t deadline = xproc_now_ns() + 3'000'000'000ULL;
         for (;;) {
@@ -5657,11 +5970,23 @@ struct Supervisor {
             sleep_us(1000);
         }
         summary();
+        rc = stop_result(rc);
+        nc->stop.result.store(1U + static_cast<uint32_t>(rc), std::memory_order_relaxed);
+        enter(sup::StopPhase::DONE);
         sup::unlink_node_shm(names.n);
         if (replay_after && !owner_gone) {
             const auto r = capture::replay_capture(capture);
-            capture::print(r);
-            std::fflush(stdout);
+            char* text = nullptr;
+            std::size_t len = 0;
+            if (std::FILE* f = ::open_memstream(&text, &len); f != nullptr) {
+                capture::print(r, f);
+                std::fclose(f);
+                while (len != 0 && text[len - 1] == '\n') {
+                    text[--len] = '\0';
+                }
+                (void)out.print("%s", text);
+                std::free(text);
+            }
         }
         return rc;
     }
@@ -5710,8 +6035,7 @@ struct Supervisor {
             static_cast<unsigned long long>(nc->core_reject_breaker_trips.load()));
         log("summary: arm_rejects=%llu last_arm_reject_mask=0x%x oob_kill=%u",
             static_cast<unsigned long long>(nc->arm_rejects.load()), nc->last_arm_reject_mask.load(), nc->oob_kill.load());
-        log("summary: crashes=%llu hangs=%llu arms=%llu core_pos=%lld venue_net=%lld (not quiesced: fills in flight at "
-            "shutdown may differ) dup_orders=%llu stp_rejects=%llu",
+        log("summary: crashes=%llu hangs=%llu arms=%llu core_pos=%lld venue_net=%lld dup_orders=%llu stp_rejects=%llu",
             static_cast<unsigned long long>(nc->crashes_handled.load()), static_cast<unsigned long long>(nc->hangs_detected.load()),
             static_cast<unsigned long long>(nc->arm_count.load()), static_cast<long long>(nc->core_position.load()),
             static_cast<long long>(nc->venue_net_fill[0].load() + nc->venue_net_fill[1].load()),
@@ -5794,6 +6118,154 @@ struct Supervisor {
     }
 };
 
+std::vector<std::string> split(const std::string& v, char at) {
+    std::vector<std::string> parts(1);
+    for (const char c : v) {
+        if (c == at) {
+            parts.emplace_back();
+        } else {
+            parts.back() += c;
+        }
+    }
+    return parts;
+}
+
+// SIDE:OP:TRIGGER:QUOTA:QTY[:OFFSET]  e.g. buy:le:49990:20:5  (OP le watches asks, ge bids)
+bool parse_hw_rule(const std::string& v, sup::NodeControl::HwRuleConfig& rule) {
+    const std::vector<std::string> f = split(v, ':');
+    constexpr int64_t kMostPrice = 1'000'000'000'000;
+    int64_t trigger = 0;
+    int32_t quota = 0, qty = 0, offset = 0;
+    if (f.size() < 5 || f.size() > 6 || (f[0] != "buy" && f[0] != "sell") || (f[1] != "le" && f[1] != "ge") ||
+        !common::parse_number<int64_t>(f[2], trigger, -kMostPrice, kMostPrice) ||
+        !common::parse_number<int32_t>(f[3], quota, 1, 1'000'000'000) || !common::parse_number<int32_t>(f[4], qty, 1, quota) ||
+        (f.size() == 6 && !common::parse_number<int32_t>(f[5], offset, -1'000'000'000, 1'000'000'000))) {
+        return false;
+    }
+    const bool le = f[1] == "le";
+    rule.enabled = 1;
+    rule.side = static_cast<uint8_t>(f[0] == "sell" ? protocol::Side::SELL : protocol::Side::BUY);
+    rule.compare_op = static_cast<uint8_t>(le ? hal::CompareOp::LE : hal::CompareOp::GE);
+    rule.watch_side = static_cast<uint8_t>(le ? hal::WatchSide::ASK : hal::WatchSide::BID);
+    rule.trigger_px = trigger;
+    rule.quota = quota;
+    rule.order_qty = qty;
+    rule.price_offset = offset;
+    return true;
+}
+
+// Every option of `llts_node supervisor`. False: a.error() says which one is wrong.
+bool read_supervisor_options(common::Args& a, Supervisor& s, uint32_t& tag) {
+    constexpr uint64_t kYearMs = 366ULL * 86'400'000ULL, kHourMs = 3'600'000ULL, kHourUs = 3'600'000'000ULL, kMany = 1'000'000'000'000ULL;
+    uint64_t refused_cancel_wait_ms = s.refused_cancel_wait_ns / 1'000'000U, ouch_silence_ms = s.ouch_silence_ns / 1'000'000U,
+             rate_window_us = s.rate_window_ns / 1000U;
+    std::string v;
+    while (a.next()) {
+        if (a.text("--run-dir", s.run_dir) || a.number("--tag", tag, 0U, 0xFFFFFFU, 16) || a.flag("--spin", s.spin) ||
+            a.flag("--split-gateway-rx", s.split_gateway_rx) || a.flag("--chaos", s.chaos) || a.flag("--replay", s.replay_after) ||
+            a.number("--duration-ms", s.duration_ms, 0U, kYearMs) || a.number("--md-rate", s.md_rate, 0U, 100'000'000U) ||
+            a.number("--quote-interval-us", s.quote_interval_us, 0U, kHourUs) ||
+            a.number("--kill-drill", s.kill_drill, 0U, 1'000'000U) ||
+            a.number("--strategy-kill-drill", s.strategy_kill_drill, 0U, 1'000'000U) ||
+            a.number("--md-min-messages", s.md_min_messages, 0U, kMany) ||
+            a.number("--md-min-samples", s.md_min_samples, 0U, kMany) ||
+            a.number("--strategy-leash-ms", s.strategy_leash_ms, 1U, kHourMs) ||
+            a.number("--journal-delay-us", s.journal_delay_us, 0U, 60'000'000U) ||
+            a.number("--journal-stall-ms", s.journal_stall_ms, 0U, kHourMs) ||
+            a.number("--journal-stall-at-ms", s.journal_stall_at_ms, 0U, kYearMs) ||
+            a.number("--journal-flood", s.journal_flood, 0U, 10'000'000U) ||
+            a.number("--snapshot-every", s.snapshot_every, 1U, kMany) || a.number("--hw-wd-us", s.hw_wd_us, 10U, 3'600'000'000U) ||
+            a.number("--refused-cancel-wait-ms", refused_cancel_wait_ms, 0U, kHourMs) ||
+            a.number("--reject-breaker", s.reject_breaker, 0U, 1'000'000'000U) ||
+            a.number("--max-order-age-us", s.max_order_age_us, 0U, kHourUs) ||
+            // (the venue sends a heartbeat every second)
+            a.number("--ouch-silence-ms", ouch_silence_ms, exec::SilenceTimer::kMinLimitNs / 1'000'000U, kHourMs) ||
+            a.number("--account-rate", s.account_rate, 0U, risk::kMaxRateLimit) ||
+            a.number("--venue-rate", s.venue_rate, 0U, risk::kMaxRateLimit) ||
+            a.number("--cancel-reserve", s.cancel_reserve_pct, 0U, 99U) ||
+            a.number("--rate-window-us", rate_window_us, 1'000'000U, 60'000'000U) ||
+            a.number("--cancel-drain-ms", s.cancel_drain_ms, 0U, 600'000U) ||
+            a.number("--max-loss-ticks", s.max_loss_ticks, 0, static_cast<int64_t>(kMany))) {
+            continue;
+        }
+        if (a.name() == "--pause-limit-ms") {
+            constexpr uint64_t kLeastMs = sup::kPauseLimitMinNs / 1'000'000U;  // a busy machine pauses for less all the time
+            uint64_t ms = 0;
+            if (a.take(v) && ((common::parse_number<uint64_t>(v, ms, 0U, kHourMs) && (ms == 0 || ms >= kLeastMs)) ||
+                              a.bad(v, "0 (off) or " + std::to_string(kLeastMs) + " to " + std::to_string(kHourMs))) &&
+                a.once(a.name(), v)) {
+                s.pause_limit_ns = ms * 1'000'000U;
+            }
+            continue;
+        }
+        if (a.name() == "--jtp-slots") {
+            uint64_t n = 0;
+            if (!a.take(v)) {
+                break;
+            }
+            if (!common::parse_number<uint64_t>(v, n, 64U, 1ULL << 26U) || !std::has_single_bit(n)) {
+                a.bad(v, "a power of two, 64 to " + std::to_string(1ULL << 26U));
+            } else if (a.once(a.name(), v)) {
+                s.jtp_slots = n;
+            }
+        } else if (a.name() == "--hw-rule") {
+            if (a.take(v) && a.once(a.name(), v) && !parse_hw_rule(v, s.hw_rule)) {
+                a.bad(v, "buy|sell:le|ge:TRIGGER:QUOTA:QTY[:OFFSET], QTY at most QUOTA");
+            }
+        } else if (a.name() == "--strategy-rate") {
+            // [SID=]N[:BURST], repeatable; without SID it is the rate of every strategy not named
+            if (!a.take(v)) {
+                break;
+            }
+            const auto eq = v.find('=');
+            const bool named = eq != std::string::npos;
+            const std::vector<std::string> f = split(named ? v.substr(eq + 1) : v, ':');
+            std::size_t sid = 0;
+            uint64_t rate = 0;
+            uint32_t burst = 1;
+            if ((named && !common::parse_number<std::size_t>(v.substr(0, eq), sid, 0U, sup::kCoreStrategySlots - 1U)) || f.size() > 2 ||
+                !common::parse_number<uint64_t>(f[0], rate, 0U, 1'000'000'000U) ||
+                (f.size() == 2 && !common::parse_number<uint32_t>(f[1], burst, 1U, 1'000'000'000U))) {
+                a.bad(v, "[SID=]N[:BURST], SID 0 to " + std::to_string(sup::kCoreStrategySlots - 1U));
+            } else if (a.once(a.name() + (named ? " " + std::to_string(sid) : ""), named ? v.substr(eq + 1) : v)) {
+                for (std::size_t k = 0; k < s.rates.size(); ++k) {
+                    if (named ? k == sid : !s.rate_named[k]) {
+                        s.rates[k].given = true;
+                        s.rates[k].per_sec = rate;
+                        s.rates[k].burst = rate != 0 ? burst : 0;
+                        s.rate_named[k] = named;
+                    }
+                }
+            }
+        } else if (a.name() == "--strategy") {
+            // SID=NAME: run registry entry NAME in strategy slot SID
+            if (!a.take(v)) {
+                break;
+            }
+            const auto eq = v.find('=');
+            const std::string name = eq == std::string::npos ? std::string() : v.substr(eq + 1);
+            std::size_t sid = 0;
+            if (eq == std::string::npos || !common::parse_number<std::size_t>(v.substr(0, eq), sid, 0U, sup::kNumStrategies - 1U) ||
+                name.size() >= sup::kStrategyNameLen || sup::find_strategy(node_registry::kNodeStrategies, name) == nullptr) {
+                a.bad(v, "SID=NAME, SID 0 to " + std::to_string(sup::kNumStrategies - 1U) + " and NAME from `llts_node strategies`");
+            } else if (a.once(a.name() + " " + std::to_string(sid), name)) {
+                s.strategy_names[sid] = name;
+            }
+        } else {
+            a.unknown();
+        }
+    }
+    s.refused_cancel_wait_ns = refused_cancel_wait_ms * 1'000'000U;
+    s.ouch_silence_ns = ouch_silence_ms * 1'000'000U;
+    s.rate_window_ns = rate_window_us * 1000U;
+    return a.ok();
+}
+
+int refused(const char* command, const std::string& why) {
+    std::fprintf(stderr, "llts_node %s: %s\n", command, why.c_str());
+    return 1;
+}
+
 int supervisor_main(int argc, char** argv) {
     Supervisor s{};
     s.exe = self_exe_path(argv[0]);
@@ -5801,165 +6273,19 @@ int supervisor_main(int argc, char** argv) {
         return 1;
     }
     uint32_t tag = static_cast<uint32_t>(::getpid()) ^ static_cast<uint32_t>(xproc_now_ns());
-    for (int i = 2; i < argc; ++i) {
-        const std::string a = argv[i];
-        if (a == "--run-dir" && i + 1 < argc) {
-            s.run_dir = argv[++i];
-        } else if (a == "--tag" && i + 1 < argc) {
-            tag = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 16));
-        } else if (a == "--duration-ms" && i + 1 < argc) {
-            s.duration_ms = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--spin") {
-            s.spin = true;
-        } else if (a == "--split-gateway-rx") {
-            s.split_gateway_rx = true;
-        } else if (a == "--chaos") {
-            s.chaos = true;
-        } else if (a == "--md-rate" && i + 1 < argc) {
-            s.md_rate = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--quote-interval-us" && i + 1 < argc) {
-            s.quote_interval_us = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--kill-drill" && i + 1 < argc) {
-            s.kill_drill = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--strategy-kill-drill" && i + 1 < argc) {
-            s.strategy_kill_drill = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--md-min-messages" && i + 1 < argc) {
-            s.md_min_messages = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--md-min-samples" && i + 1 < argc) {
-            s.md_min_samples = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--strategy-leash-ms" && i + 1 < argc) {
-            s.strategy_leash_ms = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--jtp-slots" && i + 1 < argc) {
-            s.jtp_slots = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--journal-delay-us" && i + 1 < argc) {
-            s.journal_delay_us = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-        } else if (a == "--journal-stall-ms" && i + 1 < argc) {
-            s.journal_stall_ms = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--journal-stall-at-ms" && i + 1 < argc) {
-            s.journal_stall_at_ms = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--journal-flood" && i + 1 < argc) {
-            s.journal_flood = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--snapshot-every" && i + 1 < argc) {
-            s.snapshot_every = std::max<uint64_t>(1, std::strtoull(argv[++i], nullptr, 10));
-        } else if (a == "--hw-rule" && i + 1 < argc) {
-            // SIDE:OP:TRIGGER:QUOTA:QTY[:OFFSET]  e.g. buy:le:49990:20:5  (OP le watches asks, ge bids)
-            char side[8]{}, op[4]{};
-            long long trig = 0, off = 0;
-            int quota = 0, qty = 0;
-            const int n = std::sscanf(argv[++i], "%7[a-z]:%3[a-z]:%lld:%d:%d:%lld", side, op, &trig, &quota, &qty, &off);
-            if (n < 5 || quota <= 0 || qty <= 0 || qty > quota || (std::strcmp(op, "le") != 0 && std::strcmp(op, "ge") != 0)) {
-                std::fprintf(stderr, "bad --hw-rule %s (want SIDE:le|ge:TRIGGER:QUOTA:QTY[:OFFSET])\n", argv[i]);
-                return 2;
-            }
-            const bool le = std::strcmp(op, "le") == 0;
-            s.hw_rule.enabled = 1;
-            s.hw_rule.side = static_cast<uint8_t>(std::strcmp(side, "sell") == 0 ? protocol::Side::SELL : protocol::Side::BUY);
-            s.hw_rule.compare_op = static_cast<uint8_t>(le ? hal::CompareOp::LE : hal::CompareOp::GE);
-            s.hw_rule.watch_side = static_cast<uint8_t>(le ? hal::WatchSide::ASK : hal::WatchSide::BID);
-            s.hw_rule.trigger_px = trig;
-            s.hw_rule.quota = quota;
-            s.hw_rule.order_qty = qty;
-            s.hw_rule.price_offset = static_cast<int32_t>(off);
-        } else if (a == "--hw-wd-us" && i + 1 < argc) {
-            s.hw_wd_us = static_cast<uint32_t>(std::max<unsigned long long>(10, std::strtoull(argv[++i], nullptr, 10)));
-        } else if (a == "--refused-cancel-wait-ms" && i + 1 < argc) {
-            s.refused_cancel_wait_ns = std::strtoull(argv[++i], nullptr, 10) * 1'000'000ULL;
-        } else if (a == "--reject-breaker" && i + 1 < argc) {
-            s.reject_breaker = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-        } else if (a == "--max-order-age-us" && i + 1 < argc) {
-            s.max_order_age_us = std::strtoull(argv[++i], nullptr, 10);
-        } else if (a == "--pause-limit-ms" && i + 1 < argc) {
-            s.pause_limit_ns = std::strtoull(argv[++i], nullptr, 10) * 1'000'000ULL;
-            if (s.pause_limit_ns != 0 && s.pause_limit_ns < sup::kPauseLimitMinNs) {
-                std::fprintf(stderr, "supervisor: --pause-limit-ms must be 0 (off) or at least %llu: a busy machine does that all the time\n",
-                             static_cast<unsigned long long>(sup::kPauseLimitMinNs / 1'000'000ULL));
-                return 1;
-            }
-        } else if (a == "--ouch-silence-ms" && i + 1 < argc) {
-            s.ouch_silence_ns = std::strtoull(argv[++i], nullptr, 10) * 1'000'000ULL;
-            if (s.ouch_silence_ns < exec::SilenceTimer::kMinLimitNs) {
-                std::fprintf(stderr, "supervisor: --ouch-silence-ms must be at least %llu: the venue sends a heartbeat every second\n",
-                             static_cast<unsigned long long>(exec::SilenceTimer::kMinLimitNs / 1'000'000ULL));
-                return 1;
-            }
-        } else if (a == "--strategy-rate" && i + 1 < argc) {
-            // [SID=]N[:BURST], repeatable; without SID it is the rate of every strategy not named
-            const std::string v = argv[++i];
-            const auto eq = v.find('=');
-            unsigned long long sid = sup::kCoreStrategySlots, rate = 0, burst = 1;
-            char rest = 0;
-            const bool named = eq != std::string::npos;
-            const int n = std::sscanf(v.c_str() + (named ? eq + 1 : 0), "%llu%c%llu", &rate, &rest, &burst);
-            if ((named && (std::sscanf(v.c_str(), "%llu=", &sid) != 1 || sid >= sup::kCoreStrategySlots)) || n < 1 || n == 2 ||
-                (n == 3 && rest != ':') || rate > 1'000'000'000ULL || burst == 0) {
-                std::fprintf(stderr, "bad --strategy-rate '%s' ([SID=]N[:BURST], SID < %zu)\n", v.c_str(),
-                             sup::kCoreStrategySlots);
-                return 1;
-            }
-            for (std::size_t k = 0; k < s.rates.size(); ++k) {
-                if (named ? k == sid : !s.rate_named[k]) {
-                    s.rates[k].given = true;
-                    s.rates[k].per_sec = rate;
-                    s.rates[k].burst = rate != 0 ? burst : 0;
-                    s.rate_named[k] = named;
-                }
-            }
-        } else if ((a == "--account-rate" || a == "--venue-rate" || a == "--cancel-reserve" || a == "--rate-window-us" ||
-                    a == "--cancel-drain-ms") && i + 1 < argc) {
-            char* end = nullptr;
-            const std::string v = argv[++i];
-            const unsigned long long n = std::strtoull(v.c_str(), &end, 10);
-            const unsigned long long most = a == "--cancel-reserve" ? 99U
-                                            : a == "--rate-window-us" ? 60'000'000U
-                                            : a == "--cancel-drain-ms" ? 600'000U
-                                                                       : risk::kMaxRateLimit;
-            const unsigned long long least = a == "--rate-window-us" ? 1'000'000U : 0U;
-            if (v.empty() || v[0] < '0' || v[0] > '9' || *end != 0 || n < least || n > most) {
-                std::fprintf(stderr, "bad %s '%s' (%llu to %llu)\n", a.c_str(), v.c_str(), least, most);
-                return 1;
-            }
-            if (a == "--account-rate") {
-                s.account_rate = static_cast<uint32_t>(n);
-            } else if (a == "--venue-rate") {
-                s.venue_rate = static_cast<uint32_t>(n);
-            } else if (a == "--cancel-reserve") {
-                s.cancel_reserve_pct = static_cast<uint32_t>(n);
-            } else if (a == "--rate-window-us") {
-                s.rate_window_ns = n * 1000U;
-            } else {
-                s.cancel_drain_ms = n;
-            }
-        } else if (a == "--max-loss-ticks" && i + 1 < argc) {
-            char* end = nullptr;
-            const long long n = std::strtoll(argv[++i], &end, 10);
-            if (end == argv[i] || *end != '\0' || n < 0) {
-                std::fprintf(stderr, "bad --max-loss-ticks '%s' (N >= 0, 0 = off)\n", argv[i]);
-                return 1;
-            }
-            s.max_loss_ticks = n;
-        } else if (a == "--replay") {
-            s.replay_after = true;
-        } else if (a == "--strategy" && i + 1 < argc) {
-            // SID=NAME: run registry entry NAME in strategy slot SID
-            const std::string v = argv[++i];
-            const auto eq = v.find('=');
-            const unsigned long sid = eq == std::string::npos ? sup::kNumStrategies : std::strtoul(v.c_str(), nullptr, 10);
-            const std::string name = eq == std::string::npos ? std::string() : v.substr(eq + 1);
-            if (sid >= sup::kNumStrategies || name.size() >= sup::kStrategyNameLen ||
-                sup::find_strategy(node_registry::kNodeStrategies, name) == nullptr) {
-                std::fprintf(stderr, "--strategy %s: expected SID=NAME with SID < %zu and NAME from `llts_node strategies`\n",
-                             v.c_str(), sup::kNumStrategies);
-                return 1;
-            }
-            s.strategy_names[sid] = name;
-        }
+    common::Args a(argc, argv, 2);
+    if (!read_supervisor_options(a, s, tag)) {
+        return refused("supervisor", a.error());
     }
     s.names.n.set(tag);
     if (s.run_dir.empty()) {
         s.run_dir = "/tmp/llts-run-" + std::string(s.names.n.tag);
     }
     std::signal(SIGPIPE, SIG_IGN);
-    return s.run();
+    catch_stop_signals();
+    const int rc = s.run();
+    (void)s.out.flush(std::chrono::seconds(2));  // not longer: a stop comes to its end
+    return rc;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -6003,6 +6329,17 @@ int ctl_status(const NodeControl& nc) {
                 static_cast<unsigned long long>(nc.core_unknown_orders.load()), nc.core_reconciled.load(),
                 nc.hw_device_ready.load(), static_cast<unsigned long long>(nc.hw_fired.load()),
                 static_cast<long long>(nc.hw_reserved.load()));
+    if (const uint32_t p = nc.stop.phase.load(); p != 0 || nc.shutdown.load() != 0) {
+        std::printf("STOPPING: %s\n", sup::kStopPhaseText[std::min<uint32_t>(p, static_cast<uint32_t>(sup::StopPhase::DONE))]);
+    }
+    uint64_t dropped = nc.supervisor_lines_dropped.load();
+    for (const ProcSlot& p : nc.procs) {
+        dropped += p.lines_dropped.load();
+    }
+    if (dropped != 0) {
+        std::printf("OUTPUT NOT READ: %llu line(s) of this node are lost (supervisor %llu), is its terminal or pipe held up?\n",
+                    static_cast<unsigned long long>(dropped), static_cast<unsigned long long>(nc.supervisor_lines_dropped.load()));
+    }
     const uint64_t now_ns = xproc_now_ns();
     const auto ago = [now_ns](uint64_t t) { return now_ns > t ? static_cast<double>(now_ns - t) / 1e9 : 0.0; };
     if (const uint64_t since = nc.recovery_since_ns.load(); since != 0) {
@@ -6342,6 +6679,55 @@ int ctl_kill_strategy(NodeControl& nc, uint32_t s, uint64_t op, uint64_t timeout
     return kCtlNotDone;
 }
 
+// ctl stop: the same as SIGINT / SIGTERM to the supervisor. Waits for the end and returns what the supervisor returns.
+// Does not go through ctrl and core: they may be what is broken.
+int ctl_stop(NodeControl& nc, uint64_t op, uint64_t timeout_ms) {
+    const auto alive = [&] { return ::kill(nc.supervisor_pid, 0) == 0 || errno != ESRCH; };
+    if (nc.shutdown.load(std::memory_order_acquire) == 0) {
+        nc.stop.by.store(op, std::memory_order_relaxed);
+        nc.shutdown.store(1, std::memory_order_release);
+    } else {
+        std::printf("the node is being stopped already\n");
+    }
+    // The longest a stop takes by its own limits, and a little more.
+    const uint64_t longest = nc.cancel_drain_ns / 1'000'000U + (nc.md_rate_steps_per_sec != 0 ? 30'000U : 2'000U) + 8'000U;
+    uint32_t shown = 0;
+    const auto over = [&] {
+        const uint32_t p = nc.stop.phase.load(std::memory_order_acquire);
+        if (p != shown && p < static_cast<uint32_t>(sup::StopPhase::DONE)) {
+            shown = p;
+            std::printf("%s\n", sup::kStopPhaseText[p]);
+            std::fflush(stdout);
+        }
+        return p == static_cast<uint32_t>(sup::StopPhase::DONE);
+    };
+    bool there = true;
+    const bool done = cli_wait(timeout_ms != 0 ? timeout_ms : longest, [&] { return over() || !(there = alive()); }) && there;
+    if (!done && !over()) {
+        std::fprintf(stderr, there ? "ctl: the node has not stopped yet, it goes on with it (see status)\n"
+                                   : "ctl: the supervisor is gone before it had finished; the other processes cancel and leave "
+                                     "on their own. Check the open orders at the venues\n");
+        return 5;
+    }
+    const int rc = static_cast<int>(nc.stop.result.load(std::memory_order_relaxed)) - 1;
+    if (rc == sup::kStopOrdersLeft) {
+        const uint64_t open = nc.stop.open.load();
+        std::printf("stopped, but NOT CONFIRMED: %llu order(s) may still be open at the venues%s\n", static_cast<unsigned long long>(open),
+                    nc.stop.known.load() != 0 ? ":" : ". The core did not leave a list");
+        for (std::size_t i = 0; i < std::min<uint64_t>(open, sup::StopReport::kListed); ++i) {
+            std::printf("  %s\n", open_order_line(nc.stop.orders[i]).c_str());
+        }
+        if (open > sup::StopReport::kListed) {
+            std::printf("  and %llu more\n", static_cast<unsigned long long>(open - sup::StopReport::kListed));
+        }
+    } else if (rc != 0) {
+        std::printf("stopped with problems, see the output of the node\n");
+    } else {
+        std::printf("stopped, no open orders\n");
+    }
+    return rc == 0 || rc == sup::kStopOrdersLeft ? rc : 4;
+}
+
 // ctl accept-diff: the core compares with its own numbers of that moment. Fills on their way settle
 // within a moment, so "still changing" is asked again until the timeout.
 int ctl_accept_diff(NodeControl& nc, uint32_t venue, uint32_t instrument, int64_t diff, uint64_t op, uint64_t timeout_ms) {
@@ -6377,90 +6763,89 @@ int ctl_accept_diff(NodeControl& nc, uint32_t venue, uint32_t instrument, int64_
 int ctl_main(int argc, char** argv) {
     if (argc < 4) {
         std::fprintf(stderr,
-                     "usage: %s ctl <tag> status|stats|arm|disarm|kill|restore|reconcile VENUE|estop|oob-kill|oob-reset\n"
+                     "usage: %s ctl <tag> status|stats|arm|disarm|kill|restore|reconcile VENUE|estop|oob-kill|oob-reset|stop\n"
                      "       accept-diff OUCH|FIX DIFFERENCE   (position here minus venue, see status)\n"
                      "       reset-seq FIX [--force]           (login with ResetSeqNumFlag=Y, see the manual)\n"
                      "       [--strategy N | --instrument N] [--operator N] [--timeout-ms N]\n"
                      "       kill: no new orders. With --strategy N also cancels the orders of that strategy and waits until\n"
                      "       they are gone (exit code 6: some are still open). Without it, or with --instrument N, open\n"
-                     "       orders STAY at the venues: use estop to cancel all of them\n",
+                     "       orders STAY at the venues: use estop to cancel all of them\n"
+                     "       stop: cancel everything, confirm, compare, write the journals, end the node (as Ctrl-C does).\n"
+                     "       Waits for the end. Exit code 6: orders may still be open, the node lists them\n",
                      argv[0]);
         return 1;
     }
     Names names;
-    std::snprintf(names.n.tag, sizeof(names.n.tag), "%s", argv[2]);
+    uint32_t tag = 0;
+    if (!common::parse_number<uint32_t>(argv[2], tag, 0U, 0xFFFFFFU, 16)) {
+        return refused("ctl", "'" + std::string(argv[2]) + "' is no tag of a node: expected a hexadecimal number up to ffffff");
+    }
+    names.n.set(tag);
     const std::string verb = argv[3];
-    auto scope = protocol::ControlScope::GLOBAL;
-    uint32_t target = 0;
-    uint64_t op = 1000U + static_cast<uint64_t>(::getuid());
-    uint64_t timeout_ms = 3000;
-    int i = 4;
-    if (verb == "reconcile") {
-        if (argc < 5) {
-            std::fprintf(stderr, "ctl: reconcile needs a venue\n");
-            return 1;
-        }
-        scope = protocol::ControlScope::GATEWAY;
-        target = static_cast<uint32_t>(std::strtoul(argv[4], nullptr, 10));
-        i = 5;
+    constexpr std::string_view kVerbs[] = {"status", "stats", "arm", "disarm", "kill", "restore", "reconcile", "estop", "oob-kill",
+                                           "oob-reset", "stop", "accept-diff", "reset-seq"};
+    if (std::find(std::begin(kVerbs), std::end(kVerbs), verb) == std::end(kVerbs)) {
+        return refused("ctl", "unknown command '" + verb + "'");
     }
-    uint32_t diff_venue = 0;
+    // What the command is about, before the options.
+    unsigned venue = sup::kNumVenues;
     int64_t diff = 0;
+    int first = 4;
+    if (verb == "reconcile" || verb == "accept-diff" || verb == "reset-seq") {
+        const std::string v = argc > 4 ? argv[4] : "";
+        for (unsigned k = 0; k < sup::kNumVenues; ++k) {
+            venue = v == kSessionName[k] || (verb == "reconcile" && v == std::to_string(k)) ? k : venue;
+        }
+        if (venue == sup::kNumVenues) {
+            return refused("ctl", verb + " '" + v + "': expected a venue, OUCH or FIX");
+        }
+        if (verb == "reset-seq" && venue != 1) {
+            return refused("ctl", "session OUCH has no sequence numbers of its own to reset");
+        }
+        first = 5;
+    }
     if (verb == "accept-diff") {
-        const std::string venue = argc > 4 ? argv[4] : "";
-        char* end = nullptr;
-        errno = 0;
-        diff = argc > 5 ? std::strtoll(argv[5], &end, 10) : 0;
-        while (diff_venue < sup::kNumVenues && venue != kSessionName[diff_venue]) {
-            ++diff_venue;
+        const std::string_view v = argc > 5 ? argv[5] : "";
+        constexpr int64_t kMost = 1'000'000'000'000'000;
+        // (status prints it with its sign)
+        if (v.starts_with("+-") || !common::parse_number<int64_t>(v.starts_with("+") ? v.substr(1) : v, diff, -kMost, kMost)) {
+            return refused("ctl", "accept-diff '" + std::string(v) + "': expected the difference shown by status, e.g. accept-diff OUCH 17");
         }
-        if (diff_venue == sup::kNumVenues || end == nullptr || end == argv[5] || *end != '\0' || errno != 0) {
-            std::fprintf(stderr, "ctl: accept-diff needs a venue (OUCH or FIX) and the difference shown by status, "
-                                 "e.g. accept-diff OUCH 17\n");
-            return 1;
-        }
-        i = 6;
+        first = 6;
     }
-    unsigned reset_venue = 0;
+    auto scope = protocol::ControlScope::GLOBAL;
+    uint32_t target = verb == "reconcile" ? venue : 0U;
+    uint64_t op = 1000U + static_cast<uint64_t>(::getuid());
+    uint64_t timeout_ms = verb == "stop" ? 0 : 3000;  // stop: as long as it takes by its own limits
     bool force = false;
-    if (verb == "reset-seq") {
-        const std::string venue = argc > 4 ? argv[4] : "";
-        while (reset_venue < sup::kNumVenues && venue != kSessionName[reset_venue]) {
-            ++reset_venue;
-        }
-        if (reset_venue != 1) {
-            std::fprintf(stderr, reset_venue == 0 ? "ctl: session OUCH has no sequence numbers of its own to reset\n"
-                                                  : "ctl: reset-seq needs the session: FIX\n");
-            return 1;
-        }
-        i = 5;
-    }
-    for (; i < argc; i += 2) {
-        const std::string a = argv[i];
-        if (a == "--force" && verb == "reset-seq") {
-            force = true;
-            --i;
+    const bool one_strategy = verb == "arm" || verb == "kill" || verb == "restore";
+    const bool one_instrument = verb == "kill" || verb == "restore" || verb == "accept-diff";
+    common::Args a(argc, argv, first);
+    while (a.next()) {
+        if ((one_strategy && a.number("--strategy", target, 0U, static_cast<uint32_t>(sup::kCoreStrategySlots - 1U))) ||
+            (one_instrument && a.number("--instrument", target, sup::kInstrument, sup::kInstrument)) ||
+            (verb == "reset-seq" && a.flag("--force", force)) ||
+            a.number("--operator", op, 1U, ~uint64_t{0}) || a.number("--timeout-ms", timeout_ms, 1U, 86'400'000U)) {
             continue;
         }
-        const char* v = i + 1 < argc ? argv[i + 1] : nullptr;
-        if (v == nullptr) {
-            std::fprintf(stderr, "ctl: %s needs a value\n", a.c_str());
-            return 1;
-        }
-        if (a == "--strategy") {
-            scope = protocol::ControlScope::STRATEGY;
-            target = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
-        } else if (a == "--instrument") {
-            scope = protocol::ControlScope::INSTRUMENT;
-            target = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
-        } else if (a == "--operator") {
-            op = std::strtoull(v, nullptr, 10);
-        } else if (a == "--timeout-ms") {
-            timeout_ms = std::strtoull(v, nullptr, 10);
+        if (a.name() == "--strategy" || a.name() == "--instrument" || a.name() == "--force") {
+            a.fail(verb + " takes no " + a.name());
         } else {
-            std::fprintf(stderr, "ctl: unknown option %s\n", a.c_str());
-            return 1;
+            a.unknown();
         }
+    }
+    if (a.given("--strategy") && a.given("--instrument")) {
+        a.fail("--strategy and --instrument exclude each other");
+    }
+    if (!a.ok()) {
+        return refused("ctl", a.error());
+    }
+    if (verb == "reconcile") {
+        scope = protocol::ControlScope::GATEWAY;
+    } else if (a.given("--strategy")) {
+        scope = protocol::ControlScope::STRATEGY;
+    } else if (a.given("--instrument")) {
+        scope = protocol::ControlScope::INSTRUMENT;
     }
     sup::NodeControlMapping ctl;
     if (!ctl.attach(names.get(sup::kShmControl), sup::kMaxProcs)) {
@@ -6475,6 +6860,9 @@ int ctl_main(int argc, char** argv) {
     using T = protocol::ControlCmdType;
     if (verb == "status") {
         return ctl_status(nc);
+    }
+    if (verb == "stop") {
+        return ctl_stop(nc, op, timeout_ms);
     }
     if (verb == "stats") {
         return ctl_stats(nc, timeout_ms);
@@ -6497,15 +6885,10 @@ int ctl_main(int argc, char** argv) {
         return rc;
     }
     if (verb == "reset-seq") {
-        if (scope != protocol::ControlScope::GLOBAL) {
-            std::fprintf(stderr, "ctl: reset-seq takes no --strategy or --instrument\n");
-            return 1;
-        }
-        return ctl_reset_seq(nc, reset_venue, force, op, timeout_ms);
+        return ctl_reset_seq(nc, venue, force, op, timeout_ms);
     }
     if (verb == "accept-diff") {
-        return ctl_accept_diff(nc, diff_venue, scope == protocol::ControlScope::INSTRUMENT ? target : sup::kInstrument, diff,
-                               op, timeout_ms);
+        return ctl_accept_diff(nc, venue, sup::kInstrument, diff, op, timeout_ms);
     }
     if (verb == "reconcile") {
         return ctl_submit(nc, T::RECONCILE_REQUEST, scope, target, 0, op, timeout_ms);
@@ -6515,6 +6898,7 @@ int ctl_main(int argc, char** argv) {
         // (no NEW reaches a venue from here on); CANCEL_ALL through ctrl then has core disarm and
         // cancel every live order. Recovery: oob-reset, then arm.
         nc.oob_kill.store(1, std::memory_order_release);
+        (void)std::setvbuf(stdout, nullptr, _IOFBF, 1U << 16U);  // a terminal that is held up does not keep CANCEL_ALL back
         std::printf("oob_kill=1\n");
         return ctl_submit(nc, T::CANCEL_ALL, protocol::ControlScope::GLOBAL, 0, 0, op, timeout_ms);
     }
@@ -6535,13 +6919,24 @@ int ctl_main(int argc, char** argv) {
         std::printf("oob_kill=0\n");
         return 0;
     }
-    std::fprintf(stderr, "ctl: unknown verb %s\n", verb.c_str());
-    return 1;
+    return refused("ctl", "unknown command '" + verb + "'");
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    // The commands that take exactly one argument, or none.
+    if (argc >= 2) {
+        const std::string_view command = argv[1];
+        const int want = command == "replay" || command == "hw-sim" ? 3 : command == "strategies" ? 2 : argc;
+        if (argc < want || (want == 3 && *argv[2] == '\0')) {
+            return refused(argv[1], command == "replay" ? "which capture? expected <run-dir>/capture-<boot-epoch>"
+                                                        : "expected the prefix of the shared memory");
+        }
+        if (argc > want) {
+            return refused(argv[1], "unexpected argument '" + std::string(argv[want]) + "'");
+        }
+    }
     if (argc >= 3 && std::strcmp(argv[1], "hw-sim") == 0) {
         // Phase 5 Stage B: the HAL device fast path in its own process, attached to the SHM
         // segments created by the host-side ShmDevice.
@@ -6589,10 +6984,10 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "ctl") == 0) {
         return ctl_main(argc, argv);
     }
-    if (argc >= 5 && std::strcmp(argv[1], "worker") == 0) {
-        const auto slot = static_cast<std::size_t>(std::strtoul(argv[2], nullptr, 10));
-        if (slot >= sup::kNumSlots) {
-            return 1;
+    if (argc == 5 && std::strcmp(argv[1], "worker") == 0) {
+        std::size_t slot = 0;
+        if (!common::parse_number<std::size_t>(argv[2], slot, 0U, sup::kNumSlots - 1U)) {
+            return refused("worker", "'" + std::string(argv[2]) + "' is no slot");
         }
         return worker_main(slot, argv[3], argv[4]);
     }
@@ -6609,7 +7004,7 @@ int main(int argc, char** argv) {
                  "  %s strategies\n"
                  "  %s replay <run-dir>/capture-<boot-epoch>\n"
                  "  %s hw-sim <shm-prefix>\n"
-                 "  %s ctl <tag> status|stats|arm|disarm|kill|restore|reconcile VENUE|estop|oob-kill|oob-reset [opts]\n",
+                 "  %s ctl <tag> status|stats|arm|disarm|kill|restore|reconcile VENUE|estop|oob-kill|oob-reset|stop [opts]\n",
                  argv[0], argv[0], argv[0], argv[0], argv[0]);
     return 1;
 }

@@ -98,7 +98,7 @@ LLTS_TEST(operator_resets_the_numbers_and_fix_trades_again_without_a_restart) {
     LLTS_EXPECT_TRUE(has(n.output("reset-seq OUCH", &code), "OUCH has no sequence numbers"));
     LLTS_EXPECT_EQ(code, kUsage);
     for (const char* bad : {"reset-seq", "reset-seq fix2", "reset-seq --force"}) {
-        LLTS_EXPECT_TRUE(has(n.output(bad, &code), "reset-seq needs the session: FIX"));
+        LLTS_EXPECT_TRUE(has(n.output(bad, &code), "expected a venue, OUCH or FIX"));
         LLTS_EXPECT_EQ(code, kUsage);
     }
     LLTS_EXPECT_TRUE(has(n.output("reset-seq FIX --strategy 1", &code), "takes no --strategy"));

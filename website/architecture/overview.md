@@ -34,12 +34,12 @@ flowchart TB
         direction LR
         JRN["mmap Event Journal<br/>+ Snapshot + Standby 複寫"]
         REC["Gap 補包 & 三方對帳<br/>(Local / Venue / DropCopy)"]
-        TEL["T0–T5 HDR Telemetry<br/>+ 盤中 PnL / OTR 監控"]
+        TEL["延遲與速率統計快照<br/>(T0–T5 / PnL / 告警：規劃中)"]
     end
 
     subgraph CTRL["Plane 3: Control & Cold Path — 控制與離線面 (ms ~ 秒級)"]
         direction LR
-        CP["Control Server (gRPC / CLI)<br/>權限 / 稽核 / RCU 參數 / Rule Compiler"]
+        CP["本地 CLI + llts-ctrl<br/>(gRPC / RBAC / RCU 參數：規劃中)"]
         KILL["獨立 OOB Kill Switch & Watchdog"]
         BT["Deterministic Replay &<br/>Queue-Position Backtester"]
     end
@@ -57,7 +57,7 @@ flowchart TB
     JRN --> REC
     JRN --> BT
 
-    CP -->|"Command Ring / RCU Ptr"| HOT
+    CP -->|"Command Ring"| HOT
     CP -->|"MMIO Stage / Commit"| PARSE
     KILL -->|"最後出口閘門"| EXEC
     KILL -->|"BAR0 Kill Gate"| HWRISK

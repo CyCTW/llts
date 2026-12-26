@@ -152,7 +152,7 @@ LLTS_TEST(NodeOperatorCliCommandsGoThroughCtrlToCore) {
     LLTS_EXPECT_EQ(n.cli({"restore", "--instrument", "1"}), 0);
     LLTS_EXPECT_EQ(n.cli({"reconcile", "0"}), 0);
     // Core answers what it does not apply: a strategy ARM for a strategy that does not exist.
-    LLTS_EXPECT_EQ(n.cli({"arm", "--strategy", "9"}), 4);
+    LLTS_EXPECT_EQ(n.cli({"arm", "--strategy", "3"}), 4);  // no process has it
     LLTS_EXPECT_EQ(n.nc->ctrl_result.load(), static_cast<uint32_t>(sup::CtrlResult::IGNORED));
     LLTS_EXPECT_EQ(n.cli({"frobnicate"}), 1);
 

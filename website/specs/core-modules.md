@@ -467,7 +467,7 @@ EXEC ID CONFLICT: 1 fill(s) NOT counted, the position may be wrong by them. Last
 | `--venue-rate N` | 0（不限） | 每條連線每秒最多 N 筆 |
 | `--cancel-reserve PCT` | 20 | 上限中只給撤單使用的比例；兩種上限都套用，無條件進位 |
 | `--rate-window-us N` | 1010000 | 計數的時間長度，至少 1 秒 |
-| `--cancel-drain-ms N` | 10000 | 正常關機時，最多等多久讓延後的撤單送完 |
+| `--cancel-drain-ms N` | 10000 | [正常停止](/architecture/process-lifecycle#停止節點)時，最多等多久讓全部撤單送完並確認 |
 | `--strategy-rate [SID=]N[:BURST]` | 平分 | 單一策略的新單與改單速率 |
 
 完整的啟動範例：`examples/node_message_limits.sh`。
@@ -492,7 +492,7 @@ core 決定的時間和實際送出的時間不同：閘道停頓後，積下來
 - 要撤的新單還留在閘道時，直接取消，不送交易所。
 - 斷線期間累積的撤單，重新連線後先和交易所核對，已經結束的委託不再送撤單，不浪費額度。
 - 撤單的 ACK 逾時從預計送出的時間起算；仍在閘道排隊的撤單不算逾時。已經送出、沒有回應的撤單仍會逾時。
-- 正常關機會先等撤單送完，最多等 `--cancel-drain-ms`。超過時記錄還有幾筆沒送出，然後照常關機；這些委託可能仍在場上。
+- 正常停止會先等撤單送完並確認，最多等 `--cancel-drain-ms`。超過時逐筆列出沒有確認的委託，以結束碼 6 結束；這些委託可能仍在場上。
 
 **看現在的狀態。** `llts_node ctl <tag> status` 有上限時多一行，例如 422 筆撤單在等待，約 5 秒後送完：
 
@@ -621,12 +621,12 @@ limits: account=100/s connection=100/s  cancels unsent=422 (OUCH=422 FIX=0) all_
   | 停用的原因 | 範圍 | 如何恢復 |
   | :--- | :--- | :--- |
   | 程序當掉或卡死 | 該程序的所有成員 | supervisor 重啟程序、舊委託清完後自動恢復 |
-  | 虧損上限、連續拒單熔斷 | 該策略 | `ctl arm --strategy N` |
-  | `ctl kill --strategy N` | 該策略 | `ctl restore --strategy N` |
+  | 虧損上限、連續拒單熔斷 | 該策略 | `ctl <tag> arm --strategy N` |
+  | `ctl <tag> kill --strategy N` | 該策略 | `ctl <tag> restore --strategy N` |
   | 群組看門狗停用成員（回呼太久） | 該成員 | 重啟程序；撤單由宿主送出，每秒重試一次 |
 
   在場、尚未回應、改單中（撤改單後存活的那張）與 `UNKNOWN` 的單都會撤。撤單被交易所拒絕時每秒再送一次；斷線期間單子為 `UNKNOWN`，重連對帳後若仍在場就再撤，直到歸零。檢查跟著 ack 逾時掃描（每 100 ms），策略沉默時由時鐘紀錄推進，所以重播與熱備的結果相同。`ctl status` 顯示被停用的策略與剩餘掛單數，supervisor 日誌在停用、清完與 5 秒仍未清完時各記一次。
-- **策略急停只有操作員能解除** {#strategy-kill}：虧損上限（`--max-loss-ticks`）或連續拒單熔斷觸發後，該策略不能再下新單或改單，撤單照常。只有 `llts_node ctl arm --strategy N` 能解除。supervisor 在程序重啟後自動送的策略 ARM 只結束 `STRATEGY_FAULTED`，不會解除急停；解除過的急停在重啟後也不會再出現。
+- **策略急停只有操作員能解除** {#strategy-kill}：虧損上限（`--max-loss-ticks`）或連續拒單熔斷觸發後，該策略不能再下新單或改單，撤單照常。只有 `llts_node ctl <tag> arm --strategy N` 能解除。supervisor 在程序重啟後自動送的策略 ARM 只結束 `STRATEGY_FAULTED`，不會解除急停；解除過的急停在重啟後也不會再出現。
   - 解除時持倉與損益不歸零。若虧損仍超過上限，下一筆雙邊行情會立即再次觸發，需先處理部位或以較高的上限重新啟動節點。
   - 整個節點冷啟動會建立新的 capture，不帶入前一次的部位與急停。
 - **閘道端 fencing**：`ord-gw` 在每筆 `ORDER_INTENT` 送上線前用 `ha::FencingGate` 檢查 `fence_epoch_of(header.seq)`。舊 epoch 的 NEW 回 `REJECTED`，CANCEL/REPLACE 回 `CANCEL_REJECTED`，計入 `gw_stale_epoch_rejects[v]`。`ord-gw` 先讀取目前 epoch、再確認 `orq` 已清空，才公布 `gw_fenced_epoch[v]`。

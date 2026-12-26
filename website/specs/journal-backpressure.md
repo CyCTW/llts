@@ -169,7 +169,7 @@ position FIX  instrument=1  here=-4 venue=-4  difference=+0 ok  compared 0.0 s a
 
 ---
 
-## 五、記錄內容（capture v7）
+## 五、記錄內容
 
 ### 版本與相容性 {#capture-version}
 

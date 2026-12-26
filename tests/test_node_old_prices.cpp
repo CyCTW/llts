@@ -226,9 +226,17 @@ void only(const char* who, const std::vector<std::size_t>& slots, const std::vec
             for (const std::size_t s : slots) {
                 paused.push_back(pid_of(n, s));
             }
-            const uint64_t t0 = sup::xproc_now_ns();
+            const bool md_gw = slots.front() == sup::kSlotMdGw;
+            uint64_t t0 = sup::xproc_now_ns();
             signal_all(paused, SIGSTOP);
-            if (slots.front() == sup::kSlotMdGw && ms > 2'000) {
+            // It has to stand still with a valid book, not while it repairs a gap.
+            for (sleep_ms(2); md_gw && n.nc->md_synced.load() == 0; sleep_ms(2)) {
+                signal_all(paused, SIGCONT);
+                LLTS_REQUIRE(wait_for(20'000, [&] { return n.nc->md_synced.load() != 0; }));
+                t0 = sup::xproc_now_ns();
+                signal_all(paused, SIGSTOP);
+            }
+            if (md_gw && ms > 2'000) {
                 // The supervisor replaces it after 2 s. Until the new one has a book, nothing is opened.
                 sleep_ms(ms);
                 signal_all(paused, SIGCONT);
@@ -237,9 +245,9 @@ void only(const char* who, const std::vector<std::size_t>& slots, const std::vec
                 continue;
             }
             sleep_ms(ms - 20);
-            // md_synced is written only when it changes: a pause leaves it at 1. The core must not go by it.
-            LLTS_EXPECT_EQ(n.nc->md_synced.load(), 1U);
-            if (slots.front() == sup::kSlotMdGw && ms >= 1'000) {
+            // md_synced is written only when it changes: a pause of md-gw leaves it at 1. The core must not go by it.
+            LLTS_EXPECT_TRUE(!md_gw || n.nc->md_synced.load() == 1U);
+            if (md_gw && ms >= 1'000) {
                 LLTS_EXPECT_EQ(n.nc->md_wait.load(), static_cast<uint32_t>(sup::MdWait::MD_GW_SILENT));
             }
             (void)::kill(sim, SIGSTOP);
@@ -247,7 +255,7 @@ void only(const char* who, const std::vector<std::size_t>& slots, const std::vec
             const uint64_t from = sup::xproc_now_ns();
             signal_all(paused, SIGCONT);
             sleep_ms(kQuietMs);
-            const bool md_gw = slots.front() == sup::kSlotMdGw;  // otherwise it goes on, and may still have data to read
+            // (md-gw goes on if it is another one that was paused, and may still have data to read)
             windows.push_back({ms, from, md_gw ? sup::xproc_now_ns() - kPassMs * kMs : from, false,
                                slots.front() != sup::kSlotStrategy0});
             (void)::kill(sim, SIGCONT);

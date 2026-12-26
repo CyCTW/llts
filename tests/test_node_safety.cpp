@@ -102,7 +102,7 @@ struct Node {
         if (!default_order_age) {
             args.insert(args.end(), {"--max-order-age-us", "1000000"});
         }
-        args.insert(args.end(), extra.begin(), extra.end());  // the last value of an option wins
+        args = test::with_options(std::move(args), extra);
         if (log_path.empty()) {
             sup = test::spawn_exe(LLTS_NODE_PATH, args);
         } else {

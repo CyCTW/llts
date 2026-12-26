@@ -12,8 +12,8 @@ flowchart TB
 
     subgraph INFRA["基礎設施與控制平面程序"]
         JRN["llts-journald<br/>(core WAL 落盤者)"]
-        TEL["llts-telemetryd<br/>(T0–T5 HDR / PnL / 告警)"]
-        CTRL["llts-ctrl<br/>(gRPC/CLI / 鑑權 / RCU / Kill Switch)"]
+        TEL["llts-telemetryd<br/>(延遲與速率統計快照)"]
+        CTRL["llts-ctrl<br/>(本地 CLI / ARM 授權 / Kill Switch)"]
     end
 
     subgraph DATA["交易核心與閘道程序"]
@@ -99,13 +99,14 @@ flowchart TB
 | `kill --strategy N` | 同上 | 停用一個策略：不再送新單，並[撤掉它的所有掛單](/specs/core-modules#strategy-stop)。指令等到掛單歸零（它有硬體規則時也等額度收回）才以 0 結束；時間到了還沒清完就顯示 `NOT DONE` 與剩餘數量，以 6 結束，節點會繼續撤。同一程序的其他成員不受影響 |
 | `kill` / `kill --instrument N` | 同上 | 全域或單一商品停止送新單。**已掛出的單仍在場上，仍可能成交**；要撤掉全部掛單請用 `estop` |
 | `restore` | 同上 | 解除上面三種 `kill`（範圍參數相同），需授權 |
-| `reconcile VENUE` | 同上 | 對該 venue 發起三方對帳 |
+| `reconcile OUCH\|FIX` | 同上 | 對該 venue 發起三方對帳（也可寫 0 或 1） |
 | `estop` | `oob_kill` + CLI 信箱 → ctrl → core | 急停（組 C 決策 8，混沌 S14N）：先立 OOB kill 關閉所有出口閘門，再經 ctrl 送 `CANCEL_ALL`，core 解除武裝並撤銷所有在場單；恢復需 `oob-reset` 再 `arm` |
 | `accept-diff OUCH\|FIX N` | CLI 信箱 → ctrl → core | 確認部位差額（`UPDATE_PARAM`），見[部位差額與人工確認](/specs/journal-backpressure#position-diff) |
 | `reset-seq FIX [--force]` | CLI 信箱鎖 → `NodeControl` → ord-gw 1 | 以 `ResetSeqNumFlag=Y` 重新登入，後果與步驟見[由我方重置 FIX 序號](/specs/core-modules#reset-seq) |
+| `stop` | 直接寫 `NodeControl` → supervisor | [正常停止節點](#停止節點)：撤單並確認、讀完行情、對帳、寫完日誌，再結束。等到結束才返回 |
 | `oob-kill` / `oob-reset` | 直接寫 `oob_kill` | 帶外急停不經 ctrl 與 core；重設僅在 core 不是 `ARMED` 時允許 |
 
-信箱一次只服務一個 CLI（`cli_owner` 為其 pid，持有者已死時可接手）。ctrl 回覆 `SUBMITTED`／`REFUSED` 與 `command_id`；core 對每個 ctrl 來源指令寫回 `APPLIED`、`IGNORED` 或 `REJECTED`（含 ARM 拒絕遮罩），CLI 以結束碼回報：0 已套用、1 用法錯誤、2 找不到節點、4 拒絕／忽略、5 逾時、6 已套用但仍有掛單（只有 `kill --strategy`）。ctrl 在 push 與回覆之間崩潰時，重啟的 ctrl 會以新的 `command_id` 再送一次；所有可轉送的指令皆為冪等。
+信箱一次只服務一個 CLI（`cli_owner` 為其 pid，持有者已死時可接手）。ctrl 回覆 `SUBMITTED`／`REFUSED` 與 `command_id`；core 對每個 ctrl 來源指令寫回 `APPLIED`、`IGNORED` 或 `REJECTED`（含 ARM 拒絕遮罩），CLI 以結束碼回報：0 已套用、1 用法錯誤、2 找不到節點、4 拒絕／忽略、5 逾時、6 仍有掛單（`kill --strategy` 與 `stop`）。ctrl 在 push 與回覆之間崩潰時，重啟的 ctrl 會以新的 `command_id` 再送一次；所有可轉送的指令皆為冪等。
 
 操作員 `disarm`、`estop` 或全域 `kill` 會設 `operator_hold`：之後 core 接管或 journal 恢復觸發的自動 `arm_request` 由 ctrl 丟棄並計入 `ctrl_auto_arm_suppressed`，直到操作員再下 `arm`。恢復流程不會推翻操作員的決定。
 
@@ -147,7 +148,56 @@ core 對 journald 心跳停止 500 ms 就進入 `CANCEL_ONLY` 的條件不用這
 
 ### 停止節點
 
-`NodeControl::shutdown` 是對 supervisor 的停止要求，子程序不看它。supervisor 收到後依序：送完還在等訊息額度的撤單、凍結行情來源、等 md-gw 讀完並比對筆數（`md drain`，只在有 `--md-rate` 時），最後才設 `workers_stop` 讓子程序離開。比對不符時結束碼為 1。
+正常停止只有一條路徑。以下四種方式走的都是它：
+
+- `llts_node ctl <tag> stop`，會等到節點結束，並回報結果。
+- 在節點的終端按 Ctrl-C（SIGINT）。
+- 對 supervisor 送 SIGTERM 或 SIGHUP（例如 `systemd`、`launchd`，或關閉終端）。
+- `--duration-ms` 到期。
+
+supervisor 依序執行：
+
+| 步驟 | 內容 | 時限 |
+| :--- | :--- | :--- |
+| 1. 停止送新單並撤單 | core 不再接受新單與改單，硬體規則撤下，撤掉全部掛單。被交易所拒絕的撤單每秒再送一次。掛單歸零後，再向兩個交易所查詢一次，確認真的沒有掛單 | `--cancel-drain-ms`，預設 10 秒 |
+| 2. 讀完行情 | 凍結行情來源，等 md-gw 讀完並比對筆數（`md drain`）。停止前 md-gw 或模擬器重啟過時，筆數已重新計算，改為等到 0.1 秒內沒有新行情 | 2 秒；有 `--md-rate` 時 30 秒 |
+| 3. 對帳 | 比較本地與每個交易所的部位 | 2 秒 |
+| 4. 寫完日誌、停程序 | 設 `workers_stop`；core 寫下最後狀態，journald 全部落盤後離開 | 3 秒，之後 `SIGKILL` |
+
+啟動途中收到要求時，直接從第 4 步開始，因為還沒有任何委託。
+
+**停止途中有程序當掉或停住**：第 1 到第 3 步仍需要它的才會重啟，例如少了 ord-gw 就沒有人撤單，少了 ctrl 就不能 `ctl estop`。策略與 telemetryd 不再啟動。進入第 4 步後不啟動任何程序，也不會把正在離開的程序當成停住。重啟的 core 與 ord-gw 接續停止：不再上膛，並撤完剩下的掛單。
+
+**停止有總時限**：每一步都有上表的時限，程序不斷當掉也不會延長。到時限仍沒完成時，輸出會寫明是哪一步、還有哪些單，結束碼不是 0。
+
+supervisor 的結束碼：
+
+| 結束碼 | 意義 |
+| :--- | :--- |
+| 0 | 沒有掛單，行情、部位與日誌都核對完成 |
+| 6 | **時限內仍有委託沒有確認結束**。輸出會逐筆列出交易所、委託編號、策略、買賣、數量、價格與狀態。請到交易所確認這些單 |
+| 1 | 節點自己的紀錄沒有掛單，但有其他問題：連線中斷所以無法向交易所確認、部位不符且沒有人確認過或無法比較、日誌沒寫完、沒有讀完行情（筆數不符，或停止途中行情程序當掉） |
+
+`ctl stop` 的結束碼：0 與 6 同上，其他問題為 4，等不到結果為 5。
+
+**再按一次 Ctrl-C**：不再等交易所，直接進到第 4 步。日誌仍會寫完，沒有確認的單一樣會列出，結束碼為 6。0.5 秒內的重複訊號算同一次，因為終端與外層腳本可能各送一次。`ctl stop` 重複執行只會跟著等，不會變成強制。
+
+**子程序不理會這三種訊號。** Ctrl-C 會送給終端裡的每一個程序；子程序若跟著結束，就沒有人撤單了。它們只聽 supervisor 的指示。要演練單一程序當掉，請用 `kill -9`。
+
+**急停不依賴這條路徑。** 停止卡住或 supervisor 沒有反應時，`ctl estop` 與 `ctl oob-kill` 照常有效。
+
+### 啟動參數檢查
+
+`llts_node` 的每個子指令都會先檢查參數，有錯就不啟動、不送出任何指令，以 1 結束並指出是哪一個參數：不認得的參數、缺少值、不是數字、超出範圍，或同一個參數給了兩個不同的值。給兩次相同的值可以。
+
+### 輸出沒有人讀時 {#output}
+
+終端被 Ctrl-S 停住，或接收輸出的程式卡住時，節點照常運作。每個程序由另一條執行緒負責輸出，主迴圈從不等待。放不下的輸出會丟棄並計數：
+
+- `ctl <tag> status` 顯示 `OUTPUT NOT READ: N line(s) …`。
+- 恢復讀取後，輸出中會有一行寫明少了幾行。
+
+策略程式自己寫的 `printf` 不在此列：它會卡住該策略的程序，看門狗會把它當成卡死處理。
 
 ---
 
@@ -182,7 +232,7 @@ stateDiagram-v2
 | **Stage 2**<br>核心重播恢復 | `llts-core` | `LOCKED` | 每次冷啟動建立新 capture；`core` 崩潰後的替換實例以「已持久化的 WAL 前綴 + `jtp` ring 中尚未持久化的 frame」還原委託、回報、對帳修正與策略狀態（不重送 `NEW` / `REPLACE`；已決定的撤單在對帳後補送），前綴不完整或含 `GAP` 則以空狀態啟動並鎖存 `journal_fault`（熱備 core 另以快照 + 磁碟 WAL + journald 複寫預先套用，接手時只需補 `jtp` 尾端；跨 boot 承接仍屬規劃）。凡還原後未達終態之在途單一律標記為 **`UNKNOWN`**（保留曝險不釋放）。 | 前綴序號連續且每筆可解碼，設定 `core_replayed = 1` 並回報真實 `core_unknown_orders`；若 `journald` 停擺則由反壓鎖在 `CANCEL_ONLY` 不得上膛。 |
 | **Stage 3**<br>閘道上線與建簿 | `llts-md-gw`<br>`llts-ord-gw ×2` | `LOCKED` *(出口為 cancel-only)* | `md-gw` 完成 A/B 仲裁與 Snapshot + Incremental 補包（無效簿期間發出 `FLAG_STALE`）；`ord-gw` 建立 OUCH/FIX Session（FIX 序號持久化於 SHM）。 | `md_synced == 1` 且兩場 `session_active == 1`；出口閘門（`ARMED && !oob_kill && !journal_cancel_only && !journal_fault`）維持鎖定（僅放行撤單）。 |
 | **Stage 4**<br>三方對帳清零 | `llts-core` + `ord-gw` + `exchange-sim` | `LOCKED` *(僅允許對帳撤單)* | `core` 向各 `ord-gw` 送出 `RECONCILE_REQUEST`。`ord-gw` 向交易所查詢 Open Orders（帶出站串流位置 `out_pos`），處理回報到 `out_pos` 後進行三方比對：交易所列送給 core；只在視圖的活單以 `REJECTED` 結案；只在交易所的單加入視圖。core 據此解除 `UNKNOWN`、以 `REJECTED` 結案 ghost 單、收養並撤掉 orphan 單。交易所 drop copy 另經 `dc<v>` ring 直接進 core（GW-01，組 C 決議 3，見[核心子系統規格](/specs/core-modules)）。 | `core_reconciled == 1` 且真實 **`core_unknown_orders == 0`**。 |
-| **Stage 5**<br>策略就緒與授權解鎖 | `llts-strategy ×2`<br>`llts-ctrl` | `LOCKED` → **`ARMED`** | 啟動策略程序並等待收滿預熱快照；`ctrl` 送出帶 per-boot 授權 token、操作員 ID 與單調遞增 `command_id` 的 `ARM_TRADING`。`core` 經 `CoreArmAuthority`（`MultiLayerKillSwitch::try_unlock`）確認 token、非重放、已對帳、`unknown == 0`、`md_synced`、WAL 健康且無 fault、**`oob_kill == 0`** 後才寫入 `ARMED`，各熱路徑隨即開啟 `AllocationGuard`。**supervisor 在這一步完成前不會從其他路徑請求解鎖**：啟動期間 WAL 反壓解除或 core 重啟對帳完成，都等這一步統一送出（`tests/test_boot_arm_gate.cpp`）。 | 所有策略與熱備 core 皆 `STATE_READY`，且授權 `ARM_TRADING` 通過全數閘門並寫入 `CONTROL_APPLIED`；HAL 硬體看門狗尚未接入節點（待組 C 拍板）。 |
+| **Stage 5**<br>策略就緒與授權解鎖 | `llts-strategy ×2`<br>`llts-ctrl` | `LOCKED` → **`ARMED`** | 啟動策略程序並等待收滿預熱快照；`ctrl` 送出帶 per-boot 授權 token、操作員 ID 與單調遞增 `command_id` 的 `ARM_TRADING`。`core` 經 `CoreArmAuthority`（`MultiLayerKillSwitch::try_unlock`）確認 token、非重放、已對帳、`unknown == 0`、`md_synced`、WAL 健康且無 fault、**`oob_kill == 0`** 後才寫入 `ARMED`，各熱路徑隨即開啟 `AllocationGuard`。**supervisor 在這一步完成前不會從其他路徑請求解鎖**：啟動期間 WAL 反壓解除或 core 重啟對帳完成，都等這一步統一送出（`tests/test_boot_arm_gate.cpp`）。 | 所有策略與熱備 core 皆 `STATE_READY`，且授權 `ARM_TRADING` 通過全數閘門並寫入 `CONTROL_APPLIED`；有設 `--hw-rule` 時，core 在 `ARMED` 之後才對 `hw-sim` 送心跳並發布規則；心跳中斷超過 `--hw-wd-us`（預設 5 ms）時，裝置自行鎖住出口。 |
 
 ---
 

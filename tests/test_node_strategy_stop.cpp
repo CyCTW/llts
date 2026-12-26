@@ -144,23 +144,24 @@ LLTS_TEST(hw_withdrawal_survives_a_takeover) {
 LLTS_TEST(hw_rule_is_gone_soon_after_a_crash_or_a_hang) {
     constexpr uint64_t kLeashMs = 500;
     Node n;
-    auto args = kHw;
-    args.insert(args.end(), {"--strategy-leash-ms", std::to_string(kLeashMs)});
-    LLTS_REQUIRE(n.boot(0x4U, args));
+    // No ask is that low: the rule stays on the device. One that fires is there for some microseconds, too short to be
+    // seen from here. And (almost) no orders of the strategies, so there is always room for it below the position limit.
+    LLTS_REQUIRE(n.boot(0x4U, {"--hw-rule", "buy:le:1:10:2", "--hw-wd-us", "60000000", "--quote-interval-us", "60000000",
+                               "--strategy-leash-ms", std::to_string(kLeashMs)}));
+    const auto on_device = [&] {
+        return wait_for(30'000, [&] { return n.nc->hw_stop.load() == 0 && !device_killed(n) && n.nc->hw_reserved.load() == kQuota; });
+    };
     // A strategy member shut up by the watchdog of its own group: the process is alive.
     auto& slot = n.nc->procs[sup::kSlotStrategy0];
-    LLTS_REQUIRE(wait_for(20'000, [&] { return fired(n) >= 1; }));
+    LLTS_REQUIRE(on_device());
     slot.members_muted.store(1);
     LLTS_EXPECT_TRUE(wait_for(10'000, [&] { return rule_stopped(n) && device_killed(n) && n.nc->hw_reserved.load() == 0; }));
     slot.members_muted.store(0);
-    LLTS_EXPECT_TRUE(rule_is_back(n));
     for (const bool hang : {false, true}) {
         double longest = 0, sum = 0;
         const int rounds = hang ? 4 : 10;  // (the leash decides how long a hang takes)
         for (int i = 0; i < rounds; ++i) {
-            LLTS_REQUIRE(wait_for(30'000, [&] {
-                return n.nc->hw_stop.load() == 0 && !device_killed(n) && n.nc->hw_reserved.load() == kQuota;
-            }));
+            LLTS_REQUIRE(on_device());
             const int32_t pid = slot.pid.load();
             LLTS_REQUIRE(pid > 0);
             const uint64_t t0 = sup::xproc_now_ns();
@@ -179,10 +180,9 @@ LLTS_TEST(hw_rule_is_gone_soon_after_a_crash_or_a_hang) {
         std::printf("  strategy %s -> device off: mean %.3f ms, longest %.3f ms of %d\n",
                     hang ? "hangs (leash 500 ms)" : "crashes", sum / rounds, longest, rounds);
     }
-    std::printf("  found by the supervisor -> device off: longest %.3f ms, orders sent meanwhile %llu\n",
-                static_cast<double>(n.nc->hw_down_stop_max_ns.load()) / 1e6,
-                static_cast<unsigned long long>(n.nc->hw_fired_strategy_down.load()));
-    LLTS_EXPECT_TRUE(rule_is_back(n));
+    std::printf("  found by the supervisor -> device off: longest %.3f ms\n",
+                static_cast<double>(n.nc->hw_down_stop_max_ns.load()) / 1e6);
+    LLTS_EXPECT_TRUE(on_device());
     finish_hw(n);
 }
 

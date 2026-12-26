@@ -778,8 +778,7 @@ struct NodeFixture {
         // the default (test_node_safety).
         std::vector<std::string> args{"supervisor", "--tag", tag_hex, "--run-dir", run_dir,
                                       "--max-order-age-us", "1000000"};
-        args.insert(args.end(), extra.begin(), extra.end());
-        sup = test::spawn_exe(LLTS_NODE_PATH, args);
+        sup = test::spawn_exe(LLTS_NODE_PATH, test::with_options(std::move(args), extra));
         if (sup <= 0) {
             return false;
         }

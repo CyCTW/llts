@@ -323,7 +323,7 @@ bt->run();
 
 回測過的 `StrategyConcept` 策略**不需修改**即可在 `llts_node` 的策略程序執行：在 `apps/llts_node_strategies.hpp` 的編譯期註冊表加一行 `sup::hosted<MyStrategy>("my_strategy", "說明")`，重新建置後以 `llts_node supervisor --strategy 0=my_strategy` 啟動（`llts_node strategies` 列出所有項目）。`./build-release/node_vs_backtest` 示範同一批範例策略在回測與節點路徑上的成交比對。
 
-節點與回測的差異（改單以先撤後下模擬、市價單轉成有保護的 IOC 限價、風控拒絕改由 core 非同步回報、`on_timer` 由節點定時呼叫等）與意圖環格式，見[節點策略程序與意圖環格式](/architecture/node-strategies)。
+節點與回測的差異（改單直接送交易所的原生改單，市價單轉成有保護的 IOC 限價、風控拒絕改由 core 非同步回報、`on_timer` 由節點定時呼叫等）與意圖環格式，見[節點策略程序與意圖環格式](/architecture/node-strategies)。
 
 ## 八、多商品與多 venue
 

@@ -322,7 +322,9 @@ LLTS_TEST(hw_rule_stays_away_if_something_else_stopped_it_meanwhile) {
 
 LLTS_TEST(hw_rule_of_a_strategy_over_its_loss_limit_stays_away) {
     std::vector<std::string> args = kHw;
-    args.insert(args.end(), {"--max-loss-ticks", "1"});
+    // Strategy 0 only has what the rule buys, at the ask: that is a loss at once. With orders of its own it can be
+    // in the black for as long as the market pleases.
+    args.insert(args.end(), {"--max-loss-ticks", "1", "--quote-interval-us", "60000000"});
     Node n;
     LLTS_REQUIRE(n.boot(0xAU, args));
     LLTS_REQUIRE(wait_for(30'000, [&] { return (n.nc->core_strategy_killed_mask.load() & 1U) != 0; }));

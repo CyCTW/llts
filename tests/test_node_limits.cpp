@@ -69,14 +69,13 @@ struct Node {
         log_path = run_dir + ".out";
         (void)std::system(("rm -rf " + run_dir).c_str());
         // A long leash and a long order age: on a busy sanitizer runner the defaults kill strategies and
-        // refuse orders for reasons that are not tested here. The last value of an option wins.
+        // refuse orders for reasons that are not tested here.
         std::vector<std::string> args{"-c", "exec \"$0\" \"$@\" > " + log_path + " 2>&1", LLTS_NODE_PATH, "supervisor",
                                       "--tag", tag, "--run-dir", run_dir, "--strategy-leash-ms", "5000",
                                       "--max-order-age-us", "1000000", "--strategy", "0=queued_touch_mm",
                                       "--strategy", "1=queued_touch_mm", "--account-rate", std::to_string(account),
                                       "--venue-rate", std::to_string(venue)};
-        args.insert(args.end(), extra.begin(), extra.end());
-        sup = test::spawn_exe("/bin/sh", args);
+        sup = test::spawn_exe("/bin/sh", test::with_options(std::move(args), extra));
         const std::string ctl_name = "/l" + tag + "_ctl";
         if (sup <= 0 || !wait_for(30'000, [&] {
                 if (!ctl.valid() && !ctl.attach(ctl_name.c_str(), sizeof(NodeControl), false)) {
@@ -351,7 +350,7 @@ LLTS_TEST(shutdown_waits_for_the_cancels_but_not_forever) {
         LLTS_REQUIRE(n.leave_orders_at_the_venue(1000));  // 10 s of cancels
         LLTS_REQUIRE(n.kill9(sup::kSlotOrdGw0));
         LLTS_REQUIRE(wait_for(30'000, [&] { return n.waiting() > 600; }));
-        LLTS_EXPECT_EQ(test::wait_exit(n.sup), 0);
+        LLTS_EXPECT_EQ(test::wait_exit(n.sup), enough ? 0 : sup::kStopOrdersLeft);
         n.sup = -1;
         const std::string out = slurp(n.log_path);
         LLTS_EXPECT_TRUE(out.find("wait for the message limit, sending them first") != std::string::npos);

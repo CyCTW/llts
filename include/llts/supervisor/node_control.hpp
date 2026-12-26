@@ -221,6 +221,7 @@ struct alignas(kProcSlotPage) ProcSlot {
     // How often this process (md-gw, core, strategy) stood still for pause_limit_ns or longer, since boot.
     std::atomic<uint64_t> pauses{0};
     std::atomic<uint64_t> pause_last_ns{0}, pause_max_ns{0};  // how long
+    std::atomic<uint64_t> lines_dropped{0};  // of its output, because nobody read it. Goes on after a restart
 };
 static_assert(sizeof(ProcSlot) == kProcSlotPage);
 
@@ -610,6 +611,31 @@ enum class SimFixRestart : uint32_t {
     KEPT_OUT = 2,  // its own numbers, but not what it had received
 };
 
+// A normal stop, step by step: Supervisor::stop_node().
+enum class StopPhase : uint32_t { NONE = 0, CANCEL = 1, MARKET = 2, COMPARE = 3, PROCESSES = 4, DONE = 5 };
+inline constexpr const char* kStopPhaseText[] = {"not stopping", "canceling all orders", "reading the market data to its end",
+                                                 "comparing the positions", "writing the journals, ending the processes", "done"};
+inline constexpr int kStopOrdersLeft = 6;  // exit code: orders may still be open at the venues
+
+struct StopReport {
+    static constexpr std::size_t kListed = 32;
+    struct Order {
+        uint64_t clord;
+        int64_t price, leaves;
+        uint16_t strategy;
+        uint8_t venue, side, state;  // state: core::CoreOrderState
+    };
+    std::atomic<uint64_t> by{0};     // operator of `ctl stop`; 0: a signal or the end of --duration-ms
+    std::atomic<uint32_t> phase{0};  // StopPhase
+    std::atomic<uint32_t> result{0};  // 1 + the exit code of the supervisor, with phase DONE
+    // core: it admits no order any more, and its published number of live orders is from after that.
+    std::atomic<uint32_t> core_quiet{0};
+    // core, when it leaves: what it still had open. `known`: it got there.
+    std::atomic<uint64_t> open{0};
+    std::atomic<uint32_t> known{0};
+    Order orders[kListed]{};
+};
+
 struct NodeControl {
     std::atomic<uint64_t> magic{0};
     uint64_t schema_hash{0};
@@ -804,9 +830,11 @@ struct NodeControl {
     // path (never by core or a strategy). Sticky: core cannot clear it and refuses ARM while it
     // is set; only an explicit operator reset (supervisor) clears it.
     std::atomic<uint32_t> oob_kill{0};
-    // The node is asked to stop. Only the supervisor acts on it: it sends the waiting cancels, freezes the
-    // market data, compares the counters, and then tells the workers to leave (workers_stop).
+    // The node is asked to stop. Only the supervisor acts on it (Supervisor::stop_node()): at the end it tells
+    // the workers to leave (workers_stop).
     std::atomic<uint32_t> shutdown{0};
+    StopReport stop{};
+    std::atomic<uint64_t> supervisor_lines_dropped{0};  // as ProcSlot::lines_dropped
     std::atomic<uint32_t> workers_stop{0};  // written by the supervisor only
     std::atomic<uint32_t> quiesce{0};
     std::atomic<uint32_t> arm_request{0};
